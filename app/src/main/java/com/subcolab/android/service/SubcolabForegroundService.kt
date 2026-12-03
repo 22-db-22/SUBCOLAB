@@ -14,8 +14,12 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.media.app.NotificationCompat.MediaStyle
 import com.subcolab.android.MainActivity
 import com.subcolab.android.R
 import com.subcolab.android.SubcolabApp
@@ -144,6 +148,7 @@ class SubcolabForegroundService : Service() {
     private var lastMusicNotifSignature: String? = null
     private var cachedArtPath: String? = null
     private var cachedArtBitmap: Bitmap? = null
+    private var mediaSessionCompat: MediaSessionCompat? = null
 
     private fun acquireWakeLockIfNeeded() {
         runCatching {
@@ -179,6 +184,18 @@ class SubcolabForegroundService : Service() {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         val app = application as SubcolabApp
+        mediaSessionCompat = MediaSessionCompat(this, "SUBCOLAB_Music").apply {
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPlay() { app.musicController.togglePlayPause() }
+                override fun onPause() { app.musicController.togglePlayPause() }
+                override fun onSkipToNext() { app.musicController.next() }
+                override fun onSkipToPrevious() { app.musicController.previous() }
+                override fun onStop() { app.musicController.stopAndClear() }
+                override fun onSeekTo(pos: Long) { app.musicController.seekTo(pos) }
+            })
+            isActive = true
+        }
+
         floatingMusicOverlay = FloatingMusicOverlay(
             context = this,
             musicController = app.musicController,
@@ -488,6 +505,8 @@ class SubcolabForegroundService : Service() {
         } else ""
         val subtitle = (track?.artist?.takeIf { it.isNotBlank() } ?: "Audio Track") + queueInfo
 
+        updateMediaSessionState(state, artBitmap, title, subtitle)
+
         val builder = NotificationCompat.Builder(this, SubcolabApp.CHANNEL_MUSIC_ID)
             .setSmallIcon(R.drawable.ic_stat_subcolab)
             .setContentTitle(title)
@@ -507,10 +526,58 @@ class SubcolabForegroundService : Service() {
             .addAction(R.drawable.ic_music_next, "Next", nextPending)
             .addAction(R.drawable.ic_music_close, "Stop", stopPending)
 
+        mediaSessionCompat?.let { session ->
+            builder.setStyle(
+                MediaStyle()
+                    .setMediaSession(session.sessionToken)
+                    .setShowActionsInCompactView(0, 1, 2),
+            )
+        }
+
         if (artBitmap != null) {
             builder.setLargeIcon(artBitmap)
         }
         return builder.build()
+    }
+
+    private fun updateMediaSessionState(
+        state: MusicPlaybackState,
+        artBitmap: Bitmap?,
+        title: String,
+        subtitle: String,
+    ) {
+        val session = mediaSessionCompat ?: return
+        runCatching {
+            val pbState = when {
+                state.isPlaying -> PlaybackStateCompat.STATE_PLAYING
+                state.isActiveSession -> PlaybackStateCompat.STATE_PAUSED
+                else -> PlaybackStateCompat.STATE_STOPPED
+            }
+            val actions = PlaybackStateCompat.ACTION_PLAY or
+                PlaybackStateCompat.ACTION_PAUSE or
+                PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+                PlaybackStateCompat.ACTION_STOP or
+                PlaybackStateCompat.ACTION_SEEK_TO
+            session.setPlaybackState(
+                PlaybackStateCompat.Builder()
+                    .setActions(actions)
+                    .setState(pbState, state.positionMs.coerceAtLeast(0L), state.playbackSpeed)
+                    .build(),
+            )
+            val dur = state.durationMs.coerceAtLeast(state.currentTrack?.durationMs ?: 0L).coerceAtLeast(0L)
+            val metaBuilder = MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, subtitle)
+                .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, state.currentTrack?.album ?: "SUBCOLAB")
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, dur)
+            if (artBitmap != null) {
+                metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artBitmap)
+            }
+            session.setMetadata(metaBuilder.build())
+            session.isActive = state.isActiveSession
+        }
     }
 
     private fun serviceActionPendingIntent(requestCode: Int, actionStr: String): PendingIntent {
@@ -560,6 +627,11 @@ class SubcolabForegroundService : Service() {
         app.coordinator.detachServiceCallbacks()
         app.musicController.clearServiceCallbacks()
         floatingMusicOverlay.dismiss()
+        runCatching {
+            mediaSessionCompat?.isActive = false
+            mediaSessionCompat?.release()
+        }
+        mediaSessionCompat = null
         serviceScope.cancel()
         runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()

@@ -1,6 +1,10 @@
 package com.subcolab.android
 
+import com.subcolab.android.media.AudioLibraryScanner
 import com.subcolab.android.media.StreamExtractor
+import com.subcolab.android.model.AudioLibraryHelpers
+import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.player.MusicPlaybackController
 import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.SubtitleManager
@@ -121,5 +125,90 @@ class MediaAndQueueUpgradeTest {
 
         assertEquals(listOf("v1"), completedVideosTab.map { it.id })
         assertEquals(listOf("c1", "e1"), canceledErrorTab.map { it.id })
+    }
+
+    @Test
+    fun `StreamExtractor bilingual title helpers format non-English titles and parse gtx response`() {
+        val gtxJson = """[[["Spring Day","봄날",null,null,1]],null,"ko"]"""
+        val translated = StreamExtractor.parseGoogleTranslateGtxTitle(gtxJson)
+        assertEquals("Spring Day", translated)
+        assertEquals("Spring Day (봄날)", StreamExtractor.combineEnglishAndOriginalTitle("봄날", translated))
+        assertEquals("Already English Title", StreamExtractor.combineEnglishAndOriginalTitle("Already English Title", "Already English Title"))
+        assertEquals("Spring Day (봄날)", StreamExtractor.combineEnglishAndOriginalTitle("Spring Day (봄날)", "Spring Day"))
+    }
+
+    @Test
+    fun `AudioLibraryHelpers splits featured artists groups tracks and builds 3-line interleaved cues`() {
+        val tokens = AudioLibraryHelpers.parseArtistTokens("Arijit Singh feat. Shreya Ghoshal & Pritam")
+        assertEquals(listOf("Arijit Singh", "Shreya Ghoshal", "Pritam"), tokens)
+        assertEquals(listOf("Unknown Artist"), AudioLibraryHelpers.parseArtistTokens("SUBCOLAB"))
+
+        val t1 = AudioTrackItem(
+            id = "t1",
+            title = "Track 1",
+            artist = "IU feat. SUGA",
+            filePath = "/tmp/t1.opus",
+            uriString = null,
+            durationMs = 180_000L,
+            sizeBytes = 1024L,
+            isSubcolab = true,
+        )
+        val t2 = AudioTrackItem(
+            id = "t2",
+            title = "Track 2",
+            artist = "IU",
+            filePath = "/tmp/t2.opus",
+            uriString = null,
+            durationMs = 200_000L,
+            sizeBytes = 2048L,
+            isSubcolab = true,
+        )
+        val groups = AudioLibraryHelpers.groupTracksByArtist(listOf(t1, t2))
+        val iuGroup = groups.first { it.first == "IU" }.second
+        val sugaGroup = groups.first { it.first == "SUGA" }.second
+        assertEquals(listOf("t1", "t2"), iuGroup.map { it.id })
+        assertEquals(listOf("t1"), sugaGroup.map { it.id })
+
+        val interleaved = AudioLibraryHelpers.buildInterleavedLyricsGroups(
+            origLines = listOf(LyricsLine(1_000L, 4_000L, "보고 싶다")),
+            enLines = listOf(LyricsLine(1_050L, 4_050L, "I miss you")),
+            translitLines = listOf(LyricsLine(1_000L, 4_000L, "bo-go sip-da")),
+        )
+        assertEquals(1, interleaved.size)
+        assertEquals("보고 싶다", interleaved[0].originalText)
+        assertEquals("I miss you", interleaved[0].englishText)
+        assertEquals("bo-go sip-da", interleaved[0].translitText)
+    }
+
+    @Test
+    fun `AudioLibraryScanner deduplicates matching songs across built-in and SAF folders`() {
+        val seenUris = HashSet<String>()
+        val seenCanonicalKeys = HashSet<String>()
+        val seenStemDurationKeys = HashSet<String>()
+
+        assertEquals("spring_day.opus|450000", AudioLibraryScanner.canonicalFileKey("/storage/Music/SUBCOLAB/Spring_Day.opus", 450_000L))
+
+        val firstDup = AudioLibraryScanner.isDuplicateTrack(
+            uriString = "content://media/external/audio/10",
+            fileName = "Spring_Day.opus",
+            sizeBytes = 450_000L,
+            title = "Spring Day",
+            durationMs = 210_400L,
+            seenUris = seenUris,
+            seenCanonicalKeys = seenCanonicalKeys,
+            seenStemDurationKeys = seenStemDurationKeys,
+        )
+        val secondDupSameFileDifferentUri = AudioLibraryScanner.isDuplicateTrack(
+            uriString = "content://com.android.externalstorage.documents/tree/primary%3AMusic/document/Spring_Day.opus",
+            fileName = "Spring_Day.opus",
+            sizeBytes = 450_000L,
+            title = "Spring Day",
+            durationMs = 210_400L,
+            seenUris = seenUris,
+            seenCanonicalKeys = seenCanonicalKeys,
+            seenStemDurationKeys = seenStemDurationKeys,
+        )
+        assertEquals(false, firstDup)
+        assertEquals(true, secondDupSameFileDifferentUri)
     }
 }

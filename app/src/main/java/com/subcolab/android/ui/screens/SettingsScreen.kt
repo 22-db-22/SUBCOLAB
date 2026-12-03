@@ -43,6 +43,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -64,6 +65,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -81,6 +83,7 @@ import androidx.compose.ui.unit.sp
 import com.subcolab.android.colab.AuthUiState
 import com.subcolab.android.model.AppSettings
 import com.subcolab.android.model.AudioQualityPreference
+import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.ThemeMode
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.ui.theme.SubcolabColors
@@ -90,6 +93,7 @@ import com.subcolab.android.ui.theme.SubcolabColors
 fun SettingsScreen(
     authState: AuthUiState,
     settings: AppSettings,
+    audioScanStatus: AudioScanStatus = AudioScanStatus(),
     lastCrashText: String? = null,
     onSignInLoopback: () -> Unit,
     onLaunchCopyPasteAuth: () -> Unit,
@@ -122,6 +126,11 @@ fun SettingsScreen(
     var manualCodeInput by remember { mutableStateOf("") }
     var cookiesStatusMsg by remember { mutableStateOf<String?>(null) }
     var audioFolderStatusMsg by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(audioScanStatus.isScanning, audioScanStatus.lastCompletedAtMs) {
+        if (!audioScanStatus.isScanning && audioScanStatus.lastCompletedAtMs > 0L) {
+            audioFolderStatusMsg = null
+        }
+    }
     var tunnelUrlInput by remember(settings.customTunnelUrl) { mutableStateOf(settings.customTunnelUrl) }
     var tunnelTokenInput by remember(settings.customTunnelToken) { mutableStateOf(settings.customTunnelToken) }
     var customClientIdInput by remember(settings.customOauthClientId) { mutableStateOf(settings.customOauthClientId) }
@@ -147,8 +156,8 @@ fun SettingsScreen(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION,
                 )
             }
+            audioFolderStatusMsg = "Folder added — scanning audio files..."
             onAddAudioFolder(uri)
-            audioFolderStatusMsg = "Folder added & scanning audio files..."
         }
     }
 
@@ -771,8 +780,31 @@ fun SettingsScreen(
                         }
                     }
 
-                    audioFolderStatusMsg?.let {
-                        Text(it, color = SubcolabColors.GpuCyan, fontSize = 12.sp)
+                    val liveScanLine = when {
+                        audioScanStatus.isScanning -> audioScanStatus.message.ifBlank { "Scanning audio folders..." }
+                        audioFolderStatusMsg != null -> audioFolderStatusMsg
+                        audioScanStatus.message.isNotBlank() -> audioScanStatus.message
+                        else -> null
+                    }
+                    liveScanLine?.let { msg ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (audioScanStatus.isScanning) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    color = SubcolabColors.GpuCyan,
+                                    strokeWidth = 2.dp,
+                                )
+                            }
+                            Text(
+                                text = msg,
+                                color = if (audioScanStatus.isScanning) SubcolabColors.GpuCyan else SubcolabColors.SuccessGreen,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -788,15 +820,19 @@ fun SettingsScreen(
                             Text("Add Folder", fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
+                            enabled = !audioScanStatus.isScanning,
                             onClick = {
+                                audioFolderStatusMsg = null
                                 onRescanAudioLibrary()
-                                audioFolderStatusMsg = "Rescanning audio folders..."
                             },
                             border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.6f)),
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = null, tint = SubcolabColors.GpuCyan, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Rescan", color = SubcolabColors.GpuCyan)
+                            Text(
+                                text = if (audioScanStatus.isScanning) "Scanning..." else "Rescan",
+                                color = SubcolabColors.GpuCyan,
+                            )
                         }
                     }
                 }

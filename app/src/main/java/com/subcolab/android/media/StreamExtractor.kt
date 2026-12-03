@@ -117,6 +117,40 @@ class StreamExtractor {
         @Volatile
         private var lastFailedUpdateAttemptMs: Long = 0L
 
+        fun hasNonEnglishScript(text: String): Boolean {
+            return text.any { ch -> ch.code > 0x024F && ch.isLetter() }
+        }
+
+        fun combineEnglishAndOriginalTitle(original: String, englishTranslated: String?): String {
+            val orig = original.replace(Regex("\\s+"), " ").trim()
+            if (orig.isBlank()) return ""
+            if (!hasNonEnglishScript(orig)) return orig
+            val en = englishTranslated?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+            if (en.isBlank() || en.equals(orig, ignoreCase = true) || !en.any { it.isLetterOrDigit() }) {
+                return orig
+            }
+            if (orig.contains(en, ignoreCase = true)) {
+                return orig
+            }
+            return "$en ($orig)"
+        }
+
+        internal fun parseGoogleTranslateGtxTitle(rawJson: String): String? {
+            if (rawJson.isBlank()) return null
+            return runCatching {
+                val root = Json.parseToJsonElement(rawJson).jsonArray
+                val segments = root.getOrNull(0)?.jsonArray ?: return@runCatching null
+                val out = buildString {
+                    for (segEl in segments) {
+                        val segArr = segEl.jsonArray
+                        val chunk = segArr.getOrNull(0)?.jsonPrimitive?.contentOrNull
+                        if (!chunk.isNullOrEmpty()) append(chunk)
+                    }
+                }.replace(Regex("\\s+"), " ").trim()
+                out.takeIf { it.isNotBlank() }
+            }.getOrNull()
+        }
+
         internal fun parseSegmentsCsvLine(line: String): Triple<String, Double, Double>? {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) return null
@@ -1808,6 +1842,30 @@ class StreamExtractor {
             AppLogger.w(TAG, "extractPlaylistWithTitle failed: ${err.message}")
         }
         reqResult.getOrDefault(PlaylistInspectionResult())
+    }
+
+    suspend fun resolveBilingualTitle(rawTitle: String): String = withContext(Dispatchers.IO) {
+        val clean = rawTitle.replace(Regex("\\s+"), " ").trim()
+        if (clean.isBlank() || !hasNonEnglishScript(clean)) return@withContext clean
+        runCatching {
+            val encoded = URLEncoder.encode(clean, "UTF-8")
+            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=$encoded"
+            val req = Request.Builder()
+                .url(url)
+                .get()
+                .header("User-Agent", DESKTOP_USER_AGENT)
+                .build()
+            val quickClient = OkHttpClient.Builder()
+                .connectTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .callTimeout(6, TimeUnit.SECONDS)
+                .build()
+            quickClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use clean
+                val translated = parseGoogleTranslateGtxTitle(resp.body?.string().orEmpty())
+                combineEnglishAndOriginalTitle(clean, translated)
+            }
+        }.getOrDefault(clean)
     }
 
     suspend fun extractPlaylistEntries(

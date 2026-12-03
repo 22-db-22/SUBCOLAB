@@ -416,6 +416,19 @@ data class AudioTrackItem(
         get() = !lyricsPath.isNullOrBlank()
 }
 
+data class AudioScanStatus(
+    val isScanning: Boolean = false,
+    val message: String? = null,
+    val trackCount: Int = 0,
+)
+
+enum class AudioBrowseMode(val label: String) {
+    ALL_SONGS("All Songs"),
+    FOLDERS("Folders"),
+    PLAYLISTS("Playlists"),
+    ARTISTS("Artists"),
+}
+
 enum class RepeatMode {
     OFF,
     ALL,
@@ -428,7 +441,16 @@ data class LyricsLine(
     val text: String,
 )
 
+data class LyricsCueGroup(
+    val startMs: Long,
+    val endMs: Long,
+    val originalText: String? = null,
+    val englishText: String? = null,
+    val translitText: String? = null,
+)
+
 enum class LyricsVariant(val label: String) {
+    ALL_INTERLEAVED("All (3 Lines)"),
     ORIGINAL("Original"),
     ENGLISH_TRANSLATION("English"),
     ENGLISH_TRANSLITERATION("Transliteration"),
@@ -448,11 +470,125 @@ data class TrackLyricsState(
 ) {
     val currentLines: List<LyricsLine>
         get() = variantLines[activeVariant]
+            ?: variantLines[LyricsVariant.ORIGINAL]
             ?: variantLines.values.firstOrNull { it.isNotEmpty() }
             ?: emptyList()
 
     val hasAnyLyrics: Boolean
         get() = variantLines.values.any { it.isNotEmpty() }
+}
+
+object AudioLibraryHelpers {
+    private val ARTIST_SPLIT_REGEX = Regex(
+        """\s*(?:[,;•]|\s+&\s+|\s+/\s+|\s+(?:feat\.?|ft\.?|featuring|with|vs\.?)\s+)\s*""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun parseArtistTokens(rawArtist: String?): List<String> {
+        val raw = rawArtist?.trim().orEmpty()
+        if (raw.isBlank() || raw.equals("SUBCOLAB", ignoreCase = true)) {
+            return listOf("Unknown Artist")
+        }
+        val parts = raw.split(ARTIST_SPLIT_REGEX)
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.equals("SUBCOLAB", ignoreCase = true) }
+        if (parts.isEmpty()) return listOf("Unknown Artist")
+        val seenLower = HashSet<String>()
+        val deduped = ArrayList<String>(parts.size)
+        for (p in parts) {
+            if (seenLower.add(p.lowercase())) {
+                deduped.add(p)
+            }
+        }
+        return deduped.ifEmpty { listOf("Unknown Artist") }
+    }
+
+    fun groupTracksByArtist(tracks: List<AudioTrackItem>): List<Pair<String, List<AudioTrackItem>>> {
+        val displayNames = LinkedHashMap<String, String>()
+        val grouped = LinkedHashMap<String, MutableList<AudioTrackItem>>()
+        for (track in tracks) {
+            val tokens = parseArtistTokens(track.artist)
+            for (token in tokens) {
+                val key = token.lowercase()
+                displayNames.putIfAbsent(key, token)
+                val bucket = grouped.getOrPut(key) { ArrayList() }
+                if (bucket.none { it.id == track.id }) {
+                    bucket.add(track)
+                }
+            }
+        }
+        return grouped.entries
+            .sortedWith(
+                compareBy<Map.Entry<String, MutableList<AudioTrackItem>>> { it.key == "unknown artist" }
+                    .thenBy { displayNames[it.key]?.lowercase().orEmpty() },
+            )
+            .map { (key, list) -> (displayNames[key] ?: "Unknown Artist") to list.toList() }
+    }
+
+    fun buildInterleavedLyricsGroups(
+        origLines: List<LyricsLine>,
+        enLines: List<LyricsLine>,
+        translitLines: List<LyricsLine>,
+    ): List<LyricsCueGroup> {
+        val baseLines = when {
+            origLines.isNotEmpty() -> origLines
+            enLines.isNotEmpty() -> enLines
+            else -> translitLines
+        }
+        if (baseLines.isEmpty()) return emptyList()
+
+        val hasTiming = baseLines.any { it.startMs >= 0L }
+        if (!hasTiming) {
+            val maxSize = maxOf(origLines.size, enLines.size, translitLines.size)
+            return (0 until maxSize).mapNotNull { i ->
+                val o = origLines.getOrNull(i)?.text?.takeIf { it.isNotBlank() }
+                val e = enLines.getOrNull(i)?.text?.takeIf { it.isNotBlank() }
+                val t = translitLines.getOrNull(i)?.text?.takeIf { it.isNotBlank() }
+                if (o == null && e == null && t == null) null
+                else LyricsCueGroup(startMs = -1L, endMs = -1L, originalText = o, englishText = e, translitText = t)
+            }
+        }
+
+        fun findBestMatch(targetStart: Long, targetEnd: Long, candidates: List<LyricsLine>, fallbackIdx: Int): String? {
+            if (candidates.isEmpty()) return null
+            // 1. Exact or near-exact start timestamp
+            val exact = candidates.minByOrNull { kotlin.math.abs(it.startMs - targetStart) }
+            if (exact != null && kotlin.math.abs(exact.startMs - targetStart) <= 450L) {
+                return exact.text.takeIf { it.isNotBlank() }
+            }
+            // 2. Maximum interval overlap
+            val overlapping = candidates.mapNotNull { cand ->
+                if (cand.startMs < 0L || cand.endMs < cand.startMs) return@mapNotNull null
+                val overlap = minOf(targetEnd, cand.endMs) - maxOf(targetStart, cand.startMs)
+                if (overlap > 0L) cand to overlap else null
+            }.maxByOrNull { it.second }?.first
+            if (overlapping != null) return overlapping.text.takeIf { it.isNotBlank() }
+            // 3. Nearest cue within 2.5s
+            if (exact != null && kotlin.math.abs(exact.startMs - targetStart) <= 2_500L) {
+                return exact.text.takeIf { it.isNotBlank() }
+            }
+            // 4. Positional fallback only if same list size and timing sparse
+            return if (candidates.size == baseLines.size) {
+                candidates.getOrNull(fallbackIdx)?.text?.takeIf { it.isNotBlank() }
+            } else null
+        }
+
+        return baseLines.mapIndexed { idx, base ->
+            val origTxt = if (origLines === baseLines) base.text.takeIf { it.isNotBlank() }
+            else findBestMatch(base.startMs, base.endMs, origLines, idx)
+            val enTxt = if (enLines === baseLines) base.text.takeIf { it.isNotBlank() }
+            else findBestMatch(base.startMs, base.endMs, enLines, idx)
+            val trTxt = if (translitLines === baseLines) base.text.takeIf { it.isNotBlank() }
+            else findBestMatch(base.startMs, base.endMs, translitLines, idx)
+            LyricsCueGroup(
+                startMs = base.startMs,
+                endMs = maxOf(base.endMs, base.startMs + 200L),
+                originalText = origTxt,
+                englishText = enTxt,
+                translitText = trTxt,
+            )
+        }
+    }
 }
 
 data class MusicPlaybackState(

@@ -45,9 +45,16 @@ object LocalAudioExtractor {
     }
 
     fun buildTitleSlug(displayName: String): String {
-        val noExt = displayName.substringBeforeLast('.').ifBlank { displayName }
-        val cleaned = noExt.replace(Regex("[^A-Za-z0-9]+"), "_").trim('_')
-        return cleaned.take(72).ifBlank { "SUBCOLAB_Local_Video" }
+        val trimmed = displayName.trim()
+        val dotIdx = trimmed.lastIndexOf('.')
+        val hasExt = dotIdx > 0 && (trimmed.length - dotIdx) in 2..6 &&
+            trimmed.substring(dotIdx + 1).all { it.isLetterOrDigit() }
+        val noExt = if (hasExt) trimmed.substring(0, dotIdx).ifBlank { trimmed } else trimmed
+        val cleaned = noExt
+            .replace(Regex("[^\\p{L}\\p{N}()]+"), "_")
+            .replace(Regex("_+"), "_")
+            .trim('_')
+        return cleaned.take(96).ifBlank { "SUBCOLAB_Local_Video" }
     }
 
     /**

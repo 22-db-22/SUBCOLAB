@@ -661,7 +661,7 @@ class SubcolabCoordinator(
             lateinit var inspectJob: Job
             inspectJob = scope.launch {
                 try {
-                    val inspection = withTimeoutOrNull(25_000L) {
+                    val inspection = withTimeoutOrNull(40_000L) {
                         streamExtractor.extractPlaylistWithTitle(
                             url = cleanUrl,
                             cookiesFile = settingsRepo.cookiesFile,
@@ -701,20 +701,61 @@ class SubcolabCoordinator(
                     if (!hadActive && activeJob === inspectJob) {
                         activeJob = null
                     }
-                    entries.forEachIndexed { idx, entry ->
-                        if (!hadActive && idx > 0 && !isJobCurrent(playlistToken)) return@launch
+
+                    fun toQueuedPlaylistItem(entryUrl: String, entryTitle: String?): QueuedJobItem? {
+                        val entryCleanUrl = UrlUnwrapper.extractAndUnwrap(entryUrl)
+                        if (!UrlUnwrapper.isValidVideoUrl(entryCleanUrl)) return null
+                        val precomputedSlug = entryTitle?.takeIf { it.isNotBlank() }?.let { rawHint ->
+                            LocalAudioExtractor.buildTitleSlug(
+                                rawHint.replace(Regex("\\s*-\\s*(YouTube|Dailymotion|Bilibili)$", RegexOption.IGNORE_CASE), ""),
+                            ).takeIf { it.length >= 3 }
+                        }
+                        val fallbackSlug = precomputedSlug ?: (
+                            Uri.parse(entryCleanUrl).lastPathSegment
+                                ?.takeIf { it.isNotBlank() && it != "watch" }
+                                ?.let { LocalAudioExtractor.buildTitleSlug(it) }
+                                ?: entryCleanUrl.removePrefix("https://").removePrefix("http://").take(36)
+                            )
+                        return QueuedJobItem(
+                            queueId = UUID.randomUUID().toString().take(10),
+                            rawUrl = entryUrl,
+                            normalizedUrl = entryCleanUrl,
+                            titleSlug = fallbackSlug,
+                            sourceLang = normalizedLang,
+                            mode = effectiveMode,
+                            fromExternalShare = fromExternalShare,
+                            videoMaxHeight = clampedHeight,
+                            subtitleOptions = resolvedOptions,
+                            playlistGroupName = resolvedGroupName,
+                            playlistSourceUrl = cleanUrl,
+                        )
+                    }
+
+                    val startFirstImmediately = forceReplace || !hadActive
+                    val toQueue = if (startFirstImmediately) entries.drop(1) else entries
+                    val queuedBatch = toQueue.mapNotNull { toQueuedPlaylistItem(it.url, it.title) }
+                    if (queuedBatch.isNotEmpty()) {
+                        synchronized(queueLock) {
+                            mutateState { st ->
+                                st.copy(queuedJobs = st.queuedJobs + queuedBatch)
+                            }
+                        }
+                        AppLogger.i(TAG, "Enqueued ${queuedBatch.size} additional tracks from playlist '$resolvedGroupName'")
+                    }
+                    if (startFirstImmediately) {
+                        val first = entries.first()
                         startUrlJob(
-                            rawUrl = entry.url,
+                            rawUrl = first.url,
                             sourceLang = normalizedLang,
                             workflowMode = effectiveMode,
                             fromExternalShare = fromExternalShare,
                             reusePreviousCache = false,
                             resumeFromSec = 0.0,
                             subtitleOptions = resolvedOptions,
-                            forceReplace = (idx == 0 && (forceReplace || !hadActive)),
+                            forceReplace = true,
                             videoMaxHeight = clampedHeight,
                             bypassPlaylistExpansion = true,
-                            titleHint = entry.title,
+                            titleHint = first.title,
                             playlistGroupName = resolvedGroupName,
                             playlistSourceUrl = cleanUrl,
                         )
@@ -2506,9 +2547,13 @@ class SubcolabCoordinator(
                     }.getOrNull()
                 }
                 if (!resolvedTitleHint.isNullOrBlank() && isJobCurrent(jobToken)) {
-                    val cleanSlug = LocalAudioExtractor.buildTitleSlug(
-                        resolvedTitleHint.replace(Regex("\\s*-\\s*(YouTube|Dailymotion)$", RegexOption.IGNORE_CASE), ""),
-                    )
+                    val stripped = resolvedTitleHint
+                        .replace(Regex("\\s*-\\s*(YouTube|Dailymotion|Bilibili)$", RegexOption.IGNORE_CASE), "")
+                        .trim()
+                    val bilingual = runCatching {
+                        streamExtractor.resolveBilingualTitle(stripped)
+                    }.getOrDefault(stripped)
+                    val cleanSlug = LocalAudioExtractor.buildTitleSlug(bilingual)
                     if (cleanSlug.length >= 3) {
                         mutateState { cur ->
                             if (cur.titleSlug.startsWith("SUBCOLAB_Video")) {
@@ -3988,10 +4033,13 @@ class SubcolabCoordinator(
                 ?: runCatching { streamExtractor.fetchTitleHint(cleanUrl, settingsRepo.cookiesFile) }.getOrNull()
                 ?: existingPack?.takeUnless { it.isCancelled || it.isError }?.displayName
                 ?: initialSlug
-            val rawCleanTitle = rawTitle
+            val strippedTitle = rawTitle
                 .replace(Regex("\\s*-\\s*(YouTube|Dailymotion|Bilibili)$", RegexOption.IGNORE_CASE), "")
                 .trim()
                 .ifBlank { initialSlug }
+            val rawCleanTitle = runCatching {
+                streamExtractor.resolveBilingualTitle(strippedTitle)
+            }.getOrDefault(strippedTitle).ifBlank { initialSlug }
             val desiredSlug = LocalAudioExtractor.buildTitleSlug(rawCleanTitle)
             val desiredFolder = MediaStoreSaver.buildShortFolderName(desiredSlug)
             val desiredStem = MediaStoreSaver.sanitizeFileStem(rawCleanTitle)
@@ -5124,7 +5172,7 @@ class SubcolabCoordinator(
             val envVars = linkedMapOf(
                 "SUBCOLAB_VIDEO_URL" to "",
                 "SUBCOLAB_SOURCE_LANG" to "auto",
-                "SUBCOLAB_CLEAN_AUDIO" to if (settings.cleanAudio) "True" else "False",
+                "SUBCOLAB_CLEAN_AUDIO" to "True",
                 "SUBCOLAB_VOCAL_BOOST" to "True",
                 "SUBCOLAB_BEAM_SIZE" to "5",
                 "SUBCOLAB_PLAYER_CLIENT" to "default",
@@ -5156,16 +5204,12 @@ class SubcolabCoordinator(
                 },
             )
 
-            val enText = localSubMgr.buildPlainTextFromCues(localSubMgr.getSortedCues())
-            val origText = localSubMgr.buildPlainTextFromCues(localSubMgr.getSortedOrigCues())
-            val translitText = localSubMgr.buildPlainTextFromCues(localSubMgr.getSortedTranslitCues())
-
-            val variantMap = LyricsResolver.saveWhisperLyricsVariants(
+            val variantMap = LyricsResolver.saveWhisperLyricsCues(
                 context = appContext,
                 track = track,
-                origText = origText,
-                enText = enText,
-                translitText = translitText,
+                origCues = localSubMgr.getSortedOrigCues(),
+                enCues = localSubMgr.getSortedCues(),
+                translitCues = localSubMgr.getSortedTranslitCues(),
             )
             if (variantMap.isEmpty()) {
                 return@withContext Result.failure(
@@ -5173,6 +5217,7 @@ class SubcolabCoordinator(
                 )
             }
             val defaultVar = when {
+                variantMap.containsKey(LyricsVariant.ALL_INTERLEAVED) -> LyricsVariant.ALL_INTERLEAVED
                 variantMap.containsKey(LyricsVariant.ORIGINAL) -> LyricsVariant.ORIGINAL
                 variantMap.containsKey(LyricsVariant.ENGLISH_TRANSLATION) -> LyricsVariant.ENGLISH_TRANSLATION
                 else -> variantMap.keys.first()
@@ -5197,6 +5242,17 @@ class SubcolabCoordinator(
             runCatching { tempInputCopy?.delete() }
             runCatching { extractedAudio?.delete() }
             runCatching { workDir.deleteRecursively() }
+        }
+    }
+
+    suspend fun cancelWhisperLyrics() {
+        val settings = settingsRepo.settings.value
+        runCatching {
+            colabClient.sendAbortSignal(
+                useCustomTunnel = settings.useCustomTunnel,
+                customTunnelUrl = settings.customTunnelUrl,
+                customTunnelToken = settings.customTunnelToken,
+            )
         }
     }
 

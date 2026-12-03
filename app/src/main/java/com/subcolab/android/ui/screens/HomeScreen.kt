@@ -131,6 +131,7 @@ import com.subcolab.android.colab.AuthUiState
 import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.model.AppSettings
 import com.subcolab.android.model.AudioPlaylist
+import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
@@ -196,6 +197,7 @@ fun HomeScreen(
     audioTracks: List<AudioTrackItem> = emptyList(),
     musicState: MusicPlaybackState = MusicPlaybackState(),
     trackLyricsStates: Map<String, TrackLyricsState> = emptyMap(),
+    audioScanStatus: AudioScanStatus = AudioScanStatus(),
     openAudioTabSignal: Int = 0,
     onPlayAudioTrack: (AudioTrackItem, List<AudioTrackItem>) -> Unit = { _, _ -> },
     onPlayAllAudioTracks: (List<AudioTrackItem>) -> Unit = {},
@@ -225,6 +227,7 @@ fun HomeScreen(
     onSearchLyricsOnline: (AudioTrackItem, String?, String?) -> Unit = { _, _, _ -> },
     onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit = { _, _ -> },
     onGenerateWhisperLyrics: (AudioTrackItem) -> Unit = {},
+    onStopWhisperLyrics: (String) -> Unit = {},
     onRescanAudioLibrary: () -> Unit = {},
     onAudioTabSelectedChange: (Boolean) -> Unit = {},
 ) {
@@ -621,6 +624,7 @@ fun HomeScreen(
                     playlists = jobState.playlists,
                     musicState = musicState,
                     trackLyricsStates = trackLyricsStates,
+                    audioScanStatus = audioScanStatus,
                     isDownloadJobRunning = isRunning,
                     onPlayTrack = onPlayAudioTrack,
                     onPlayAllTracks = onPlayAllAudioTracks,
@@ -641,6 +645,7 @@ fun HomeScreen(
                     onSearchLyricsOnline = onSearchLyricsOnline,
                     onSetActiveLyricsVariant = onSetActiveLyricsVariant,
                     onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+                    onStopWhisperLyrics = onStopWhisperLyrics,
                     onToggleShuffleAndPlayAll = { tracks ->
                         if (!musicState.isShuffle) onToggleMusicShuffle()
                         onPlayAudioTrack(tracks.random(), tracks)
@@ -678,6 +683,7 @@ fun HomeScreen(
             onSearchLyricsOnline = onSearchLyricsOnline,
             onSetActiveLyricsVariant = onSetActiveLyricsVariant,
             onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+            onStopWhisperLyrics = onStopWhisperLyrics,
         )
     }
 
@@ -1238,7 +1244,7 @@ private fun GeneralTabContent(
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text(
-                                    text = "• Instant Colab T4 startup: SUBCOLAB pre-warms your GPU right after Google sign-in and when the Share popup opens, automatically adopting slow-booting runtimes and reusing warm sessions across videos.",
+                                    text = "• On-demand Colab T4 GPU: T4 only starts when you tap Watch Now, Download (translated subs), Generate Subtitles, or Get Lyrics from Whisper AI — direct Video/Audio downloads stay 100% on your phone.",
                                     color = SubcolabColors.TextSecondary,
                                     fontSize = 11.sp,
                                     lineHeight = 16.sp,

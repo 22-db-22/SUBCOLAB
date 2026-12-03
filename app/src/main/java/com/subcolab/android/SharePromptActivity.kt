@@ -107,17 +107,6 @@ class SharePromptActivity : ComponentActivity() {
             var activeShareTab by remember { mutableIntStateOf(0) }
             var startedNonColabJob by remember { mutableStateOf(false) }
 
-            // Delay prewarm slightly and gate on Tab 0 ("General") so swiping to "Save Media"
-            // or tapping direct Video/Audio never wakes Google Colab needlessly.
-            LaunchedEffect(activeShareTab, startedNonColabJob) {
-                if (activeShareTab == 0 && !startedNonColabJob) {
-                    delay(900L)
-                    if (activeShareTab == 0 && !startedNonColabJob) {
-                        app.prewarmT4IfSignedIn("share_overlay")
-                    }
-                }
-            }
-
             SubcolabTheme(themeMode = settings.themeMode) {
                 val qPos = queuedNoticePosition
                 if (qPos != null) {

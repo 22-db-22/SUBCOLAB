@@ -7,6 +7,7 @@ import android.util.Xml
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
+import com.subcolab.android.model.SubtitleCue
 import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.SubtitleManager
@@ -36,6 +37,7 @@ data class ExtractedTrackQuery(
 data class OnlineLyricsFetchResult(
     val found: Boolean,
     val plainLyrics: String = "",
+    val syncedLrc: String? = null,
     val sourceLabel: String? = null,
     val cachedFilePath: String? = null,
 )
@@ -65,7 +67,7 @@ object LyricsResolver {
         return "tr_$digest"
     }
 
-    private fun sidecarTxtFileIfWritable(track: AudioTrackItem): File? {
+    private fun sidecarFileWithExt(track: AudioTrackItem, ext: String): File? {
         val rawPath = track.filePath?.takeIf { it.isNotBlank() }
             ?: runCatching { Uri.parse(track.uriString) }
                 .getOrNull()
@@ -75,7 +77,7 @@ object LyricsResolver {
         val audioFile = File(rawPath)
         val parent = audioFile.parentFile ?: return null
         val base = audioFile.nameWithoutExtension.takeIf { it.isNotBlank() } ?: return null
-        return File(parent, "$base.txt")
+        return File(parent, "$base.$ext")
     }
 
     private fun readUtf8FileIfNonBlank(file: File?): String? {
@@ -93,7 +95,7 @@ object LyricsResolver {
         val file = File(cacheDir(context), "${trackCacheKey(track)}$suffix.txt")
         file.writeText(clean, Charsets.UTF_8)
         if (suffix.isEmpty()) {
-            sidecarTxtFileIfWritable(track)?.let { sidecar ->
+            sidecarFileWithExt(track, "txt")?.let { sidecar ->
                 runCatching {
                     if (sidecar.parentFile?.canWrite() == true) {
                         sidecar.writeText(clean, Charsets.UTF_8)
@@ -104,35 +106,83 @@ object LyricsResolver {
         return file
     }
 
+    private fun writeCacheLrc(context: Context, track: AudioTrackItem, lrcContent: String): File {
+        val clean = lrcContent.trim()
+        val file = File(cacheDir(context), "${trackCacheKey(track)}.lrc")
+        file.writeText(clean, Charsets.UTF_8)
+        sidecarFileWithExt(track, "lrc")?.let { sidecar ->
+            runCatching {
+                if (sidecar.parentFile?.canWrite() == true) {
+                    sidecar.writeText(clean, Charsets.UTF_8)
+                }
+            }
+        }
+        return file
+    }
+
+    private fun writeCacheSrt(context: Context, track: AudioTrackItem, suffix: String, srtContent: String): File {
+        val clean = srtContent.trim()
+        val file = File(cacheDir(context), "${trackCacheKey(track)}$suffix.srt")
+        file.writeText(clean, Charsets.UTF_8)
+        return file
+    }
+
+    private fun withInterleavedIfMultiVariant(
+        rawVariants: Map<LyricsVariant, List<LyricsLine>>,
+    ): LinkedHashMap<LyricsVariant, List<LyricsLine>> {
+        val out = LinkedHashMap<LyricsVariant, List<LyricsLine>>()
+        val singleCount = rawVariants.keys.count { it != LyricsVariant.ALL_INTERLEAVED }
+        if (singleCount >= 2) {
+            val base = rawVariants[LyricsVariant.ORIGINAL]
+                ?: rawVariants[LyricsVariant.ENGLISH_TRANSLATION]
+                ?: rawVariants.values.firstOrNull { it.isNotEmpty() }
+            if (!base.isNullOrEmpty()) {
+                out[LyricsVariant.ALL_INTERLEAVED] = base
+            }
+        }
+        listOf(
+            LyricsVariant.ORIGINAL,
+            LyricsVariant.ENGLISH_TRANSLATION,
+            LyricsVariant.ENGLISH_TRANSLITERATION,
+        ).forEach { v ->
+            rawVariants[v]?.takeIf { it.isNotEmpty() }?.let { out[v] = it }
+        }
+        return out
+    }
+
     suspend fun loadTrackLyrics(
         context: Context,
         track: AudioTrackItem,
     ): TrackLyricsState = withContext(Dispatchers.IO) {
         val key = trackCacheKey(track)
         val dir = cacheDir(context)
-        val variantMap = LinkedHashMap<LyricsVariant, List<LyricsLine>>()
-        var sourceLabel: String? = null
+        val rawVariantMap = LinkedHashMap<LyricsVariant, List<LyricsLine>>()
 
-        // 1. Check cached Whisper 3-variant files first
-        val origWhisperFile = File(dir, "${key}_orig.txt")
-        val enWhisperFile = File(dir, "${key}_en.txt")
-        val translitWhisperFile = File(dir, "${key}_translit.txt")
-
-        readUtf8FileIfNonBlank(origWhisperFile)?.let {
-            val lines = SubtitleManager.parsePlainTextToLyricsLines(it)
-            if (lines.isNotEmpty()) variantMap[LyricsVariant.ORIGINAL] = lines
-        }
-        readUtf8FileIfNonBlank(enWhisperFile)?.let {
-            val lines = SubtitleManager.parsePlainTextToLyricsLines(it)
-            if (lines.isNotEmpty()) variantMap[LyricsVariant.ENGLISH_TRANSLATION] = lines
-        }
-        readUtf8FileIfNonBlank(translitWhisperFile)?.let {
-            val lines = SubtitleManager.parsePlainTextToLyricsLines(it)
-            if (lines.isNotEmpty()) variantMap[LyricsVariant.ENGLISH_TRANSLITERATION] = lines
+        // 1. Check cached Whisper 3-variant timed .srt files first, falling back to plain .txt
+        fun loadWhisperVariant(suffix: String): List<LyricsLine> {
+            val srtFile = File(dir, "${key}${suffix}.srt")
+            if (srtFile.exists() && srtFile.length() > 0L) {
+                val srtLines = SubtitleManager.loadLyricsFromFile(srtFile)
+                if (srtLines.isNotEmpty()) return srtLines
+            }
+            val txt = readUtf8FileIfNonBlank(File(dir, "${key}${suffix}.txt")) ?: return emptyList()
+            return parsePlainOrTimedLines(txt)
         }
 
-        if (variantMap.isNotEmpty()) {
+        loadWhisperVariant("_orig").takeIf { it.isNotEmpty() }?.let {
+            rawVariantMap[LyricsVariant.ORIGINAL] = it
+        }
+        loadWhisperVariant("_en").takeIf { it.isNotEmpty() }?.let {
+            rawVariantMap[LyricsVariant.ENGLISH_TRANSLATION] = it
+        }
+        loadWhisperVariant("_translit").takeIf { it.isNotEmpty() }?.let {
+            rawVariantMap[LyricsVariant.ENGLISH_TRANSLITERATION] = it
+        }
+
+        if (rawVariantMap.isNotEmpty()) {
+            val variantMap = withInterleavedIfMultiVariant(rawVariantMap)
             val defaultVar = when {
+                variantMap.containsKey(LyricsVariant.ALL_INTERLEAVED) -> LyricsVariant.ALL_INTERLEAVED
                 variantMap.containsKey(LyricsVariant.ORIGINAL) -> LyricsVariant.ORIGINAL
                 variantMap.containsKey(LyricsVariant.ENGLISH_TRANSLATION) -> LyricsVariant.ENGLISH_TRANSLATION
                 else -> variantMap.keys.first()
@@ -145,51 +195,63 @@ object LyricsResolver {
             )
         }
 
-        // 2. Check sidecar [AudioFileName].txt or cached plain .txt
-        val sidecarTxt = sidecarTxtFileIfWritable(track)
+        // 2. Check cached or sidecar timed .lrc files before untimed .txt
+        val sidecarLrc = sidecarFileWithExt(track, "lrc")
+        val cachedLrc = File(dir, "$key.lrc")
+        val localLrcRaw = readUtf8FileIfNonBlank(sidecarLrc) ?: readUtf8FileIfNonBlank(cachedLrc)
+        if (localLrcRaw != null) {
+            val timedLines = parseLrcTimestampsToLyricsLines(localLrcRaw)
+            if (timedLines.isNotEmpty()) {
+                return@withContext TrackLyricsState(
+                    trackId = track.id,
+                    sourceLabel = if (sidecarLrc?.exists() == true) "Synced .lrc" else "Synced Lyrics (Cached)",
+                    activeVariant = LyricsVariant.ORIGINAL,
+                    variantLines = mapOf(LyricsVariant.ORIGINAL to timedLines),
+                )
+            }
+        }
+
+        // 3. Check sidecar [AudioFileName].txt or cached .txt
+        val sidecarTxt = sidecarFileWithExt(track, "txt")
         val cachedPlainFile = File(dir, "$key.txt")
         val localPlain = readUtf8FileIfNonBlank(sidecarTxt) ?: readUtf8FileIfNonBlank(cachedPlainFile)
         if (localPlain != null) {
-            val lines = SubtitleManager.parsePlainTextToLyricsLines(localPlain)
+            val lines = parsePlainOrTimedLines(localPlain)
             if (lines.isNotEmpty()) {
-                variantMap[LyricsVariant.ORIGINAL] = lines
                 return@withContext TrackLyricsState(
                     trackId = track.id,
                     sourceLabel = if (sidecarTxt?.exists() == true) "Local .txt" else "Cached .txt",
                     activeVariant = LyricsVariant.ORIGINAL,
-                    variantLines = variantMap,
+                    variantLines = mapOf(LyricsVariant.ORIGINAL to lines),
                 )
             }
         }
 
-        // 3. Check downloaded SUBCOLAB subtitle file (if .srt / .txt attached to track)
+        // 4. Check downloaded SUBCOLAB subtitle file (if .srt / .txt attached to track)
         val subFile = track.lyricsPath?.takeIf { it.isNotBlank() }?.let { File(it) }
         if (subFile != null && subFile.exists() && subFile.length() > 0L) {
             val subLines = SubtitleManager.loadLyricsFromFile(subFile)
             if (subLines.isNotEmpty()) {
-                variantMap[LyricsVariant.ORIGINAL] = subLines
-                sourceLabel = "Embedded / Video Subtitles"
                 return@withContext TrackLyricsState(
                     trackId = track.id,
-                    sourceLabel = sourceLabel,
+                    sourceLabel = "Embedded / Video Subtitles",
                     activeVariant = LyricsVariant.ORIGINAL,
-                    variantLines = variantMap,
+                    variantLines = mapOf(LyricsVariant.ORIGINAL to subLines),
                 )
             }
         }
 
-        // 4. Check embedded metadata tags (ID3 USLT, Vorbis LYRICS, M4A lyrics via libffmpeg.so)
+        // 5. Check embedded metadata tags (ID3 USLT, Vorbis LYRICS, M4A lyrics via libffmpeg.so)
         val embedded = extractEmbeddedLyricsTag(context, track)
         if (!embedded.isNullOrBlank()) {
-            val lines = SubtitleManager.parsePlainTextToLyricsLines(embedded)
+            val lines = parsePlainOrTimedLines(embedded)
             if (lines.isNotEmpty()) {
                 writeCacheTxt(context, track, "", embedded)
-                variantMap[LyricsVariant.ORIGINAL] = lines
                 return@withContext TrackLyricsState(
                     trackId = track.id,
                     sourceLabel = "Embedded Audio Tag",
                     activeVariant = LyricsVariant.ORIGINAL,
-                    variantLines = variantMap,
+                    variantLines = mapOf(LyricsVariant.ORIGINAL to lines),
                 )
             }
         }
@@ -213,25 +275,39 @@ object LyricsResolver {
             return@withContext OnlineLyricsFetchResult(found = false)
         }
 
-        // Step 1: LRCLIB (/api/get then /api/search)
-        val lrclibGet = queryLrclibGet(title = title, artist = artist, album = album, durationSec = durationSec)
-        if (!lrclibGet.isNullOrBlank()) {
-            val cached = writeCacheTxt(context, track, "", lrclibGet)
+        // Step 1: LRCLIB (/api/get then /api/search) - supports synced LRC timestamps + plain lyrics
+        val lrclibGet = queryLrclibGetDetailed(title = title, artist = artist, album = album, durationSec = durationSec)
+        if (lrclibGet != null && (!lrclibGet.first.isNullOrBlank() || !lrclibGet.second.isNullOrBlank())) {
+            val synced = lrclibGet.first?.takeIf { parseLrcTimestampsToLyricsLines(it).isNotEmpty() }
+            val plain = lrclibGet.second?.takeIf { it.isNotBlank() }
+                ?: stripTimestampsToPlainText(synced.orEmpty())
+            val cached = writeCacheTxt(context, track, "", plain)
+            if (!synced.isNullOrBlank()) {
+                writeCacheLrc(context, track, synced)
+            }
             return@withContext OnlineLyricsFetchResult(
                 found = true,
-                plainLyrics = lrclibGet,
-                sourceLabel = "LRCLIB",
+                plainLyrics = plain,
+                syncedLrc = synced,
+                sourceLabel = if (!synced.isNullOrBlank()) "LRCLIB (Synced)" else "LRCLIB",
                 cachedFilePath = cached.absolutePath,
             )
         }
 
-        val lrclibSearch = queryLrclibSearch(title = title, artist = artist)
-        if (!lrclibSearch.isNullOrBlank()) {
-            val cached = writeCacheTxt(context, track, "", lrclibSearch)
+        val lrclibSearch = queryLrclibSearchDetailed(title = title, artist = artist)
+        if (lrclibSearch != null && (!lrclibSearch.first.isNullOrBlank() || !lrclibSearch.second.isNullOrBlank())) {
+            val synced = lrclibSearch.first?.takeIf { parseLrcTimestampsToLyricsLines(it).isNotEmpty() }
+            val plain = lrclibSearch.second?.takeIf { it.isNotBlank() }
+                ?: stripTimestampsToPlainText(synced.orEmpty())
+            val cached = writeCacheTxt(context, track, "", plain)
+            if (!synced.isNullOrBlank()) {
+                writeCacheLrc(context, track, synced)
+            }
             return@withContext OnlineLyricsFetchResult(
                 found = true,
-                plainLyrics = lrclibSearch,
-                sourceLabel = "LRCLIB Search",
+                plainLyrics = plain,
+                syncedLrc = synced,
+                sourceLabel = if (!synced.isNullOrBlank()) "LRCLIB Search (Synced)" else "LRCLIB Search",
                 cachedFilePath = cached.absolutePath,
             )
         }
@@ -267,6 +343,48 @@ object LyricsResolver {
         OnlineLyricsFetchResult(found = false)
     }
 
+    fun saveWhisperLyricsCues(
+        context: Context,
+        track: AudioTrackItem,
+        origCues: List<SubtitleCue>,
+        enCues: List<SubtitleCue>,
+        translitCues: List<SubtitleCue>,
+    ): Map<LyricsVariant, List<LyricsLine>> {
+        val rawOut = LinkedHashMap<LyricsVariant, List<LyricsLine>>()
+        if (origCues.isNotEmpty()) {
+            writeCacheSrt(context, track, "_orig", SubtitleManager.buildSrtContentFromCues(origCues))
+            val plainOrig = origCues.joinToString("\n") { it.text.trim() }.trim()
+            if (plainOrig.isNotBlank()) writeCacheTxt(context, track, "_orig", plainOrig)
+            rawOut[LyricsVariant.ORIGINAL] = origCues.map {
+                LyricsLine(startMs = it.startMs, endMs = it.endMs, text = it.text.trim())
+            }
+        }
+        if (enCues.isNotEmpty()) {
+            writeCacheSrt(context, track, "_en", SubtitleManager.buildSrtContentFromCues(enCues))
+            val plainEn = enCues.joinToString("\n") { it.text.trim() }.trim()
+            if (plainEn.isNotBlank()) writeCacheTxt(context, track, "_en", plainEn)
+            rawOut[LyricsVariant.ENGLISH_TRANSLATION] = enCues.map {
+                LyricsLine(startMs = it.startMs, endMs = it.endMs, text = it.text.trim())
+            }
+        }
+        if (translitCues.isNotEmpty()) {
+            writeCacheSrt(context, track, "_translit", SubtitleManager.buildSrtContentFromCues(translitCues))
+            val plainTr = translitCues.joinToString("\n") { it.text.trim() }.trim()
+            if (plainTr.isNotBlank()) writeCacheTxt(context, track, "_translit", plainTr)
+            rawOut[LyricsVariant.ENGLISH_TRANSLITERATION] = translitCues.map {
+                LyricsLine(startMs = it.startMs, endMs = it.endMs, text = it.text.trim())
+            }
+        }
+
+        val defaultTxt = origCues.ifEmpty { enCues.ifEmpty { translitCues } }
+            .joinToString("\n") { it.text.trim() }
+            .trim()
+        if (defaultTxt.isNotBlank()) {
+            writeCacheTxt(context, track, "", defaultTxt)
+        }
+        return withInterleavedIfMultiVariant(rawOut)
+    }
+
     fun saveWhisperLyricsVariants(
         context: Context,
         track: AudioTrackItem,
@@ -274,29 +392,29 @@ object LyricsResolver {
         enText: String?,
         translitText: String?,
     ): Map<LyricsVariant, List<LyricsLine>> {
-        val out = LinkedHashMap<LyricsVariant, List<LyricsLine>>()
+        val rawOut = LinkedHashMap<LyricsVariant, List<LyricsLine>>()
         val cleanOrig = origText?.trim().orEmpty()
         val cleanEn = enText?.trim().orEmpty()
         val cleanTranslit = translitText?.trim().orEmpty()
 
         if (cleanOrig.isNotBlank()) {
             writeCacheTxt(context, track, "_orig", cleanOrig)
-            out[LyricsVariant.ORIGINAL] = SubtitleManager.parsePlainTextToLyricsLines(cleanOrig)
+            rawOut[LyricsVariant.ORIGINAL] = SubtitleManager.parsePlainTextToLyricsLines(cleanOrig)
         }
         if (cleanEn.isNotBlank()) {
             writeCacheTxt(context, track, "_en", cleanEn)
-            out[LyricsVariant.ENGLISH_TRANSLATION] = SubtitleManager.parsePlainTextToLyricsLines(cleanEn)
+            rawOut[LyricsVariant.ENGLISH_TRANSLATION] = SubtitleManager.parsePlainTextToLyricsLines(cleanEn)
         }
         if (cleanTranslit.isNotBlank()) {
             writeCacheTxt(context, track, "_translit", cleanTranslit)
-            out[LyricsVariant.ENGLISH_TRANSLITERATION] = SubtitleManager.parsePlainTextToLyricsLines(cleanTranslit)
+            rawOut[LyricsVariant.ENGLISH_TRANSLITERATION] = SubtitleManager.parsePlainTextToLyricsLines(cleanTranslit)
         }
 
         val defaultTxt = cleanOrig.ifBlank { cleanEn }.ifBlank { cleanTranslit }
         if (defaultTxt.isNotBlank()) {
             writeCacheTxt(context, track, "", defaultTxt)
         }
-        return out
+        return withInterleavedIfMultiVariant(rawOut)
     }
 
     fun resolveQueryMetadata(context: Context, track: AudioTrackItem): ExtractedTrackQuery {
@@ -409,12 +527,12 @@ object LyricsResolver {
         }
     }
 
-    private fun queryLrclibGet(
+    private fun queryLrclibGetDetailed(
         title: String,
         artist: String,
         album: String,
         durationSec: Int,
-    ): String? {
+    ): Pair<String?, String?>? {
         if (artist.isBlank()) return null
         return runCatching {
             val sb = StringBuilder("https://lrclib.net/api/get?")
@@ -434,12 +552,12 @@ object LyricsResolver {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val body = resp.body?.string().orEmpty()
-                parseLrclibGetJson(body)
+                extractLrclibGetResult(body)
             }
         }.getOrNull()
     }
 
-    private fun queryLrclibSearch(title: String, artist: String): String? {
+    private fun queryLrclibSearchDetailed(title: String, artist: String): Pair<String?, String?>? {
         return runCatching {
             val queryUrl = if (artist.isNotBlank()) {
                 "https://lrclib.net/api/search?track_name=${URLEncoder.encode(title, "UTF-8")}&artist_name=${URLEncoder.encode(artist, "UTF-8")}"
@@ -452,9 +570,11 @@ object LyricsResolver {
                 .header("User-Agent", "SUBCOLAB-Android/2.0 (https://github.com/22-db-22/SUBCOLAB)")
                 .build()
             val firstTry = httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) null else parseLrclibSearchJson(resp.body?.string().orEmpty())
+                if (!resp.isSuccessful) null else extractLrclibSearchResult(resp.body?.string().orEmpty())
             }
-            if (!firstTry.isNullOrBlank() || artist.isBlank()) return@runCatching firstTry
+            if ((firstTry != null && (!firstTry.first.isNullOrBlank() || !firstTry.second.isNullOrBlank())) || artist.isBlank()) {
+                return@runCatching firstTry
+            }
 
             // Broaden query to combined `q=artist title` if strict field match returned nothing
             val broadUrl = "https://lrclib.net/api/search?q=${URLEncoder.encode("$artist $title", "UTF-8")}"
@@ -464,7 +584,7 @@ object LyricsResolver {
                 .header("User-Agent", "SUBCOLAB-Android/2.0 (https://github.com/22-db-22/SUBCOLAB)")
                 .build()
             httpClient.newCall(broadReq).execute().use { resp ->
-                if (!resp.isSuccessful) null else parseLrclibSearchJson(resp.body?.string().orEmpty())
+                if (!resp.isSuccessful) null else extractLrclibSearchResult(resp.body?.string().orEmpty())
             }
         }.getOrNull()
     }
@@ -509,7 +629,57 @@ object LyricsResolver {
         RegexOption.IGNORE_CASE,
     )
     private val TRACK_PREFIX_REGEX = Regex("^\\d{1,3}\\s*[.\\-_)]\\s*")
-    private val TIMESTAMP_LINE_REGEX = Regex("\\[\\d{1,2}:\\d{2}(?:[.:]\\d{1,3})?\\]")
+    private val TIMESTAMP_LINE_REGEX = Regex("\\[\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?\\]")
+    private val LRC_TAG_CAPTURE_REGEX = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?\\]")
+    private val LRC_META_TAG_REGEX = Regex("^\\[(?:ar|ti|al|by|au|re|ve|length|offset):.*\\]$", RegexOption.IGNORE_CASE)
+
+    fun parseLrcTimestampsToLyricsLines(lrcContent: String): List<LyricsLine> {
+        val cleaned = lrcContent
+            .removePrefix("\uFEFF")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+        if (cleaned.isBlank()) return emptyList()
+
+        val rawEntries = ArrayList<Pair<Long, String>>()
+        for (rawLine in cleaned.lines()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || LRC_META_TAG_REGEX.matches(trimmed)) continue
+            val matches = LRC_TAG_CAPTURE_REGEX.findAll(trimmed).toList()
+            if (matches.isEmpty()) continue
+            val text = trimmed.replace(LRC_TAG_CAPTURE_REGEX, "").trim()
+            if (text.isBlank()) continue
+            for (m in matches) {
+                val mins = m.groupValues[1].toLongOrNull() ?: continue
+                val secs = m.groupValues[2].toLongOrNull() ?: continue
+                val fracRaw = m.groupValues.getOrNull(3).orEmpty()
+                val fracMs = when (fracRaw.length) {
+                    0 -> 0L
+                    1 -> (fracRaw.toLongOrNull() ?: 0L) * 100L
+                    2 -> (fracRaw.toLongOrNull() ?: 0L) * 10L
+                    else -> fracRaw.take(3).toLongOrNull() ?: 0L
+                }
+                val startMs = (mins * 60_000L) + (secs * 1_000L) + fracMs
+                rawEntries.add(startMs to text)
+            }
+        }
+        if (rawEntries.isEmpty()) return emptyList()
+
+        val sorted = rawEntries.sortedBy { it.first }
+        return sorted.mapIndexed { idx, (startMs, text) ->
+            val nextStart = sorted.getOrNull(idx + 1)?.first
+            val endMs = if (nextStart != null) {
+                maxOf(startMs + 200L, nextStart - 50L)
+            } else {
+                startMs + 5_000L
+            }
+            LyricsLine(startMs = startMs, endMs = endMs, text = text)
+        }
+    }
+
+    fun parsePlainOrTimedLines(raw: String): List<LyricsLine> {
+        val timed = parseLrcTimestampsToLyricsLines(raw)
+        return timed.ifEmpty { SubtitleManager.parsePlainTextToLyricsLines(raw) }
+    }
 
     fun cleanQueryTitle(raw: String): String {
         return raw
@@ -631,6 +801,44 @@ object LyricsResolver {
             }
         }
         return sb.toString()
+    }
+
+    fun extractLrclibGetResult(rawJson: String): Pair<String?, String?>? {
+        if (rawJson.isBlank()) return null
+        return runCatching {
+            val obj = json.parseToJsonElement(rawJson).jsonObject
+            val synced = obj["syncedLyrics"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+            val plainRaw = obj["plainLyrics"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+            val plain = plainRaw?.let { stripTimestampsToPlainText(it) }
+                ?: synced?.let { stripTimestampsToPlainText(it) }
+            if (synced.isNullOrBlank() && plain.isNullOrBlank()) null else (synced to plain)
+        }.getOrNull()
+    }
+
+    fun extractLrclibSearchResult(rawJson: String): Pair<String?, String?>? {
+        if (rawJson.isBlank()) return null
+        return runCatching {
+            val arr = json.parseToJsonElement(rawJson).jsonArray
+            // Prefer an entry with valid syncedLyrics first
+            for (el in arr) {
+                val obj = el.jsonObject
+                val synced = obj["syncedLyrics"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                if (!synced.isNullOrBlank()) {
+                    val plain = obj["plainLyrics"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                        ?.let { stripTimestampsToPlainText(it) }
+                        ?: stripTimestampsToPlainText(synced)
+                    return@runCatching synced to plain
+                }
+            }
+            for (el in arr) {
+                val obj = el.jsonObject
+                val plainRaw = obj["plainLyrics"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                if (!plainRaw.isNullOrBlank()) {
+                    return@runCatching null to stripTimestampsToPlainText(plainRaw)
+                }
+            }
+            null
+        }.getOrNull()
     }
 
     fun parseLrclibGetJson(rawJson: String): String? {

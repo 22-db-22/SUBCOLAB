@@ -123,4 +123,33 @@ class LyricsResolverTest {
         assertEquals("Hello world", parsed[0].text)
         assertEquals("Second line", parsed[1].text)
     }
+
+    @Test
+    fun `parseLrcTimestampsToLyricsLines parses multi-timestamps sorts and computes endMs`() {
+        val lrc = """
+            [ti:봄날]
+            [ar:BTS]
+            [00:12.50]보고 싶다
+            [00:15.00][00:45.25]क्योंकि तुम ही हो
+            [00:20.00]Final line
+        """.trimIndent()
+
+        val lines = LyricsResolver.parseLrcTimestampsToLyricsLines(lrc)
+        assertEquals(4, lines.size)
+
+        assertEquals(12_500L, lines[0].startMs)
+        assertEquals(14_950L, lines[0].endMs)
+        assertEquals("보고 싶다", lines[0].text)
+
+        assertEquals(15_000L, lines[1].startMs)
+        assertEquals(19_950L, lines[1].endMs)
+        assertEquals("क्योंकि तुम ही हो", lines[1].text)
+
+        assertEquals(20_000L, lines[2].startMs)
+        assertEquals("Final line", lines[2].text)
+
+        assertEquals(45_250L, lines[3].startMs)
+        assertEquals(50_250L, lines[3].endMs)
+        assertEquals("क्योंकि तुम ही हो", lines[3].text)
+    }
 }

@@ -27,13 +27,13 @@ object MediaStoreSaver {
 
     fun buildShortFolderName(rawSlug: String): String {
         val cleaned = rawSlug
-            .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+            .replace(Regex("[^\\p{L}\\p{N}._()\\-]+"), "_")
             .trim('_', '.', '-')
             .replace(Regex("_+"), "_")
         if (cleaned.isBlank()) return "SUBCOLAB_Video"
-        if (cleaned.length <= 40) return cleaned
-        val cut = cleaned.take(40).substringBeforeLast('_')
-        return (if (cut.length >= 12) cut else cleaned.take(40)).trim('_').ifBlank { "SUBCOLAB_Video" }
+        if (cleaned.length <= 56) return cleaned
+        val cut = cleaned.take(56).substringBeforeLast('_')
+        return (if (cut.length >= 12) cut else cleaned.take(56)).trim('_').ifBlank { "SUBCOLAB_Video" }
     }
 
     fun sanitizeFileStem(raw: String): String {
@@ -42,7 +42,7 @@ object MediaStoreSaver {
             .replace(Regex("\\s+"), " ")
             .trim()
             .trim('.')
-        return cleaned.take(80).trim().ifBlank { "SUBCOLAB_Media" }
+        return cleaned.take(100).trim().ifBlank { "SUBCOLAB_Media" }
     }
 
     fun mimeTypeForAudioExt(ext: String): String = when (ext.trim().lowercase().trimStart('.')) {
@@ -57,7 +57,7 @@ object MediaStoreSaver {
     }
 
     private fun cleanSubfolder(subfolder: String): String =
-        subfolder.trim().trim('/').replace(Regex("[^A-Za-z0-9._-]+"), "_").trim('_')
+        subfolder.trim().trim('/').replace(Regex("[^\\p{L}\\p{N}._()\\-]+"), "_").trim('_')
 
     private fun resolveRelativePath(subfolder: String): String {
         val cleanSub = cleanSubfolder(subfolder)

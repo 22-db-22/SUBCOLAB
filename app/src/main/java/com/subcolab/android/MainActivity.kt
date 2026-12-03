@@ -115,10 +115,19 @@ class MainActivity : ComponentActivity() {
     private var isInPipMode by mutableStateOf(false)
     private var currentRoute by mutableStateOf("home")
     private var isAudioTabSelectedInHome by mutableStateOf(false)
+    private var hasRequestedAudioPermission by mutableStateOf(false)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { /* Best-effort runtime permission on Android 13+ */ }
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            viewModel.rescanAudioLibrary()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -145,7 +154,12 @@ class MainActivity : ComponentActivity() {
             SubcolabTheme(themeMode = settings.themeMode) {
                 val rootView = LocalView.current
                 LaunchedEffect(currentRoute, isAudioTabSelectedInHome) {
-                    SubcolabApp.setAudioTabSelected(currentRoute == "home" && isAudioTabSelectedInHome)
+                    val onAudioTab = currentRoute == "home" && isAudioTabSelectedInHome
+                    SubcolabApp.setAudioTabSelected(onAudioTab)
+                    if (onAudioTab && !hasRequestedAudioPermission) {
+                        hasRequestedAudioPermission = true
+                        requestAudioPermissionIfNeeded()
+                    }
                 }
                 LaunchedEffect(currentRoute, isDarkTheme) {
                     val isLightBars = !isDarkTheme && currentRoute != "player"
@@ -182,6 +196,7 @@ class MainActivity : ComponentActivity() {
                         val playerSrtRevision by viewModel.playerSrtRevision.collectAsState()
                         val musicState by viewModel.musicState.collectAsState()
                         val audioTracks by viewModel.audioTracks.collectAsState()
+                        val audioScanStatus by viewModel.audioScanStatus.collectAsState()
                         val trackLyricsStates by viewModel.trackLyricsStates.collectAsState()
                         val authState by viewModel.authState.collectAsState()
                         val lastCrashText by viewModel.lastCrashText.collectAsState()
@@ -326,15 +341,11 @@ class MainActivity : ComponentActivity() {
                                     onCancelQueuedOffer = { queueId ->
                                         viewModel.cancelQueuedOffer(this@MainActivity, queueId)
                                     },
-                                    onTranslateTabVisible = {
-                                        val mode = jobState.mode
-                                        if (mode.usesColab || !app.coordinator.hasActiveJob()) {
-                                            app.prewarmT4IfSignedIn("home_translate")
-                                        }
-                                    },
+                                    onTranslateTabVisible = {},
                                     audioTracks = audioTracks,
                                     musicState = musicState,
                                     trackLyricsStates = trackLyricsStates,
+                                    audioScanStatus = audioScanStatus,
                                     openAudioTabSignal = openAudioTabSignal,
                                     onPlayAudioTrack = { track, queue ->
                                         SubcolabApp.rearmFloatingMusicBar()
@@ -368,6 +379,7 @@ class MainActivity : ComponentActivity() {
                                     onSearchLyricsOnline = viewModel::searchLyricsOnline,
                                     onSetActiveLyricsVariant = viewModel::setActiveLyricsVariant,
                                     onGenerateWhisperLyrics = viewModel::generateWhisperLyrics,
+                                    onStopWhisperLyrics = viewModel::stopWhisperLyrics,
                                     onRescanAudioLibrary = viewModel::rescanAudioLibrary,
                                     onAudioTabSelectedChange = { selected ->
                                         isAudioTabSelectedInHome = selected
@@ -414,6 +426,7 @@ class MainActivity : ComponentActivity() {
                                 SettingsScreen(
                                     authState = authState,
                                     settings = settings,
+                                    audioScanStatus = audioScanStatus,
                                     lastCrashText = lastCrashText,
                                     onSignInLoopback = { viewModel.signInWithLoopback(this@MainActivity) },
                                     onLaunchCopyPasteAuth = { viewModel.launchCopyPasteAuth(this@MainActivity) },
@@ -577,6 +590,18 @@ class MainActivity : ComponentActivity() {
             if (!granted) {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
+        }
+    }
+
+    private fun requestAudioPermissionIfNeeded() {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        val granted = ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            audioPermissionLauncher.launch(perm)
         }
     }
 }
