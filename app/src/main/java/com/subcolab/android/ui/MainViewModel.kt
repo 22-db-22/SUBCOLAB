@@ -78,7 +78,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startWatchNowJob() = startTranslationJob(WorkflowMode.WATCH_NOW)
 
-    fun startDownloadJob() = startTranslationJob(WorkflowMode.DOWNLOAD_AND_TRANSLATE)
+    fun startDownloadJob(maxHeight: Int = 720) {
+        coordinator.startUrlJob(
+            rawUrl = _urlInput.value,
+            sourceLang = _selectedLang.value,
+            workflowMode = WorkflowMode.DOWNLOAD_AND_TRANSLATE,
+            fromExternalShare = false,
+            reusePreviousCache = false,
+            videoMaxHeight = maxHeight,
+        )
+    }
+
+    fun startDirectVideoJob(maxHeight: Int = 720) {
+        coordinator.startUrlJob(
+            rawUrl = _urlInput.value,
+            sourceLang = _selectedLang.value,
+            workflowMode = WorkflowMode.DIRECT_VIDEO_ONLY,
+            fromExternalShare = false,
+            reusePreviousCache = false,
+            videoMaxHeight = maxHeight,
+        )
+    }
+
+    fun startDirectAudioJob() {
+        coordinator.startUrlJob(
+            rawUrl = _urlInput.value,
+            sourceLang = _selectedLang.value,
+            workflowMode = WorkflowMode.DIRECT_AUDIO_ONLY,
+            fromExternalShare = false,
+            reusePreviousCache = false,
+        )
+    }
 
     fun selectLocalVideo(uri: Uri) {
         _selectedLocalVideoUri.value = uri.toString()
@@ -100,6 +130,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun redownloadPackVideo(packId: String, maxHeight: Int = 720) {
         coordinator.redownloadPackVideo(packId, maxHeight)
+    }
+
+    fun redownloadPackAudio(packId: String, formatId: String? = null) {
+        coordinator.redownloadPackAudio(packId, formatId)
+    }
+
+    fun refreshPackFormats(packId: String) {
+        coordinator.refreshPackFormats(packId)
+    }
+
+    fun renameSavedPack(packId: String, newName: String): Boolean {
+        return coordinator.renameSavedPack(packId, newName)
     }
 
     fun retranslatePackSubtitles(packId: String, options: SubtitleRetranslateOptions) {

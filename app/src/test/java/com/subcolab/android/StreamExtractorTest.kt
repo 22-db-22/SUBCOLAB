@@ -1,7 +1,9 @@
 package com.subcolab.android.media
 
+import com.subcolab.android.model.AudioFormatOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -69,6 +71,95 @@ class StreamExtractorTest {
         val sample = """[[["Hello world\n","안녕하세요\n",null,null,1],["How are you?","잘 지내요?",null,null,1]],null,"ko"]"""
         assertEquals("Hello world\nHow are you?", StreamExtractor.parseGoogleTranslateBatchJson(sample))
         assertNull(StreamExtractor.parseGoogleTranslateBatchJson("not-json"))
+    }
+
+    @Test
+    fun `parseInspectedFormatsJson extracts artist, heights, and ranks lossless over opus over best`() {
+        val sampleJson = """
+            {
+              "title": "City Pop Live",
+              "artist": "Miki Matsubara",
+              "album": "Midnight Session",
+              "upload_date": "20241102",
+              "duration": 245.5,
+              "thumbnail": "https://img.example.com/cover.jpg",
+              "formats": [
+                {"format_id": "140", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 128.0, "asr": 44100},
+                {"format_id": "251", "ext": "webm", "acodec": "opus", "vcodec": "none", "abr": 160.0, "asr": 48000},
+                {"format_id": "flac_hi", "ext": "flac", "acodec": "flac", "vcodec": "none", "asr": 48000, "filesize": 31457280},
+                {"format_id": "137", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"format_id": "136", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 720, "url": "https://cdn.example.com/v720.mp4"}
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = StreamExtractor.parseInspectedFormatsJson(sampleJson)
+        assertNotNull(parsed)
+        assertEquals("City Pop Live", parsed!!.title)
+        assertEquals("Miki Matsubara", parsed.artist)
+        assertEquals("Midnight Session", parsed.album)
+        assertEquals("2024", parsed.uploadYear)
+        assertEquals(listOf(720, 1080), parsed.videoHeights)
+        assertEquals("https://cdn.example.com/v720.mp4", parsed.videoUrlForFrame)
+        assertEquals(3, parsed.audioFormats.size)
+        assertEquals("flac_hi", parsed.audioFormats[0].formatId)
+        assertEquals("251", parsed.audioFormats[1].formatId)
+        assertEquals("140", parsed.audioFormats[2].formatId)
+    }
+
+    @Test
+    fun `selectBestAudioFormat prioritizes lossless then opus then highest bitrate`() {
+        val aacHigh = AudioFormatOption(formatId = "aac", ext = "m4a", acodec = "mp4a.40.2", abrKbps = 256.0)
+        val opus128 = AudioFormatOption(formatId = "251", ext = "opus", acodec = "opus", abrKbps = 128.0, isOpus = true)
+        val flac = AudioFormatOption(formatId = "flac", ext = "flac", acodec = "flac", isLossless = true)
+
+        assertEquals("251", StreamExtractor.selectBestAudioFormat(listOf(aacHigh, opus128))?.formatId)
+        assertEquals("flac", StreamExtractor.selectBestAudioFormat(listOf(aacHigh, opus128, flac))?.formatId)
+        assertEquals("aac", StreamExtractor.selectBestAudioFormat(listOf(aacHigh))?.formatId)
+        assertNull(StreamExtractor.selectBestAudioFormat(emptyList()))
+    }
+
+    @Test
+    fun `buildFlacPictureBlockBase64 and buildFfmetadataContent format tags safely`() {
+        val b64 = StreamExtractor.buildFlacPictureBlockBase64(byteArrayOf(0xFF.toByte(), 0xD8.toByte()), 640, 640)
+        assertTrue(b64.isNotBlank())
+
+        val meta = StreamExtractor.buildFfmetadataContent(
+            title = "Track = 1 # Live",
+            artist = "Artist;Name",
+            album = "SUBCOLAB",
+            year = "2024",
+            comment = "note",
+            pictureBlockB64 = b64,
+        )
+        assertTrue(meta.startsWith(";FFMETADATA1\n"))
+        assertTrue(meta.contains("title=Track \\= 1 \\# Live\n"))
+        assertTrue(meta.contains("artist=Artist\\;Name\n"))
+        assertTrue(meta.contains("METADATA_BLOCK_PICTURE=$b64\n"))
+    }
+
+    @Test
+    fun `parseFlatPlaylistJson resolves entries and enforces item limit`() {
+        val samplePlaylist = """
+            {
+              "id": "PL123",
+              "entries": [
+                {"id": "dQw4w9WgXcQ", "url": "dQw4w9WgXcQ", "title": "Track One", "ie_key": "Youtube"},
+                {"id": "jfKfPfyJRdk", "webpage_url": "https://music.youtube.com/watch?v=jfKfPfyJRdk", "title": "Track Two"},
+                {"id": "abc12345678", "url": "abc12345678", "title": "[Deleted video]", "ie_key": "Youtube"}
+              ]
+            }
+        """.trimIndent()
+
+        val items = StreamExtractor.parseFlatPlaylistJson(
+            rawOutput = samplePlaylist,
+            sourcePlaylistUrl = "https://music.youtube.com/playlist?list=PL123",
+            maxItems = 2,
+        )
+        assertEquals(2, items.size)
+        assertEquals("https://music.youtube.com/watch?v=dQw4w9WgXcQ", items[0].url)
+        assertEquals("Track One", items[0].title)
+        assertEquals("https://music.youtube.com/watch?v=jfKfPfyJRdk", items[1].url)
     }
 }
 

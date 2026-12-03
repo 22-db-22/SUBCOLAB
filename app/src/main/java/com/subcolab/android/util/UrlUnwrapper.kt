@@ -81,4 +81,27 @@ object UrlUnwrapper {
         val uri = runCatching { URI(url) }.getOrNull() ?: return false
         return !uri.host.isNullOrBlank()
     }
+
+    /**
+     * Detects explicit playlist/album/set URLs (e.g. YouTube/YT Music `/playlist?list=...`,
+     * `/browse/VL...`, SoundCloud `/sets/...`, Bandcamp `/album/...`, Vimeo `/showcase/...`).
+     * Intentionally ignores `/watch?v=...&list=RD...` radio mix URLs so single-track shares stay fast.
+     */
+    fun isExplicitPlaylistUrl(url: String): Boolean {
+        val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase().orEmpty()
+        val path = uri.path?.lowercase().orEmpty()
+        val query = uri.rawQuery?.lowercase().orEmpty()
+
+        if ((host.contains("youtube.com") || host.contains("youtu.be"))) {
+            if (path.startsWith("/playlist") && query.contains("list=")) return true
+            if (host.startsWith("music.youtube.") && path.startsWith("/browse/vl")) return true
+            return false
+        }
+        if (host.contains("soundcloud.com") && path.contains("/sets/")) return true
+        if (host.contains("bandcamp.com") && path.contains("/album/")) return true
+        if (host.contains("vimeo.com") && path.contains("/showcase/")) return true
+        if (host.contains("bilibili.com") && (path.contains("/lists/") || path.contains("/medialist/"))) return true
+        return false
+    }
 }

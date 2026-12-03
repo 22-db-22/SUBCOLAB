@@ -7,21 +7,37 @@ enum class WorkflowMode(
     val title: String,
     val subtitle: String,
     val isLocalVideo: Boolean,
+    val usesColab: Boolean = true,
 ) {
     WATCH_NOW(
         title = "Watch Now (Live)",
         subtitle = "Smooth live video stream + adaptive chunked subtitles, auto-opens when ready",
         isLocalVideo = false,
+        usesColab = true,
     ),
     DOWNLOAD_AND_TRANSLATE(
         title = "Download + Translate",
         subtitle = "Save full <=720p MP4 + English & original subtitles to Downloads/SUBCOLAB",
         isLocalVideo = false,
+        usesColab = true,
     ),
     LOCAL_VIDEO_SUBTITLES(
         title = "Saved Device Video",
         subtitle = "Generate English & original subtitles for a video already saved on phone/Drive",
         isLocalVideo = true,
+        usesColab = true,
+    ),
+    DIRECT_VIDEO_ONLY(
+        title = "Video Only (With Audio)",
+        subtitle = "Save MP4 with audio directly on phone network without Colab translation",
+        isLocalVideo = false,
+        usesColab = false,
+    ),
+    DIRECT_AUDIO_ONLY(
+        title = "Audio Only (Music Track)",
+        subtitle = "Best lossless/Opus + embedded cover art & tags saved directly on phone network",
+        isLocalVideo = false,
+        usesColab = false,
     ),
 }
 
@@ -164,6 +180,20 @@ data class ChunkRange(
     val endSec: Double,
 )
 
+@Serializable
+data class AudioFormatOption(
+    val formatId: String,
+    val ext: String,
+    val acodec: String,
+    val abrKbps: Double = 0.0,
+    val asrHz: Int = 0,
+    val filesizeBytes: Long? = null,
+    val isLossless: Boolean = false,
+    val isOpus: Boolean = false,
+    val note: String = "",
+    val label: String = "",
+)
+
 enum class JobPhase {
     IDLE,
     BOOTING_GPU,
@@ -215,6 +245,7 @@ data class QueuedJobItem(
     val sourceLang: String = "auto",
     val mode: WorkflowMode = WorkflowMode.WATCH_NOW,
     val fromExternalShare: Boolean = false,
+    val videoMaxHeight: Int = 720,
     val subtitleOptions: SubtitleRetranslateOptions = SubtitleRetranslateOptions(),
     val enqueuedAtMs: Long = System.currentTimeMillis(),
 )
@@ -263,6 +294,17 @@ data class SavedPack(
     val videoResolution: Int = 720,
     val mp4DisplayPath: String? = null,
     val mp4UriString: String? = null,
+    val audioDisplayPath: String? = null,
+    val audioUriString: String? = null,
+    val internalAudioPath: String? = null,
+    val audioExt: String? = null,
+    val audioQualityLabel: String? = null,
+    val audioFormatId: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    val uploadYear: String? = null,
+    val availableAudioFormats: List<AudioFormatOption> = emptyList(),
+    val availableVideoHeights: List<Int> = emptyList(),
     val srtDisplayPath: String? = null,
     val enSrtUriString: String? = null,
     val enAssUriString: String? = null,
@@ -285,8 +327,14 @@ data class SavedPack(
     val effectiveFolder: String
         get() = folderName.ifBlank { titleSlug.take(42).trim('_').ifBlank { "SUBCOLAB_Video" } }
 
+    val displayName: String
+        get() = titleSlug.replace('_', ' ').trim().ifBlank { effectiveFolder.replace('_', ' ') }
+
     val hasVideo: Boolean
         get() = !mp4UriString.isNullOrBlank() || !internalVideoPath.isNullOrBlank() || isLocalVideo
+
+    val hasAudioTrack: Boolean
+        get() = !audioUriString.isNullOrBlank() || !internalAudioPath.isNullOrBlank()
 
     val hasSubtitles: Boolean
         get() = cueCount > 0 && (!srtDisplayPath.isNullOrBlank() || !internalEnSrtPath.isNullOrBlank())
@@ -369,6 +417,9 @@ data class JobProgressState(
     val readyQueuedOffers: List<ReadyQueuedOffer> = emptyList(),
     val activeJobQueueId: String? = null,
     val isActiveJobQueued: Boolean = false,
+    val activeCoverArtPath: String? = null,
+    val activeArtist: String? = null,
+    val activeIsAudioOnly: Boolean = false,
 ) {
     val resumableFromSec: Double
         get() = maxOf(

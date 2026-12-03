@@ -5,7 +5,7 @@
 **Real-time English subtitles for international, social & offline videos on Android — without browser tabs or Termux**  
 Powered by Whisper `large-v3` on your own free Google Colab T4 GPU + built-in `libmpv` player & `yt-dlp`
 
-[![Download APK](https://img.shields.io/badge/Download-SUBCOLAB%20v1.0-E11D48?style=for-the-badge&logo=android&logoColor=white)](https://github.com/22-db-22/SUBCOLAB/releases)
+[![Download APK](https://img.shields.io/badge/Download-SUBCOLAB%20v2.0-E11D48?style=for-the-badge&logo=android&logoColor=white)](https://github.com/22-db-22/SUBCOLAB/releases)
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(arm64)-2563EB?style=for-the-badge)](https://github.com/22-db-22/SUBCOLAB/releases)
 [![Whisper](https://img.shields.io/badge/Whisper-large--v3%20(99%20langs)-E11D48?style=for-the-badge)](#supported-platforms--media)
 [![yt-dlp](https://img.shields.io/badge/yt--dlp-1%2C500%2B%20Sites-2563EB?style=for-the-badge)](#supported-platforms--media)
@@ -19,7 +19,7 @@ Powered by Whisper `large-v3` on your own free Google Colab T4 GPU + built-in `l
 
 Apps and regional video sites without built-in subtitle translation—like **Instagram**, **Reddit**, **Local Video Files**, **Dailymotion**, **Bilibili**, **TikTok**, **Vimeo**, **Twitch VODs**, **NicoNico**, and **1,500+ video sites** *(plus **YouTube** and **X** as optional fallbacks when built-in captions are unavailable)*—usually force you into desktop browsers or messy scripts.
 
-**SUBCOLAB v1.0** brings the entire pipeline into a single standalone Android APK: share a link from any app or pick a file from your phone, extract lightweight audio directly on-device, translate speech with **Whisper `large-v3`** on your own **Google Colab T4 GPU**, and watch inside an embedded **`libmpv`** player with live-reloading English subtitles.
+**SUBCOLAB v2.0** brings AI subtitle translation **and** direct phone-network Video / Music Track saving into one standalone Android APK: share a link from any app to either translate speech live via **Whisper `large-v3`** on your own **Google Colab T4 GPU**, or swipe to **Save Media** to download **Video (with Audio)** or **Audio-Only Music Tracks** *(best Lossless > Opus > Best, with embedded cover art + ID3/Vorbis tags)* strictly on your phone's network without ever waking Colab.
 
 ---
 
@@ -57,29 +57,27 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 
 ---
 
-## Core Features (`v1.0`)
+## Core Features (`v2.0`)
 
 - **Native Standalone Android App:** Built with Kotlin + Jetpack Compose + Material 3 (`arm64-v8a`, Android 8.0+)—zero browser tabs or Termux required.
-- **Single-Frame Share Overlay:** Share from **Instagram, Reddit, Dailymotion, Bilibili, your browser, or other video apps → SUBCOLAB** to configure everything on one compact screen without scrolling:
-  - One-row quick language presets (**Auto**, **Chinese**, **Korean**, **Jap**) plus searchable **All ~99** Whisper languages.
-  - Whisper model toggle: **`large-v3 (Best)`** or **`turbo (Fast)`**.
-  - Built-in audio & accuracy toggles: **Clean Audio** (noise reduction + loudness boost), **Vocal Boost / Cut Music** (isolates speech over songs/BGM), and **High-Precision Beam Search** (beam width 8).
-- **Two Workflows (`Watch Now` & `Download`):**
+- **2-Tab Swipeable Share Overlay (`Translate` | `Save Media`):** Share from **Instagram, Reddit, Dailymotion, Bilibili, YouTube / YT Music, or your browser → SUBCOLAB** with a visible top tab bar and smooth horizontal swipe:
+  - **Tab 1 — Translate:** One-row quick language presets (**Auto**, **Chinese**, **Korean**, **Jap**) + searchable **All ~99** Whisper languages, **`large-v3` / `turbo`** toggle, **Clean Audio**, **Vocal Boost / Cut Music**, and **High-Precision Beam Search** -> **Watch Now** or **Download**.
+  - **Tab 2 — Save Media (Phone Network Only — Zero Colab):** Pick `480p` / `720p` / `1080p` and tap **Download Video (MP4 + Audio)** or **Download Audio Only (Music Track)** without waking or routing through Google Colab.
+- **Music-Player Ready Audio Tracks + Saved `-F` Formats:**
+  - Audio-only mode automatically picks **Lossless (`flac` / `alac` / `wav`) > best `opus` > best available** directly in one tap.
+  - Downloads cover art *(or extracts the first video frame if missing)*, embeds album artwork + `title` / `artist` / `album` / `date` tags (`METADATA_BLOCK_PICTURE` for Opus/OGG, `attached_pic` for FLAC/M4A/MP3), and saves to `Music/SUBCOLAB/<folder>/`.
+  - Saves inspected `yt-dlp` format options (`-F` / `-J`) inside each Downloads card so you can switch audio bitrate/codec or video resolution later without re-sharing.
+- **In-Downloads File Renaming & Explicit Playlist Queueing:**
+  - Rename any downloaded pack directly inside the **Downloads** tab *(renames the pack title and actual MediaStore MP4, Audio track, and subtitle files cleanly)*.
+  - Sharing explicit playlist or album links (e.g. YouTube / YT Music `/playlist?list=...`, SoundCloud `/sets/...`, Bandcamp `/album/...`) into **Save Media** expands entries cleanly on the phone network *(capped at 50 items, skipping endless radio mixes)* and queues them sequentially.
+- **Two Translation Workflows (`Watch Now` & `Download`):**
   - **Watch Now:** Streams directly via a local `127.0.0.1` loopback proxy with adaptive `15s–60s` audio-only Whisper chunks and automatically opens `libmpv` as soon as the first English subtitles arrive.
   - **Download:** Saves a `<=720p` `.mp4` *(or re-download at 360p/480p/720p/1080p)* plus `.srt`, `.ass`, and `.vtt` subtitle files to `Downloads/SUBCOLAB/<title>/`.
-- **Smart Multi-Video Queue & Non-Interrupting Switching:**
-  - Sharing additional videos while a job runs queues them in order (**Queued No. 1**, **Queued No. 2**, ...) with dedicated queue cards that promote automatically when the active job finishes.
-  - Queued **Watch Now** videos never cut off what you are currently watching—when ready, a top Android notification and in-app card let you tap **Watch Now** *(stops current video and switches immediately)* or **Cancel Job** *(cancels and starts the next item in queue)*.
-- **Rich Downloads Manager With Thumbnails:**
-  - Displays video thumbnails (or auto-extracted first video frames) for instant visual recognition.
-  - Preserves **canceled jobs** alongside completed packs so you can re-fetch video or regenerate/improve subtitles anytime *(including custom model, audio toggles, optional original-language tracks, and character/context name prompts)*.
-- **Fast Colab T4 Execution & Smart Subtitles:**
-  - Pre-warms Colab T4 runtimes and stages Whisper models ahead of time, adopts slow-booting runtimes automatically, uses IPv4-first DNS, and recovers automatically from transient Colab tunnel/runtime drops.
-  - Automatically detects existing creator captions when present (loading English or fast-translating manual tracks locally in seconds to save GPU time) and uses adaptive Colab relay when mobile links block direct access.
-- **Cinema-Grade `libmpv` Player:**
-  - Hardware-accelerated video decoding, live `sub-reload`, **Seek-Ahead Jump** for scrubbing ahead to untranslated sections, live CC size/border/box & `±` timing offset adjustments, background saving mid-watch, fullscreen, and Picture-in-Picture (PiP).
-- **Polished Customization & Diagnostics:**
-  - **System / Light / Dark** themes *(defaults to **System**)*, permanently dismissible **Quick Tips**, real-time debug log viewer, and crash/debug report export.
+- **Smart Multi-Video Queue & Efficient Background Execution:**
+  - Sharing additional links while a job runs queues them in order (**Queued No. 1**, **Queued No. 2**, ...) with dedicated queue cards and non-interrupting ready notifications.
+  - Releases the `WakeLock` and stops the Foreground Service automatically once all active and queued jobs finish, and avoids warming Colab unless you actually use Translation.
+- **Cinema-Grade `libmpv` Player & Customization:**
+  - Hardware-accelerated video decoding + music-track cover-art view, live `sub-reload`, **Seek-Ahead Jump**, live CC size/border/box & `±` timing offset adjustments, background saving mid-watch, fullscreen, Picture-in-Picture (PiP), **System / Light / Dark** themes, and crash/debug log export.
 
 ---
 
@@ -110,11 +108,11 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 
 ## Download & Quick Start
 
-1. Download **`SUBCOLAB-v1.0-arm64-v8a.apk`** from **[GitHub Releases](https://github.com/22-db-22/SUBCOLAB/releases)** or **[GitHub Actions](https://github.com/22-db-22/SUBCOLAB/actions)** *(Android 8.0+, 64-bit `arm64-v8a`)*.
+1. Download **`SUBCOLAB-v2.0-arm64-v8a.apk`** from **[GitHub Releases](https://github.com/22-db-22/SUBCOLAB/releases)** or **[GitHub Actions](https://github.com/22-db-22/SUBCOLAB/actions)** *(Android 8.0+, 64-bit `arm64-v8a` — installs directly over `v1.0`)* .
 2. Tap the `.apk` to install *(allow **Install unknown apps** if prompted)*.
 3. Open **SUBCOLAB**, allow **Notifications** *(and optionally **Display over other apps** so Watch Now pops open automatically over other apps)*.
-4. Go to **Settings → Sign in with Google** to authorize your own Google Colab session *(one-time setup; auto-warms your T4 GPU)*.
-5. Share a video from **Instagram, Reddit, Dailymotion, Bilibili, or your browser → SUBCOLAB** *(or pick a local file / paste a URL from TikTok, Vimeo, X, or YouTube)*, choose your options, and tap **Watch Now** or **Download**.
+4. Optional for AI translation: go to **Settings → Sign in with Google** to authorize your own Google Colab session *(not required if you only use the **Save Media** tab for Video or Music Track downloads)*.
+5. Share a video or music link from **Instagram, Reddit, Dailymotion, Bilibili, YouTube Music, or your browser → SUBCOLAB** *(or pick a local file / paste a URL)*, choose **Translate** or swipe to **Save Media**, and tap your action.
 
 ---
 

@@ -105,8 +105,9 @@ class SubcolabApp : Application() {
             }
             _enginesReady.value = true
 
-            // Quietly pre-warm Colab T4 GPU right at boot if already signed in (never blocks share)
-            prewarmT4IfSignedIn("app_startup")
+            // Do NOT pre-warm Colab unconditionally at startup — Save Media (video/audio downloads)
+            // and Downloads tab runs strictly on the phone network without touching Colab.
+            // Translate UI surfaces request prewarm only when the user actually visits Translate.
 
             if (ytInitialized) {
                 // Delay background yt-dlp update so the first shared video starts immediately without lock contention
@@ -115,6 +116,13 @@ class SubcolabApp : Application() {
                     streamExtractor.updateYtDlpIfDue(this@SubcolabApp)
                 }
             }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND && !coordinator.hasActiveJob() && !coordinator.hasQueuedJobs()) {
+            System.gc()
         }
     }
 

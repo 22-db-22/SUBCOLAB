@@ -1,9 +1,11 @@
 package com.subcolab.android.media
 
 import android.content.Context
+import com.subcolab.android.model.AudioFormatOption
 import com.subcolab.android.model.SubtitleCue
 import com.subcolab.android.model.VideoChunkInfo
 import com.subcolab.android.util.AppLogger
+import com.subcolab.android.util.ThumbnailHelper
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
@@ -19,9 +21,11 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import okhttp3.Call
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -38,6 +42,8 @@ import java.net.Socket
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.util.Base64
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -67,6 +73,24 @@ data class ResolvedStreamInfo(
     val clientUsed: String,
     val manualSubtitles: List<SubtitleTrackCandidate> = emptyList(),
     val thumbnailUrl: String? = null,
+)
+
+data class InspectedMediaFormats(
+    val title: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    val uploadYear: String? = null,
+    val durationSec: Double = 0.0,
+    val thumbnailUrl: String? = null,
+    val videoUrlForFrame: String? = null,
+    val httpHeaders: Map<String, String> = emptyMap(),
+    val audioFormats: List<AudioFormatOption> = emptyList(),
+    val videoHeights: List<Int> = emptyList(),
+)
+
+data class PlaylistEntry(
+    val url: String,
+    val title: String? = null,
 )
 
 class StreamExtractor {
@@ -213,6 +237,295 @@ class StreamExtractor {
                 dirs.add(nativeDir)
             }
             return dirs.joinToString(":")
+        }
+
+        private val relaxedJson = Json { ignoreUnknownKeys = true }
+
+        fun parseInspectedFormatsJson(jsonText: String): InspectedMediaFormats? {
+            return runCatching {
+                val root = relaxedJson.parseToJsonElement(jsonText).jsonObject
+                val title = root["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                    ?: root["track"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                val artist = listOf("artist", "creator", "uploader", "channel")
+                    .firstNotNullOfOrNull { key ->
+                        root[key]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                    }
+                val album = root["album"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                val uploadDate = root["upload_date"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val uploadYear = uploadDate.take(4).takeIf { it.length == 4 && it.all { c -> c.isDigit() } }
+                    ?: root["release_year"]?.jsonPrimitive?.intOrNull?.toString()
+                val durationSec = root["duration"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+                val thumbUrl = extractThumbFromRoot(root)
+                val topHeaders = extractHeadersFromObj(root["http_headers"] as? JsonObject)
+
+                val formatsArr = root["formats"]?.jsonArray
+                val pureAudio = ArrayList<AudioFormatOption>()
+                val muxedAudio = ArrayList<AudioFormatOption>()
+                val heightSet = sortedSetOf<Int>()
+                var frameVideoUrl: String? = null
+                var frameVideoHeight = Int.MAX_VALUE
+
+                formatsArr?.forEach { el ->
+                    val f = el as? JsonObject ?: return@forEach
+                    val formatId = f["format_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val ext = f["ext"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                    val protocol = f["protocol"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                    if (formatId.isBlank() || ext == "mhtml" || protocol == "mhtml") return@forEach
+
+                    val vcodec = f["vcodec"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                    val acodec = f["acodec"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                    val height = f["height"]?.jsonPrimitive?.intOrNull ?: 0
+                    val fUrl = f["url"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.startsWith("http") }
+
+                    val hasVideo = height > 0 || (vcodec.isNotBlank() && vcodec != "none")
+                    if (hasVideo && height in 144..4320) {
+                        heightSet.add(height)
+                        if (fUrl != null && (frameVideoUrl == null || (height in 360..720 && height < frameVideoHeight))) {
+                            frameVideoUrl = fUrl
+                            frameVideoHeight = height
+                        }
+                    }
+
+                    val hasAudio = acodec.isNotBlank() && acodec != "none"
+                    if (!hasAudio) return@forEach
+
+                    val abr = f["abr"]?.jsonPrimitive?.doubleOrNull
+                        ?: f["tbr"]?.jsonPrimitive?.doubleOrNull
+                        ?: 0.0
+                    val asr = f["asr"]?.jsonPrimitive?.intOrNull ?: 0
+                    val sizeBytes = f["filesize"]?.jsonPrimitive?.longOrNull
+                        ?: f["filesize_approx"]?.jsonPrimitive?.longOrNull
+                    val note = f["format_note"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+
+                    val isLossless = ext in setOf("flac", "alac", "wav", "aiff") ||
+                        acodec.contains("flac") || acodec.contains("alac") || acodec.startsWith("pcm")
+                    val isOpus = !isLossless && (ext == "opus" || acodec.contains("opus"))
+
+                    val codecDisplay = when {
+                        acodec.contains("flac") || ext == "flac" -> "FLAC"
+                        acodec.contains("alac") -> "ALAC"
+                        ext == "wav" || acodec.startsWith("pcm") -> "WAV"
+                        isOpus -> "Opus"
+                        acodec.startsWith("mp4a") || ext == "m4a" || acodec.contains("aac") -> "AAC (m4a)"
+                        acodec.contains("mp3") || ext == "mp3" -> "MP3"
+                        acodec.contains("vorbis") -> "Vorbis"
+                        else -> ext.uppercase().ifBlank { acodec.uppercase() }
+                    }
+                    val sizeMbStr = sizeBytes?.takeIf { it > 0L }?.let {
+                        String.format(Locale.US, " • %.1f MB", it / (1024.0 * 1024.0))
+                    }.orEmpty()
+                    val ratePart = when {
+                        isLossless && asr > 0 -> "Lossless ${asr / 1000}kHz"
+                        isLossless -> "Lossless"
+                        abr > 0.0 -> "${abr.toInt()} kbps"
+                        asr > 0 -> "${asr / 1000} kHz"
+                        else -> note.ifBlank { "Standard" }
+                    }
+                    val suffix = if (hasVideo) " (from video)" else ""
+                    val label = "$codecDisplay • $ratePart$sizeMbStr$suffix"
+
+                    val option = AudioFormatOption(
+                        formatId = formatId,
+                        ext = ext.ifBlank { if (isOpus) "opus" else "m4a" },
+                        acodec = acodec.ifBlank { ext },
+                        abrKbps = abr,
+                        asrHz = asr,
+                        filesizeBytes = sizeBytes,
+                        isLossless = isLossless,
+                        isOpus = isOpus,
+                        note = note,
+                        label = label,
+                    )
+                    if (!hasVideo) {
+                        pureAudio.add(option)
+                    } else {
+                        muxedAudio.add(option)
+                    }
+                }
+
+                val rankedAudio = (if (pureAudio.isNotEmpty()) pureAudio else muxedAudio)
+                    .sortedWith(
+                        compareByDescending<AudioFormatOption> { it.isLossless }
+                            .thenByDescending { it.isOpus }
+                            .thenByDescending { it.abrKbps }
+                            .thenByDescending { it.asrHz }
+                            .thenByDescending { it.filesizeBytes ?: 0L },
+                    )
+                    .distinctBy { "${it.formatId}|${it.label}" }
+
+                if (frameVideoUrl == null) {
+                    frameVideoUrl = root["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
+                }
+
+                InspectedMediaFormats(
+                    title = title,
+                    artist = artist,
+                    album = album,
+                    uploadYear = uploadYear,
+                    durationSec = durationSec,
+                    thumbnailUrl = thumbUrl,
+                    videoUrlForFrame = frameVideoUrl,
+                    httpHeaders = topHeaders,
+                    audioFormats = rankedAudio,
+                    videoHeights = heightSet.toList(),
+                )
+            }.getOrNull()
+        }
+
+        fun selectBestAudioFormat(formats: List<AudioFormatOption>): AudioFormatOption? {
+            if (formats.isEmpty()) return null
+            return formats.sortedWith(
+                compareByDescending<AudioFormatOption> { it.isLossless }
+                    .thenByDescending { it.isOpus }
+                    .thenByDescending { it.abrKbps }
+                    .thenByDescending { it.asrHz }
+                    .thenByDescending { it.filesizeBytes ?: 0L },
+            ).firstOrNull()
+        }
+
+        internal fun parseFlatPlaylistJson(
+            rawOutput: String,
+            sourcePlaylistUrl: String = "",
+            maxItems: Int = 50,
+        ): List<PlaylistEntry> {
+            val trimmed = rawOutput.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            val results = ArrayList<PlaylistEntry>()
+            val seenUrls = HashSet<String>()
+
+            fun resolveEntryUrl(entryObj: JsonObject): String? {
+                val webpage = entryObj["webpage_url"]?.jsonPrimitive?.contentOrNull?.trim()
+                if (!webpage.isNullOrBlank() && webpage.startsWith("http")) return webpage
+                val rawUrl = entryObj["url"]?.jsonPrimitive?.contentOrNull?.trim()
+                if (!rawUrl.isNullOrBlank() && rawUrl.startsWith("http")) return rawUrl
+                val id = (rawUrl ?: entryObj["id"]?.jsonPrimitive?.contentOrNull?.trim()).orEmpty()
+                if (id.isBlank()) return null
+                val ieKey = (entryObj["ie_key"] ?: entryObj["extractor_key"])
+                    ?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+                val lowerSrc = sourcePlaylistUrl.lowercase()
+                return when {
+                    ieKey.contains("youtube") || lowerSrc.contains("youtube.com") || lowerSrc.contains("youtu.be") -> {
+                        if (lowerSrc.contains("music.youtube.com")) "https://music.youtube.com/watch?v=$id"
+                        else "https://www.youtube.com/watch?v=$id"
+                    }
+                    else -> null
+                }
+            }
+
+            fun collectFromObj(obj: JsonObject) {
+                val entriesArr = runCatching { obj["entries"]?.jsonArray }.getOrNull()
+                if (entriesArr != null) {
+                    for (el in entriesArr) {
+                        if (results.size >= maxItems) break
+                        val child = el as? JsonObject ?: continue
+                        if (child.containsKey("entries")) {
+                            collectFromObj(child)
+                            continue
+                        }
+                        val entryUrl = resolveEntryUrl(child) ?: continue
+                        if (seenUrls.add(entryUrl)) {
+                            val title = child["title"]?.jsonPrimitive?.contentOrNull?.trim()
+                                ?.takeIf { it.isNotBlank() && it != "[Private video]" && it != "[Deleted video]" }
+                            results.add(PlaylistEntry(url = entryUrl, title = title))
+                        }
+                    }
+                    return
+                }
+                val entryUrl = resolveEntryUrl(obj) ?: return
+                if (seenUrls.add(entryUrl) && results.size < maxItems) {
+                    val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                    results.add(PlaylistEntry(url = entryUrl, title = title))
+                }
+            }
+
+            // Support either single -J JSON object or newline-delimited -j entries
+            val jsonLines = trimmed.lineSequence()
+                .map { it.trim() }
+                .filter { it.startsWith("{") && it.endsWith("}") }
+                .toList()
+            for (line in jsonLines) {
+                if (results.size >= maxItems) break
+                val parsedObj = runCatching { Json.parseToJsonElement(line).jsonObject }.getOrNull() ?: continue
+                collectFromObj(parsedObj)
+            }
+            return results.take(maxItems)
+        }
+
+        fun buildFlacPictureBlockBase64(jpegBytes: ByteArray, width: Int, height: Int): String {
+            val mime = "image/jpeg".toByteArray(Charsets.US_ASCII)
+            val capacity = 32 + mime.size + jpegBytes.size
+            val buf = ByteBuffer.allocate(capacity)
+            buf.putInt(3) // Picture type 3 = Cover (front)
+            buf.putInt(mime.size)
+            buf.put(mime)
+            buf.putInt(0) // Description length
+            buf.putInt(width.coerceAtLeast(0))
+            buf.putInt(height.coerceAtLeast(0))
+            buf.putInt(24) // Color depth
+            buf.putInt(0) // Colors used
+            buf.putInt(jpegBytes.size)
+            buf.put(jpegBytes)
+            return Base64.getEncoder().encodeToString(buf.array())
+        }
+
+        fun buildFfmetadataContent(
+            title: String?,
+            artist: String?,
+            album: String?,
+            year: String?,
+            comment: String?,
+            pictureBlockB64: String? = null,
+        ): String {
+            fun esc(raw: String): String = buildString {
+                raw.forEach { ch ->
+                    when (ch) {
+                        '\\', '=', ';', '#', '\n' -> {
+                            append('\\')
+                            append(ch)
+                        }
+                        '\r' -> Unit
+                        else -> append(ch)
+                    }
+                }
+            }
+            return buildString {
+                append(";FFMETADATA1\n")
+                title?.takeIf { it.isNotBlank() }?.let { append("title=").append(esc(it)).append('\n') }
+                artist?.takeIf { it.isNotBlank() }?.let { append("artist=").append(esc(it)).append('\n') }
+                album?.takeIf { it.isNotBlank() }?.let { append("album=").append(esc(it)).append('\n') }
+                year?.takeIf { it.isNotBlank() }?.let { append("date=").append(esc(it)).append('\n') }
+                comment?.takeIf { it.isNotBlank() }?.let { append("comment=").append(esc(it)).append('\n') }
+                if (!pictureBlockB64.isNullOrBlank()) {
+                    append("\n[STREAM]\n")
+                    append("METADATA_BLOCK_PICTURE=").append(pictureBlockB64).append('\n')
+                }
+            }
+        }
+
+        private fun extractThumbFromRoot(root: JsonObject): String? {
+            val direct = root["thumbnail"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            if (direct != null) return direct
+            val list = runCatching { root["thumbnails"]?.jsonArray }.getOrNull() ?: return null
+            for (i in list.size - 1 downTo 0) {
+                val obj = list[i] as? JsonObject ?: continue
+                val candidate = obj["url"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                if (candidate != null) return candidate
+            }
+            return null
+        }
+
+        private fun extractHeadersFromObj(obj: JsonObject?): Map<String, String> {
+            if (obj == null) return emptyMap()
+            val map = LinkedHashMap<String, String>()
+            for ((k, v) in obj) {
+                val valStr = v.jsonPrimitive.contentOrNull
+                if (!valStr.isNullOrBlank()) {
+                    map[k] = valStr
+                }
+            }
+            return map
         }
 
         internal fun startFfmpegProcess(context: Context, args: List<String>): Process {
@@ -1342,6 +1655,364 @@ class StreamExtractor {
             lastError = result.exceptionOrNull()
         }
         throw lastError ?: IllegalStateException("Failed to download <=${h}p MP4.")
+    }
+
+    /**
+     * Inspects available video heights & audio formats (-F equivalent via -J), plus music tags
+     * strictly on the phone network without starting any download or Colab runtime.
+     */
+    suspend fun inspectMediaFormats(
+        url: String,
+        cookiesFile: File?,
+        processId: String = "inspect_formats",
+    ): InspectedMediaFormats? = withContext(Dispatchers.IO) {
+        waitForAnyPendingUpdate()
+        val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
+        val isYt = isYouTubeUrl(url)
+        val attempts = if (isYt) {
+            FAST_CLIENTS.map { ResolveAttempt(client = it, forceIpv4 = true, desktopUa = false, fmt = "") }
+        } else {
+            listOf(
+                ResolveAttempt(client = "default", forceIpv4 = true, desktopUa = false, fmt = ""),
+                ResolveAttempt(client = "default", forceIpv4 = false, desktopUa = true, fmt = ""),
+            )
+        }
+
+        var fallback: InspectedMediaFormats? = null
+        for (attempt in attempts) {
+            currentCoroutineContext().ensureActive()
+            val inspected = runCatching {
+                val req = YoutubeDLRequest(url).apply {
+                    addOption("--no-playlist")
+                    addOption("--no-warnings")
+                    addOption("-J")
+                    addOption("--socket-timeout", "10")
+                    if (attempt.forceIpv4) addOption("--force-ipv4")
+                    if (!isYt) addOption("--geo-bypass")
+                    if (attempt.desktopUa) addOption("--user-agent", DESKTOP_USER_AGENT)
+                    if (attempt.client != "default") {
+                        addOption("--extractor-args", "youtube:player_client=${attempt.client}")
+                    }
+                    if (cookiesArg != null) addOption("--cookies", cookiesArg)
+                }
+                val rawOut = YoutubeDL.getInstance().execute(req, processId, null).out
+                val jsonLine = rawOut.lineSequence()
+                    .map { it.trim() }
+                    .lastOrNull { it.startsWith("{") && it.endsWith("}") }
+                    ?: return@runCatching null
+                parseInspectedFormatsJson(jsonLine)
+            }.onFailure { err ->
+                AppLogger.w(TAG, "inspectMediaFormats(${attempt.client}) failed: ${err.message}")
+            }.getOrNull()
+
+            if (inspected != null) {
+                if (fallback == null) fallback = inspected
+                if (inspected.audioFormats.isNotEmpty()) {
+                    AppLogger.i(
+                        TAG,
+                        "Inspected formats (${attempt.client}): audio=${inspected.audioFormats.size}, heights=${inspected.videoHeights}",
+                    )
+                    return@withContext inspected
+                }
+            }
+        }
+        fallback
+    }
+
+    /**
+     * Expands an explicit playlist/album link into individual track/video URLs strictly on the phone network
+     * via `yt-dlp --flat-playlist -J`, capped at [maxItems] items so mobile bandwidth/storage stay predictable.
+     */
+    suspend fun extractPlaylistEntries(
+        url: String,
+        cookiesFile: File?,
+        maxItems: Int = 50,
+        processId: String = "inspect_playlist",
+    ): List<PlaylistEntry> = withContext(Dispatchers.IO) {
+        waitForAnyPendingUpdate()
+        val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
+        val isYt = isYouTubeUrl(url)
+        val cap = maxItems.coerceIn(1, 50)
+        runCatching {
+            val req = YoutubeDLRequest(url).apply {
+                addOption("--yes-playlist")
+                addOption("--flat-playlist")
+                addOption("--dump-single-json")
+                addOption("--playlist-end", cap.toString())
+                addOption("--ignore-errors")
+                addOption("--no-warnings")
+                addOption("--socket-timeout", "12")
+                addOption("--force-ipv4")
+                if (!isYt) {
+                    addOption("--geo-bypass")
+                    addOption("--user-agent", DESKTOP_USER_AGENT)
+                }
+                if (cookiesArg != null) addOption("--cookies", cookiesArg)
+            }
+            val rawOut = YoutubeDL.getInstance().execute(req, processId, null).out
+            parseFlatPlaylistJson(rawOut, sourcePlaylistUrl = url, maxItems = cap)
+        }.onFailure { err ->
+            AppLogger.w(TAG, "extractPlaylistEntries failed: ${err.message}")
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Downloads an audio-only track directly on phone mobile/Wi-Fi.
+     * When preferredFormatId is null, automatically prioritizes:
+     * best lossless (FLAC/ALAC/WAV) -> best Opus -> best available audio track.
+     */
+    suspend fun downloadAudioTrack(
+        url: String,
+        outputDir: File,
+        cookiesFile: File?,
+        preferredFormatId: String? = null,
+        processId: String = "save_audio",
+        onProgress: (Float, String) -> Unit = { _, _ -> },
+    ): File = withContext(Dispatchers.IO) {
+        waitForAnyPendingUpdate()
+        outputDir.mkdirs()
+        outputDir.listFiles()?.filter { it.name.startsWith("raw_audio_") }?.forEach { it.delete() }
+
+        val isYt = isYouTubeUrl(url)
+        val clients = if (isYt) FAST_CLIENTS else listOf("default")
+        val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
+        var lastError: Throwable? = null
+
+        val autoSelector = "bestaudio[acodec=flac]/bestaudio[ext=flac]/bestaudio[acodec=alac]/" +
+            "bestaudio[acodec*=opus]/bestaudio[ext=opus]/bestaudio[ext=m4a]/bestaudio/best"
+        val selectors = if (!preferredFormatId.isNullOrBlank()) {
+            listOf(preferredFormatId.trim(), autoSelector)
+        } else {
+            listOf(autoSelector, "bestaudio/best")
+        }
+
+        val attempts = buildList {
+            for (sel in selectors) {
+                for (client in clients) {
+                    add(DownloadAttempt(forceIpv4 = true, client = client, fmt = sel, desktopUa = false))
+                }
+            }
+            if (!isYt) {
+                add(DownloadAttempt(forceIpv4 = false, client = "default", fmt = autoSelector, desktopUa = true))
+            }
+        }
+
+        for (attempt in attempts) {
+            outputDir.listFiles()?.filter { it.name.startsWith("raw_audio_") }?.forEach { it.delete() }
+            AppLogger.i(TAG, "Downloading audio track client=${attempt.client} fmt=${attempt.fmt.take(40)} ipv4=${attempt.forceIpv4}")
+            val result = runCatching {
+                val outTemplate = File(outputDir, "raw_audio_track.%(ext)s").absolutePath
+                val req = YoutubeDLRequest(url).apply {
+                    addOption("--no-playlist")
+                    addOption("--no-warnings")
+                    addOption("--force-overwrites")
+                    addOption("--no-part")
+                    addOption("--newline")
+                    addOption("--progress-delta", "2")
+                    addOption("--concurrent-fragments", "4")
+                    addOption("--socket-timeout", "15")
+                    addOption("--retries", "3")
+                    addOption("--fragment-retries", "3")
+                    if (attempt.forceIpv4) addOption("--force-ipv4")
+                    if (!isYt) addOption("--geo-bypass")
+                    if (attempt.desktopUa) addOption("--user-agent", DESKTOP_USER_AGENT)
+                    addOption("-f", attempt.fmt)
+                    addOption("-o", outTemplate)
+                    if (attempt.client != "default") {
+                        addOption("--extractor-args", "youtube:player_client=${attempt.client}")
+                    }
+                    if (cookiesArg != null) addOption("--cookies", cookiesArg)
+                }
+                YoutubeDL.getInstance().execute(req, processId) { progress, _, line ->
+                    onProgress(progress, line)
+                }
+                outputDir.listFiles()?.firstOrNull {
+                    it.name.startsWith("raw_audio_track.") && it.length() > 0L
+                } ?: throw IllegalStateException("Audio download output missing.")
+            }.onFailure { err ->
+                AppLogger.w(TAG, "Audio track download (${attempt.client}, fmt=${attempt.fmt.take(24)}) failed: ${err.message}")
+            }
+            if (result.isSuccess) {
+                val file = result.getOrThrow()
+                AppLogger.i(TAG, "Raw audio track downloaded: ${file.name} (${file.length() / 1024} KB)")
+                return@withContext file
+            }
+            lastError = result.exceptionOrNull()
+        }
+        throw lastError ?: IllegalStateException("Failed to download audio track on phone network.")
+    }
+
+    /**
+     * Extracts a single video frame JPEG from a remote video URL using LoopbackMediaProxy + libffmpeg.so
+     * when no static thumbnail URL is available (used for music track cover art).
+     */
+    suspend fun extractFirstFrameFromRemoteStream(
+        context: Context,
+        videoUrl: String?,
+        headers: Map<String, String>,
+        destJpegFile: File,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (videoUrl.isNullOrBlank() || !videoUrl.startsWith("http")) return@withContext false
+        runCatching {
+            LoopbackMediaProxy(headers).use { proxy ->
+                destJpegFile.parentFile?.mkdirs()
+                if (destJpegFile.exists()) destJpegFile.delete()
+                val proxied = proxy.proxiedUrl(videoUrl)
+                val proc = startFfmpegProcess(
+                    context,
+                    listOf(
+                        "-nostdin", "-y", "-hide_banner", "-loglevel", "warning",
+                        "-ss", "1",
+                        "-i", proxied,
+                        "-vframes", "1",
+                        "-q:v", "2",
+                        destJpegFile.absolutePath,
+                    ),
+                )
+                proc.inputStream.bufferedReader().readText()
+                val rc = proc.waitFor()
+                rc == 0 && destJpegFile.exists() && destJpegFile.length() > 0L
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Packages a downloaded audio file with embedded cover art (JPEG) and music player metadata
+     * (title, artist, album, year, source comment) so Android music players display artwork & info.
+     * Supports Opus/Ogg (Vorbis METADATA_BLOCK_PICTURE), FLAC/M4A/MP3 (attached_pic), and transcodes
+     * WAV or muxed video containers cleanly.
+     */
+    suspend fun packageAudioWithCoverAndTags(
+        context: Context,
+        rawAudioFile: File,
+        coverJpegFile: File?,
+        outputDir: File,
+        baseFileName: String,
+        title: String,
+        artist: String?,
+        album: String?,
+        year: String?,
+        sourceUrl: String,
+    ): File = withContext(Dispatchers.IO) {
+        outputDir.mkdirs()
+        val hasCover = coverJpegFile != null && coverJpegFile.exists() && coverJpegFile.length() > 0L
+        val rawExt = rawAudioFile.extension.lowercase()
+        val cleanComment = "Downloaded via SUBCOLAB ($sourceUrl)".take(180)
+        val cleanAlbum = album?.takeIf { it.isNotBlank() } ?: "SUBCOLAB"
+
+        fun runFfmpegCmd(args: List<String>, targetOut: File): Boolean {
+            if (targetOut.exists()) targetOut.delete()
+            val proc = startFfmpegProcess(context, args)
+            val log = proc.inputStream.bufferedReader().readText()
+            val rc = proc.waitFor()
+            if (rc != 0 || !targetOut.exists() || targetOut.length() == 0L) {
+                AppLogger.w(TAG, "FFmpeg audio package rc=$rc for ${targetOut.name}: ${log.takeLast(300)}")
+                return false
+            }
+            return true
+        }
+
+        // Case 1: WebM/Opus/Ogg -> remux into Ogg Opus (.opus) with Xiph METADATA_BLOCK_PICTURE
+        if (rawExt in setOf("webm", "opus", "ogg", "oga")) {
+            val outOpus = File(outputDir, "$baseFileName.opus")
+            val metaFile = File(outputDir, "${baseFileName}_meta.txt")
+            try {
+                val picB64 = if (hasCover) {
+                    val bytes = coverJpegFile!!.readBytes()
+                    val (w, h) = ThumbnailHelper.decodeJpegDimensions(coverJpegFile)
+                    buildFlacPictureBlockBase64(bytes, w, h)
+                } else null
+                metaFile.writeText(
+                    buildFfmetadataContent(title, artist, cleanAlbum, year, cleanComment, picB64),
+                    Charsets.UTF_8,
+                )
+                val opusArgs = listOf(
+                    "-nostdin", "-y", "-hide_banner", "-loglevel", "warning",
+                    "-i", rawAudioFile.absolutePath,
+                    "-f", "ffmetadata", "-i", metaFile.absolutePath,
+                    "-map", "0:a:0",
+                    "-map_metadata", "1",
+                    "-map_metadata:s:a", "1:s:0",
+                    "-c:a", "copy",
+                    outOpus.absolutePath,
+                )
+                if (runFfmpegCmd(opusArgs, outOpus)) {
+                    return@withContext outOpus
+                }
+            } finally {
+                runCatching { metaFile.delete() }
+            }
+        }
+
+        // Case 2: Standard taggable containers (FLAC / M4A / MP3)
+        val preferredExt = when (rawExt) {
+            "flac" -> "flac"
+            "m4a", "aac", "mp4" -> "m4a"
+            "mp3" -> "mp3"
+            else -> "flac" // WAV, muxed video fallback, etc. -> lossless FLAC with cover art!
+        }
+        val targetOut = File(outputDir, "$baseFileName.$preferredExt")
+        val useCopyCodec = rawExt in setOf("flac", "m4a", "aac", "mp3")
+        val codecArgs = if (useCopyCodec) listOf("-c:a", "copy") else listOf("-c:a", "flac")
+        val metaArgs = buildList {
+            add("-metadata"); add("title=$title")
+            if (!artist.isNullOrBlank()) { add("-metadata"); add("artist=$artist") }
+            add("-metadata"); add("album=$cleanAlbum")
+            if (!year.isNullOrBlank()) { add("-metadata"); add("date=$year") }
+            add("-metadata"); add("comment=$cleanComment")
+        }
+
+        if (hasCover) {
+            val coverArgs = buildList {
+                add("-nostdin"); add("-y"); add("-hide_banner"); add("-loglevel"); add("warning")
+                add("-i"); add(rawAudioFile.absolutePath)
+                add("-i"); add(coverJpegFile!!.absolutePath)
+                add("-map"); add("0:a:0")
+                add("-map"); add("1:v:0")
+                addAll(codecArgs)
+                addAll(listOf("-c:v", "mjpeg", "-disposition:v:0", "attached_pic"))
+                addAll(listOf("-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)"))
+                if (preferredExt == "mp3") {
+                    addAll(listOf("-id3v2_version", "3"))
+                }
+                addAll(metaArgs)
+                add(targetOut.absolutePath)
+            }
+            if (runFfmpegCmd(coverArgs, targetOut)) {
+                return@withContext targetOut
+            }
+        }
+
+        // Fallback: package without attached_pic (or convert to M4A with cover art if FLAC failed)
+        if (hasCover && preferredExt != "m4a") {
+            val m4aOut = File(outputDir, "$baseFileName.m4a")
+            val m4aArgs = buildList {
+                add("-nostdin"); add("-y"); add("-hide_banner"); add("-loglevel"); add("warning")
+                add("-i"); add(rawAudioFile.absolutePath)
+                add("-i"); add(coverJpegFile!!.absolutePath)
+                add("-map"); add("0:a:0")
+                add("-map"); add("1:v:0")
+                addAll(listOf("-c:a", "aac", "-b:a", "256k", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic"))
+                addAll(metaArgs)
+                add(m4aOut.absolutePath)
+            }
+            if (runFfmpegCmd(m4aArgs, m4aOut)) {
+                return@withContext m4aOut
+            }
+        }
+
+        val plainArgs = buildList {
+            add("-nostdin"); add("-y"); add("-hide_banner"); add("-loglevel"); add("warning")
+            add("-i"); add(rawAudioFile.absolutePath)
+            add("-map"); add("0:a:0")
+            addAll(codecArgs)
+            addAll(metaArgs)
+            add(targetOut.absolutePath)
+        }
+        if (runFfmpegCmd(plainArgs, targetOut)) {
+            return@withContext targetOut
+        }
+        rawAudioFile
     }
 
     fun cancelProcess(processId: String) {

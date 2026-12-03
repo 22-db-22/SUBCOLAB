@@ -90,21 +90,40 @@ class SubcolabForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var notificationManager: NotificationManager
 
+    private fun acquireWakeLockIfNeeded() {
+        runCatching {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Subcolab::T4WorkerWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(4 * 60 * 60 * 1000L) // up to 4h max safety timeout
+            }
+        }
+    }
+
+    private fun releaseWakeLockSafely() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
+    }
+
+    private fun stopServiceIfIdle(app: SubcolabApp) {
+        if (!app.coordinator.hasActiveJob() && !app.coordinator.hasQueuedJobs()) {
+            releaseWakeLockSafely()
+            stopSelf()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         AppLogger.i(TAG, "onCreate")
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Subcolab::T4WorkerWakeLock")
-            .apply {
-                setReferenceCounted(false)
-                acquire(4 * 60 * 60 * 1000L) // up to 4h max safety timeout
-            }
+        acquireWakeLockIfNeeded()
 
         promoteToForeground(
             title = "SUBCOLAB",
-            body = "Starting background download & translation...",
+            body = "Starting background task...",
         )
 
         val app = application as SubcolabApp
@@ -114,11 +133,15 @@ class SubcolabForegroundService : Service() {
                     val stillOngoing = ongoing || app.coordinator.hasQueuedJobs()
                     if (!stillOngoing) {
                         stopForeground(STOP_FOREGROUND_DETACH)
+                        releaseWakeLockSafely()
                     }
                     notificationManager.notify(
                         NOTIFICATION_PROGRESS_ID,
                         buildProgressNotification(title, body, stillOngoing),
                     )
+                    if (!stillOngoing) {
+                        stopServiceIfIdle(app)
+                    }
                 }.onFailure { err ->
                     AppLogger.w(TAG, "Progress notify failed", err)
                 }
@@ -128,8 +151,12 @@ class SubcolabForegroundService : Service() {
                     if (isComplete && !app.coordinator.hasQueuedJobs()) {
                         stopForeground(STOP_FOREGROUND_DETACH)
                         notificationManager.cancel(NOTIFICATION_PROGRESS_ID)
+                        releaseWakeLockSafely()
                     }
                     postPlayerReadyNotification(titleSlug, cueCount, isComplete, isLiveStream, useFullScreenIntent)
+                    if (isComplete) {
+                        stopServiceIfIdle(app)
+                    }
                 }.onFailure { err ->
                     AppLogger.w(TAG, "PlayerReady notify failed", err)
                 }
@@ -148,16 +175,18 @@ class SubcolabForegroundService : Service() {
         val app = application as SubcolabApp
         when (intent?.action) {
             ACTION_START_JOB -> {
+                acquireWakeLockIfNeeded()
                 promoteToForeground(
                     title = "SUBCOLAB",
                     body = app.coordinator.state.value.statusMessage.ifBlank {
-                        "Downloading & translating in background..."
+                        "Running background download..."
                     },
                 )
             }
             ACTION_CANCEL_JOB -> app.coordinator.cancelCurrentJob()
             ACTION_STOP_GPU -> {
                 app.coordinator.stopT4Gpu()
+                releaseWakeLockSafely()
                 stopSelf()
             }
             ACTION_DISMISS_READY -> {

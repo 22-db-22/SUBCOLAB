@@ -37,4 +37,14 @@ class UrlUnwrapperTest {
         assertFalse(UrlUnwrapper.isValidVideoUrl("not a url"))
         assertFalse(UrlUnwrapper.isValidVideoUrl("ftp://example.com/file.mp4"))
     }
+
+    @Test
+    fun `detects explicit playlist and album urls without catching watch radio mixes`() {
+        assertTrue(UrlUnwrapper.isExplicitPlaylistUrl("https://www.youtube.com/playlist?list=PL1234567890"))
+        assertTrue(UrlUnwrapper.isExplicitPlaylistUrl("https://music.youtube.com/playlist?list=OLAK5uy_abc"))
+        assertTrue(UrlUnwrapper.isExplicitPlaylistUrl("https://soundcloud.com/artist/sets/album-name"))
+        assertTrue(UrlUnwrapper.isExplicitPlaylistUrl("https://artist.bandcamp.com/album/lofi-nights"))
+        assertFalse(UrlUnwrapper.isExplicitPlaylistUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ"))
+        assertFalse(UrlUnwrapper.isExplicitPlaylistUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+    }
 }

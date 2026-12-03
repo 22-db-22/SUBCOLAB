@@ -245,7 +245,9 @@ class MainActivity : ComponentActivity() {
                                     onUrlChange = viewModel::setUrlInput,
                                     onSelectLang = viewModel::setSelectedLang,
                                     onStartWatchNowJob = viewModel::startWatchNowJob,
-                                    onStartDownloadJob = viewModel::startDownloadJob,
+                                    onStartDownloadJob = { viewModel.startDownloadJob() },
+                                    onStartDirectVideoJob = viewModel::startDirectVideoJob,
+                                    onStartDirectAudioJob = viewModel::startDirectAudioJob,
                                     onPickLocalVideo = viewModel::selectLocalVideo,
                                     onClearLocalVideo = viewModel::clearSelectedLocalVideo,
                                     onStartLocalVideoJob = viewModel::startLocalVideoJob,
@@ -262,6 +264,9 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onRedownloadPackVideo = viewModel::redownloadPackVideo,
+                                    onRedownloadPackAudio = viewModel::redownloadPackAudio,
+                                    onRefreshPackFormats = viewModel::refreshPackFormats,
+                                    onRenameSavedPack = viewModel::renameSavedPack,
                                     onRetranslatePackSubtitles = viewModel::retranslatePackSubtitles,
                                     onPlaySavedPack = { packId ->
                                         if (viewModel.openSavedPackInPlayer(packId)) {
@@ -293,6 +298,12 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onCancelQueuedOffer = { queueId ->
                                         viewModel.cancelQueuedOffer(this@MainActivity, queueId)
+                                    },
+                                    onTranslateTabVisible = {
+                                        val mode = jobState.mode
+                                        if (mode.usesColab || !app.coordinator.hasActiveJob()) {
+                                            app.prewarmT4IfSignedIn("home_translate")
+                                        }
                                     },
                                 )
                             }
