@@ -505,7 +505,7 @@ object LyricsResolver {
     // ---- Pure helpers (unit-tested directly without Android framework) ----
 
     private val BRACKET_NOISE_REGEX = Regex(
-        "\\s*[\\[(]\\s*(?:official\\s*(?:music\\s*)?(?:video|audio|lyric(?:s)?\\s*video|visualizer)|lyrics?|hd|hq|4k|8k|mv|m/v|feat\\.?[^)\\]]*|ft\\.?[^)\\]]*)\\s*[\\])]",
+        "\\s*[\\[(]\\s*(?:official\\s*(?:music\\s*)?(?:video|audio|mv|m/v|lyric(?:s)?\\s*video|visualizer)|lyrics?|hd|hq|4k|8k|mv|m/v|feat\\.?[^)\\]]*|ft\\.?[^)\\]]*)\\s*[\\])]",
         RegexOption.IGNORE_CASE,
     )
     private val TRACK_PREFIX_REGEX = Regex("^\\d{1,3}\\s*[.\\-_)]\\s*")
