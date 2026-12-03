@@ -438,7 +438,13 @@ class StreamExtractor {
                 }
             }
 
-            // Support either single -J JSON object or newline-delimited -j entries
+            // Support pretty-printed or single-line -J JSON first, then fall back to newline-delimited -j entries
+            val wholeDoc = runCatching { Json.parseToJsonElement(trimmed).jsonObject }.getOrNull()
+            if (wholeDoc != null) {
+                collectFromObj(wholeDoc)
+                return results.take(maxItems)
+            }
+
             val jsonLines = trimmed.lineSequence()
                 .map { it.trim() }
                 .filter { it.startsWith("{") && it.endsWith("}") }
@@ -1926,16 +1932,28 @@ class StreamExtractor {
                     buildFfmetadataContent(title, artist, cleanAlbum, year, cleanComment, picB64),
                     Charsets.UTF_8,
                 )
-                val opusArgs = listOf(
-                    "-nostdin", "-y", "-hide_banner", "-loglevel", "warning",
-                    "-i", rawAudioFile.absolutePath,
-                    "-f", "ffmetadata", "-i", metaFile.absolutePath,
-                    "-map", "0:a:0",
-                    "-map_metadata", "1",
-                    "-map_metadata:s:a", "1:s:0",
-                    "-c:a", "copy",
-                    outOpus.absolutePath,
-                )
+                val opusArgs = buildList {
+                    addAll(
+                        listOf(
+                            "-nostdin", "-y", "-hide_banner", "-loglevel", "warning",
+                            "-i", rawAudioFile.absolutePath,
+                            "-f", "ffmetadata", "-i", metaFile.absolutePath,
+                            "-map", "0:a:0",
+                            "-map_metadata", "1",
+                            "-map_metadata:s:a", "1:s:0",
+                            "-metadata:s:a:0", "title=$title",
+                            "-metadata:s:a:0", "album=$cleanAlbum",
+                            "-metadata:s:a:0", "comment=$cleanComment",
+                        ),
+                    )
+                    if (!artist.isNullOrBlank()) {
+                        add("-metadata:s:a:0"); add("artist=$artist")
+                    }
+                    if (!year.isNullOrBlank()) {
+                        add("-metadata:s:a:0"); add("date=$year")
+                    }
+                    addAll(listOf("-c:a", "copy", outOpus.absolutePath))
+                }
                 if (runFfmpegCmd(opusArgs, outOpus)) {
                     return@withContext outOpus
                 }

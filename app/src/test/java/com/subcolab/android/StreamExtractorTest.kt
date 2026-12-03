@@ -160,6 +160,20 @@ class StreamExtractorTest {
         assertEquals("https://music.youtube.com/watch?v=dQw4w9WgXcQ", items[0].url)
         assertEquals("Track One", items[0].title)
         assertEquals("https://music.youtube.com/watch?v=jfKfPfyJRdk", items[1].url)
+
+        val jsonlSample = """
+            WARNING: ignored line
+            {"id": "aaaa1111222", "url": "aaaa1111222", "title": "First", "ie_key": "Youtube"}
+            {"id": "bbbb3333444", "url": "bbbb3333444", "title": "Second", "ie_key": "Youtube"}
+        """.trimIndent()
+        val jsonlItems = StreamExtractor.parseFlatPlaylistJson(
+            rawOutput = jsonlSample,
+            sourcePlaylistUrl = "https://www.youtube.com/playlist?list=PL123",
+            maxItems = 5,
+        )
+        assertEquals(2, jsonlItems.size)
+        assertEquals("https://www.youtube.com/watch?v=aaaa1111222", jsonlItems[0].url)
+        assertEquals("https://www.youtube.com/watch?v=bbbb3333444", jsonlItems[1].url)
     }
 }
 

@@ -222,16 +222,21 @@ object MediaStoreSaver {
             val uri = runCatching { Uri.parse(uriString) }.getOrNull()
             if (uri?.scheme == "content") {
                 return runCatching {
-                    val values = ContentValues().apply {
+                    val renameValues = ContentValues().apply {
                         put(MediaStore.MediaColumns.DISPLAY_NAME, newFileName)
+                    }
+                    val count = context.contentResolver.update(uri, renameValues, null, null)
+                    if (count > 0) {
                         if (!newTitle.isNullOrBlank() &&
                             (uriString.contains("/audio/") || displayPath?.startsWith("Music/") == true)
                         ) {
-                            put(MediaStore.Audio.Media.TITLE, newTitle.trim())
+                            runCatching {
+                                val titleValues = ContentValues().apply {
+                                    put(MediaStore.Audio.Media.TITLE, newTitle.trim())
+                                }
+                                context.contentResolver.update(uri, titleValues, null, null)
+                            }
                         }
-                    }
-                    val count = context.contentResolver.update(uri, values, null, null)
-                    if (count > 0) {
                         SavedMediaResult(updatedDisplayPath, uriString)
                     } else {
                         null

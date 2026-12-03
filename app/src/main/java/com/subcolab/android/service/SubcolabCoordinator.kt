@@ -627,6 +627,7 @@ class SubcolabCoordinator(
         // inspect up to 50 tracks via --flat-playlist -J and enqueue sequentially without touching Colab.
         if (!bypassPlaylistExpansion && !effectiveMode.usesColab && UrlUnwrapper.isExplicitPlaylistUrl(cleanUrl)) {
             val hadActive = hasActiveJob()
+            val playlistToken = if (!hadActive) activeJobToken.incrementAndGet() else activeJobToken.get()
             if (!hadActive) {
                 startForegroundServiceSafe()
                 mutateState {
@@ -649,6 +650,8 @@ class SubcolabCoordinator(
                         processId = "inspect_playlist",
                     )
                 }.getOrDefault(emptyList())
+
+                if (!hadActive && !isJobCurrent(playlistToken)) return@launch
 
                 if (entries.isEmpty()) {
                     startUrlJob(
@@ -2332,7 +2335,7 @@ class SubcolabCoordinator(
                     maybeNotifyPlayerReady(jobToken, isQueuedJob = isQueuedJob, queueId = queueId)
                     subtitlesFinishedOk = true
                     finalVideoSource = localLiveVideoUrl
-                } else if (canRunSmoothLiveStream && resolvedStream != null) {
+                } else if (canRunSmoothLiveStream) {
                     val liveProxy = streamExtractor.createLoopbackProxy(resolvedStream.httpHeaders)
                     replaceLiveStreamProxy(liveProxy)
                     val localLiveVideoUrl = liveProxy.proxiedUrl(resolvedStream.videoUrl)
@@ -3074,7 +3077,7 @@ class SubcolabCoordinator(
                 }
                 persistSession(wasCompletedOverride = true)
                 AppLogger.i(TAG, "Pack complete: $folder (EN=${subBundle.enCueCount}, Orig=${subBundle.origCueCount}, live=$finishedLiveStream, queued=$treatAsQueuedOffer)")
-                if (treatAsQueuedOffer && isWatchNow && queueId != null && queueId !in dismissedOfferQueueIds) {
+                if (isQueuedJob && !queuedJobAcceptedByUser && isWatchNow && queueId != null && queueId !in dismissedOfferQueueIds) {
                     val offer = ReadyQueuedOffer(
                         queueId = queueId,
                         packId = packId,
