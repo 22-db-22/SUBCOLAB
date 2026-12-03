@@ -138,7 +138,7 @@ class SubcolabForegroundService : Service() {
     private lateinit var floatingMusicOverlay: FloatingMusicOverlay
 
     private var overlayDismissedForBg = false
-    private var lastTrackIdForOverlay: String? = null
+    private var lastRearmSeq = 0L
     private var lastMusicNotifSignature: String? = null
     private var cachedArtPath: String? = null
     private var cachedArtBitmap: Bitmap? = null
@@ -268,22 +268,39 @@ class SubcolabForegroundService : Service() {
             },
         )
 
-        // Observe foreground/background transitions + ticker position to drive FloatingMusicOverlay cleanly
+        // Observe foreground/Audio-tab state + playback state to drive FloatingMusicOverlay cleanly:
+        // Closing with (X) keeps it dismissed in background (even across track changes or share sheets),
+        // and returning to the Audio tab / re-initiating playback re-arms it for the next Home press.
         serviceScope.launch {
-            combine(SubcolabApp.isAppInForegroundFlow, app.musicController.state) { inFg, musicState ->
-                inFg to musicState
-            }.collect { (inFg, musicState) ->
-                val trackId = musicState.currentTrack?.id
-                if (trackId != lastTrackIdForOverlay) {
-                    lastTrackIdForOverlay = trackId
+            combine(
+                SubcolabApp.isAppInForegroundFlow,
+                SubcolabApp.isMainActivityForegroundFlow,
+                SubcolabApp.isAudioTabSelectedFlow,
+                SubcolabApp.floatingBarRearmSeq,
+                app.musicController.state,
+            ) { inFg, mainInFg, audioTabSelected, rearmSeq, musicState ->
+                OverlayUiTrigger(inFg, mainInFg, audioTabSelected, rearmSeq, musicState)
+            }.collect { (inFg, mainInFg, audioTabSelected, rearmSeq, musicState) ->
+                if (mainInFg && audioTabSelected) {
                     overlayDismissedForBg = false
                 }
-                if (inFg) {
+                if (rearmSeq != lastRearmSeq) {
+                    lastRearmSeq = rearmSeq
                     overlayDismissedForBg = false
+                }
+                if (!musicState.isActiveSession) {
+                    overlayDismissedForBg = false
+                }
+
+                if (inFg) {
                     if (floatingMusicOverlay.isShowing) {
                         floatingMusicOverlay.dismiss()
                     }
-                } else if (musicState.isActiveSession && !overlayDismissedForBg && Settings.canDrawOverlays(this@SubcolabForegroundService)) {
+                } else if (
+                    !overlayDismissedForBg &&
+                    Settings.canDrawOverlays(this@SubcolabForegroundService) &&
+                    (musicState.isPlaying || (floatingMusicOverlay.isShowing && musicState.isActiveSession))
+                ) {
                     floatingMusicOverlay.showOrUpdate(musicState)
                 } else if (floatingMusicOverlay.isShowing) {
                     floatingMusicOverlay.dismiss()
@@ -291,6 +308,14 @@ class SubcolabForegroundService : Service() {
             }
         }
     }
+
+    private data class OverlayUiTrigger(
+        val inFg: Boolean,
+        val mainInFg: Boolean,
+        val audioTabSelected: Boolean,
+        val rearmSeq: Long,
+        val musicState: MusicPlaybackState,
+    )
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as SubcolabApp

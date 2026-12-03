@@ -12,10 +12,12 @@ import com.subcolab.android.colab.ColabRuntimeSession
 import com.subcolab.android.data.SettingsRepository
 import com.subcolab.android.media.InspectedMediaFormats
 import com.subcolab.android.media.LocalAudioExtractor
+import com.subcolab.android.media.PlaylistInspectionResult
 import com.subcolab.android.media.ResolvedStreamInfo
 import com.subcolab.android.media.StreamExtractor
 import com.subcolab.android.media.SubtitleStrategy
 import com.subcolab.android.model.AudioFormatOption
+import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
 import com.subcolab.android.model.PersistedJobSession

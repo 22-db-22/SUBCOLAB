@@ -38,10 +38,25 @@ class SubcolabApp : Application() {
         private const val TAG = "SubcolabApp"
 
         private val startedActivitiesCount = AtomicInteger(0)
+        private val mainStartedCount = AtomicInteger(0)
         private val _isAppInForegroundFlow = MutableStateFlow(false)
         val isAppInForegroundFlow: StateFlow<Boolean> = _isAppInForegroundFlow.asStateFlow()
+        private val _isMainActivityForegroundFlow = MutableStateFlow(false)
+        val isMainActivityForegroundFlow: StateFlow<Boolean> = _isMainActivityForegroundFlow.asStateFlow()
+        private val _isAudioTabSelectedFlow = MutableStateFlow(false)
+        val isAudioTabSelectedFlow: StateFlow<Boolean> = _isAudioTabSelectedFlow.asStateFlow()
+        private val _floatingBarRearmSeq = MutableStateFlow(0L)
+        val floatingBarRearmSeq: StateFlow<Long> = _floatingBarRearmSeq.asStateFlow()
         val isAppInForeground: Boolean
             get() = startedActivitiesCount.get() > 0
+
+        fun setAudioTabSelected(selected: Boolean) {
+            _isAudioTabSelectedFlow.value = selected
+        }
+
+        fun rearmFloatingMusicBar() {
+            _floatingBarRearmSeq.value = _floatingBarRearmSeq.value + 1L
+        }
     }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -74,12 +89,19 @@ class SubcolabApp : Application() {
             override fun onActivityStarted(activity: Activity) {
                 val count = startedActivitiesCount.incrementAndGet()
                 _isAppInForegroundFlow.value = count > 0
+                if (activity is MainActivity) {
+                    _isMainActivityForegroundFlow.value = mainStartedCount.incrementAndGet() > 0
+                }
             }
             override fun onActivityResumed(activity: Activity) = Unit
             override fun onActivityPaused(activity: Activity) = Unit
             override fun onActivityStopped(activity: Activity) {
                 val count = startedActivitiesCount.updateAndGet { current -> maxOf(0, current - 1) }
                 _isAppInForegroundFlow.value = count > 0
+                if (activity is MainActivity) {
+                    val mCount = mainStartedCount.updateAndGet { current -> maxOf(0, current - 1) }
+                    _isMainActivityForegroundFlow.value = mCount > 0
+                }
             }
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) = Unit

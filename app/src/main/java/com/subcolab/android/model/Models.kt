@@ -390,7 +390,10 @@ data class AudioTrackItem(
     val folderLabel: String? = null,
     val playlistGroupName: String? = null,
     val createdAtMs: Long = 0L,
-)
+) {
+    val hasLyrics: Boolean
+        get() = !lyricsPath.isNullOrBlank()
+}
 
 enum class RepeatMode {
     OFF,

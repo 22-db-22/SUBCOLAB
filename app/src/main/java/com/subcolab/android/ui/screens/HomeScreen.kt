@@ -215,6 +215,7 @@ fun HomeScreen(
     onDownloadVideoForAudioTrack: (String?) -> String? = { null },
     onLoadLyricsForTrack: suspend (AudioTrackItem) -> List<LyricsLine> = { emptyList() },
     onRescanAudioLibrary: () -> Unit = {},
+    onAudioTabSelectedChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -223,6 +224,7 @@ fun HomeScreen(
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
     var prewarmRequestedForTranslate by remember { mutableStateOf(false) }
     LaunchedEffect(pagerState.currentPage) {
+        onAudioTabSelectedChange(pagerState.currentPage == 2)
         if (pagerState.currentPage == 0 && !prewarmRequestedForTranslate) {
             prewarmRequestedForTranslate = true
             onTranslateTabVisible()

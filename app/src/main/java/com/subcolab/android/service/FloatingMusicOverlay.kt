@@ -55,6 +55,7 @@ class FloatingMusicOverlay(
 
     private var isUserSeeking = false
     private var lastArtPath: String? = null
+    private var lastWindowY: Int? = null
 
     val isShowing: Boolean
         get() = rootView != null
@@ -173,8 +174,10 @@ class FloatingMusicOverlay(
         topRow.addView(timeTv)
 
         val closeBtn = ImageButton(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
             setBackgroundColor(0x00000000)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             setImageResource(R.drawable.ic_music_close)
             setColorFilter(0xFFCBD5E1.toInt(), PorterDuff.Mode.SRC_IN)
             contentDescription = "Hide floating music bar"
@@ -189,6 +192,8 @@ class FloatingMusicOverlay(
         var initialY = 0
         var initialTouchY = 0f
         var moved = false
+        val touchSlopPx = dp(6)
+        val screenHeight = context.resources.displayMetrics.heightPixels
         val dragListener = View.OnTouchListener { _, event ->
             val lp = layoutParams ?: return@OnTouchListener false
             when (event.action) {
@@ -200,8 +205,10 @@ class FloatingMusicOverlay(
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dy = (event.rawY - initialTouchY).toInt()
-                    if (kotlin.math.abs(dy) > 8) moved = true
-                    lp.y = initialY + dy
+                    if (kotlin.math.abs(dy) > touchSlopPx) moved = true
+                    val maxY = (screenHeight - root.height.coerceAtLeast(dp(120))).coerceAtLeast(0)
+                    lp.y = (initialY + dy).coerceIn(0, maxY)
+                    lastWindowY = lp.y
                     runCatching { windowManager.updateViewLayout(root, lp) }
                     true
                 }
@@ -309,7 +316,7 @@ class FloatingMusicOverlay(
             musicController.next()
         }
 
-        val stopBtn = makeControlButton(R.drawable.ic_music_close, 36, "Stop Music") {
+        val stopBtn = makeControlButton(R.drawable.ic_music_stop, 36, "Stop Music") {
             musicController.stopAndClear()
             dismiss()
         }.apply {
@@ -338,7 +345,7 @@ class FloatingMusicOverlay(
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(48)
+            y = (lastWindowY ?: dp(48)).coerceIn(0, (screenHeight - dp(120)).coerceAtLeast(0))
         }
 
         runCatching {
@@ -353,7 +360,7 @@ class FloatingMusicOverlay(
     private fun bindState(state: MusicPlaybackState) {
         val track = state.currentTrack ?: return
         titleView?.text = track.title
-        artistView?.text = track.artist.takeIf { it.isNotBlank() } ?: "Audio Track"
+        artistView?.text = track.artist?.takeIf { it.isNotBlank() } ?: "Audio Track"
 
         val dur = state.durationMs.coerceAtLeast(track.durationMs).coerceAtLeast(1L)
         val pos = state.positionMs.coerceIn(0L, dur)

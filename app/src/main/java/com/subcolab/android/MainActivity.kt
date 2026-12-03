@@ -114,6 +114,7 @@ class MainActivity : ComponentActivity() {
     private var switchQueueIdSignal by mutableStateOf<String?>(null)
     private var isInPipMode by mutableStateOf(false)
     private var currentRoute by mutableStateOf("home")
+    private var isAudioTabSelectedInHome by mutableStateOf(false)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -143,6 +144,9 @@ class MainActivity : ComponentActivity() {
 
             SubcolabTheme(themeMode = settings.themeMode) {
                 val rootView = LocalView.current
+                LaunchedEffect(currentRoute, isAudioTabSelectedInHome) {
+                    SubcolabApp.setAudioTabSelected(currentRoute == "home" && isAudioTabSelectedInHome)
+                }
                 LaunchedEffect(currentRoute, isDarkTheme) {
                     val isLightBars = !isDarkTheme && currentRoute != "player"
                     val insetsController = WindowCompat.getInsetsController(window, rootView)
@@ -330,7 +334,10 @@ class MainActivity : ComponentActivity() {
                                     audioTracks = audioTracks,
                                     musicState = musicState,
                                     openAudioTabSignal = openAudioTabSignal,
-                                    onPlayAudioTrack = viewModel::playAudioTrack,
+                                    onPlayAudioTrack = { track, queue ->
+                                        SubcolabApp.rearmFloatingMusicBar()
+                                        viewModel.playAudioTrack(track, queue)
+                                    },
                                     onPlayNextAudio = viewModel::playNextAudio,
                                     onAddAudioToQueue = viewModel::addAudioToQueue,
                                     onJumpToQueueIndex = viewModel::jumpToQueueIndex,
@@ -352,6 +359,9 @@ class MainActivity : ComponentActivity() {
                                     onDownloadVideoForAudioTrack = viewModel::downloadVideoForAudioTrack,
                                     onLoadLyricsForTrack = viewModel::loadLyricsForTrack,
                                     onRescanAudioLibrary = viewModel::rescanAudioLibrary,
+                                    onAudioTabSelectedChange = { selected ->
+                                        isAudioTabSelectedInHome = selected
+                                    },
                                 )
                             }
 

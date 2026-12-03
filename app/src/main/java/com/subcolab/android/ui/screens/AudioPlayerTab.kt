@@ -176,7 +176,7 @@ fun AudioPlayerTabContent(
             playlistFilteredTracks.filter {
                 it.title.contains(q, ignoreCase = true) ||
                     it.artist.orEmpty().contains(q, ignoreCase = true) ||
-                    it.folderLabel.contains(q, ignoreCase = true)
+                    it.folderLabel.orEmpty().contains(q, ignoreCase = true)
             }
         }
     }
@@ -783,7 +783,7 @@ private fun CompactAudioTrackRow(
                 )
                 val metaParts = buildList {
                     track.artist?.takeIf { it.isNotBlank() }?.let { add(it) }
-                    if (!track.isFromSubcolab) add(track.folderLabel)
+                    if (!track.isFromSubcolab && !track.folderLabel.isNullOrBlank()) add(track.folderLabel)
                     add(track.qualityLabel ?: track.ext.uppercase())
                     if (track.durationMs > 0L) add(formatDurationMs(track.durationMs))
                     if (track.hasLyrics) add("Lyrics")
