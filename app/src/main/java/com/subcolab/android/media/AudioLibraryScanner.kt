@@ -57,9 +57,9 @@ object AudioLibraryScanner {
         val result = ArrayList<AudioTrackItem>()
         val seenUris = HashSet<String>()
 
-        // 1. All SUBCOLAB audio packs first (newest first, as stored in savedPacks)
+        // 1. All SUBCOLAB completed audio packs first (newest first, as stored in savedPacks)
         for (pack in savedPacks) {
-            if (!pack.hasAudioTrack) continue
+            if (pack.isCancelled || pack.isError || !pack.hasAudioTrack) continue
             val playableUri = pack.audioUriString?.takeIf { isPlayableUriOrPath(context, it, null) }
                 ?: pack.internalAudioPath?.takeIf { isPlayableUriOrPath(context, null, it) }
                 ?: continue
@@ -69,6 +69,10 @@ object AudioLibraryScanner {
             if (durationMs <= 0L) {
                 durationMs = readDurationQuick(context, playableUri)
             }
+            val derivedFolderLabel = pack.audioDisplayPath
+                ?.substringBeforeLast('/', "")
+                ?.takeIf { it.isNotBlank() }
+                ?: "Music/SUBCOLAB"
             result.add(
                 AudioTrackItem(
                     id = "pack:${pack.effectiveId}",
@@ -85,7 +89,7 @@ object AudioLibraryScanner {
                     packId = pack.effectiveId,
                     lyricsPath = pack.effectiveLyricsPath,
                     isFromSubcolab = true,
-                    folderLabel = "Music/SUBCOLAB/${pack.effectiveFolder}",
+                    folderLabel = derivedFolderLabel,
                     playlistGroupName = pack.playlistGroupName,
                     createdAtMs = pack.createdAtMs,
                 ),

@@ -22,6 +22,7 @@ import android.widget.TextView
 import com.subcolab.android.MainActivity
 import com.subcolab.android.R
 import com.subcolab.android.model.MusicPlaybackState
+import com.subcolab.android.model.RepeatMode
 import com.subcolab.android.player.MusicPlaybackController
 import com.subcolab.android.util.AppLogger
 import java.io.File
@@ -44,6 +45,7 @@ class FloatingMusicOverlay(
 
     private var rootView: LinearLayout? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var containerBgDrawable: GradientDrawable? = null
 
     private var artView: ImageView? = null
     private var titleView: TextView? = null
@@ -51,14 +53,22 @@ class FloatingMusicOverlay(
     private var timeView: TextView? = null
     private var seekBar: SeekBar? = null
     private var shuffleBtn: ImageButton? = null
+    private var repeatBtn: ImageButton? = null
     private var playPauseBtn: ImageButton? = null
 
+    private var currentOpacityFraction: Float = 0.92f
     private var isUserSeeking = false
     private var lastArtPath: String? = null
     private var lastWindowY: Int? = null
 
     val isShowing: Boolean
         get() = rootView != null
+
+    fun updateOpacity(opacity: Float) {
+        currentOpacityFraction = opacity.coerceIn(0.25f, 1.0f)
+        val alpha = (currentOpacityFraction * 255f).toInt().coerceIn(64, 255)
+        containerBgDrawable?.setColor((alpha shl 24) or 0x000F172A)
+    }
 
     fun showOrUpdate(state: MusicPlaybackState) {
         if (!state.isActiveSession || !Settings.canDrawOverlays(context)) {
@@ -74,12 +84,14 @@ class FloatingMusicOverlay(
     fun dismiss() {
         val view = rootView ?: return
         rootView = null
+        containerBgDrawable = null
         artView = null
         titleView = null
         artistView = null
         timeView = null
         seekBar = null
         shuffleBtn = null
+        repeatBtn = null
         playPauseBtn = null
         lastArtPath = null
         runCatching {
@@ -101,11 +113,13 @@ class FloatingMusicOverlay(
         val screenWidth = context.resources.displayMetrics.widthPixels
         val barWidth = (screenWidth - dp(16)).coerceAtLeast(dp(280))
 
+        val bgAlpha = (currentOpacityFraction.coerceIn(0.25f, 1.0f) * 255f).toInt().coerceIn(64, 255)
         val containerBg = GradientDrawable().apply {
-            setColor(0xED0F172A.toInt())
+            setColor((bgAlpha shl 24) or 0x000F172A)
             cornerRadius = dp(16).toFloat()
             setStroke(dp(1), 0x8038BDF8.toInt())
         }
+        containerBgDrawable = containerBg
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -316,6 +330,11 @@ class FloatingMusicOverlay(
             musicController.next()
         }
 
+        val repBtn = makeControlButton(R.drawable.ic_music_repeat, 36, "Repeat") {
+            musicController.cycleRepeatMode()
+        }
+        repeatBtn = repBtn
+
         val stopBtn = makeControlButton(R.drawable.ic_music_stop, 36, "Stop Music") {
             musicController.stopAndClear()
             dismiss()
@@ -327,6 +346,7 @@ class FloatingMusicOverlay(
         controlsRow.addView(prevBtn)
         controlsRow.addView(ppBtn)
         controlsRow.addView(nextBtn)
+        controlsRow.addView(repBtn)
         controlsRow.addView(stopBtn)
         root.addView(controlsRow)
 
@@ -379,6 +399,16 @@ class FloatingMusicOverlay(
             if (state.isShuffle) 0xFF38BDF8.toInt() else 0xFF94A3B8.toInt(),
             PorterDuff.Mode.SRC_IN,
         )
+        repeatBtn?.let { btn ->
+            btn.setImageResource(
+                if (state.repeatMode == RepeatMode.ONE) R.drawable.ic_music_repeat_one
+                else R.drawable.ic_music_repeat,
+            )
+            btn.setColorFilter(
+                if (state.repeatMode != RepeatMode.OFF) 0xFF38BDF8.toInt() else 0xFF94A3B8.toInt(),
+                PorterDuff.Mode.SRC_IN,
+            )
+        }
 
         val artPath = track.coverArtPath
         if (artPath != lastArtPath) {

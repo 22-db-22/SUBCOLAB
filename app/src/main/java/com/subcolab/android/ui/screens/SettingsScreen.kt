@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.subcolab.android.colab.AuthUiState
 import com.subcolab.android.model.AppSettings
+import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.ThemeMode
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.ui.theme.SubcolabColors
@@ -104,6 +105,8 @@ fun SettingsScreen(
     onSetSubtitleFontSize: (Int) -> Unit,
     onSetModelId: (String) -> Unit,
     onSetThemeMode: (ThemeMode) -> Unit = {},
+    onSetAudioQualityPreference: (AudioQualityPreference) -> Unit = {},
+    onSetFloatingBarOpacity: (Float) -> Unit = {},
     onAddAudioFolder: (Uri) -> Unit = {},
     onRemoveAudioFolder: (String) -> Unit = {},
     onRescanAudioLibrary: () -> Unit = {},
@@ -614,6 +617,63 @@ fun SettingsScreen(
                 }
             }
 
+            // 4a. Audio Download Quality (Phone Network — Used by Direct Audio & Share)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+                border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                shape = RoundedCornerShape(18.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.LibraryMusic, contentDescription = null, tint = SubcolabColors.GpuCyan)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text("Audio Download Quality", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Used directly when downloading music tracks (no extra -F step). Saved flat in Music/SUBCOLAB/.",
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+
+                    AudioQualityPreference.entries.forEach { pref ->
+                        val selected = settings.audioQualityPreference == pref
+                        Surface(
+                            onClick = { onSetAudioQualityPreference(pref) },
+                            color = if (selected) SubcolabColors.SagePrimary.copy(alpha = 0.16f) else SubcolabColors.SurfaceElevated,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) SubcolabColors.SagePrimary.copy(alpha = 0.8f) else SubcolabColors.BorderSubtle.copy(alpha = 0.5f),
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = pref.label,
+                                    color = if (selected) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                )
+                                Text(
+                                    text = pref.description,
+                                    color = SubcolabColors.TextSecondary,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // 4b. Audio Library Folders (Music Player Tab Scanner)
             Card(
                 colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
@@ -785,6 +845,32 @@ fun SettingsScreen(
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
+                    }
+
+                    HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.45f))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        val opacityPercent = (settings.floatingBarOpacity.coerceIn(0.25f, 1.0f) * 100f).toInt()
+                        Text(
+                            text = "Floating Music Bar Opacity: $opacityPercent%",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = SubcolabColors.TextPrimary,
+                        )
+                        Text(
+                            text = "Adjust transparency (25% translucent to 100% solid) live.",
+                            fontSize = 11.sp,
+                            color = SubcolabColors.TextSecondary,
+                        )
+                        Slider(
+                            value = settings.floatingBarOpacity.coerceIn(0.25f, 1.0f),
+                            onValueChange = { onSetFloatingBarOpacity(it.coerceIn(0.25f, 1.0f)) },
+                            valueRange = 0.25f..1.0f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = SubcolabColors.GpuCyan,
+                                activeTrackColor = SubcolabColors.GpuCyan,
+                            ),
+                        )
                     }
                 }
             }

@@ -19,7 +19,7 @@ Powered by Whisper `large-v3` on your own free Google Colab T4 GPU + built-in `l
 
 Apps and regional video sites without built-in subtitle translation—like **Instagram**, **Reddit**, **Local Video Files**, **Dailymotion**, **Bilibili**, **TikTok**, **Vimeo**, **Twitch VODs**, **NicoNico**, and **1,500+ video sites** *(plus **YouTube** and **X** as optional fallbacks when built-in captions are unavailable)*—usually force you into desktop browsers or messy scripts.
 
-**SUBCOLAB v2.0** brings AI subtitle translation **and** direct phone-network Video / Music Track saving into one standalone Android APK: share a link from any app to either translate speech live via **Whisper `large-v3`** on your own **Google Colab T4 GPU**, or swipe to **Save Media** to download **Video (with Audio)** or **Audio-Only Music Tracks** *(best Lossless > Opus > Best, with embedded cover art + ID3/Vorbis tags)* strictly on your phone's network without ever waking Colab.
+**SUBCOLAB v2.0** brings AI subtitle translation **and** direct phone-network Video / Music Track saving into one standalone Android APK: share a link from any app to either translate speech live via **Whisper `large-v3`** on your own **Google Colab T4 GPU**, or swipe to **Save Media** to download **Video (with Audio)** or **Audio-Only Music Tracks** *(according to your chosen quality preset in Settings, with embedded cover art + ID3/Vorbis tags)* strictly on your phone's network without ever waking Colab.
 
 ---
 
@@ -60,25 +60,29 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 ## Core Features (`v2.0`)
 
 - **Native Standalone Android App:** Built with Kotlin + Jetpack Compose + Material 3 (`arm64-v8a`, Android 8.0+)—zero browser tabs or Termux required, installing directly over `v1.0`.
-- **2-Tab Swipeable Share Overlay (`Translate` | `Save Media`):** Share from **Instagram, Reddit, Dailymotion, Bilibili, YouTube / YT Music, or your browser → SUBCOLAB** with a visible top tab bar and smooth horizontal swipe:
-  - **Tab 1 — Translate:** One-row quick language presets (**Auto**, **Chinese**, **Korean**, **Jap**) + searchable **All ~99** Whisper languages, **`large-v3` / `turbo`** toggle, **Clean Audio**, **Vocal Boost / Cut Music**, and **High-Precision Beam Search** → **Watch Now** or **Download**.
+- **2-Tab Swipeable Share Overlay (`General` | `Save Media`):** Share from **Instagram, Reddit, Dailymotion, Bilibili, YouTube / YT Music, or your browser → SUBCOLAB** with a visible top tab bar and smooth horizontal swipe:
+  - **Tab 1 — General:** One-row quick language presets (**Auto**, **Chinese**, **Korean**, **Jap**) + searchable **All ~99** Whisper languages, **`large-v3` / `turbo`** toggle, **Clean Audio**, **Vocal Boost / Cut Music**, and **High-Precision Beam Search** → **Watch Now (With Translated Subs)** or **Download (Video + Translated Subs)**.
   - **Tab 2 — Save Media (Phone Network Only — Zero Colab):** Pick `480p` / `720p` / `1080p` and tap **Download Video (MP4 + Audio)** or **Download Audio Only (Music Track)** without waking or routing through Google Colab.
-- **Built-In `Videos` & `Audio` Music Player Tabs (In-App Playback):**
-  - **Videos Tab:** Dedicated view for downloaded videos and translated subtitle packs with inline renaming, resolution switching, audio extraction, and subtitle generation—all played inside SUBCOLAB's `libmpv` player.
-  - **Audio Music Player Tab:** Compact, clutter-free song rows for downloaded music tracks **plus any device folders you add in Settings → Audio Library Folders** *(recursively scanned)*.
-  - **Playlists & Interactive `Up Next` Queue:** Create, rename, and delete custom playlists; shared playlist links automatically group their downloaded tracks into a matching playlist; reorder the **Up Next** queue or swipe tracks left/right to remove them.
-  - **3-Dot Track Menu:** Play Next, Add to Up Next Queue, Add to Playlist, View Synced Lyrics, **Download Video** *(fetches video into the Videos tab or reports if unavailable)*, Copy Link, Switch Audio Quality (`-F`), Rename, and Delete.
+- **Clean Navigation Tabs (`General`, `Videos`, `Audio`, plus dynamic `Canceled / Error`):**
+  - **General Tab:** Paste or share any URL *(with quick Paste & `X` Clear buttons)*, pick local device media, monitor live translation/download progress, or tap **Cancel All** to stop the active job and clear the queue cleanly.
+  - **Videos Tab *(Completed Only)*:** Dedicated library for completed downloaded videos and translated subtitle packs with inline renaming, resolution switching, audio extraction, and subtitle regeneration—all played inside SUBCOLAB's `libmpv` player. Failed or canceled jobs stay cleanly out of **Videos** and **Audio**.
+  - **Audio Music Player Tab *(Completed Only)*:** Includes a one-tap **Play All** toolbar button alongside custom playlists, compact clutter-free song rows saved cleanly flat inside `Music/SUBCOLAB/`, and recursive scanning of any device folders you add under **Settings → Audio Library Folders**.
+  - **Dynamic `Canceled / Error` Tab:** Appears automatically to the left of **General** only when canceled or failed links exist *(with a status label + **Copy Link** and **Clear All**, auto-cleared on daily `yt-dlp` updates)*.
+- **Playlists & Interactive `Up Next` Queue:** Create, rename, and delete custom playlists; explicit shared playlist/album links automatically group downloaded tracks into a matching playlist *(ignoring YouTube `RD...` auto-mixes)*; reorder **Up Next** or swipe tracks left/right to remove them.
+- **3-Dot Track Menu:** Play Next, Add to Up Next Queue, Add to Playlist, **View Lyrics** *(available for every track, including local library files)*, **Download Video** *(fetches video into the Videos tab or reports if unavailable)*, Copy Link, Rename, and Delete.
+- **Key-Free Online Lyrics, UTF-8 `.txt` Cache & Whisper AI Fallback:**
+  - Automatically loads embedded audio lyrics tags (`USLT` / Vorbis `LYRICS`), existing `.srt`/`.txt` sidecars, or searches **key-free public lyrics sources** (`LRCLIB`, `Lyrics.ovh`, `ChartLyrics`) with full UTF-8 support (Korean Hangul, Hindi Devanagari, etc.) and caches plain lyrics locally as `.txt`.
+  - If online lyrics aren't found, tap **Get Lyrics from Whisper AI** to generate **Original Script**, **English Translation**, and **English Transliteration** lyrics cleanly using your Colab T4 GPU.
 - **Persistent Background Music + Notification + Wide Floating Bar:**
-  - Keeps playing cleanly across tabs or when switching to your home screen, with **Prev / Play-Pause / Next / Stop** media notification controls.
-  - When backgrounded *(with overlay permission enabled)*, displays a **compact full-width horizontal floating music bar** featuring an interactive **SeekBar slider, Shuffle, Prev, Play/Pause, Next, and Stop**.
-- **Direct Captions & Synced Audio Lyrics + Music Tagging:**
-  - Non-translation **Video** downloads automatically save existing manual captions/subtitles alongside the MP4 *(zero Whisper/Colab)*.
-  - Non-translation **Audio** downloads save existing captions as **interactive timed Lyrics** *(tap any lyric line in the in-app music player to seek)*, pick **Lossless (`flac` / `alac` / `wav`) > best `opus` > best available**, embed album artwork + metadata tags into `Music/SUBCOLAB/<folder>/`, and cache `yt-dlp` `-F` formats for quality switching later.
+  - Keeps playing across tabs or when switching to your home screen, with **Prev / Play-Pause / Next / Stop** media notification controls.
+  - When backgrounded *(with overlay permission enabled)*, displays a **compact full-width horizontal floating music bar** featuring **Shuffle, Repeat (`Off` / `All` / `One`), Prev, Play/Pause, Next, interactive SeekBar slider, Close (`X`)**—plus a live **Floating Music Bar Opacity** slider in **Settings**.
+- **Global Audio Download Quality & Music Tagging:**
+  - Choose your default music quality once in **Settings → Audio Download Quality** (**Best Opus (Default)**, **Best MP3**, or **Best Overall (Lossless/Opus)**)—automatically embeds album artwork + ID3/Vorbis tags and saves directly to `Music/SUBCOLAB/`.
 - **Duplicate-Safe Naming & Isolated Player Brightness:**
   - Videos or tracks sharing identical creator titles automatically get clean unique names (`Title__1`, `Title__2`, ...) instead of overwriting previous downloads.
   - Gesture brightness changes inside the video player stay strictly isolated to the player and reset immediately on exit.
-- **Two Translation Workflows (`Watch Now` & `Download`) + Multi-Video Queue:**
-  - **Watch Now** streams via `127.0.0.1` loopback proxy with adaptive `15s–60s` Whisper chunks; **Download** saves `<=720p` `.mp4` + `.srt`/`.ass`/`.vtt` to `Downloads/SUBCOLAB/`. Extra shared links queue as **Queued No. 1**, **Queued No. 2**, and release WakeLocks/services cleanly when idle.
+- **Two Translation Workflows & Multi-Video Queue:**
+  - **Watch Now (With Translated Subs)** streams via `127.0.0.1` loopback proxy with adaptive `15s–60s` Whisper chunks; **Download (Video + Translated Subs)** saves `<=720p` `.mp4` + `.srt`/`.ass`/`.vtt` to `Downloads/SUBCOLAB/`. Extra shared links queue sequentially and release WakeLocks/services cleanly when canceled or idle.
 
 ---
 
@@ -93,7 +97,7 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 │       ▼                                                                     │
 │  2. Embedded yt-dlp + Loopback HTTP Proxy (127.0.0.1) + Sequential Queue    │
 │       ├──► Video Stream / Cached Chunks / Local URI ──► Embedded libmpv     │
-│       ├──► Direct Video+Subs / Lossless+Opus+Lyrics  ──► Videos / Audio Tab │
+│       ├──► Direct Video+Subs / Music/SUBCOLAB/      ──► Videos / Audio Tab │
 │       └──► Adaptive 15–60s Audio-Only Chunks (.aac)     ▲  (live            │
 │                 │                                       │   sub-reload)     │
 └─────────────────┼───────────────────────────────────────┼───────────────────┘
@@ -102,7 +106,7 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 ┌─────────────────────────────────────────────────────────┼───────────────────┐
 │  Your Google Colab T4 GPU Session (Zero Developer Servers)                  │
 │                                                                             │
-│  3. Pre-warmed Whisper large-v3 / turbo ──► Live EN (and optional orig) SRT │
+│  3. Pre-warmed Whisper large-v3 / turbo ──► Live EN / Orig / Translit SRT   │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -113,8 +117,8 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 1. Download **`SUBCOLAB-v2.0-arm64-v8a.apk`** from **[GitHub Releases](https://github.com/22-db-22/SUBCOLAB/releases)** or **[GitHub Actions](https://github.com/22-db-22/SUBCOLAB/actions)** *(Android 8.0+, 64-bit `arm64-v8a` — installs directly over `v1.0`)* .
 2. Tap the `.apk` to install *(allow **Install unknown apps** if prompted)*.
 3. Open **SUBCOLAB**, allow **Notifications** *(and optionally **Display over other apps** for the floating background music control bar and Watch Now auto-open over other apps)*.
-4. Optional for AI translation: go to **Settings → Sign in with Google** to authorize your own Google Colab session *(not required for **Save Media**, **Videos**, or **Audio** music playback)*. Optional for your own MP3/FLAC/Opus collection: add device folders under **Settings → Audio Library Folders**.
-5. Share a video, music link, or playlist *(or pick a local file / paste a URL)*, choose **Translate** or swipe to **Save Media**, and manage your library in the **Videos** and **Audio** tabs.
+4. Optional for AI translation or Whisper lyrics: go to **Settings → Sign in with Google** to authorize your own Google Colab session *(not required for **Save Media**, **Videos**, **Audio**, or **Online Lyrics**)*. Optional for your own MP3/FLAC/Opus collection: add device folders under **Settings → Audio Library Folders** and pick your preferred **Audio Download Quality**.
+5. Share a video, music link, or playlist *(or pick a local file / paste a URL)*, choose **General** or swipe to **Save Media**, and manage your library in the **Videos** and **Audio** tabs.
 
 ---
 

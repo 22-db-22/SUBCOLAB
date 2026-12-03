@@ -8,16 +8,21 @@ import androidx.lifecycle.viewModelScope
 import com.subcolab.android.SubcolabApp
 import com.subcolab.android.colab.AuthUiState
 import com.subcolab.android.media.AudioLibraryScanner
+import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.media.LocalAudioExtractor
+import com.subcolab.android.media.LyricsResolver
 import com.subcolab.android.model.AppSettings
 import com.subcolab.android.model.AudioPlaylist
+import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.JobProgressState
 import com.subcolab.android.model.LyricsLine
+import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.SavedAudioFolder
 import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.model.ThemeMode
+import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
 import com.subcolab.android.service.SubcolabForegroundService
@@ -35,6 +40,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -169,10 +175,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         coordinator.redownloadPackAudio(packId, formatId)
     }
 
-    fun refreshPackFormats(packId: String) {
-        coordinator.refreshPackFormats(packId)
-    }
-
     fun renameSavedPack(packId: String, newName: String): Boolean {
         val ok = coordinator.renameSavedPack(packId, newName)
         if (ok) {
@@ -203,6 +205,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun playAudioTrack(track: AudioTrackItem, queue: List<AudioTrackItem> = audioTracks.value) {
         val effectiveQueue = if (queue.any { it.id == track.id }) queue else listOf(track)
         musicController.playTrack(track, effectiveQueue)
+    }
+
+    fun playAllAudioTracks(tracks: List<AudioTrackItem> = audioTracks.value) {
+        val first = tracks.firstOrNull() ?: return
+        musicController.playTrack(first, tracks)
     }
 
     fun playNextAudio(track: AudioTrackItem) {
@@ -285,9 +292,128 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return coordinator.downloadVideoForAudioTrack(packId, maxHeight = 720)
     }
 
+    private val _trackLyricsStates = MutableStateFlow<Map<String, TrackLyricsState>>(emptyMap())
+    val trackLyricsStates: StateFlow<Map<String, TrackLyricsState>> = _trackLyricsStates.asStateFlow()
+
     suspend fun loadLyricsForTrack(track: AudioTrackItem): List<LyricsLine> = withContext(Dispatchers.IO) {
+        val loaded = LyricsResolver.loadTrackLyrics(app, track)
+        if (loaded.hasAnyLyrics) {
+            return@withContext loaded.currentLines
+        }
         val path = track.lyricsPath ?: return@withContext emptyList()
         SubtitleManager.loadLyricsFromFile(File(path))
+    }
+
+    suspend fun resolveLyricsQuery(track: AudioTrackItem): ExtractedTrackQuery = withContext(Dispatchers.IO) {
+        LyricsResolver.resolveQueryMetadata(app, track)
+    }
+
+    fun loadTrackLyricsState(track: AudioTrackItem, forceReload: Boolean = false) {
+        val existing = _trackLyricsStates.value[track.id]
+        if (!forceReload && existing != null && (existing.hasAnyLyrics || existing.isSearchingOnline || existing.isGeneratingWhisper)) {
+            return
+        }
+        viewModelScope.launch {
+            _trackLyricsStates.update { map ->
+                val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                map + (track.id to cur.copy(isLoading = true, errorMessage = null))
+            }
+            val loaded = LyricsResolver.loadTrackLyrics(app, track)
+            _trackLyricsStates.update { map ->
+                val cur = map[track.id]
+                val preservedNotFound = if (loaded.hasAnyLyrics) false else (cur?.notFoundOnline ?: false)
+                map + (track.id to loaded.copy(isLoading = false, notFoundOnline = preservedNotFound))
+            }
+        }
+    }
+
+    fun searchLyricsOnline(
+        track: AudioTrackItem,
+        titleQuery: String? = null,
+        artistQuery: String? = null,
+    ) {
+        viewModelScope.launch {
+            _trackLyricsStates.update { map ->
+                val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                map + (track.id to cur.copy(isSearchingOnline = true, notFoundOnline = false, errorMessage = null))
+            }
+            val result = runCatching {
+                LyricsResolver.searchLyricsOnline(
+                    context = app,
+                    track = track,
+                    overrideTitle = titleQuery,
+                    overrideArtist = artistQuery,
+                )
+            }.getOrNull()
+            if (result != null && result.found && result.plainLyrics.isNotBlank()) {
+                val lines = SubtitleManager.parsePlainTextToLyricsLines(result.plainLyrics)
+                _trackLyricsStates.update { map ->
+                    val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                    map + (
+                        track.id to cur.copy(
+                            isSearchingOnline = false,
+                            isLoading = false,
+                            notFoundOnline = false,
+                            errorMessage = null,
+                            sourceLabel = result.sourceLabel ?: "Online Lyrics (Cached)",
+                            activeVariant = LyricsVariant.ORIGINAL,
+                            variantLines = mapOf(LyricsVariant.ORIGINAL to lines),
+                        )
+                    )
+                }
+            } else {
+                _trackLyricsStates.update { map ->
+                    val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                    map + (track.id to cur.copy(isSearchingOnline = false, notFoundOnline = true))
+                }
+            }
+        }
+    }
+
+    fun setActiveLyricsVariant(trackId: String, variant: LyricsVariant) {
+        _trackLyricsStates.update { map ->
+            val cur = map[trackId] ?: return@update map
+            if (!cur.variantLines.containsKey(variant)) return@update map
+            map + (trackId to cur.copy(activeVariant = variant))
+        }
+    }
+
+    fun generateWhisperLyrics(track: AudioTrackItem) {
+        if (_trackLyricsStates.value[track.id]?.isGeneratingWhisper == true) return
+        viewModelScope.launch {
+            _trackLyricsStates.update { map ->
+                val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                map + (
+                    track.id to cur.copy(
+                        isGeneratingWhisper = true,
+                        errorMessage = null,
+                        whisperStatusText = "Connecting to Colab T4 GPU...",
+                    )
+                )
+            }
+            val result = coordinator.generateWhisperLyricsForTrack(track) { statusMsg ->
+                _trackLyricsStates.update { map ->
+                    val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                    map + (track.id to cur.copy(isGeneratingWhisper = true, whisperStatusText = statusMsg))
+                }
+            }
+            result.onSuccess { generated ->
+                _trackLyricsStates.update { map ->
+                    map + (track.id to generated.copy(isGeneratingWhisper = false, notFoundOnline = false, whisperStatusText = null))
+                }
+            }.onFailure { err ->
+                _trackLyricsStates.update { map ->
+                    val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                    map + (
+                        track.id to cur.copy(
+                            isGeneratingWhisper = false,
+                            whisperStatusText = null,
+                            errorMessage = err.message ?: "Whisper AI lyrics failed.",
+                        )
+                    )
+                }
+            }
+        }
     }
 
     fun addCustomAudioFolder(treeUri: Uri) {
@@ -341,6 +467,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelCurrentJob() {
         coordinator.cancelCurrentJob()
+    }
+
+    fun cancelAllJobs() {
+        coordinator.cancelAllJobs()
+    }
+
+    fun clearCancelledAndErrorPacks() {
+        coordinator.clearCancelledAndErrorPacks()
     }
 
     fun stopT4Gpu() {
@@ -467,6 +601,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setThemeMode(mode: ThemeMode) {
         settingsRepo.update { it.copy(themeMode = mode) }
+    }
+
+    fun setAudioQualityPreference(pref: AudioQualityPreference) {
+        settingsRepo.update { it.copy(audioQualityPreference = pref) }
+    }
+
+    fun setFloatingBarOpacity(opacity: Float) {
+        settingsRepo.update { it.copy(floatingBarOpacity = opacity.coerceIn(0.25f, 1.0f)) }
     }
 
     fun clearLastCrash() {

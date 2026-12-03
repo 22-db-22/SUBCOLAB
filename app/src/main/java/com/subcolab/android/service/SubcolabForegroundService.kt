@@ -26,6 +26,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -183,7 +185,9 @@ class SubcolabForegroundService : Service() {
             onDismissRequested = {
                 overlayDismissedForBg = true
             },
-        )
+        ).apply {
+            updateOpacity(app.settingsRepository.settings.value.floatingBarOpacity)
+        }
 
         if (app.coordinator.hasActiveJob() || app.coordinator.hasQueuedJobs()) {
             acquireWakeLockIfNeeded()
@@ -272,15 +276,22 @@ class SubcolabForegroundService : Service() {
         // Closing with (X) keeps it dismissed in background (even across track changes or share sheets),
         // and returning to the Audio tab / re-initiating playback re-arms it for the next Home press.
         serviceScope.launch {
+            val musicAndOpacity = combine(
+                app.musicController.state,
+                app.settingsRepository.settings.map { it.floatingBarOpacity }.distinctUntilChanged(),
+            ) { musicState, opacity ->
+                musicState to opacity
+            }
             combine(
                 SubcolabApp.isAppInForegroundFlow,
                 SubcolabApp.isMainActivityForegroundFlow,
                 SubcolabApp.isAudioTabSelectedFlow,
                 SubcolabApp.floatingBarRearmSeq,
-                app.musicController.state,
-            ) { inFg, mainInFg, audioTabSelected, rearmSeq, musicState ->
-                OverlayUiTrigger(inFg, mainInFg, audioTabSelected, rearmSeq, musicState)
-            }.collect { (inFg, mainInFg, audioTabSelected, rearmSeq, musicState) ->
+                musicAndOpacity,
+            ) { inFg, mainInFg, audioTabSelected, rearmSeq, (musicState, opacity) ->
+                OverlayUiTrigger(inFg, mainInFg, audioTabSelected, rearmSeq, musicState, opacity)
+            }.collect { (inFg, mainInFg, audioTabSelected, rearmSeq, musicState, opacity) ->
+                floatingMusicOverlay.updateOpacity(opacity)
                 if (mainInFg && audioTabSelected) {
                     overlayDismissedForBg = false
                 }
@@ -315,6 +326,7 @@ class SubcolabForegroundService : Service() {
         val audioTabSelected: Boolean,
         val rearmSeq: Long,
         val musicState: MusicPlaybackState,
+        val opacity: Float,
     )
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

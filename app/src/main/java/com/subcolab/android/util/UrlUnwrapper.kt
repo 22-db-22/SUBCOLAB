@@ -94,8 +94,13 @@ object UrlUnwrapper {
         val query = uri.rawQuery?.lowercase().orEmpty()
 
         if ((host.contains("youtube.com") || host.contains("youtu.be"))) {
-            if (path.startsWith("/playlist") && query.contains("list=")) return true
-            if (host.startsWith("music.youtube.") && path.startsWith("/browse/vl")) return true
+            val listId = query.split("&")
+                .firstOrNull { it.startsWith("list=") }
+                ?.substringAfter("list=")
+                .orEmpty()
+            if (listId.startsWith("rd")) return false
+            if (path.startsWith("/playlist") && listId.isNotBlank()) return true
+            if (host.startsWith("music.youtube.") && path.startsWith("/browse/vl") && !path.startsWith("/browse/vlrd")) return true
             return false
         }
         if (host.contains("soundcloud.com") && path.contains("/sets/")) return true

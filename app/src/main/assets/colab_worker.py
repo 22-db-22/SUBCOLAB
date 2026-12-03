@@ -33,6 +33,7 @@ MAX_LINE_COUNT   = int(os.environ.get("SUBCOLAB_MAX_LINE_COUNT", "2"))
 PLAYER_CLIENT    = os.environ.get("SUBCOLAB_PLAYER_CLIENT", "default").strip() or "default"
 MODEL_ID         = os.environ.get("SUBCOLAB_MODEL_ID", "large-v3").strip() or "large-v3"
 EMIT_ORIGINAL    = os.environ.get("SUBCOLAB_EMIT_ORIGINAL", "False").lower() == "true"
+EMIT_TRANSLIT    = os.environ.get("SUBCOLAB_EMIT_TRANSLIT", "False").lower() == "true"
 SKIP_COLAB_YT    = os.environ.get("SUBCOLAB_SKIP_COLAB_YT", "False").lower() == "true"
 STREAMING_QUEUE   = os.environ.get("SUBCOLAB_STREAMING_QUEUE", "False").lower() == "true"
 COLAB_CHUNK_STREAM = os.environ.get("SUBCOLAB_COLAB_CHUNK_STREAM", "False").lower() == "true"
@@ -612,6 +613,52 @@ def _translate_to_english(text: str) -> str:
         return raw
 
 
+def _romanize_single(text: str, source_lang: str = "auto") -> str:
+    raw = (text or "").strip()
+    if not raw or not any(ord(ch) > 127 for ch in raw):
+        return raw
+    import json
+    import urllib.parse
+    import urllib.request
+
+    sl = (source_lang or "auto").strip() or "auto"
+    try:
+        q = urllib.parse.quote(raw[:400])
+        url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={sl}&tl=en&dt=rm&q={q}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        parts = []
+        for seg in (data[0] or []):
+            if not isinstance(seg, list):
+                continue
+            cand = None
+            if len(seg) > 3 and isinstance(seg[3], str) and seg[3].strip():
+                cand = seg[3].strip()
+            elif len(seg) > 2 and isinstance(seg[2], str) and seg[2].strip():
+                cand = seg[2].strip()
+            if cand:
+                parts.append(cand)
+        joined = " ".join(parts).strip()
+        return joined or raw
+    except Exception:
+        return raw
+
+
+def _romanize_cues(cue_tuples, source_lang: str = "auto"):
+    """Returns list of transliterated strings aligned 1:1 with cue_tuples=(start, end, text)."""
+    if not cue_tuples:
+        return []
+    texts = [re.sub(r"\s+", " ", (t or "").strip()) for _, _, t in cue_tuples]
+    joined = "\n".join(texts)
+    if len(joined) <= 900 and any(ord(ch) > 127 for ch in joined):
+        batched = _romanize_single(joined, source_lang=source_lang)
+        split_lines = [ln.strip() for ln in batched.splitlines() if ln.strip()]
+        if len(split_lines) == len(texts):
+            return split_lines
+    return [_romanize_single(t, source_lang=source_lang) for t in texts]
+
+
 def _safe_english_slug(title: str, fallback: str = "SUBCOLAB_Translated_Video") -> str:
     import unicodedata
 
@@ -1161,11 +1208,18 @@ def clean_text(raw_text: str, require_ascii: bool = True) -> str:
     return text
 
 
-def emit_srt_block(index: int, start: float, end: float, text: str, is_original: bool = False) -> None:
+def emit_srt_block(index: int, start: float, end: float, text: str, is_original: bool = False, is_translit: bool = False) -> None:
     wrapped = wrap_subtitle(text)
     start_ms = max(0, int(round(start * 1000)))
-    begin_tag = "@@SUBCOLAB_ORIG_SRT_BEGIN@@" if is_original else "@@SUBCOLAB_SRT_BEGIN@@"
-    end_tag = "@@SUBCOLAB_ORIG_SRT_END@@" if is_original else "@@SUBCOLAB_SRT_END@@"
+    if is_translit:
+        begin_tag = "@@SUBCOLAB_TRANSLIT_SRT_BEGIN@@"
+        end_tag = "@@SUBCOLAB_TRANSLIT_SRT_END@@"
+    elif is_original:
+        begin_tag = "@@SUBCOLAB_ORIG_SRT_BEGIN@@"
+        end_tag = "@@SUBCOLAB_ORIG_SRT_END@@"
+    else:
+        begin_tag = "@@SUBCOLAB_SRT_BEGIN@@"
+        end_tag = "@@SUBCOLAB_SRT_END@@"
     with _PRINT_LOCK:
         print(f"{begin_tag} {start_ms}", flush=True)
         print(f"{index}", flush=True)
@@ -1334,6 +1388,7 @@ def _build_transcribe_runner(model, valid_codes):
         "reported_meta": False,
         "en_cue_idx": 0,
         "orig_cue_idx": 0,
+        "translit_cue_idx": 0,
         "vad_disabled": False,
     }
     user_prompt = INITIAL_PROMPT or None
@@ -1505,6 +1560,9 @@ def _translate_array_chunks(audio_arr, base_offset_sec: float, model, valid_code
             if EMIT_ORIGINAL and (state["detected_lang"] == "en"):
                 state["orig_cue_idx"] += 1
                 emit_srt_block(state["orig_cue_idx"], abs_start, abs_end, text, is_original=True)
+                if EMIT_TRANSLIT:
+                    state["translit_cue_idx"] += 1
+                    emit_srt_block(state["translit_cue_idx"], abs_start, abs_end, text, is_translit=True)
 
         emit_line(f"@@SUBCOLAB_CHUNK_END@@ {c_start:.2f} {c_end:.2f}")
 
@@ -1549,8 +1607,8 @@ def stream_faster_whisper(wav_path: str, device: str, compute_type: str) -> int:
         min_emit_sec=RESUME_SEC,
     )
 
-    # Pass 2: Original Language Transcript (using cached warm VRAM model & known language)
-    if EMIT_ORIGINAL and not abort_requested() and state["detected_lang"] != "en":
+    # Pass 2: Original Language Transcript (+ optional English Transliteration)
+    if (EMIT_ORIGINAL or EMIT_TRANSLIT) and not abort_requested() and state["detected_lang"] != "en":
         orig_lang_arg = state["lang_arg"] or state["detected_lang"]
         emit_line(f"@@SUBCOLAB_ORIG_LANG@@ {orig_lang_arg or 'orig'}")
         status(f"Transcribing original subtitles ({orig_lang_arg or 'auto'})...")
@@ -1576,11 +1634,20 @@ def stream_faster_whisper(wav_path: str, device: str, compute_type: str) -> int:
                     if len(retry_orig) > len(orig_cues):
                         orig_cues = retry_orig
 
+            filtered_cues = []
             for abs_start, abs_end, text in orig_cues:
                 if RESUME_SEC > 0.0 and ((abs_start + abs_end) * 0.5 < RESUME_SEC or abs_end <= RESUME_SEC + 0.25):
                     continue
-                state["orig_cue_idx"] += 1
-                emit_srt_block(state["orig_cue_idx"], max(RESUME_SEC, abs_start) if RESUME_SEC > 0.0 else abs_start, abs_end, text, is_original=True)
+                emitted_start = max(RESUME_SEC, abs_start) if RESUME_SEC > 0.0 else abs_start
+                filtered_cues.append((emitted_start, abs_end, text))
+                if EMIT_ORIGINAL:
+                    state["orig_cue_idx"] += 1
+                    emit_srt_block(state["orig_cue_idx"], emitted_start, abs_end, text, is_original=True)
+            if EMIT_TRANSLIT and filtered_cues and not abort_requested():
+                rom_texts = _romanize_cues(filtered_cues, source_lang=orig_lang_arg or "auto")
+                for (emitted_start, abs_end, _), rom_txt in zip(filtered_cues, rom_texts):
+                    state["translit_cue_idx"] += 1
+                    emit_srt_block(state["translit_cue_idx"], emitted_start, abs_end, rom_txt, is_translit=True)
 
     if not abort_requested():
         emit_line("@@SUBCOLAB_ALL_DONE@@")

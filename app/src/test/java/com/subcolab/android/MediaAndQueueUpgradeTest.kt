@@ -85,4 +85,41 @@ class MediaAndQueueUpgradeTest {
             tmp.delete()
         }
     }
+
+    @Test
+    fun `SavedPack filtering keeps cancelled and error items out of completed Videos tab`() {
+        val completedVideo = com.subcolab.android.model.SavedPack(
+            id = "v1",
+            titleSlug = "Completed_Video",
+            sourceUrl = "https://example.com/v1",
+            sourceLang = "en",
+            mp4UriString = "content://media/external/video/1",
+            createdAtMs = 1L,
+        )
+        val cancelledPack = com.subcolab.android.model.SavedPack(
+            id = "c1",
+            titleSlug = "Cancelled_Job",
+            sourceUrl = "https://example.com/c1",
+            sourceLang = "ko",
+            isCancelled = true,
+            errorSummary = "Cancelled by user",
+            createdAtMs = 2L,
+        )
+        val failedPack = com.subcolab.android.model.SavedPack(
+            id = "e1",
+            titleSlug = "Failed_Job",
+            sourceUrl = "https://example.com/e1",
+            sourceLang = "ja",
+            isError = true,
+            errorSummary = "Playlist timed out",
+            createdAtMs = 3L,
+        )
+
+        val allPacks = listOf(completedVideo, cancelledPack, failedPack)
+        val completedVideosTab = allPacks.filter { !it.isCancelled && !it.isError && (it.hasVideo || it.hasSubtitles) }
+        val canceledErrorTab = allPacks.filter { it.isCancelled || it.isError }
+
+        assertEquals(listOf("v1"), completedVideosTab.map { it.id })
+        assertEquals(listOf("c1", "e1"), canceledErrorTab.map { it.id })
+    }
 }

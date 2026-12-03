@@ -2,12 +2,14 @@ package com.subcolab.android.media
 
 import android.content.Context
 import com.subcolab.android.model.AudioFormatOption
+import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.SubtitleCue
 import com.subcolab.android.model.VideoChunkInfo
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.ThumbnailHelper
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -414,6 +416,17 @@ class StreamExtractor {
             ).firstOrNull()
         }
 
+        fun selectorForAudioPreference(pref: AudioQualityPreference): String {
+            return when (pref) {
+                AudioQualityPreference.BEST_OPUS ->
+                    "bestaudio[acodec*=opus]/bestaudio[ext=opus]/bestaudio[ext=webm]/bestaudio/best"
+                AudioQualityPreference.BEST_MP3 ->
+                    "bestaudio[ext=mp3]/bestaudio[acodec*=mp3]/bestaudio[acodec*=opus]/bestaudio[ext=m4a]/bestaudio/best"
+                AudioQualityPreference.BEST_OVERALL ->
+                    "bestaudio[acodec=flac]/bestaudio[ext=flac]/bestaudio[acodec=alac]/bestaudio[ext=wav]/bestaudio[acodec*=opus]/bestaudio[ext=opus]/bestaudio[ext=m4a]/bestaudio/best"
+            }
+        }
+
         internal fun parseFlatPlaylistJson(
             rawOutput: String,
             sourcePlaylistUrl: String = "",
@@ -639,7 +652,10 @@ class StreamExtractor {
         .callTimeout(6, TimeUnit.SECONDS)
         .build()
 
-    suspend fun updateYtDlpIfDue(context: Context) = withContext(Dispatchers.IO) {
+    suspend fun updateYtDlpIfDue(
+        context: Context,
+        onUpdateCheckTriggered: () -> Unit = {},
+    ) = withContext(Dispatchers.IO) {
         val prefs = context.getSharedPreferences(PREF_YTDLP, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
         if (now - prefs.getLong(KEY_LAST_UPDATE_MS, 0L) < UPDATE_INTERVAL_MS) return@withContext
@@ -649,6 +665,8 @@ class StreamExtractor {
             val checkNow = System.currentTimeMillis()
             if (checkNow - prefs.getLong(KEY_LAST_UPDATE_MS, 0L) < UPDATE_INTERVAL_MS) return@withLock
             if (checkNow - lastFailedUpdateAttemptMs < FAILED_RETRY_COOLDOWN_MS) return@withLock
+
+            runCatching { onUpdateCheckTriggered() }
 
             val updated = runCatching {
                 YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel._STABLE)
@@ -1765,7 +1783,8 @@ class StreamExtractor {
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
         val isYt = isYouTubeUrl(url)
         val cap = maxItems.coerceIn(1, 50)
-        runCatching {
+        val reqResult = runCatching {
+            currentCoroutineContext().ensureActive()
             val req = YoutubeDLRequest(url).apply {
                 addOption("--yes-playlist")
                 addOption("--flat-playlist")
@@ -1782,10 +1801,13 @@ class StreamExtractor {
                 if (cookiesArg != null) addOption("--cookies", cookiesArg)
             }
             val rawOut = YoutubeDL.getInstance().execute(req, processId, null).out
+            currentCoroutineContext().ensureActive()
             parseFlatPlaylistWithTitle(rawOut, sourcePlaylistUrl = url, maxItems = cap)
         }.onFailure { err ->
+            if (err is CancellationException) throw err
             AppLogger.w(TAG, "extractPlaylistWithTitle failed: ${err.message}")
-        }.getOrDefault(PlaylistInspectionResult())
+        }
+        reqResult.getOrDefault(PlaylistInspectionResult())
     }
 
     suspend fun extractPlaylistEntries(
@@ -1796,14 +1818,14 @@ class StreamExtractor {
     ): List<PlaylistEntry> = extractPlaylistWithTitle(url, cookiesFile, maxItems, processId).entries
 
     /**
-     * Downloads an audio-only track directly on phone mobile/Wi-Fi.
-     * When preferredFormatId is null, automatically prioritizes:
-     * best lossless (FLAC/ALAC/WAV) -> best Opus -> best available audio track.
+     * Downloads an audio-only track directly on phone mobile/Wi-Fi using [qualityPreference]
+     * (single prioritized -f selector without per-file -F listing overhead).
      */
     suspend fun downloadAudioTrack(
         url: String,
         outputDir: File,
         cookiesFile: File?,
+        qualityPreference: AudioQualityPreference = AudioQualityPreference.BEST_OPUS,
         preferredFormatId: String? = null,
         processId: String = "save_audio",
         onProgress: (Float, String) -> Unit = { _, _ -> },
@@ -1817,8 +1839,7 @@ class StreamExtractor {
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
         var lastError: Throwable? = null
 
-        val autoSelector = "bestaudio[acodec=flac]/bestaudio[ext=flac]/bestaudio[acodec=alac]/" +
-            "bestaudio[acodec*=opus]/bestaudio[ext=opus]/bestaudio[ext=m4a]/bestaudio/best"
+        val autoSelector = selectorForAudioPreference(qualityPreference)
         val selectors = if (!preferredFormatId.isNullOrBlank()) {
             listOf(preferredFormatId.trim(), autoSelector)
         } else {
@@ -1837,8 +1858,9 @@ class StreamExtractor {
         }
 
         for (attempt in attempts) {
+            currentCoroutineContext().ensureActive()
             outputDir.listFiles()?.filter { it.name.startsWith("raw_audio_") }?.forEach { it.delete() }
-            AppLogger.i(TAG, "Downloading audio track client=${attempt.client} fmt=${attempt.fmt.take(40)} ipv4=${attempt.forceIpv4}")
+            AppLogger.i(TAG, "Downloading audio track client=${attempt.client} pref=${qualityPreference.name} fmt=${attempt.fmt.take(40)} ipv4=${attempt.forceIpv4}")
             val result = runCatching {
                 val outTemplate = File(outputDir, "raw_audio_track.%(ext)s").absolutePath
                 val req = YoutubeDLRequest(url).apply {
@@ -1869,6 +1891,7 @@ class StreamExtractor {
                     it.name.startsWith("raw_audio_track.") && it.length() > 0L
                 } ?: throw IllegalStateException("Audio download output missing.")
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 AppLogger.w(TAG, "Audio track download (${attempt.client}, fmt=${attempt.fmt.take(24)}) failed: ${err.message}")
             }
             if (result.isSuccess) {
@@ -1932,6 +1955,7 @@ class StreamExtractor {
         album: String?,
         year: String?,
         sourceUrl: String,
+        preferMp3: Boolean = false,
     ): File = withContext(Dispatchers.IO) {
         outputDir.mkdirs()
         val hasCover = coverJpegFile != null && coverJpegFile.exists() && coverJpegFile.length() > 0L
@@ -1949,6 +1973,45 @@ class StreamExtractor {
                 return false
             }
             return true
+        }
+
+        // Case 0: Explicit MP3 preference requested in Settings -> encode 320k MP3 with ID3v2.3 cover art
+        if (preferMp3 && rawExt != "mp3") {
+            val mp3Out = File(outputDir, "$baseFileName.mp3")
+            val mp3MetaArgs = buildList {
+                add("-metadata"); add("title=$title")
+                if (!artist.isNullOrBlank()) { add("-metadata"); add("artist=$artist") }
+                add("-metadata"); add("album=$cleanAlbum")
+                if (!year.isNullOrBlank()) { add("-metadata"); add("date=$year") }
+                add("-metadata"); add("comment=$cleanComment")
+            }
+            if (hasCover) {
+                val mp3CoverArgs = buildList {
+                    add("-nostdin"); add("-y"); add("-hide_banner"); add("-loglevel"); add("warning")
+                    add("-i"); add(rawAudioFile.absolutePath)
+                    add("-i"); add(coverJpegFile!!.absolutePath)
+                    add("-map"); add("0:a:0")
+                    add("-map"); add("1:v:0")
+                    addAll(listOf("-c:a", "libmp3lame", "-b:a", "320k", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic"))
+                    addAll(listOf("-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)", "-id3v2_version", "3"))
+                    addAll(mp3MetaArgs)
+                    add(mp3Out.absolutePath)
+                }
+                if (runFfmpegCmd(mp3CoverArgs, mp3Out)) {
+                    return@withContext mp3Out
+                }
+            }
+            val mp3PlainArgs = buildList {
+                add("-nostdin"); add("-y"); add("-hide_banner"); add("-loglevel"); add("warning")
+                add("-i"); add(rawAudioFile.absolutePath)
+                add("-map"); add("0:a:0")
+                addAll(listOf("-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3"))
+                addAll(mp3MetaArgs)
+                add(mp3Out.absolutePath)
+            }
+            if (runFfmpegCmd(mp3PlainArgs, mp3Out)) {
+                return@withContext mp3Out
+            }
         }
 
         // Case 1: WebM/Opus/Ogg -> remux into Ogg Opus (.opus) with Xiph METADATA_BLOCK_PICTURE

@@ -1,6 +1,7 @@
 package com.subcolab.android.media
 
 import com.subcolab.android.model.AudioFormatOption
+import com.subcolab.android.model.AudioQualityPreference
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -117,6 +118,20 @@ class StreamExtractorTest {
         assertEquals("flac", StreamExtractor.selectBestAudioFormat(listOf(aacHigh, opus128, flac))?.formatId)
         assertEquals("aac", StreamExtractor.selectBestAudioFormat(listOf(aacHigh))?.formatId)
         assertNull(StreamExtractor.selectBestAudioFormat(emptyList()))
+    }
+
+    @Test
+    fun `selectorForAudioPreference builds expected yt-dlp selectors`() {
+        val opusSel = StreamExtractor.selectorForAudioPreference(AudioQualityPreference.BEST_OPUS)
+        assertTrue(opusSel.contains("opus"))
+        assertFalse(opusSel.contains("ext=mp3"))
+
+        val mp3Sel = StreamExtractor.selectorForAudioPreference(AudioQualityPreference.BEST_MP3)
+        assertTrue(mp3Sel.startsWith("bestaudio[ext=mp3]"))
+
+        val overallSel = StreamExtractor.selectorForAudioPreference(AudioQualityPreference.BEST_OVERALL)
+        assertTrue(overallSel.contains("flac"))
+        assertTrue(overallSel.contains("opus"))
     }
 
     @Test

@@ -194,6 +194,25 @@ data class AudioFormatOption(
     val label: String = "",
 )
 
+@Serializable
+enum class AudioQualityPreference(
+    val label: String,
+    val description: String,
+) {
+    BEST_OPUS(
+        label = "Best Opus (Default)",
+        description = "Prioritize highest-quality Opus track, falling back to best available audio",
+    ),
+    BEST_MP3(
+        label = "Best MP3",
+        description = "Prioritize MP3 (or encode high-bitrate 320 kbps MP3) with ID3 tags & cover art",
+    ),
+    BEST_OVERALL(
+        label = "Best Overall (Lossless/Opus)",
+        description = "Prioritize FLAC/ALAC/WAV lossless if available, else highest-bitrate Opus/M4A",
+    ),
+}
+
 enum class JobPhase {
     IDLE,
     BOOTING_GPU,
@@ -325,6 +344,8 @@ data class SavedPack(
     val playlistGroupName: String? = null,
     val playlistSourceUrl: String? = null,
     val isCancelled: Boolean = false,
+    val isError: Boolean = false,
+    val errorSummary: String? = null,
     val createdAtMs: Long,
 ) {
     val effectiveId: String
@@ -406,6 +427,33 @@ data class LyricsLine(
     val endMs: Long,
     val text: String,
 )
+
+enum class LyricsVariant(val label: String) {
+    ORIGINAL("Original"),
+    ENGLISH_TRANSLATION("English"),
+    ENGLISH_TRANSLITERATION("Transliteration"),
+}
+
+data class TrackLyricsState(
+    val trackId: String,
+    val isLoading: Boolean = false,
+    val isSearchingOnline: Boolean = false,
+    val isGeneratingWhisper: Boolean = false,
+    val notFoundOnline: Boolean = false,
+    val sourceLabel: String? = null,
+    val errorMessage: String? = null,
+    val whisperStatusText: String? = null,
+    val activeVariant: LyricsVariant = LyricsVariant.ORIGINAL,
+    val variantLines: Map<LyricsVariant, List<LyricsLine>> = emptyMap(),
+) {
+    val currentLines: List<LyricsLine>
+        get() = variantLines[activeVariant]
+            ?: variantLines.values.firstOrNull { it.isNotEmpty() }
+            ?: emptyList()
+
+    val hasAnyLyrics: Boolean
+        get() = variantLines.values.any { it.isNotEmpty() }
+}
 
 data class MusicPlaybackState(
     val currentTrack: AudioTrackItem? = null,
@@ -542,4 +590,6 @@ data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val quickTipsDismissed: Boolean = false,
     val customAudioFolders: List<SavedAudioFolder> = emptyList(),
+    val audioQualityPreference: AudioQualityPreference = AudioQualityPreference.BEST_OPUS,
+    val floatingBarOpacity: Float = 0.92f,
 )

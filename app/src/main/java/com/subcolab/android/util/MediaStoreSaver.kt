@@ -136,6 +136,20 @@ object MediaStoreSaver {
         return uniqueStem to uniqueFolder
     }
 
+    /**
+     * Resolves a unique display stem directly inside flat `Music/SUBCOLAB/` (no per-track subfolder).
+     */
+    fun resolveUniqueAudioStem(
+        context: Context,
+        desiredStem: String,
+        existingStems: Set<String>,
+    ): String {
+        val cleanStem = sanitizeFileStem(desiredStem)
+        return allocateUniqueName(cleanStem, existingStems) { candStem ->
+            doesStemExistOnStorage(context, "", candStem, isMusic = true)
+        }
+    }
+
     private fun doesSubfolderHaveFiles(context: Context, subfolder: String, isMusic: Boolean): Boolean {
         val cleanSub = cleanSubfolder(subfolder)
         if (cleanSub.isBlank()) return false

@@ -153,7 +153,9 @@ class SubcolabApp : Application() {
                 // Delay background yt-dlp update so the first shared video starts immediately without lock contention
                 delay(15_000L)
                 if (!coordinator.hasActiveJob()) {
-                    streamExtractor.updateYtDlpIfDue(this@SubcolabApp)
+                    streamExtractor.updateYtDlpIfDue(this@SubcolabApp) {
+                        coordinator.clearCancelledAndErrorPacks()
+                    }
                 }
             }
         }

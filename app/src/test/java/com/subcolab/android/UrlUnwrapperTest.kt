@@ -44,6 +44,8 @@ class UrlUnwrapperTest {
         assertTrue(UrlUnwrapper.isExplicitPlaylistUrl("https://music.youtube.com/playlist?list=OLAK5uy_abc"))
         assertTrue(UrlUnwrapper.isExplicitPlaylistUrl("https://soundcloud.com/artist/sets/album-name"))
         assertTrue(UrlUnwrapper.isExplicitPlaylistUrl("https://artist.bandcamp.com/album/lofi-nights"))
+        assertTrue(UrlUnwrapper.isExplicitPlaylistUrl("https://music.youtube.com/browse/VLPL1234567890"))
+        assertFalse(UrlUnwrapper.isExplicitPlaylistUrl("https://music.youtube.com/browse/VLRD1234567890"))
         assertFalse(UrlUnwrapper.isExplicitPlaylistUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ"))
         assertFalse(UrlUnwrapper.isExplicitPlaylistUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
     }

@@ -182,6 +182,7 @@ class MainActivity : ComponentActivity() {
                         val playerSrtRevision by viewModel.playerSrtRevision.collectAsState()
                         val musicState by viewModel.musicState.collectAsState()
                         val audioTracks by viewModel.audioTracks.collectAsState()
+                        val trackLyricsStates by viewModel.trackLyricsStates.collectAsState()
                         val authState by viewModel.authState.collectAsState()
                         val lastCrashText by viewModel.lastCrashText.collectAsState()
                         val debugLogs by viewModel.debugLogs.collectAsState()
@@ -281,6 +282,8 @@ class MainActivity : ComponentActivity() {
                                     onResumePrevious = viewModel::resumePreviousJob,
                                     onPrepareNewLink = viewModel::prepareNewLink,
                                     onCancelJob = viewModel::cancelCurrentJob,
+                                    onCancelAllJobs = viewModel::cancelAllJobs,
+                                    onClearCancelledPacks = viewModel::clearCancelledAndErrorPacks,
                                     onStopT4Gpu = viewModel::stopT4Gpu,
                                     onOpenPlayer = {
                                         viewModel.onPlayerOpened(this@MainActivity)
@@ -290,8 +293,6 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onRedownloadPackVideo = viewModel::redownloadPackVideo,
-                                    onRedownloadPackAudio = viewModel::redownloadPackAudio,
-                                    onRefreshPackFormats = viewModel::refreshPackFormats,
                                     onRenameSavedPack = viewModel::renameSavedPack,
                                     onRetranslatePackSubtitles = viewModel::retranslatePackSubtitles,
                                     onPlaySavedPack = { packId ->
@@ -333,10 +334,15 @@ class MainActivity : ComponentActivity() {
                                     },
                                     audioTracks = audioTracks,
                                     musicState = musicState,
+                                    trackLyricsStates = trackLyricsStates,
                                     openAudioTabSignal = openAudioTabSignal,
                                     onPlayAudioTrack = { track, queue ->
                                         SubcolabApp.rearmFloatingMusicBar()
                                         viewModel.playAudioTrack(track, queue)
+                                    },
+                                    onPlayAllAudioTracks = { tracks ->
+                                        SubcolabApp.rearmFloatingMusicBar()
+                                        viewModel.playAllAudioTracks(tracks)
                                     },
                                     onPlayNextAudio = viewModel::playNextAudio,
                                     onAddAudioToQueue = viewModel::addAudioToQueue,
@@ -357,7 +363,11 @@ class MainActivity : ComponentActivity() {
                                     onAddTrackToPlaylist = viewModel::addTrackToPlaylist,
                                     onRemoveTrackFromPlaylist = viewModel::removeTrackFromPlaylist,
                                     onDownloadVideoForAudioTrack = viewModel::downloadVideoForAudioTrack,
-                                    onLoadLyricsForTrack = viewModel::loadLyricsForTrack,
+                                    onResolveLyricsQuery = viewModel::resolveLyricsQuery,
+                                    onLoadTrackLyricsState = viewModel::loadTrackLyricsState,
+                                    onSearchLyricsOnline = viewModel::searchLyricsOnline,
+                                    onSetActiveLyricsVariant = viewModel::setActiveLyricsVariant,
+                                    onGenerateWhisperLyrics = viewModel::generateWhisperLyrics,
                                     onRescanAudioLibrary = viewModel::rescanAudioLibrary,
                                     onAudioTabSelectedChange = { selected ->
                                         isAudioTabSelectedInHome = selected
@@ -419,6 +429,8 @@ class MainActivity : ComponentActivity() {
                                     onSetSubtitleFontSize = viewModel::setSubtitleFontSize,
                                     onSetModelId = viewModel::setModelId,
                                     onSetThemeMode = viewModel::setThemeMode,
+                                    onSetAudioQualityPreference = viewModel::setAudioQualityPreference,
+                                    onSetFloatingBarOpacity = viewModel::setFloatingBarOpacity,
                                     onAddAudioFolder = viewModel::addCustomAudioFolder,
                                     onRemoveAudioFolder = viewModel::removeCustomAudioFolder,
                                     onRescanAudioLibrary = viewModel::rescanAudioLibrary,

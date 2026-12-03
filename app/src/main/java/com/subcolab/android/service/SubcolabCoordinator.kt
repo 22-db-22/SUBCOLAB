@@ -12,14 +12,18 @@ import com.subcolab.android.colab.ColabRuntimeSession
 import com.subcolab.android.data.SettingsRepository
 import com.subcolab.android.media.InspectedMediaFormats
 import com.subcolab.android.media.LocalAudioExtractor
+import com.subcolab.android.media.LyricsResolver
 import com.subcolab.android.media.PlaylistInspectionResult
 import com.subcolab.android.media.ResolvedStreamInfo
 import com.subcolab.android.media.StreamExtractor
 import com.subcolab.android.media.SubtitleStrategy
 import com.subcolab.android.model.AudioFormatOption
 import com.subcolab.android.model.AudioPlaylist
+import com.subcolab.android.model.AudioQualityPreference
+import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
+import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.PersistedJobSession
 import com.subcolab.android.model.PreviousJobCache
 import com.subcolab.android.model.QueuedJobItem
@@ -27,6 +31,7 @@ import com.subcolab.android.model.ReadyQueuedOffer
 import com.subcolab.android.model.SavePackStatus
 import com.subcolab.android.model.SavedPack
 import com.subcolab.android.model.SubtitleRetranslateOptions
+import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.model.VideoChunkInfo
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
@@ -47,6 +52,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,7 +60,10 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.Collections
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -101,6 +110,7 @@ class SubcolabCoordinator(
     private var queuedJobAcceptedByUser = false
 
     private var activeJob: Job? = null
+    private val playlistExpandJobs: MutableSet<Job> = Collections.synchronizedSet(mutableSetOf())
     private val activeJobToken = AtomicLong(0L)
     private var activeLiveStreamProxy: StreamExtractor.LoopbackMediaProxy? = null
     private var pinnedPlaybackProxy: StreamExtractor.LoopbackMediaProxy? = null
@@ -469,7 +479,7 @@ class SubcolabCoordinator(
             ?: saved.liveOrigSrtPath?.takeIf { File(it).exists() }
 
         val cleanedPacks = saved.savedPacks.filter {
-            it.hasVideo || it.hasAudioTrack || it.hasSubtitles || it.isCancelled
+            it.hasVideo || it.hasAudioTrack || it.hasSubtitles || it.isCancelled || it.isError
         }
         val hasRestorableJob = saved.currentUrl.isNotBlank() || saved.previousJob != null
         mutateState {
@@ -643,59 +653,87 @@ class SubcolabCoordinator(
                         detailMessage = cleanUrl,
                         currentUrl = cleanUrl,
                         mode = effectiveMode,
+                        activePackId = null,
                         errorMessage = null,
                     )
                 }
             }
-            scope.launch {
-                val inspection = runCatching {
-                    streamExtractor.extractPlaylistWithTitle(
-                        url = cleanUrl,
-                        cookiesFile = settingsRepo.cookiesFile,
-                        maxItems = 50,
-                        processId = "inspect_playlist",
-                    )
-                }.getOrDefault(PlaylistInspectionResult())
+            lateinit var inspectJob: Job
+            inspectJob = scope.launch {
+                try {
+                    val inspection = withTimeoutOrNull(25_000L) {
+                        streamExtractor.extractPlaylistWithTitle(
+                            url = cleanUrl,
+                            cookiesFile = settingsRepo.cookiesFile,
+                            maxItems = 50,
+                            processId = "inspect_playlist",
+                        )
+                    }
+                    ensureActive()
+                    if (!hadActive && !isJobCurrent(playlistToken)) return@launch
 
-                if (!hadActive && !isJobCurrent(playlistToken)) return@launch
+                    if (inspection == null) {
+                        streamExtractor.cancelProcess("inspect_playlist")
+                        val errMsg = "Playlist inspection timed out on phone network."
+                        if (!hadActive) {
+                            handlePipelineFailure(playlistToken, IllegalStateException(errMsg), fromExternalShare)
+                        } else {
+                            recordErrorPack(cleanUrl, effectiveMode, errMsg)
+                        }
+                        return@launch
+                    }
 
-                val entries = inspection.entries
-                if (entries.isEmpty()) {
-                    startUrlJob(
-                        rawUrl = cleanUrl,
-                        sourceLang = normalizedLang,
-                        workflowMode = effectiveMode,
-                        fromExternalShare = fromExternalShare,
-                        reusePreviousCache = reusePreviousCache,
-                        resumeFromSec = resumeFromSec,
-                        subtitleOptions = resolvedOptions,
-                        forceReplace = forceReplace,
-                        videoMaxHeight = clampedHeight,
-                        bypassPlaylistExpansion = true,
-                    )
-                    return@launch
+                    val entries = inspection.entries
+                    if (entries.isEmpty()) {
+                        val errMsg = "No downloadable entries found in playlist link."
+                        if (!hadActive) {
+                            handlePipelineFailure(playlistToken, IllegalStateException(errMsg), fromExternalShare)
+                        } else {
+                            recordErrorPack(cleanUrl, effectiveMode, errMsg)
+                        }
+                        return@launch
+                    }
+
+                    val resolvedGroupName = inspection.title?.trim()?.takeIf { it.isNotBlank() }
+                        ?: "Playlist (${entries.size} tracks)"
+                    AppLogger.i(TAG, "Expanded playlist '$resolvedGroupName' (${entries.size} entries) for direct ${effectiveMode.name}: $cleanUrl")
+
+                    if (!hadActive && activeJob === inspectJob) {
+                        activeJob = null
+                    }
+                    entries.forEachIndexed { idx, entry ->
+                        if (!hadActive && idx > 0 && !isJobCurrent(playlistToken)) return@launch
+                        startUrlJob(
+                            rawUrl = entry.url,
+                            sourceLang = normalizedLang,
+                            workflowMode = effectiveMode,
+                            fromExternalShare = fromExternalShare,
+                            reusePreviousCache = false,
+                            resumeFromSec = 0.0,
+                            subtitleOptions = resolvedOptions,
+                            forceReplace = (idx == 0 && (forceReplace || !hadActive)),
+                            videoMaxHeight = clampedHeight,
+                            bypassPlaylistExpansion = true,
+                            titleHint = entry.title,
+                            playlistGroupName = resolvedGroupName,
+                            playlistSourceUrl = cleanUrl,
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    streamExtractor.cancelProcess("inspect_playlist")
+                    throw ce
+                } catch (t: Throwable) {
+                    if (!hadActive) {
+                        handlePipelineFailure(playlistToken, t, fromExternalShare)
+                    } else {
+                        recordErrorPack(cleanUrl, effectiveMode, t.message ?: "Playlist inspection error")
+                    }
                 }
-
-                val resolvedGroupName = inspection.title?.trim()?.takeIf { it.isNotBlank() }
-                    ?: "Playlist (${entries.size} tracks)"
-                AppLogger.i(TAG, "Expanded playlist '$resolvedGroupName' (${entries.size} entries) for direct ${effectiveMode.name}: $cleanUrl")
-                entries.forEachIndexed { idx, entry ->
-                    startUrlJob(
-                        rawUrl = entry.url,
-                        sourceLang = normalizedLang,
-                        workflowMode = effectiveMode,
-                        fromExternalShare = fromExternalShare,
-                        reusePreviousCache = false,
-                        resumeFromSec = 0.0,
-                        subtitleOptions = resolvedOptions,
-                        forceReplace = (forceReplace && idx == 0),
-                        videoMaxHeight = clampedHeight,
-                        bypassPlaylistExpansion = true,
-                        titleHint = entry.title,
-                        playlistGroupName = resolvedGroupName,
-                        playlistSourceUrl = cleanUrl,
-                    )
-                }
+            }
+            playlistExpandJobs.add(inspectJob)
+            inspectJob.invokeOnCompletion { playlistExpandJobs.remove(inspectJob) }
+            if (!hadActive) {
+                activeJob = inspectJob
             }
             return if (hadActive) (_state.value.queuedJobs.size + 1) else 0
         }
@@ -1127,38 +1165,6 @@ class SubcolabCoordinator(
         }
     }
 
-    fun refreshPackFormats(packId: String) {
-        val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: return
-        if (pack.isLocalVideo || !UrlUnwrapper.isValidVideoUrl(pack.sourceUrl)) return
-        scope.launch {
-            val inspected = runCatching {
-                streamExtractor.inspectMediaFormats(
-                    url = pack.sourceUrl,
-                    cookiesFile = settingsRepo.cookiesFile,
-                    processId = "inspect_formats",
-                )
-            }.getOrNull() ?: return@launch
-
-            mutateState { current ->
-                current.copy(
-                    savedPacks = current.savedPacks.map { item ->
-                        if (item.effectiveId == packId) {
-                            item.copy(
-                                availableAudioFormats = inspected.audioFormats.ifEmpty { item.availableAudioFormats },
-                                availableVideoHeights = inspected.videoHeights.ifEmpty { item.availableVideoHeights },
-                                artist = item.artist ?: inspected.artist,
-                                album = item.album ?: inspected.album,
-                                uploadYear = item.uploadYear ?: inspected.uploadYear,
-                                thumbnailUrl = item.thumbnailUrl ?: inspected.thumbnailUrl,
-                            )
-                        } else item
-                    },
-                )
-            }
-            persistSession()
-        }
-    }
-
     fun renameSavedPack(packId: String, newRawName: String): Boolean {
         val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: return false
         val cleanStem = MediaStoreSaver.sanitizeFileStem(newRawName)
@@ -1535,8 +1541,7 @@ class SubcolabCoordinator(
         if (pack.isLocalVideo || !UrlUnwrapper.isValidVideoUrl(pack.sourceUrl)) {
             return "This audio file has no remote video link."
         }
-        if (pack.availableAudioFormats.isNotEmpty() && pack.availableVideoHeights.isEmpty()) {
-            // Confirm via live inspection before giving up, or proceed to inspect in runPackVideoDownload
+        if (pack.availableVideoHeights.isEmpty()) {
             AppLogger.i(TAG, "No cached video heights for ${pack.displayName}; probing source in background.")
         }
         redownloadPackVideo(packId, maxHeight)
@@ -1636,16 +1641,26 @@ class SubcolabCoordinator(
         return newVideoUrl to newAudioUrl
     }
 
+    private fun cancelAllPlaylistExpansions() {
+        val jobs = synchronized(playlistExpandJobs) {
+            val copy = playlistExpandJobs.toList()
+            playlistExpandJobs.clear()
+            copy
+        }
+        jobs.forEach { it.cancel() }
+        streamExtractor.cancelProcess("inspect_playlist")
+    }
+
     fun cancelCurrentJob() {
         preserveActiveJobPackAsCancelled()
         val prevModeUsesColab = _state.value.mode.usesColab || _state.value.isGpuWarm
         val cancelledToken = activeJobToken.incrementAndGet()
+        cancelAllPlaylistExpansions()
         streamExtractor.cancelProcess("resolve_stream")
         streamExtractor.cancelProcess("relay_audio")
         streamExtractor.cancelProcess("save_mp4")
         streamExtractor.cancelProcess("save_audio")
         streamExtractor.cancelProcess("inspect_formats")
-        streamExtractor.cancelProcess("inspect_playlist")
         activeJob?.cancel()
         activeJob = null
         closeLiveStreamProxy()
@@ -1716,14 +1731,97 @@ class SubcolabCoordinator(
         }
     }
 
-    fun stopT4Gpu() {
+    fun cancelAllJobs() {
+        preserveActiveJobPackAsCancelled()
+        val prevModeUsesColab = _state.value.mode.usesColab || _state.value.isGpuWarm
         activeJobToken.incrementAndGet()
+        cancelAllPlaylistExpansions()
         streamExtractor.cancelProcess("resolve_stream")
         streamExtractor.cancelProcess("relay_audio")
         streamExtractor.cancelProcess("save_mp4")
         streamExtractor.cancelProcess("save_audio")
         streamExtractor.cancelProcess("inspect_formats")
-        streamExtractor.cancelProcess("inspect_playlist")
+        activeJob?.cancel()
+        activeJob = null
+        closeLiveStreamProxy()
+        closeAllOfferProxies()
+        dismissedOfferQueueIds.clear()
+
+        synchronized(queueLock) {
+            mutateState { st ->
+                val cleanedVideo = st.playableVideoSource?.takeUnless { src -> src.startsWith("http") }
+                st.copy(
+                    phase = JobPhase.CANCELLED,
+                    statusMessage = "All jobs cancelled",
+                    detailMessage = "Queue cleared cleanly.",
+                    translationProgressText = null,
+                    activePackId = null,
+                    activeJobQueueId = null,
+                    isActiveJobQueued = false,
+                    queuedJobs = emptyList(),
+                    readyQueuedOffers = emptyList(),
+                    playableVideoSource = cleanedVideo,
+                    playableAudioSource = null,
+                    isLiveStreaming = false,
+                    playableChunks = emptyList(),
+                    isStitching = false,
+                    isChunkDownloadComplete = false,
+                    chunkDownloadStatus = null,
+                    isPlayerReady = false,
+                    isReadyPromptVisible = false,
+                )
+            }
+        }
+        persistSession(wasCompletedOverride = _state.value.previousJob?.subtitlesCompleted == true)
+        SubcolabForegroundService.cancelAllQueuedNotifications(appContext)
+        SubcolabForegroundService.cancelReadyNotification(appContext)
+        notificationCallback?.invoke(
+            "SUBCOLAB — All Jobs Cancelled",
+            "Active download and queue cleared.",
+            false,
+        )
+
+        if (prevModeUsesColab) {
+            val s = settingsRepo.settings.value
+            scope.launch {
+                colabClient.sendAbortSignal(
+                    useCustomTunnel = s.useCustomTunnel,
+                    customTunnelUrl = s.customTunnelUrl,
+                    customTunnelToken = s.customTunnelToken,
+                )
+            }
+        }
+    }
+
+    fun clearCancelledAndErrorPacks() {
+        val toRemove = _state.value.savedPacks.filter { it.isCancelled || it.isError }
+        if (toRemove.isEmpty()) return
+        val removeIds = toRemove.mapTo(HashSet()) { it.effectiveId }
+        mutateState { current ->
+            current.copy(
+                savedPacks = current.savedPacks.filterNot { it.effectiveId in removeIds },
+            )
+        }
+        persistSession()
+        scope.launch {
+            toRemove.forEach { pack ->
+                if (!pack.hasVideo && !pack.hasAudioTrack && !pack.hasSubtitles) {
+                    ThumbnailHelper.deleteThumbnail(appContext, pack.effectiveId, pack.thumbnailPath)
+                    runCatching { packDir(pack.effectiveId).deleteRecursively() }
+                }
+            }
+        }
+        AppLogger.i(TAG, "Cleared ${toRemove.size} canceled/error items.")
+    }
+
+    fun stopT4Gpu() {
+        activeJobToken.incrementAndGet()
+        cancelAllPlaylistExpansions()
+        streamExtractor.cancelProcess("resolve_stream")
+        streamExtractor.cancelProcess("relay_audio")
+        streamExtractor.cancelProcess("save_mp4")
+        streamExtractor.cancelProcess("save_audio")
+        streamExtractor.cancelProcess("inspect_formats")
         activeJob?.cancel()
         activeJob = null
         closeLiveStreamProxy()
@@ -1897,6 +1995,9 @@ class SubcolabCoordinator(
                 (!cur.activePackId.isNullOrBlank() && pack.effectiveId == cur.activePackId) ||
                 (pack.isLocalVideo == isLocal && pack.sourceUrl == url)
         }
+        if (existing != null && (existing.hasVideo || existing.hasAudioTrack || existing.hasSubtitles)) {
+            return
+        }
         val packId = existing?.effectiveId
             ?: cur.activePackId?.takeIf { it.isNotBlank() }
             ?: overridePackId?.takeIf { it.isNotBlank() }
@@ -1923,9 +2024,55 @@ class SubcolabCoordinator(
             thumbnailUrl = existing?.thumbnailUrl ?: cachedStreamThumb,
             thumbnailPath = resolvedThumb ?: existing?.thumbnailPath,
             isCancelled = true,
+            isError = false,
+            errorSummary = null,
         )
         upsertSavedPack(cancelledPack)
         ensurePackThumbnail(packId)
+    }
+
+    private fun recordErrorPack(
+        url: String,
+        mode: WorkflowMode,
+        errorSummary: String,
+        overridePackId: String? = null,
+        overrideTitle: String? = null,
+    ) {
+        val isLocal = mode == WorkflowMode.LOCAL_VIDEO_SUBTITLES
+        if (!isLocal && !UrlUnwrapper.isValidVideoUrl(url)) return
+        val cur = _state.value
+        val existing = cur.savedPacks.firstOrNull { pack ->
+            (!overridePackId.isNullOrBlank() && pack.effectiveId == overridePackId) ||
+                (pack.isLocalVideo == isLocal && pack.sourceUrl == url)
+        }
+        // Never hide an already-completed download if a retry/subtitles step errored later
+        if (existing != null && (existing.hasVideo || existing.hasAudioTrack || existing.hasSubtitles)) {
+            return
+        }
+        val packId = existing?.effectiveId
+            ?: overridePackId?.takeIf { it.isNotBlank() }
+            ?: UUID.randomUUID().toString().take(12)
+        val slug = overrideTitle?.takeIf { it.isNotBlank() }
+            ?: existing?.titleSlug
+            ?: "SUBCOLAB_Error_${packId.take(4)}"
+        val folder = existing?.effectiveFolder ?: MediaStoreSaver.buildShortFolderName(slug)
+        val errPack = (existing ?: SavedPack(
+            id = packId,
+            titleSlug = slug,
+            folderName = folder,
+            sourceUrl = url,
+            sourceLang = cur.sourceLang.ifBlank { "auto" },
+            isLocalVideo = isLocal,
+            createdAtMs = System.currentTimeMillis(),
+        )).copy(
+            titleSlug = slug,
+            folderName = folder,
+            isCancelled = false,
+            isError = true,
+            errorSummary = errorSummary.take(240),
+            createdAtMs = System.currentTimeMillis(),
+        )
+        upsertSavedPack(errPack)
     }
 
     private fun preserveQueuedItemAsCancelledPack(item: QueuedJobItem) {
@@ -3174,6 +3321,8 @@ class SubcolabCoordinator(
                     thumbnailUrl = resolvedThumbUrl ?: latestExisting?.thumbnailUrl,
                     thumbnailPath = ThumbnailHelper.thumbPathIfExists(appContext, packId, latestExisting?.thumbnailPath),
                     isCancelled = false,
+                    isError = false,
+                    errorSummary = null,
                     createdAtMs = System.currentTimeMillis(),
                 )
                 upsertSavedPack(finalPack)
@@ -3316,6 +3465,9 @@ class SubcolabCoordinator(
                         internalOrigSrtPath = subBundle.internalOrigSrtPath,
                         thumbnailUrl = resolvedThumbUrl ?: latestExisting?.thumbnailUrl,
                         thumbnailPath = ThumbnailHelper.thumbPathIfExists(appContext, packId, latestExisting?.thumbnailPath),
+                        isCancelled = false,
+                        isError = false,
+                        errorSummary = null,
                         createdAtMs = System.currentTimeMillis(),
                     )
                     upsertSavedPack(partialPack)
@@ -3486,6 +3638,8 @@ class SubcolabCoordinator(
                 internalOrigSrtPath = subBundle.internalOrigSrtPath,
                 thumbnailPath = ThumbnailHelper.thumbPathIfExists(appContext, packId, existingPack?.thumbnailPath),
                 isCancelled = false,
+                isError = false,
+                errorSummary = null,
                 createdAtMs = System.currentTimeMillis(),
             )
             upsertSavedPack(pack)
@@ -3623,6 +3777,8 @@ class SubcolabCoordinator(
                 videoResolution = maxHeight,
                 thumbnailPath = thumbPath ?: pack.thumbnailPath,
                 isCancelled = false,
+                isError = false,
+                errorSummary = null,
             )
             upsertSavedPack(updated)
 
@@ -3781,7 +3937,7 @@ class SubcolabCoordinator(
             it.copy(
                 phase = JobPhase.EXTRACTING_STREAM,
                 statusMessage = if (isAudioOnly) {
-                    "Inspecting audio tracks (-F) on phone network..."
+                    "Fetching track metadata on phone network..."
                 } else {
                     "Inspecting video formats on phone network..."
                 },
@@ -3806,7 +3962,7 @@ class SubcolabCoordinator(
                 chunkDownloadStatus = null,
                 savePackStatus = SavePackStatus.SAVING,
                 saveProgressPercent = 0,
-                saveStatusText = if (isAudioOnly) "Checking best lossless / Opus audio..." else "Checking <=${videoMaxHeight}p streams...",
+                saveStatusText = if (isAudioOnly) "Checking audio track metadata..." else "Checking <=${videoMaxHeight}p streams...",
                 errorMessage = null,
                 logTail = emptyList(),
             )
@@ -3830,7 +3986,7 @@ class SubcolabCoordinator(
 
             val rawTitle = inspected?.title?.takeIf { it.isNotBlank() }
                 ?: runCatching { streamExtractor.fetchTitleHint(cleanUrl, settingsRepo.cookiesFile) }.getOrNull()
-                ?: existingPack?.displayName
+                ?: existingPack?.takeUnless { it.isCancelled || it.isError }?.displayName
                 ?: initialSlug
             val rawCleanTitle = rawTitle
                 .replace(Regex("\\s*-\\s*(YouTube|Dailymotion|Bilibili)$", RegexOption.IGNORE_CASE), "")
@@ -3840,19 +3996,32 @@ class SubcolabCoordinator(
             val desiredFolder = MediaStoreSaver.buildShortFolderName(desiredSlug)
             val desiredStem = MediaStoreSaver.sanitizeFileStem(rawCleanTitle)
 
-            val (fileStem, folder) = if (existingPack != null) {
-                MediaStoreSaver.sanitizeFileStem(
-                    existingPack.displayName.takeUnless { it.startsWith("SUBCOLAB ") } ?: rawCleanTitle,
-                ) to existingPack.effectiveFolder
+            val reuseOldNaming = existingPack != null &&
+                !existingPack.isCancelled &&
+                !existingPack.isError &&
+                !existingPack.titleSlug.startsWith("SUBCOLAB_")
+
+            val (fileStem, folder) = if (isAudioOnly) {
+                val existingAudioStems = _state.value.savedPacks
+                    .filter { it.hasAudioTrack && it.effectiveId != packId }
+                    .mapTo(HashSet()) { MediaStoreSaver.sanitizeFileStem(it.displayName) }
+                val stem = if (reuseOldNaming) {
+                    MediaStoreSaver.sanitizeFileStem(existingPack!!.displayName)
+                } else {
+                    MediaStoreSaver.resolveUniqueAudioStem(appContext, desiredStem, existingAudioStems)
+                }
+                stem to "" // Always save Music tracks flat directly in Music/SUBCOLAB/
+            } else if (reuseOldNaming) {
+                MediaStoreSaver.sanitizeFileStem(existingPack!!.displayName) to existingPack.effectiveFolder
             } else {
                 resolveUniqueStemAndFolderForNewPack(
                     desiredStem = desiredStem,
                     desiredFolder = desiredFolder,
-                    isMusic = isAudioOnly,
+                    isMusic = false,
                 )
             }
-            val cleanTitle = if (existingPack == null && fileStem != desiredStem) fileStem else rawCleanTitle
-            val resolvedSlug = existingPack?.titleSlug?.takeUnless { it.startsWith("SUBCOLAB_") }
+            val cleanTitle = if (!reuseOldNaming && fileStem != desiredStem) fileStem else rawCleanTitle
+            val resolvedSlug = existingPack?.takeIf { reuseOldNaming }?.titleSlug
                 ?: if (fileStem != desiredStem) LocalAudioExtractor.buildTitleSlug(fileStem) else desiredSlug
 
             val artist = inspected?.artist ?: existingPack?.artist
@@ -3861,8 +4030,6 @@ class SubcolabCoordinator(
             val durationMs = ((inspected?.durationSec ?: 0.0) * 1000.0).toLong()
                 .takeIf { it > 0L } ?: (existingPack?.durationMs ?: 0L)
             val thumbUrl = inspected?.thumbnailUrl ?: existingPack?.thumbnailUrl
-            val availableAudio = inspected?.audioFormats?.ifEmpty { null }
-                ?: existingPack?.availableAudioFormats.orEmpty()
             val availableHeights = inspected?.videoHeights?.ifEmpty { null }
                 ?: existingPack?.availableVideoHeights.orEmpty()
 
@@ -3880,7 +4047,7 @@ class SubcolabCoordinator(
                     cleanUrl = cleanUrl,
                     packId = packId,
                     resolvedSlug = resolvedSlug,
-                    folder = folder,
+                    folder = "",
                     fileStem = fileStem,
                     cleanTitle = cleanTitle,
                     artist = artist,
@@ -3889,7 +4056,6 @@ class SubcolabCoordinator(
                     durationMs = durationMs,
                     thumbUrl = thumbUrl,
                     inspected = inspected,
-                    availableAudio = availableAudio,
                     availableHeights = availableHeights,
                     existingPack = existingPack,
                     workDir = workDir,
@@ -3995,7 +4161,7 @@ class SubcolabCoordinator(
                     album = album,
                     uploadYear = uploadYear,
                     durationMs = durationMs,
-                    availableAudioFormats = availableAudio,
+                    availableAudioFormats = emptyList(),
                     availableVideoHeights = availableHeights,
                     thumbnailUrl = thumbUrl,
                     thumbnailPath = thumbPath ?: existingPack?.thumbnailPath,
@@ -4013,6 +4179,8 @@ class SubcolabCoordinator(
                     internalEnSrtPath = if (directSub?.isEnglish == true) directSub.internalSrtPath else existingPack?.internalEnSrtPath,
                     internalOrigSrtPath = if (directSub != null && !directSub.isEnglish) directSub.internalSrtPath else existingPack?.internalOrigSrtPath,
                     isCancelled = false,
+                    isError = false,
+                    errorSummary = null,
                     createdAtMs = System.currentTimeMillis(),
                 )
                 upsertSavedPack(updatedPack)
@@ -4062,7 +4230,7 @@ class SubcolabCoordinator(
         preferredFormatId: String?,
     ) {
         val packId = pack.effectiveId
-        val folder = pack.effectiveFolder
+        val folder = if (pack.hasVideo) pack.effectiveFolder else ""
         val workDir = File(appContext.cacheDir, "pack_audio_$packId").apply { mkdirs() }
 
         mutateState {
@@ -4072,14 +4240,14 @@ class SubcolabCoordinator(
                 activePackId = packId,
                 savePackStatus = SavePackStatus.SAVING,
                 saveProgressPercent = 0,
-                saveStatusText = "Fetching audio formats on phone network...",
+                saveStatusText = "Fetching track metadata on phone network...",
                 errorMessage = null,
             )
         }
         updateNotification("SUBCOLAB — Downloading Audio", pack.displayName, ongoing = true)
 
         try {
-            val inspected = if (pack.availableAudioFormats.isEmpty() || pack.thumbnailUrl.isNullOrBlank()) {
+            val inspected = if (pack.thumbnailUrl.isNullOrBlank()) {
                 runCatching {
                     streamExtractor.inspectMediaFormats(
                         url = pack.sourceUrl,
@@ -4098,7 +4266,6 @@ class SubcolabCoordinator(
             val durationMs = ((inspected?.durationSec ?: 0.0) * 1000.0).toLong()
                 .takeIf { it > 0L } ?: pack.durationMs
             val thumbUrl = pack.thumbnailUrl ?: inspected?.thumbnailUrl
-            val availableAudio = pack.availableAudioFormats.ifEmpty { inspected?.audioFormats.orEmpty() }
             val availableHeights = pack.availableVideoHeights.ifEmpty { inspected?.videoHeights.orEmpty() }
 
             executeDirectAudioSave(
@@ -4115,7 +4282,6 @@ class SubcolabCoordinator(
                 durationMs = durationMs,
                 thumbUrl = thumbUrl,
                 inspected = inspected,
-                availableAudio = availableAudio,
                 availableHeights = availableHeights,
                 existingPack = pack,
                 workDir = workDir,
@@ -4150,7 +4316,6 @@ class SubcolabCoordinator(
         durationMs: Long,
         thumbUrl: String?,
         inspected: InspectedMediaFormats?,
-        availableAudio: List<AudioFormatOption>,
         availableHeights: List<Int>,
         existingPack: SavedPack?,
         workDir: File,
@@ -4158,15 +4323,13 @@ class SubcolabCoordinator(
         playlistGroupName: String? = null,
         playlistSourceUrl: String? = null,
     ) {
-        val chosenFormat = if (!preferredFormatId.isNullOrBlank()) {
-            availableAudio.firstOrNull { it.formatId == preferredFormatId }
-        } else {
-            StreamExtractor.selectBestAudioFormat(availableAudio)
+        val audioPref = settingsRepo.settings.value.audioQualityPreference
+        val qualityBadge = when {
+            !preferredFormatId.isNullOrBlank() -> "Format $preferredFormatId"
+            audioPref == AudioQualityPreference.BEST_OPUS -> "Best Opus"
+            audioPref == AudioQualityPreference.BEST_MP3 -> "Best MP3 (320k)"
+            else -> "Best Audio"
         }
-        val qualityBadge = chosenFormat?.label?.takeIf { it.isNotBlank() }
-            ?: if (chosenFormat?.isLossless == true) "Lossless"
-            else if (chosenFormat?.isOpus == true) "Opus"
-            else "Best Audio"
 
         mutateState {
             it.copy(
@@ -4185,7 +4348,8 @@ class SubcolabCoordinator(
             url = cleanUrl,
             outputDir = workDir,
             cookiesFile = settingsRepo.cookiesFile,
-            preferredFormatId = chosenFormat?.formatId ?: preferredFormatId,
+            qualityPreference = audioPref,
+            preferredFormatId = preferredFormatId,
             processId = "save_audio",
         ) { pct, _ ->
             val p = pct.toInt().coerceIn(5, 85)
@@ -4252,6 +4416,7 @@ class SubcolabCoordinator(
             album = album,
             year = uploadYear,
             sourceUrl = cleanUrl,
+            preferMp3 = (audioPref == AudioQualityPreference.BEST_MP3 && preferredFormatId.isNullOrBlank()),
         )
         assertJobCurrent(jobToken)
 
@@ -4297,8 +4462,9 @@ class SubcolabCoordinator(
         val finalPlayable = savedAudio?.uriString ?: internalAudioFallback
             ?: error("Saved audio track unavailable.")
         val cachedThumb = ThumbnailHelper.thumbPathIfExists(appContext, packId, existingPack?.thumbnailPath)
-        val finalQualityLabel = chosenFormat?.label?.takeIf { it.isNotBlank() }
-            ?: "${finalExt.uppercase()} Audio"
+        val finalQualityLabel = "${finalExt.uppercase()} Audio"
+        val displayFolder = if (folder.isBlank()) "Music/SUBCOLAB/" else "Music/SUBCOLAB/$folder/"
+        val fallbackDisplayPath = "${displayFolder}$fileStem.$finalExt"
 
         val resolvedGroupName = playlistGroupName ?: existingPack?.playlistGroupName
         val resolvedGroupUrl = playlistSourceUrl ?: existingPack?.playlistSourceUrl
@@ -4313,17 +4479,17 @@ class SubcolabCoordinator(
         )).copy(
             titleSlug = resolvedSlug,
             folderName = folder,
-            audioDisplayPath = savedAudio?.displayPath ?: "Music/SUBCOLAB/$folder/$fileStem.$finalExt",
+            audioDisplayPath = savedAudio?.displayPath ?: fallbackDisplayPath,
             audioUriString = savedAudio?.uriString,
             internalAudioPath = internalAudioFallback,
             audioExt = finalExt,
             audioQualityLabel = finalQualityLabel,
-            audioFormatId = chosenFormat?.formatId ?: preferredFormatId,
+            audioFormatId = preferredFormatId,
             artist = artist,
             album = album,
             uploadYear = uploadYear,
             durationMs = durationMs,
-            availableAudioFormats = availableAudio,
+            availableAudioFormats = emptyList(),
             availableVideoHeights = availableHeights,
             thumbnailUrl = thumbUrl,
             thumbnailPath = cachedThumb ?: existingPack?.thumbnailPath,
@@ -4331,6 +4497,8 @@ class SubcolabCoordinator(
             playlistGroupName = resolvedGroupName,
             playlistSourceUrl = resolvedGroupUrl,
             isCancelled = false,
+            isError = false,
+            errorSummary = null,
             createdAtMs = System.currentTimeMillis(),
         )
         upsertSavedPack(updatedPack)
@@ -4346,12 +4514,12 @@ class SubcolabCoordinator(
         mutateState {
             it.copy(
                 phase = JobPhase.COMPLETED,
-                statusMessage = "Music track saved ($finalQualityLabel$lyricsBadge) to Music/SUBCOLAB/$folder/",
+                statusMessage = "Music track saved ($finalQualityLabel$lyricsBadge) to $displayFolder",
                 translationProgressText = "$finalQualityLabel • Cover art & tags embedded$lyricsBadge",
                 activePackId = null,
                 savePackStatus = SavePackStatus.SAVED,
                 saveProgressPercent = 100,
-                saveStatusText = "Saved to Music/SUBCOLAB/$folder/",
+                saveStatusText = "Saved to $displayFolder",
                 playableVideoSource = finalPlayable,
                 activeCoverArtPath = cachedThumb,
                 activeArtist = artist,
@@ -4477,6 +4645,8 @@ class SubcolabCoordinator(
                 internalEnSrtPath = subBundle.internalEnSrtPath,
                 internalOrigSrtPath = subBundle.internalOrigSrtPath,
                 isCancelled = false,
+                isError = false,
+                errorSummary = null,
                 createdAtMs = System.currentTimeMillis(),
             )
             upsertSavedPack(updatedPack)
@@ -4909,6 +5079,126 @@ class SubcolabCoordinator(
         }
     }
 
+    suspend fun generateWhisperLyricsForTrack(
+        track: AudioTrackItem,
+        onProgress: (String) -> Unit,
+    ): Result<TrackLyricsState> = withContext(Dispatchers.IO) {
+        val settings = settingsRepo.settings.value
+        if (settings.useCustomTunnel && settings.customTunnelUrl.isNotBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("Whisper AI lyrics requires Google Colab T4 mode (disable Custom Tunnel in Settings)."),
+            )
+        }
+        val workDir = File(appContext.cacheDir, "whisper_lyrics_${System.currentTimeMillis()}").apply { mkdirs() }
+        var tempInputCopy: File? = null
+        var extractedAudio: File? = null
+        var runtimeSession: ColabRuntimeSession? = null
+        val remoteAudioPath = "/content/subcolab_lyrics_${UUID.randomUUID().toString().take(8)}.m4a"
+        try {
+            onProgress("Preparing audio track for Whisper AI...")
+            val inputFile: File = if (!track.filePath.isNullOrBlank() && File(track.filePath).exists()) {
+                File(track.filePath)
+            } else {
+                val uri = Uri.parse(track.uriString)
+                val ext = track.ext.ifBlank { "m4a" }
+                val tmp = File(workDir, "track_input.$ext")
+                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    tmp.outputStream().use { out -> input.copyTo(out) }
+                } ?: error("Unable to open audio file for Whisper AI.")
+                tempInputCopy = tmp
+                tmp
+            }
+
+            extractedAudio = LocalAudioExtractor.extractAudioFromFile(appContext, inputFile, workDir)
+            onProgress("Warming Colab T4 GPU...")
+            val runtime = colabClient.ensureWarmT4Runtime { msg -> onProgress(msg) }
+            runtimeSession = runtime
+            onPrewarmedSession(runtime)
+
+            val kb = extractedAudio.length() / 1024
+            onProgress("Uploading track audio ($kb KB) to T4 GPU...")
+            colabClient.uploadFile(runtime, extractedAudio, remoteAudioPath)
+
+            val workerScript = loadAssetText("colab_worker.py")
+            val envVars = linkedMapOf(
+                "SUBCOLAB_VIDEO_URL" to "",
+                "SUBCOLAB_SOURCE_LANG" to "auto",
+                "SUBCOLAB_CLEAN_AUDIO" to if (settings.cleanAudio) "True" else "False",
+                "SUBCOLAB_VOCAL_BOOST" to "True",
+                "SUBCOLAB_BEAM_SIZE" to "5",
+                "SUBCOLAB_PLAYER_CLIENT" to "default",
+                "SUBCOLAB_MODEL_ID" to WhisperModels.normalize(settings.modelId),
+                "SUBCOLAB_EMIT_ORIGINAL" to "True",
+                "SUBCOLAB_EMIT_TRANSLIT" to "True",
+                "SUBCOLAB_SKIP_COLAB_YT" to "True",
+                "SUBCOLAB_LOCAL_AUDIO" to remoteAudioPath,
+                "SUBCOLAB_STREAMING_QUEUE" to "False",
+                "SUBCOLAB_JOB_ID" to "",
+                "SUBCOLAB_DOWNLOAD_MP4_ONLY" to "False",
+                "SUBCOLAB_VIDEO_TITLE" to track.title,
+            )
+
+            val localSubMgr = SubtitleManager()
+            colabClient.executeWorkerWithAutoRecover(
+                workerScript = workerScript,
+                envVars = envVars,
+                initialSession = runtime,
+                onStatus = { msg -> onProgress(msg) },
+                onOutputLine = { rawLine ->
+                    when (val ev = localSubMgr.processLine(rawLine)) {
+                        is WorkerEvent.Status -> onProgress(ev.message)
+                        is WorkerEvent.OrigCueArrived -> onProgress("Transcribing lyrics (${ev.totalCount} lines)...")
+                        is WorkerEvent.CueArrived -> onProgress("Translating lyrics (${ev.totalCount} lines)...")
+                        is WorkerEvent.TranslitCueArrived -> onProgress("Generating transliteration (${ev.totalCount} lines)...")
+                        else -> Unit
+                    }
+                },
+            )
+
+            val enText = localSubMgr.buildPlainTextFromCues(localSubMgr.getSortedCues())
+            val origText = localSubMgr.buildPlainTextFromCues(localSubMgr.getSortedOrigCues())
+            val translitText = localSubMgr.buildPlainTextFromCues(localSubMgr.getSortedTranslitCues())
+
+            val variantMap = LyricsResolver.saveWhisperLyricsVariants(
+                context = appContext,
+                track = track,
+                origText = origText,
+                enText = enText,
+                translitText = translitText,
+            )
+            if (variantMap.isEmpty()) {
+                return@withContext Result.failure(
+                    IllegalStateException("Whisper AI returned no spoken/sung lyrics lines for this track."),
+                )
+            }
+            val defaultVar = when {
+                variantMap.containsKey(LyricsVariant.ORIGINAL) -> LyricsVariant.ORIGINAL
+                variantMap.containsKey(LyricsVariant.ENGLISH_TRANSLATION) -> LyricsVariant.ENGLISH_TRANSLATION
+                else -> variantMap.keys.first()
+            }
+            Result.success(
+                TrackLyricsState(
+                    trackId = track.id,
+                    sourceLabel = "Whisper AI (${localSubMgr.detectedOrigLang?.uppercase() ?: "Auto"})",
+                    activeVariant = defaultVar,
+                    variantLines = variantMap,
+                ),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppLogger.e(TAG, "generateWhisperLyricsForTrack failed", t)
+            Result.failure(t)
+        } finally {
+            runtimeSession?.let { s ->
+                runCatching { colabClient.deleteRemoteFile(s, remoteAudioPath) }
+            }
+            runCatching { tempInputCopy?.delete() }
+            runCatching { extractedAudio?.delete() }
+            runCatching { workDir.deleteRecursively() }
+        }
+    }
+
     private fun handlePipelineFailure(
         jobToken: Long,
         t: Throwable,
@@ -4920,6 +5210,17 @@ class SubcolabCoordinator(
         }
         val msg = t.message ?: t::class.simpleName ?: "Unknown error"
         AppLogger.e(TAG, "Pipeline failed", t)
+        val curBefore = _state.value
+        val failUrl = curBefore.currentUrl.ifBlank { curBefore.previousJob?.normalizedUrl.orEmpty() }
+        if (curBefore.mode == WorkflowMode.LOCAL_VIDEO_SUBTITLES || UrlUnwrapper.isValidVideoUrl(failUrl)) {
+            recordErrorPack(
+                url = failUrl,
+                mode = curBefore.mode,
+                errorSummary = msg,
+                overridePackId = curBefore.activePackId,
+                overrideTitle = curBefore.titleSlug.takeIf { it.isNotBlank() && !it.startsWith("SUBCOLAB_Media_") },
+            )
+        }
         mutateState {
             it.copy(
                 phase = JobPhase.ERROR,

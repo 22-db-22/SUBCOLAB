@@ -81,7 +81,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Single-frame 2-tab dialog shown over Dailymotion, Bilibili, browsers, or YouTube when sharing a link.
- * Tab 1 ("Translate"): Language, Whisper model & toggles -> Download / Watch Now via Colab T4.
+ * Tab 1 ("General"): Language, Whisper model & toggles -> Download / Watch Now via Colab T4.
  * Tab 2 ("Save Media"): Direct phone-network Video (MP4 + audio) or Audio Only (Music Track + cover art) without waking Colab.
  */
 class SharePromptActivity : ComponentActivity() {
@@ -107,7 +107,7 @@ class SharePromptActivity : ComponentActivity() {
             var activeShareTab by remember { mutableIntStateOf(0) }
             var startedNonColabJob by remember { mutableStateOf(false) }
 
-            // Delay prewarm slightly and gate on Tab 0 ("Translate") so swiping to "Save Media"
+            // Delay prewarm slightly and gate on Tab 0 ("General") so swiping to "Save Media"
             // or tapping direct Video/Audio never wakes Google Colab needlessly.
             LaunchedEffect(activeShareTab, startedNonColabJob) {
                 if (activeShareTab == 0 && !startedNonColabJob) {
@@ -140,6 +140,7 @@ class SharePromptActivity : ComponentActivity() {
                         initialLang = initialLang,
                         defaultCleanAudio = settings.cleanAudio,
                         defaultModelId = WhisperModels.normalize(settings.modelId),
+                        audioQualityLabel = settings.audioQualityPreference.label,
                         onPageChanged = { activeShareTab = it },
                         onCancel = { finish() },
                         onStart = { selectedOptions, workflowMode, videoMaxHeight ->
@@ -287,6 +288,7 @@ private fun ShareOverlayCard(
     initialLang: String,
     defaultCleanAudio: Boolean,
     defaultModelId: String,
+    audioQualityLabel: String,
     onPageChanged: (Int) -> Unit = {},
     onCancel: () -> Unit,
     onStart: (SubtitleRetranslateOptions, WorkflowMode, Int) -> Unit,
@@ -389,7 +391,7 @@ private fun ShareOverlayCard(
                     ) {
                         Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
                         Text(
-                            text = "Translate",
+                            text = "General",
                             fontSize = 12.sp,
                             fontWeight = if (pagerState.currentPage == 0) FontWeight.Bold else FontWeight.Medium,
                         )
@@ -578,16 +580,16 @@ private fun ShareOverlayCard(
                         // Download / Watch Now
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             OutlinedButton(
                                 onClick = { onStart(buildOptions(), WorkflowMode.DOWNLOAD_AND_TRANSLATE, 720) },
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(42.dp),
+                                    .heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(1.dp, SubcolabColors.SkyAccent.copy(alpha = 0.8f)),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 5.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Download,
@@ -596,23 +598,31 @@ private fun ShareOverlayCard(
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Download",
-                                    color = SubcolabColors.SkyTextStrong,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Column(horizontalAlignment = Alignment.Start) {
+                                    Text(
+                                        text = "Download",
+                                        color = SubcolabColors.SkyTextStrong,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                    Text(
+                                        text = "(Video + Translated Subs)",
+                                        color = SubcolabColors.SkyTextStrong.copy(alpha = 0.85f),
+                                        fontSize = 8.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                             Button(
                                 onClick = { onStart(buildOptions(), WorkflowMode.WATCH_NOW, 720) },
                                 modifier = Modifier
-                                    .weight(1.2f)
-                                    .height(42.dp),
+                                    .weight(1.05f)
+                                    .heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 5.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = SubcolabColors.SagePrimary,
                                     contentColor = Color.White,
@@ -624,14 +634,22 @@ private fun ShareOverlayCard(
                                     modifier = Modifier.size(17.dp),
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Watch Now",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Column(horizontalAlignment = Alignment.Start) {
+                                    Text(
+                                        text = "Watch Now",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                    Text(
+                                        text = "(With Translated Subs)",
+                                        color = Color.White.copy(alpha = 0.9f),
+                                        fontSize = 8.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
@@ -648,7 +666,7 @@ private fun ShareOverlayCard(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                text = "Phone Network Only • No Colab GPU • Saves -F formats so you can switch quality later in Downloads",
+                                text = "Phone Network Only • No Colab GPU • Audio quality: $audioQualityLabel (Settings)",
                                 color = SubcolabColors.GpuCyan,
                                 fontSize = 11.sp,
                                 lineHeight = 15.sp,
@@ -748,7 +766,7 @@ private fun ShareOverlayCard(
                                 )
                             }
                             Text(
-                                text = "Auto-picks best Lossless / Opus / Best audio • Embeds thumbnail (or 1st frame) + artist/title tags for music players",
+                                text = "Uses $audioQualityLabel from Settings • Saved flat in Music/SUBCOLAB/ with cover art + tags",
                                 color = SubcolabColors.TextSecondary,
                                 fontSize = 10.sp,
                                 lineHeight = 14.sp,
