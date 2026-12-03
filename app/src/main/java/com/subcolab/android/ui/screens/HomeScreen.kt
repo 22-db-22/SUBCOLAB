@@ -5,14 +5,18 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -116,6 +120,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -282,8 +287,19 @@ fun HomeScreen(
     var showLanguagePickerDialog by remember { mutableStateOf(false) }
     var languagePickerTargetForPack by remember { mutableStateOf<((String) -> Unit)?>(null) }
     var showAboutDialog by remember { mutableStateOf(false) }
-    var showNowPlayingSheet by remember { mutableStateOf(false) }
     var nowPlayingInitialTab by remember { mutableIntStateOf(0) }
+    val sheetReveal = remember { Animatable(0f) }
+
+    LaunchedEffect(musicState.isActiveSession) {
+        if (!musicState.isActiveSession && sheetReveal.value > 0f) {
+            sheetReveal.snapTo(0f)
+        }
+    }
+    BackHandler(enabled = musicState.isActiveSession && sheetReveal.value > 0.05f) {
+        coroutineScope.launch {
+            sheetReveal.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 380f))
+        }
+    }
 
     var videoResolutionDialogPack by remember { mutableStateOf<SavedPack?>(null) }
     var renameDialogPack by remember { mutableStateOf<SavedPack?>(null) }
@@ -311,8 +327,12 @@ fun HomeScreen(
         JobPhase.SAVING_PACK,
     )
 
-    Scaffold(
-        containerColor = SubcolabColors.Obsidian,
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val sheetMaxHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = SubcolabColors.Obsidian,
         topBar = {
             Column(modifier = Modifier.background(SubcolabColors.Obsidian)) {
                 TopAppBar(
@@ -525,7 +545,23 @@ fun HomeScreen(
                     onStop = onStopMusic,
                     onOpenNowPlaying = {
                         nowPlayingInitialTab = 0
-                        showNowPlayingSheet = true
+                        coroutineScope.launch {
+                            sheetReveal.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 360f))
+                        }
+                    },
+                    onVerticalDragDeltaPx = { deltaY ->
+                        coroutineScope.launch {
+                            sheetReveal.snapTo((sheetReveal.value - deltaY / sheetMaxHeightPx).coerceIn(0f, 1f))
+                        }
+                    },
+                    onVerticalDragEnd = {
+                        coroutineScope.launch {
+                            if (sheetReveal.value > 0.14f) {
+                                sheetReveal.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 360f))
+                            } else {
+                                sheetReveal.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 380f))
+                            }
+                        }
                     },
                 )
             }
@@ -652,7 +688,9 @@ fun HomeScreen(
                     },
                     onOpenNowPlayingSheet = { tabIdx ->
                         nowPlayingInitialTab = tabIdx
-                        showNowPlayingSheet = true
+                        coroutineScope.launch {
+                            sheetReveal.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 360f))
+                        }
                     },
                     onOpenSettingsForFolders = onOpenSettings,
                     onRescanAudio = onRescanAudioLibrary,
@@ -661,30 +699,63 @@ fun HomeScreen(
         }
     }
 
-    if (showNowPlayingSheet && musicState.isActiveSession) {
-        NowPlayingSheetDialog(
-            musicState = musicState,
-            trackLyricsStates = trackLyricsStates,
-            initialTab = nowPlayingInitialTab,
-            onDismiss = { showNowPlayingSheet = false },
-            onTogglePlayPause = onToggleMusicPlayPause,
-            onSeekTo = onSeekMusic,
-            onNext = onNextMusic,
-            onPrevious = onPrevMusic,
-            onToggleShuffle = onToggleMusicShuffle,
-            onCycleRepeat = onCycleMusicRepeat,
-            onSetSpeed = onSetMusicSpeed,
-            onStop = onStopMusic,
-            onJumpToQueueIndex = onJumpToQueueIndex,
-            onMoveQueueItem = onMoveQueueItem,
-            onRemoveQueueItem = onRemoveQueueItem,
-            onResolveLyricsQuery = onResolveLyricsQuery,
-            onLoadTrackLyricsState = onLoadTrackLyricsState,
-            onSearchLyricsOnline = onSearchLyricsOnline,
-            onSetActiveLyricsVariant = onSetActiveLyricsVariant,
-            onGenerateWhisperLyrics = onGenerateWhisperLyrics,
-            onStopWhisperLyrics = onStopWhisperLyrics,
-        )
+        if (musicState.isActiveSession && sheetReveal.value > 0.005f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.65f * sheetReveal.value)),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationY = (1f - sheetReveal.value) * sheetMaxHeightPx
+                    },
+            ) {
+                NowPlayingSheetDialog(
+                    musicState = musicState,
+                    trackLyricsStates = trackLyricsStates,
+                    initialTab = nowPlayingInitialTab,
+                    sheetRevealFraction = sheetReveal.value,
+                    onDragSheetDeltaPx = { deltaY ->
+                        coroutineScope.launch {
+                            sheetReveal.snapTo((sheetReveal.value - deltaY / sheetMaxHeightPx).coerceIn(0f, 1f))
+                        }
+                    },
+                    onDragSheetEnd = {
+                        coroutineScope.launch {
+                            if (sheetReveal.value < 0.78f) {
+                                sheetReveal.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 380f))
+                            } else {
+                                sheetReveal.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 360f))
+                            }
+                        }
+                    },
+                    onDismiss = {
+                        coroutineScope.launch {
+                            sheetReveal.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 380f))
+                        }
+                    },
+                    onTogglePlayPause = onToggleMusicPlayPause,
+                    onSeekTo = onSeekMusic,
+                    onNext = onNextMusic,
+                    onPrevious = onPrevMusic,
+                    onToggleShuffle = onToggleMusicShuffle,
+                    onCycleRepeat = onCycleMusicRepeat,
+                    onSetSpeed = onSetMusicSpeed,
+                    onStop = onStopMusic,
+                    onJumpToQueueIndex = onJumpToQueueIndex,
+                    onMoveQueueItem = onMoveQueueItem,
+                    onRemoveQueueItem = onRemoveQueueItem,
+                    onResolveLyricsQuery = onResolveLyricsQuery,
+                    onLoadTrackLyricsState = onLoadTrackLyricsState,
+                    onSearchLyricsOnline = onSearchLyricsOnline,
+                    onSetActiveLyricsVariant = onSetActiveLyricsVariant,
+                    onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+                    onStopWhisperLyrics = onStopWhisperLyrics,
+                )
+            }
+        }
     }
 
     // Video Resolution Picker Dialog (triggered when clicking Lit Video badge)

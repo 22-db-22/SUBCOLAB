@@ -2,16 +2,29 @@ package com.subcolab.android.ui.screens
 
 import android.graphics.BitmapFactory
 import android.widget.Toast
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,6 +36,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -39,8 +53,6 @@ import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -48,6 +60,8 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
@@ -97,11 +111,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -111,7 +127,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -135,6 +150,7 @@ import com.subcolab.android.model.RepeatMode
 import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.ui.theme.SubcolabColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
@@ -1298,8 +1314,12 @@ fun MusicMiniPlayerBar(
     onNext: () -> Unit,
     onStop: () -> Unit,
     onOpenNowPlaying: () -> Unit,
+    onVerticalDragDeltaPx: (Float) -> Unit = {},
+    onVerticalDragEnd: () -> Unit = {},
 ) {
     val track = musicState.currentTrack ?: return
+    val latestOnDragDelta by rememberUpdatedState(onVerticalDragDeltaPx)
+    val latestOnDragEnd by rememberUpdatedState(onVerticalDragEnd)
     val artBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = track.coverArtPath) {
         val path = track.coverArtPath
         value = if (!path.isNullOrBlank()) {
@@ -1320,9 +1340,33 @@ fun MusicMiniPlayerBar(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
+            .pointerInput(track.id) {
+                detectVerticalDragGestures(
+                    onVerticalDrag = { change, dragAmount ->
+                        change.consume()
+                        latestOnDragDelta(dragAmount)
+                    },
+                    onDragEnd = { latestOnDragEnd() },
+                    onDragCancel = { latestOnDragEnd() },
+                )
+            }
             .clickable { onOpenNowPlaying() },
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 5.dp, bottom = 3.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(34.dp)
+                        .height(3.dp)
+                        .clip(CircleShape)
+                        .background(SubcolabColors.BorderSubtle.copy(alpha = 0.85f)),
+                )
+            }
             LinearProgressIndicator(
                 progress = { fraction },
                 modifier = Modifier
@@ -1407,6 +1451,9 @@ fun NowPlayingSheetDialog(
     musicState: MusicPlaybackState,
     trackLyricsStates: Map<String, TrackLyricsState>,
     initialTab: Int,
+    sheetRevealFraction: Float = 1f,
+    onDragSheetDeltaPx: (Float) -> Unit = {},
+    onDragSheetEnd: () -> Unit = {},
     onDismiss: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSeekTo: (Long) -> Unit,
@@ -1432,9 +1479,26 @@ fun NowPlayingSheetDialog(
         return
     }
 
+    val coroutineScope = rememberCoroutineScope()
     var activeTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubMs by remember { mutableFloatStateOf(0f) }
+
+    val latestOnDragSheetDelta by rememberUpdatedState(onDragSheetDeltaPx)
+    val latestOnDragSheetEnd by rememberUpdatedState(onDragSheetEnd)
+    val latestSheetReveal by rememberUpdatedState(sheetRevealFraction)
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+
+    val queue = musicState.queue
+    val curIdx = musicState.currentIndex
+    val prevIdx = if (queue.size > 1 && curIdx in queue.indices) {
+        (curIdx - 1 + queue.size) % queue.size
+    } else -1
+    val nextIdx = if (queue.size > 1 && curIdx in queue.indices && !musicState.isShuffle) {
+        (curIdx + 1) % queue.size
+    } else -1
+    val prevTrack = queue.getOrNull(prevIdx)
+    val nextTrack = queue.getOrNull(nextIdx)
 
     val artBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = track.coverArtPath) {
         val path = track.coverArtPath
@@ -1444,26 +1508,67 @@ fun NowPlayingSheetDialog(
             }
         } else null
     }
+    val prevArtBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = prevTrack?.coverArtPath) {
+        val path = prevTrack?.coverArtPath
+        value = if (!path.isNullOrBlank()) {
+            withContext(Dispatchers.IO) {
+                runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+            }
+        } else null
+    }
+    val nextArtBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = nextTrack?.coverArtPath) {
+        val path = nextTrack?.coverArtPath
+        value = if (!path.isNullOrBlank()) {
+            withContext(Dispatchers.IO) {
+                runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+            }
+        } else null
+    }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+    Surface(
+        color = SubcolabColors.Obsidian,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .padding(top = 8.dp),
     ) {
-        Surface(
-            color = SubcolabColors.Obsidian,
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.92f),
+                .fillMaxSize()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
         ) {
+            // Draggable Handle + Segmented View Switcher (Player | Lyrics | Up Next)
             Column(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .fillMaxWidth()
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures(
+                            onVerticalDrag = { change, dragAmount ->
+                                change.consume()
+                                latestOnDragSheetDelta(dragAmount)
+                            },
+                            onDragEnd = { latestOnDragSheetEnd() },
+                            onDragCancel = { latestOnDragSheetEnd() },
+                        )
+                    },
             ) {
-                // Header + Segmented View Switcher (Player | Lyrics | Up Next)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(42.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(SubcolabColors.BorderSubtle),
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1485,252 +1590,441 @@ fun NowPlayingSheetDialog(
                         }
                     }
                     IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "Minimize player", tint = SubcolabColors.TextSecondary)
+                        Icon(
+                            Icons.Default.KeyboardArrowDown,
+                            contentDescription = "Minimize player",
+                            tint = SubcolabColors.TextSecondary,
+                        )
                     }
                 }
+            }
 
-                Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
-                when (activeTab) {
-                    // Tab 0: Full Music Player Controls (with Swipe Gestures)
+            AnimatedContent(
+                targetState = activeTab,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                transitionSpec = {
+                    when {
+                        initialState == 0 && targetState == 2 -> {
+                            (slideInVertically(tween(240)) { it / 2 } + fadeIn(tween(220)))
+                                .togetherWith(slideOutVertically(tween(200)) { -it / 4 } + fadeOut(tween(180)))
+                        }
+                        initialState == 2 && targetState == 0 -> {
+                            (slideInVertically(tween(240)) { -it / 2 } + fadeIn(tween(220)))
+                                .togetherWith(slideOutVertically(tween(200)) { it / 4 } + fadeOut(tween(180)))
+                        }
+                        targetState > initialState -> {
+                            (slideInHorizontally(tween(230)) { it / 2 } + fadeIn(tween(210)))
+                                .togetherWith(slideOutHorizontally(tween(190)) { -it / 3 } + fadeOut(tween(170)))
+                        }
+                        else -> {
+                            (slideInHorizontally(tween(230)) { -it / 2 } + fadeIn(tween(210)))
+                                .togetherWith(slideOutHorizontally(tween(190)) { it / 3 } + fadeOut(tween(170)))
+                        }
+                    }
+                },
+                label = "now_playing_tab_transition",
+            ) { currentTab ->
+                when (currentTab) {
+                    // Tab 0: Full Music Player Controls with Interactive Drag Animations
                     0 -> {
                         val latestOnNext by rememberUpdatedState(onNext)
                         val latestOnPrev by rememberUpdatedState(onPrevious)
-                        val latestOnDismiss by rememberUpdatedState(onDismiss)
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .pointerInput(track.id) {
-                                    var totalDx = 0f
-                                    var totalDy = 0f
-                                    detectDragGestures(
-                                        onDragStart = {
-                                            totalDx = 0f
-                                            totalDy = 0f
-                                        },
-                                        onDrag = { _, dragAmount ->
-                                            totalDx += dragAmount.x
-                                            totalDy += dragAmount.y
-                                        },
-                                        onDragEnd = {
-                                            val absX = kotlin.math.abs(totalDx)
-                                            val absY = kotlin.math.abs(totalDy)
-                                            when {
-                                                absX > absY && absX > 90f -> {
-                                                    if (totalDx < 0f) latestOnNext() else latestOnPrev()
-                                                }
-                                                absY > absX && totalDy > 90f -> latestOnDismiss()
-                                                absY > absX && totalDy < -90f -> activeTab = 2
-                                            }
-                                        },
-                                    )
-                                },
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Surface(
-                                color = SubcolabColors.SurfaceDark,
-                                shape = RoundedCornerShape(22.dp),
-                                border = BorderStroke(1.5.dp, SubcolabColors.SagePrimary.copy(alpha = 0.5f)),
-                                modifier = Modifier.size(210.dp),
-                            ) {
-                                if (artBitmap != null) {
-                                    Image(
-                                        bitmap = artBitmap!!,
-                                        contentDescription = track.title,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize(),
-                                    )
-                                } else {
-                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                                        Icon(
-                                            imageVector = Icons.Default.MusicNote,
-                                            contentDescription = null,
-                                            tint = SubcolabColors.SagePrimary,
-                                            modifier = Modifier.size(72.dp),
-                                        )
-                                    }
-                                }
-                            }
+                        val latestOnJump by rememberUpdatedState(onJumpToQueueIndex)
+                        val queuePullPx = remember { Animatable(0f) }
+
+                        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                            val containerHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
 
                             Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        translationY = queuePullPx.value * 0.35f
+                                        val pullFraction = (-queuePullPx.value / 280f).coerceIn(0f, 1f)
+                                        alpha = 1f - pullFraction * 0.45f
+                                    }
+                                    .pointerInput(track.id) {
+                                        detectVerticalDragGestures(
+                                            onVerticalDrag = { change, dragAmount ->
+                                                change.consume()
+                                                if (latestSheetReveal < 0.995f || (dragAmount > 0f && queuePullPx.value >= -1f)) {
+                                                    latestOnDragSheetDelta(dragAmount)
+                                                } else {
+                                                    coroutineScope.launch {
+                                                        queuePullPx.snapTo((queuePullPx.value + dragAmount).coerceIn(-360f, 0f))
+                                                    }
+                                                }
+                                            },
+                                            onDragEnd = {
+                                                if (latestSheetReveal < 0.995f) {
+                                                    latestOnDragSheetEnd()
+                                                }
+                                                coroutineScope.launch {
+                                                    if (queuePullPx.value < -95f) {
+                                                        queuePullPx.snapTo(0f)
+                                                        activeTab = 2
+                                                    } else {
+                                                        queuePullPx.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f))
+                                                    }
+                                                }
+                                            },
+                                            onDragCancel = {
+                                                if (latestSheetReveal < 0.995f) {
+                                                    latestOnDragSheetEnd()
+                                                }
+                                                coroutineScope.launch {
+                                                    queuePullPx.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f))
+                                                }
+                                            },
+                                        )
+                                    },
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                                verticalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Text(
-                                    text = track.title,
-                                    color = SubcolabColors.TextPrimary,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 18.sp,
-                                    maxLines = 2,
-                                    textAlign = TextAlign.Center,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = buildList {
-                                        track.artist?.takeIf { it.isNotBlank() }?.let { add(it) }
-                                        add(track.qualityLabel ?: track.ext.uppercase())
-                                    }.joinToString(" • "),
-                                    color = SubcolabColors.TextSecondary,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                                // Sideways-Draggable Song Carousel (Shows Previous / Current / Next Song Live!)
+                                BoxWithConstraints(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f, fill = false)
+                                        .clipToBounds(),
+                                ) {
+                                    val cardWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                                    val trackDragX = remember(track.id) { Animatable(0f) }
 
-                            // Scrubbable Progress Slider
-                            val durMs = musicState.durationMs.coerceAtLeast(track.durationMs).coerceAtLeast(1L)
-                            val displayPos = if (isScrubbing) scrubMs else musicState.positionMs.coerceIn(0L, durMs).toFloat()
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                Slider(
-                                    value = displayPos.coerceIn(0f, durMs.toFloat()),
-                                    onValueChange = {
-                                        isScrubbing = true
-                                        scrubMs = it
-                                    },
-                                    onValueChangeFinished = {
-                                        isScrubbing = false
-                                        onSeekTo(scrubMs.toLong())
-                                    },
-                                    valueRange = 0f..durMs.toFloat(),
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = SubcolabColors.SagePrimary,
-                                        activeTrackColor = SubcolabColors.SagePrimary,
-                                        inactiveTrackColor = SubcolabColors.SurfaceElevated,
-                                    ),
-                                )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .pointerInput(track.id, prevIdx, nextIdx, musicState.isShuffle) {
+                                                detectHorizontalDragGestures(
+                                                    onHorizontalDrag = { change, dragAmount ->
+                                                        change.consume()
+                                                        coroutineScope.launch {
+                                                            trackDragX.snapTo(
+                                                                (trackDragX.value + dragAmount).coerceIn(-cardWidthPx, cardWidthPx),
+                                                            )
+                                                        }
+                                                    },
+                                                    onDragEnd = {
+                                                        coroutineScope.launch {
+                                                            val dx = trackDragX.value
+                                                            val threshold = cardWidthPx * 0.22f
+                                                            when {
+                                                                dx < -threshold && queue.isNotEmpty() -> {
+                                                                    trackDragX.animateTo(-cardWidthPx, tween(160))
+                                                                    if (nextIdx >= 0 && !musicState.isShuffle) {
+                                                                        latestOnJump(nextIdx)
+                                                                    } else {
+                                                                        latestOnNext()
+                                                                    }
+                                                                    trackDragX.snapTo(0f)
+                                                                }
+                                                                dx > threshold && queue.isNotEmpty() -> {
+                                                                    trackDragX.animateTo(cardWidthPx, tween(160))
+                                                                    if (prevIdx >= 0) {
+                                                                        latestOnJump(prevIdx)
+                                                                    } else {
+                                                                        latestOnPrev()
+                                                                    }
+                                                                    trackDragX.snapTo(0f)
+                                                                }
+                                                                else -> {
+                                                                    trackDragX.animateTo(
+                                                                        0f,
+                                                                        spring(dampingRatio = 0.82f, stiffness = 440f),
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    onDragCancel = {
+                                                        coroutineScope.launch {
+                                                            trackDragX.animateTo(
+                                                                0f,
+                                                                spring(dampingRatio = 0.82f, stiffness = 440f),
+                                                            )
+                                                        }
+                                                    },
+                                                )
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        val prevHintTrack = prevTrack ?: if (queue.size > 1) track else null
+                                        val nextHintTrack = nextTrack ?: if (queue.size > 1) track else null
+
+                                        if (trackDragX.value > 2f && prevHintTrack != null) {
+                                            val p = (trackDragX.value / cardWidthPx).coerceIn(0f, 1f)
+                                            PlayerTrackHeroCard(
+                                                track = prevHintTrack,
+                                                artBitmap = if (prevHintTrack.id == prevTrack?.id) prevArtBitmap else null,
+                                                swipeLabel = "Previous Track",
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .graphicsLayer {
+                                                        translationX = trackDragX.value - cardWidthPx
+                                                        alpha = 0.35f + 0.65f * p
+                                                        val s = 0.90f + 0.10f * p
+                                                        scaleX = s
+                                                        scaleY = s
+                                                    },
+                                            )
+                                        }
+
+                                        PlayerTrackHeroCard(
+                                            track = track,
+                                            artBitmap = artBitmap,
+                                            swipeLabel = null,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .graphicsLayer {
+                                                    val p = (kotlin.math.abs(trackDragX.value) / cardWidthPx).coerceIn(0f, 1f)
+                                                    translationX = trackDragX.value
+                                                    alpha = 1f - 0.35f * p
+                                                    val s = 1f - 0.08f * p
+                                                    scaleX = s
+                                                    scaleY = s
+                                                },
+                                        )
+
+                                        if (trackDragX.value < -2f && nextHintTrack != null) {
+                                            val p = (-trackDragX.value / cardWidthPx).coerceIn(0f, 1f)
+                                            PlayerTrackHeroCard(
+                                                track = nextHintTrack,
+                                                artBitmap = if (nextHintTrack.id == nextTrack?.id) nextArtBitmap else null,
+                                                swipeLabel = if (musicState.isShuffle) "Next Shuffle" else "Next Track",
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .graphicsLayer {
+                                                        translationX = trackDragX.value + cardWidthPx
+                                                        alpha = 0.35f + 0.65f * p
+                                                        val s = 0.90f + 0.10f * p
+                                                        scaleX = s
+                                                        scaleY = s
+                                                    },
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Scrubbable Progress Slider
+                                val durMs = musicState.durationMs.coerceAtLeast(track.durationMs).coerceAtLeast(1L)
+                                val displayPos = if (isScrubbing) scrubMs else musicState.positionMs.coerceIn(0L, durMs).toFloat()
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Slider(
+                                        value = displayPos.coerceIn(0f, durMs.toFloat()),
+                                        onValueChange = {
+                                            isScrubbing = true
+                                            scrubMs = it
+                                        },
+                                        onValueChangeFinished = {
+                                            isScrubbing = false
+                                            onSeekTo(scrubMs.toLong())
+                                        },
+                                        valueRange = 0f..durMs.toFloat(),
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = SubcolabColors.SagePrimary,
+                                            activeTrackColor = SubcolabColors.SagePrimary,
+                                            inactiveTrackColor = SubcolabColors.SurfaceElevated,
+                                        ),
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(formatDurationMs(displayPos.toLong()), fontSize = 12.sp, color = SubcolabColors.TextSecondary)
+                                        Text(formatDurationMs(durMs), fontSize = 12.sp, color = SubcolabColors.TextSecondary)
+                                    }
+                                }
+
+                                // Main Transport Buttons
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(formatDurationMs(displayPos.toLong()), fontSize = 12.sp, color = SubcolabColors.TextSecondary)
-                                    Text(formatDurationMs(durMs), fontSize = 12.sp, color = SubcolabColors.TextSecondary)
-                                }
-                            }
-
-                            // Main Transport Buttons
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceEvenly,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                IconButton(onClick = onToggleShuffle) {
-                                    Icon(
-                                        imageVector = Icons.Default.Shuffle,
-                                        contentDescription = "Shuffle",
-                                        tint = if (musicState.isShuffle) SubcolabColors.GpuCyan else SubcolabColors.TextSecondary,
-                                    )
-                                }
-                                IconButton(onClick = onPrevious, modifier = Modifier.size(48.dp)) {
-                                    Icon(
-                                        imageVector = Icons.Default.SkipPrevious,
-                                        contentDescription = "Previous",
-                                        tint = SubcolabColors.TextPrimary,
-                                        modifier = Modifier.size(34.dp),
-                                    )
-                                }
-                                Surface(
-                                    onClick = onTogglePlayPause,
-                                    shape = CircleShape,
-                                    color = SubcolabColors.SagePrimary,
-                                    modifier = Modifier.size(66.dp),
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
+                                    IconButton(onClick = onToggleShuffle) {
                                         Icon(
-                                            imageVector = if (musicState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                            contentDescription = "Play or Pause",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(36.dp),
+                                            imageVector = Icons.Default.Shuffle,
+                                            contentDescription = "Shuffle",
+                                            tint = if (musicState.isShuffle) SubcolabColors.GpuCyan else SubcolabColors.TextSecondary,
+                                        )
+                                    }
+                                    IconButton(onClick = onPrevious, modifier = Modifier.size(48.dp)) {
+                                        Icon(
+                                            imageVector = Icons.Default.SkipPrevious,
+                                            contentDescription = "Previous",
+                                            tint = SubcolabColors.TextPrimary,
+                                            modifier = Modifier.size(34.dp),
+                                        )
+                                    }
+                                    Surface(
+                                        onClick = onTogglePlayPause,
+                                        shape = CircleShape,
+                                        color = SubcolabColors.SagePrimary,
+                                        modifier = Modifier.size(66.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = if (musicState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                                contentDescription = "Play or Pause",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(36.dp),
+                                            )
+                                        }
+                                    }
+                                    IconButton(onClick = onNext, modifier = Modifier.size(48.dp)) {
+                                        Icon(
+                                            imageVector = Icons.Default.SkipNext,
+                                            contentDescription = "Next",
+                                            tint = SubcolabColors.TextPrimary,
+                                            modifier = Modifier.size(34.dp),
+                                        )
+                                    }
+                                    IconButton(onClick = onCycleRepeat) {
+                                        Icon(
+                                            imageVector = if (musicState.repeatMode == RepeatMode.ONE) {
+                                                Icons.Default.RepeatOne
+                                            } else {
+                                                Icons.Default.Repeat
+                                            },
+                                            contentDescription = "Repeat Mode",
+                                            tint = if (musicState.repeatMode != RepeatMode.OFF) {
+                                                SubcolabColors.GpuCyan
+                                            } else {
+                                                SubcolabColors.TextSecondary
+                                            },
                                         )
                                     }
                                 }
-                                IconButton(onClick = onNext, modifier = Modifier.size(48.dp)) {
-                                    Icon(
-                                        imageVector = Icons.Default.SkipNext,
-                                        contentDescription = "Next",
-                                        tint = SubcolabColors.TextPrimary,
-                                        modifier = Modifier.size(34.dp),
-                                    )
+
+                                // Utility Row: Lyrics Button, Speed Button, Up Next Queue, Stop
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { activeTab = 1 },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (musicState.lyrics.isNotEmpty()) SubcolabColors.GpuCyan.copy(alpha = 0.7f)
+                                            else SubcolabColors.BorderSubtle,
+                                        ),
+                                    ) {
+                                        Icon(Icons.Default.Subtitles, contentDescription = null, modifier = Modifier.size(16.dp), tint = SubcolabColors.GpuCyan)
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Lyrics", fontSize = 12.sp, color = SubcolabColors.GpuCyan)
+                                    }
+
+                                    val speedOptions = listOf(1.0f, 1.25f, 1.5f, 0.75f)
+                                    OutlinedButton(
+                                        onClick = {
+                                            val nextSpeedIdx = (speedOptions.indexOfFirst { kotlin.math.abs(it - musicState.playbackSpeed) < 0.05f } + 1) % speedOptions.size
+                                            onSetSpeed(speedOptions[nextSpeedIdx])
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                                    ) {
+                                        Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("${musicState.playbackSpeed}x", fontSize = 12.sp)
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = { activeTab = 2 },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Queue", fontSize = 12.sp)
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            onStop()
+                                            latestOnDismiss()
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                        border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.6f)),
+                                    ) {
+                                        Icon(Icons.Default.Stop, contentDescription = "Stop", tint = SubcolabColors.DangerRed, modifier = Modifier.size(16.dp))
+                                    }
                                 }
-                                IconButton(onClick = onCycleRepeat) {
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp, bottom = 2.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     Icon(
-                                        imageVector = if (musicState.repeatMode == RepeatMode.ONE) {
-                                            Icons.Default.RepeatOne
-                                        } else {
-                                            Icons.Default.Repeat
-                                        },
-                                        contentDescription = "Repeat Mode",
-                                        tint = if (musicState.repeatMode != RepeatMode.OFF) {
-                                            SubcolabColors.GpuCyan
-                                        } else {
-                                            SubcolabColors.TextSecondary
-                                        },
+                                        Icons.Default.KeyboardArrowUp,
+                                        contentDescription = null,
+                                        tint = SubcolabColors.TextSecondary,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (nextTrack != null) "Swipe up for Up Next: ${nextTrack.title}" else "Swipe up for Up Next Queue",
+                                        fontSize = 11.sp,
+                                        color = SubcolabColors.TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
 
-                            // Utility Row: Lyrics Button, Speed Button, Up Next Queue, Stop
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                OutlinedButton(
-                                    onClick = { activeTab = 1 },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (musicState.lyrics.isNotEmpty()) SubcolabColors.GpuCyan.copy(alpha = 0.7f)
-                                        else SubcolabColors.BorderSubtle,
-                                    ),
+                            // Live Rising Preview Drawer When Pulling UP Toward Up Next Queue
+                            if (queuePullPx.value < -6f) {
+                                val pullProgress = (-queuePullPx.value / 150f).coerceIn(0f, 1f)
+                                Surface(
+                                    color = SubcolabColors.SurfaceDark,
+                                    shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                                    border = BorderStroke(1.dp, SubcolabColors.SagePrimary.copy(alpha = 0.6f)),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .graphicsLayer {
+                                            translationY = (1f - pullProgress) * (containerHeightPx * 0.35f)
+                                            alpha = pullProgress
+                                        },
                                 ) {
-                                    Icon(Icons.Default.Subtitles, contentDescription = null, modifier = Modifier.size(16.dp), tint = SubcolabColors.GpuCyan)
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Lyrics", fontSize = 12.sp, color = SubcolabColors.GpuCyan)
-                                }
-
-                                val speedOptions = listOf(1.0f, 1.25f, 1.5f, 0.75f)
-                                OutlinedButton(
-                                    onClick = {
-                                        val nextIdx = (speedOptions.indexOfFirst { kotlin.math.abs(it - musicState.playbackSpeed) < 0.05f } + 1) % speedOptions.size
-                                        onSetSpeed(speedOptions[nextIdx])
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
-                                ) {
-                                    Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("${musicState.playbackSpeed}x", fontSize = 12.sp)
-                                }
-
-                                OutlinedButton(
-                                    onClick = { activeTab = 2 },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Queue", fontSize = 12.sp)
-                                }
-
-                                OutlinedButton(
-                                    onClick = {
-                                        onStop()
-                                        onDismiss()
-                                    },
-                                    shape = RoundedCornerShape(12.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                                    border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.6f)),
-                                ) {
-                                    Icon(Icons.Default.Stop, contentDescription = "Stop", tint = SubcolabColors.DangerRed, modifier = Modifier.size(16.dp))
+                                    Column(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = if (queuePullPx.value < -95f) "Release to open Up Next (${queue.size})" else "Up Next (${queue.size})",
+                                            color = SubcolabColors.GpuCyan,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        val previewStart = (curIdx + 1).coerceAtLeast(0)
+                                        val upcoming = if (previewStart < queue.size) {
+                                            queue.subList(previewStart, minOf(previewStart + 3, queue.size))
+                                        } else queue.take(3)
+                                        upcoming.forEach { upTrack ->
+                                            Text(
+                                                text = "• ${upTrack.title}",
+                                                color = SubcolabColors.TextPrimary,
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                            Spacer(modifier = Modifier.height(6.dp))
                         }
                     }
 
@@ -1754,11 +2048,11 @@ fun NowPlayingSheetDialog(
                         )
                     }
 
-                    // Tab 2: Interactive Up Next Queue (Drag-and-Drop Reorder + Swipe-to-Remove)
+                    // Tab 2: Rock-Solid Drag-and-Drop Queue (Outer LazyColumn Gesture + Swipe-to-Remove)
                     else -> {
-                        val latestQueue by rememberUpdatedState(musicState.queue)
-                        val rowHeightPx = with(LocalDensity.current) { 64.dp.toPx() }
-                        var draggedKey by remember { mutableStateOf<String?>(null) }
+                        val queueListState = rememberLazyListState()
+                        val latestOnMove by rememberUpdatedState(onMoveQueueItem)
+                        var draggedIndex by remember { mutableStateOf<Int?>(null) }
                         var dragOffsetY by remember { mutableFloatStateOf(0f) }
 
                         val seenCounts = HashMap<String, Int>()
@@ -1770,12 +2064,26 @@ fun NowPlayingSheetDialog(
 
                         Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .pointerInput(Unit) {
+                                        var pullDown = 0f
+                                        detectVerticalDragGestures(
+                                            onDragStart = { pullDown = 0f },
+                                            onVerticalDrag = { change, dragAmount ->
+                                                change.consume()
+                                                pullDown += dragAmount
+                                            },
+                                            onDragEnd = {
+                                                if (pullDown > 70f) activeTab = 0
+                                            },
+                                        )
+                                    },
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "Up Next (${musicState.queue.size}) • Drag to reorder • Swipe to remove",
+                                    text = "Up Next (${musicState.queue.size}) • Hold & drag to reorder • Swipe to remove",
                                     fontSize = 11.sp,
                                     color = SubcolabColors.TextSecondary,
                                     fontWeight = FontWeight.SemiBold,
@@ -1798,7 +2106,63 @@ fun NowPlayingSheetDialog(
                             }
 
                             LazyColumn(
-                                modifier = Modifier.weight(1f),
+                                state = queueListState,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .pointerInput(queueListState) {
+                                        detectDragGesturesAfterLongPress(
+                                            onDragStart = { offset ->
+                                                val hitItem = queueListState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                                                    offset.y >= item.offset && offset.y <= item.offset + item.size
+                                                }
+                                                draggedIndex = hitItem?.index
+                                                dragOffsetY = 0f
+                                            },
+                                            onDragEnd = {
+                                                draggedIndex = null
+                                                dragOffsetY = 0f
+                                            },
+                                            onDragCancel = {
+                                                draggedIndex = null
+                                                dragOffsetY = 0f
+                                            },
+                                            onDrag = { change, dragAmount ->
+                                                change.consume()
+                                                val curIdx = draggedIndex ?: return@detectDragGesturesAfterLongPress
+                                                dragOffsetY += dragAmount.y
+
+                                                val visible = queueListState.layoutInfo.visibleItemsInfo
+                                                val curInfo = visible.firstOrNull { it.index == curIdx }
+                                                    ?: return@detectDragGesturesAfterLongPress
+                                                val curCenterY = curInfo.offset + curInfo.size / 2f + dragOffsetY
+
+                                                val nextInfo = visible.firstOrNull { it.index == curIdx + 1 }
+                                                if (nextInfo != null && curCenterY > nextInfo.offset + nextInfo.size / 2f) {
+                                                    latestOnMove(curIdx, curIdx + 1)
+                                                    draggedIndex = curIdx + 1
+                                                    dragOffsetY -= (nextInfo.offset - curInfo.offset).toFloat()
+                                                } else {
+                                                    val prevInfo = visible.firstOrNull { it.index == curIdx - 1 }
+                                                    if (prevInfo != null && curCenterY < prevInfo.offset + prevInfo.size / 2f) {
+                                                        latestOnMove(curIdx, curIdx - 1)
+                                                        draggedIndex = curIdx - 1
+                                                        dragOffsetY += (curInfo.offset - prevInfo.offset).toFloat()
+                                                    }
+                                                }
+
+                                                val viewportEnd = queueListState.layoutInfo.viewportEndOffset
+                                                val viewportStart = queueListState.layoutInfo.viewportStartOffset
+                                                when {
+                                                    curCenterY > viewportEnd - 72f -> {
+                                                        coroutineScope.launch { queueListState.scrollBy(16f) }
+                                                    }
+                                                    curCenterY < viewportStart + 72f -> {
+                                                        coroutineScope.launch { queueListState.scrollBy(-16f) }
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    },
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 itemsIndexed(
@@ -1806,10 +2170,10 @@ fun NowPlayingSheetDialog(
                                     key = { _, pair -> pair.first },
                                 ) { idx, (stableKey, qTrack) ->
                                     val isCurrent = idx == musicState.currentIndex
-                                    val isBeingDragged = draggedKey == stableKey
+                                    val isBeingDragged = draggedIndex == idx
                                     val dismissState = rememberSwipeToDismissBoxState(
                                         confirmValueChange = { value ->
-                                            if (draggedKey == null &&
+                                            if (draggedIndex == null &&
                                                 (value == SwipeToDismissBoxValue.StartToEnd ||
                                                     value == SwipeToDismissBoxValue.EndToStart)
                                             ) {
@@ -1828,60 +2192,31 @@ fun NowPlayingSheetDialog(
                                                 translationY = if (isBeingDragged) dragOffsetY else 0f
                                                 scaleX = if (isBeingDragged) 1.02f else 1f
                                                 scaleY = if (isBeingDragged) 1.02f else 1f
-                                            }
-                                            .pointerInput(stableKey) {
-                                                detectDragGesturesAfterLongPress(
-                                                    onDragStart = {
-                                                        draggedKey = stableKey
-                                                        dragOffsetY = 0f
-                                                    },
-                                                    onDragEnd = {
-                                                        draggedKey = null
-                                                        dragOffsetY = 0f
-                                                    },
-                                                    onDragCancel = {
-                                                        draggedKey = null
-                                                        dragOffsetY = 0f
-                                                    },
-                                                    onDrag = { change, dragAmount ->
-                                                        change.consume()
-                                                        dragOffsetY += dragAmount.y
-                                                        var curIdx = keyedQueue.indexOfFirst { it.first == stableKey }
-                                                        if (curIdx < 0) return@detectDragGesturesAfterLongPress
-                                                        while (dragOffsetY > rowHeightPx && curIdx < latestQueue.lastIndex) {
-                                                            val nextIdx = curIdx + 1
-                                                            onMoveQueueItem(curIdx, nextIdx)
-                                                            curIdx = nextIdx
-                                                            dragOffsetY -= rowHeightPx
-                                                        }
-                                                        while (dragOffsetY < -rowHeightPx && curIdx > 0) {
-                                                            val prevIdx = curIdx - 1
-                                                            onMoveQueueItem(curIdx, prevIdx)
-                                                            curIdx = prevIdx
-                                                            dragOffsetY += rowHeightPx
-                                                        }
-                                                    },
-                                                )
                                             },
                                     ) {
                                         SwipeToDismissBox(
                                             state = dismissState,
-                                            enableDismissFromStartToEnd = draggedKey == null,
-                                            enableDismissFromEndToStart = draggedKey == null,
+                                            enableDismissFromStartToEnd = draggedIndex == null,
+                                            enableDismissFromEndToStart = draggedIndex == null,
                                             backgroundContent = {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .clip(RoundedCornerShape(10.dp))
-                                                        .background(SubcolabColors.DangerRed.copy(alpha = 0.25f))
-                                                        .padding(horizontal = 16.dp),
-                                                    contentAlignment = Alignment.CenterEnd,
+                                                if (draggedIndex == null &&
+                                                    dismissState.dismissDirection != SwipeToDismissBoxValue.Settled
                                                 ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.DeleteForever,
-                                                        contentDescription = "Remove from queue",
-                                                        tint = SubcolabColors.DangerRed,
-                                                    )
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .clip(RoundedCornerShape(10.dp))
+                                                            .background(SubcolabColors.DangerRed.copy(alpha = 0.22f))
+                                                            .padding(horizontal = 16.dp),
+                                                        contentAlignment = Alignment.CenterEnd,
+                                                    ) {
+                                                        Text(
+                                                            text = "Remove",
+                                                            color = SubcolabColors.DangerRed,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                        )
+                                                    }
                                                 }
                                             },
                                         ) {
@@ -1889,7 +2224,7 @@ fun NowPlayingSheetDialog(
                                                 onClick = { onJumpToQueueIndex(idx) },
                                                 color = when {
                                                     isBeingDragged -> SubcolabColors.SurfaceElevated
-                                                    isCurrent -> SubcolabColors.SagePrimary.copy(alpha = 0.2f)
+                                                    isCurrent -> Color(0xFF1F2F28)
                                                     else -> SubcolabColors.SurfaceDark
                                                 },
                                                 shape = RoundedCornerShape(10.dp),
@@ -1897,7 +2232,7 @@ fun NowPlayingSheetDialog(
                                                     1.dp,
                                                     when {
                                                         isBeingDragged -> SubcolabColors.GpuCyan
-                                                        isCurrent -> SubcolabColors.SagePrimary.copy(alpha = 0.7f)
+                                                        isCurrent -> SubcolabColors.SagePrimary.copy(alpha = 0.75f)
                                                         else -> SubcolabColors.BorderSubtle.copy(alpha = 0.6f)
                                                     },
                                                 ),
@@ -1906,50 +2241,15 @@ fun NowPlayingSheetDialog(
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                        .padding(horizontal = 10.dp, vertical = 10.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                 ) {
                                                     Icon(
                                                         imageVector = Icons.Default.DragHandle,
-                                                        contentDescription = "Drag to reorder",
-                                                        tint = SubcolabColors.TextSecondary,
-                                                        modifier = Modifier
-                                                            .size(20.dp)
-                                                            .pointerInput(stableKey) {
-                                                                detectVerticalDragGestures(
-                                                                    onDragStart = {
-                                                                        draggedKey = stableKey
-                                                                        dragOffsetY = 0f
-                                                                    },
-                                                                    onDragEnd = {
-                                                                        draggedKey = null
-                                                                        dragOffsetY = 0f
-                                                                    },
-                                                                    onDragCancel = {
-                                                                        draggedKey = null
-                                                                        dragOffsetY = 0f
-                                                                    },
-                                                                    onVerticalDrag = { change, deltaY ->
-                                                                        change.consume()
-                                                                        dragOffsetY += deltaY
-                                                                        var curIdx = keyedQueue.indexOfFirst { it.first == stableKey }
-                                                                        if (curIdx < 0) return@detectVerticalDragGestures
-                                                                        while (dragOffsetY > rowHeightPx && curIdx < latestQueue.lastIndex) {
-                                                                            val nextIdx = curIdx + 1
-                                                                            onMoveQueueItem(curIdx, nextIdx)
-                                                                            curIdx = nextIdx
-                                                                            dragOffsetY -= rowHeightPx
-                                                                        }
-                                                                        while (dragOffsetY < -rowHeightPx && curIdx > 0) {
-                                                                            val prevIdx = curIdx - 1
-                                                                            onMoveQueueItem(curIdx, prevIdx)
-                                                                            curIdx = prevIdx
-                                                                            dragOffsetY += rowHeightPx
-                                                                        }
-                                                                    },
-                                                                )
-                                                            },
+                                                        contentDescription = "Hold & drag to reorder",
+                                                        tint = if (isBeingDragged) SubcolabColors.GpuCyan else SubcolabColors.TextSecondary,
+                                                        modifier = Modifier.size(20.dp),
                                                     )
                                                     Text(
                                                         text = "${idx + 1}",
@@ -1977,28 +2277,6 @@ fun NowPlayingSheetDialog(
                                                             overflow = TextOverflow.Ellipsis,
                                                         )
                                                     }
-                                                    IconButton(
-                                                        onClick = { onMoveQueueItem(idx, idx - 1) },
-                                                        enabled = idx > 0,
-                                                        modifier = Modifier.size(28.dp),
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Default.ArrowUpward,
-                                                            contentDescription = "Move Up",
-                                                            modifier = Modifier.size(15.dp),
-                                                        )
-                                                    }
-                                                    IconButton(
-                                                        onClick = { onMoveQueueItem(idx, idx + 1) },
-                                                        enabled = idx < musicState.queue.lastIndex,
-                                                        modifier = Modifier.size(28.dp),
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Default.ArrowDownward,
-                                                            contentDescription = "Move Down",
-                                                            modifier = Modifier.size(15.dp),
-                                                        )
-                                                    }
                                                 }
                                             }
                                         }
@@ -2009,6 +2287,79 @@ fun NowPlayingSheetDialog(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PlayerTrackHeroCard(
+    track: AudioTrackItem,
+    artBitmap: ImageBitmap?,
+    swipeLabel: String?,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier.padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (!swipeLabel.isNullOrBlank()) {
+            Text(
+                text = swipeLabel,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SubcolabColors.GpuCyan,
+            )
+        }
+        Surface(
+            color = SubcolabColors.SurfaceDark,
+            shape = RoundedCornerShape(22.dp),
+            border = BorderStroke(1.5.dp, SubcolabColors.SagePrimary.copy(alpha = 0.5f)),
+            modifier = Modifier.size(210.dp),
+        ) {
+            if (artBitmap != null) {
+                Image(
+                    bitmap = artBitmap,
+                    contentDescription = track.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                    Icon(
+                        imageVector = Icons.Default.MusicNote,
+                        contentDescription = null,
+                        tint = SubcolabColors.SagePrimary,
+                        modifier = Modifier.size(72.dp),
+                    )
+                }
+            }
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+        ) {
+            Text(
+                text = track.title,
+                color = SubcolabColors.TextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                maxLines = 2,
+                textAlign = TextAlign.Center,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = buildList {
+                    track.artist?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    add(track.qualityLabel ?: track.ext.uppercase())
+                }.joinToString(" • "),
+                color = SubcolabColors.TextSecondary,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

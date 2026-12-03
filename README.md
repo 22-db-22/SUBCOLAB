@@ -35,12 +35,11 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 | **Sites With Built-In Translation *(Optional Fallback)*** | **X (Twitter)**, **YouTube** (`watch`, `shorts`, `live`) | Handy fallback when creator captions or built-in auto-translate are disabled, missing, or inaccurate |
 
 > [!TIP]
-> **Redirect Link Unwrapping & Instant GPU Warmup:** SUBCOLAB automatically unwraps Google, Instagram, and Facebook redirect URLs (`google.com/goto?url=...`, `l.instagram.com`, etc.), pre-warms your Colab T4 GPU and Whisper weights in the background after sign-in or Share popup open, and reuses warm sessions across videos.
+> **Redirect Unwrapping & On-Demand Colab T4 GPU:** SUBCOLAB automatically unwraps Google, Instagram, and Facebook redirect URLs (`google.com/goto?url=...`, `l.instagram.com`, etc.) and keeps your Colab T4 GPU completely idle until you explicitly launch AI subtitle translation or Whisper AI lyrics—so direct video/music downloads and local playback consume zero GPU quota.
 
 ---
 
 ## Screenshots
-## ScreenShots
 <p align="center">
   <img width="200" alt="Home Screen" src="https://github.com/user-attachments/assets/7cc933db-1305-4d4b-aa64-fe8dc1775b59" />
   <img width="200" alt="Share Overlay" src="public/assets/aistudio/Screenshot_20261121_150002_SUBCOLAB_e7447ca1.jpg" />
@@ -57,6 +56,16 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 
 ---
 
+## What's New in `v2.0` (Compared to `v1.0`)
+
+- **Full Built-In Music Player Tab (`Audio`)**: `v1.0` focused purely on translated video streams and downloads; `v2.0` adds a complete music library & player with **All Songs / Folders / Playlists / Artists** browsing, always-on search, **Pull-to-Refresh** rescanning, **Play All**, custom playlists, and automatic playlist downloading for shared album/playlist URLs.
+- **2-Tab `Save Media` Mode (Zero Colab)**: Download phone-network MP4 videos (`480p`/`720p`/`1080p`) or **Audio-Only Music Tracks** (`Opus`/`MP3`/`FLAC` with embedded cover art + ID3/Vorbis tags) without ever booting a Colab GPU.
+- **Interactive Gesture Player & Smooth Transitions**: Swipe up on the mini-player bar to expand smoothly over the Audio tab, drag sideways on album art to preview/switch **Previous / Next** songs live, pull up to reveal **Up Next**, or pull down to minimize back to your library.
+- **Synced & 3-Line Interleaved Lyrics**: Fetches timed `.lrc` & plain lyrics from embedded tags or key-free sources (`LRCLIB`, `Lyrics.ovh`, `ChartLyrics`) with tap-to-seek auto-scroll—plus **Get Lyrics from Whisper AI** (with **Stop** cancel) displaying synced **All (3 Lines)** (**Original + English + Transliteration**).
+- **Unicode & Bilingual Titles + Smart Deduplication**: Preserves Korean/Hindi/Japanese scripts, formats non-English downloads as `English Title (Original Title)`, eliminates duplicate tracks across overlapping folders, and moves failed links into a dynamic **Canceled / Error** tab.
+
+---
+
 ## Core Features (`v2.0`)
 
 - **Native Standalone Android App:** Built with Kotlin + Jetpack Compose + Material 3 (`arm64-v8a`, Android 8.0+)—zero browser tabs or Termux required, installing directly over `v1.0`.
@@ -65,22 +74,21 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
   - **Tab 2 — Save Media (Phone Network Only — Zero Colab):** Pick `480p` / `720p` / `1080p` and tap **Download Video (MP4 + Audio)** or **Download Audio Only (Music Track)** without waking or routing through Google Colab.
 - **Clean Navigation Tabs (`General`, `Videos`, `Audio`, plus dynamic `Canceled / Error`):**
   - **General Tab:** Paste or share any URL *(with quick Paste & `X` Clear buttons)*, pick local device media, monitor live translation/download progress, or tap **Cancel All** to stop the active job and clear the queue cleanly.
-  - **Videos Tab *(Completed Only)*:** Dedicated library for completed downloaded videos and translated subtitle packs with inline renaming, resolution switching, audio extraction, and subtitle regeneration—all played inside SUBCOLAB's `libmpv` player. Failed or canceled jobs stay cleanly out of **Videos** and **Audio**.
-  - **Audio Music Player Tab *(Completed Only)*:** Includes a one-tap **Play All** toolbar button alongside custom playlists, compact clutter-free song rows saved cleanly flat inside `Music/SUBCOLAB/`, and recursive scanning of any device folders you add under **Settings → Audio Library Folders**.
-  - **Dynamic `Canceled / Error` Tab:** Appears automatically to the left of **General** only when canceled or failed links exist *(with a status label + **Copy Link** and **Clear All**, auto-cleared on daily `yt-dlp` updates)*.
-- **Playlists & Interactive `Up Next` Queue:** Create, rename, and delete custom playlists; explicit shared playlist/album links automatically group downloaded tracks into a matching playlist *(ignoring YouTube `RD...` auto-mixes)*; reorder **Up Next** or swipe tracks left/right to remove them.
-- **3-Dot Track Menu:** Play Next, Add to Up Next Queue, Add to Playlist, **View Lyrics** *(available for every track, including local library files)*, **Download Video** *(fetches video into the Videos tab or reports if unavailable)*, Copy Link, Rename, and Delete.
-- **Key-Free Online Lyrics, UTF-8 `.txt` Cache & Whisper AI Fallback:**
-  - Automatically loads embedded audio lyrics tags (`USLT` / Vorbis `LYRICS`), existing `.srt`/`.txt` sidecars, or searches **key-free public lyrics sources** (`LRCLIB`, `Lyrics.ovh`, `ChartLyrics`) with full UTF-8 support (Korean Hangul, Hindi Devanagari, etc.) and caches plain lyrics locally as `.txt`.
-  - If online lyrics aren't found, tap **Get Lyrics from Whisper AI** to generate **Original Script**, **English Translation**, and **English Transliteration** lyrics cleanly using your Colab T4 GPU.
-- **Persistent Background Music + Notification + Wide Floating Bar:**
-  - Keeps playing across tabs or when switching to your home screen, with **Prev / Play-Pause / Next / Stop** media notification controls.
+  - **Videos Tab *(Completed Only)*:** Dedicated library for completed downloaded videos and translated subtitle packs with inline renaming, resolution switching, audio extraction, and subtitle regeneration—all played inside SUBCOLAB's `libmpv` player.
+  - **Audio Music Player Tab *(Completed Only)*:** Includes an always-visible search bar, **All Songs / Folders / Playlists / Artists** browsing *(splitting multi-artist tags like `feat.` / `&` cleanly)*, **Pull-to-Refresh** rescanning of `Music/SUBCOLAB/` plus any folders added under **Settings → Audio Library Folders**, and duplicate-free track indexing.
+  - **Dynamic `Canceled / Error` Tab:** Appears automatically to the left of **General** only when canceled or failed links exist *(with status badge, **Copy Link**, and **Clear All**)*.
+- **Modern Gesture Player, Playlists & `Up Next` Queue:**
+  - Swipe up on the mini-player bar to expand the Now Playing overlay smoothly; drag sideways on the cover art to preview/switch **Previous / Next** songs; pull up for **Up Next** or pull down to minimize back to your library.
+  - Hold & drag queue rows smoothly to reorder **Up Next** or swipe sideways to remove; create, rename, and delete playlists; explicit shared playlist/album links download every entry and group tracks automatically *(ignoring YouTube `RD...` radio mixes)*.
+- **Synced Online Lyrics, 3-Line Whisper AI Lyrics & UTF-8 Caching:**
+  - Automatically loads embedded audio lyrics tags (`USLT` / Vorbis `LYRICS`), timed `.srt`/`.lrc` sidecars, or key-free public lyrics sources (`LRCLIB`, `Lyrics.ovh`, `ChartLyrics`) with full UTF-8 support (Korean Hangul, Hindi Devanagari, etc.) and local `.lrc`/`.txt` caching, auto-scrolling and tap-to-seek in sync with playback.
+  - When needed, tap **Get Lyrics from Whisper AI** *(with a live **Stop** button)* to generate timed **Original**, **English**, **Transliteration**, and stacked **All (3 Lines)** cues using your Colab T4 GPU.
+- **Persistent Background Music + Media Notification + Floating Bar:**
+  - Keeps playing seamlessly across tabs and when backgrounded, with always-visible **Prev / Play-Pause / Next / Stop** `MediaStyle` lockscreen & notification controls.
   - When backgrounded *(with overlay permission enabled)*, displays a **compact full-width horizontal floating music bar** featuring **Shuffle, Repeat (`Off` / `All` / `One`), Prev, Play/Pause, Next, interactive SeekBar slider, Close (`X`)**—plus a live **Floating Music Bar Opacity** slider in **Settings**.
-- **Global Audio Download Quality & Music Tagging:**
-  - Choose your default music quality once in **Settings → Audio Download Quality** (**Best Opus (Default)**, **Best MP3**, or **Best Overall (Lossless/Opus)**)—automatically embeds album artwork + ID3/Vorbis tags and saves directly to `Music/SUBCOLAB/`.
-- **Duplicate-Safe Naming & Isolated Player Brightness:**
-  - Videos or tracks sharing identical creator titles automatically get clean unique names (`Title__1`, `Title__2`, ...) instead of overwriting previous downloads.
-  - Gesture brightness changes inside the video player stay strictly isolated to the player and reset immediately on exit.
+- **Global Audio Download Quality, Bilingual Naming & Isolated Player Brightness:**
+  - Choose your default music quality once in **Settings → Audio Download Quality** (**Best Opus (Default)**, **Best MP3**, or **Best Overall (Lossless/Opus)**)—automatically embeds album artwork + ID3/Vorbis tags and formats non-English titles cleanly as `English Title (Original Title)`.
+  - Duplicate-safe naming (`Title__1`, `Title__2`, ...) prevents overwrites, and gesture brightness changes inside the `libmpv` video player reset cleanly on exit.
 - **Two Translation Workflows & Multi-Video Queue:**
   - **Watch Now (With Translated Subs)** streams via `127.0.0.1` loopback proxy with adaptive `15s–60s` Whisper chunks; **Download (Video + Translated Subs)** saves `<=720p` `.mp4` + `.srt`/`.ass`/`.vtt` to `Downloads/SUBCOLAB/`. Extra shared links queue sequentially and release WakeLocks/services cleanly when canceled or idle.
 
