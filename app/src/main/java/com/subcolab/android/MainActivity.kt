@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -47,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -81,12 +83,20 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_OPEN_PLAYER = "com.subcolab.android.extra.OPEN_PLAYER"
+        const val EXTRA_OPEN_AUDIO = "com.subcolab.android.extra.OPEN_AUDIO"
         const val EXTRA_SWITCH_QUEUE_ID = "com.subcolab.android.extra.SWITCH_QUEUE_ID"
 
         fun createOpenPlayerIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra(EXTRA_OPEN_PLAYER, true)
+            }
+        }
+
+        fun createOpenAudioIntent(context: Context): Intent {
+            return Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_AUDIO, true)
             }
         }
 
@@ -100,6 +110,7 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
     private var openPlayerSignal by mutableStateOf(false)
+    private var openAudioTabSignal by mutableIntStateOf(0)
     private var switchQueueIdSignal by mutableStateOf<String?>(null)
     private var isInPipMode by mutableStateOf(false)
     private var currentRoute by mutableStateOf("home")
@@ -137,6 +148,15 @@ class MainActivity : ComponentActivity() {
                     val insetsController = WindowCompat.getInsetsController(window, rootView)
                     insetsController.isAppearanceLightStatusBars = isLightBars
                     insetsController.isAppearanceLightNavigationBars = isLightBars
+                    if (currentRoute != "player") {
+                        runCatching {
+                            val lp = window.attributes
+                            if (lp.screenBrightness != WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                                window.attributes = lp
+                            }
+                        }
+                    }
                 }
 
                 Crossfade(
@@ -156,6 +176,8 @@ class MainActivity : ComponentActivity() {
                         val playerJobState by viewModel.playerState.collectAsState()
                         val liveSrtRevision by viewModel.liveSrtRevision.collectAsState()
                         val playerSrtRevision by viewModel.playerSrtRevision.collectAsState()
+                        val musicState by viewModel.musicState.collectAsState()
+                        val audioTracks by viewModel.audioTracks.collectAsState()
                         val authState by viewModel.authState.collectAsState()
                         val lastCrashText by viewModel.lastCrashText.collectAsState()
                         val debugLogs by viewModel.debugLogs.collectAsState()
@@ -305,6 +327,31 @@ class MainActivity : ComponentActivity() {
                                             app.prewarmT4IfSignedIn("home_translate")
                                         }
                                     },
+                                    audioTracks = audioTracks,
+                                    musicState = musicState,
+                                    openAudioTabSignal = openAudioTabSignal,
+                                    onPlayAudioTrack = viewModel::playAudioTrack,
+                                    onPlayNextAudio = viewModel::playNextAudio,
+                                    onAddAudioToQueue = viewModel::addAudioToQueue,
+                                    onJumpToQueueIndex = viewModel::jumpToQueueIndex,
+                                    onMoveQueueItem = viewModel::moveQueueItem,
+                                    onRemoveQueueItem = viewModel::removeQueueItem,
+                                    onToggleMusicPlayPause = viewModel::toggleMusicPlayPause,
+                                    onSeekMusic = viewModel::seekMusic,
+                                    onNextMusic = viewModel::nextMusic,
+                                    onPrevMusic = viewModel::prevMusic,
+                                    onToggleMusicShuffle = viewModel::toggleMusicShuffle,
+                                    onCycleMusicRepeat = viewModel::cycleMusicRepeat,
+                                    onSetMusicSpeed = viewModel::setMusicSpeed,
+                                    onStopMusic = viewModel::stopMusic,
+                                    onCreatePlaylist = viewModel::createPlaylist,
+                                    onRenamePlaylist = viewModel::renamePlaylist,
+                                    onDeletePlaylist = viewModel::deletePlaylist,
+                                    onAddTrackToPlaylist = viewModel::addTrackToPlaylist,
+                                    onRemoveTrackFromPlaylist = viewModel::removeTrackFromPlaylist,
+                                    onDownloadVideoForAudioTrack = viewModel::downloadVideoForAudioTrack,
+                                    onLoadLyricsForTrack = viewModel::loadLyricsForTrack,
+                                    onRescanAudioLibrary = viewModel::rescanAudioLibrary,
                                 )
                             }
 
@@ -362,6 +409,9 @@ class MainActivity : ComponentActivity() {
                                     onSetSubtitleFontSize = viewModel::setSubtitleFontSize,
                                     onSetModelId = viewModel::setModelId,
                                     onSetThemeMode = viewModel::setThemeMode,
+                                    onAddAudioFolder = viewModel::addCustomAudioFolder,
+                                    onRemoveAudioFolder = viewModel::removeCustomAudioFolder,
+                                    onRescanAudioLibrary = viewModel::rescanAudioLibrary,
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
                                     onCopyAllLogs = viewModel::buildFullLogReport,
                                     onBack = {
@@ -491,6 +541,8 @@ class MainActivity : ComponentActivity() {
             switchQueueIdSignal = switchQueueId
         } else if (intent.getBooleanExtra(EXTRA_OPEN_PLAYER, false)) {
             openPlayerSignal = true
+        } else if (intent.getBooleanExtra(EXTRA_OPEN_AUDIO, false)) {
+            openAudioTabSignal++
         }
     }
 

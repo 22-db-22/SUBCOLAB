@@ -1,6 +1,7 @@
 package com.subcolab.android.util
 
 import com.subcolab.android.model.ChunkRange
+import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.SubtitleCue
 import java.io.File
 import java.util.Locale
@@ -488,6 +489,47 @@ class SubtitleManager {
             val s = (clamped % 60_000L) / 1_000L
             val cs = (clamped % 1_000L) / 10L
             return String.format(Locale.US, "%d:%02d:%02d.%02d", h, m, s, cs)
+        }
+
+        fun buildSrtContentFromCues(cues: List<SubtitleCue>): String = buildString {
+            cues.forEachIndexed { i, cue ->
+                append(i + 1).append('\n')
+                append(formatTimestamp(cue.startMs, ',')).append(" --> ").append(formatTimestamp(cue.endMs, ',')).append('\n')
+                append(cue.text).append("\n\n")
+            }
+        }
+
+        fun buildVttContentFromCues(cues: List<SubtitleCue>): String = buildString {
+            append("WEBVTT\n\n")
+            cues.forEachIndexed { i, cue ->
+                append(i + 1).append('\n')
+                append(formatTimestamp(cue.startMs, '.')).append(" --> ").append(formatTimestamp(cue.endMs, '.')).append('\n')
+                append(cue.text).append("\n\n")
+            }
+        }
+
+        fun buildAssContentFromCues(cues: List<SubtitleCue>, titleSlug: String): String = buildString {
+            append("[Script Info]\nTitle: ").append(titleSlug).append('\n')
+            append("ScriptType: v4.00+\nWrapStyle: 0\nScaledBorderAndShadow: yes\nPlayResX: 1920\nPlayResY: 1080\n\n")
+            append("[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
+            append("Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,2,40,40,48,1\n\n")
+            append("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            cues.forEach { cue ->
+                val cleanText = cue.text.replace("\n", "\\N")
+                append("Dialogue: 0,")
+                append(formatAssTimestamp(cue.startMs)).append(',')
+                append(formatAssTimestamp(cue.endMs)).append(",Default,,0,0,0,,")
+                append(cleanText).append('\n')
+            }
+        }
+
+        fun loadLyricsFromFile(file: File?): List<LyricsLine> {
+            if (file == null || !file.exists() || file.length() == 0L) return emptyList()
+            val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+            if (raw.isBlank()) return emptyList()
+            return parseVttOrSrtToCues(raw).map { cue ->
+                LyricsLine(startMs = cue.startMs, endMs = cue.endMs, text = cue.text)
+            }
         }
     }
 }

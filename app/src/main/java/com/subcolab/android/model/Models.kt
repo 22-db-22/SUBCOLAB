@@ -247,6 +247,8 @@ data class QueuedJobItem(
     val fromExternalShare: Boolean = false,
     val videoMaxHeight: Int = 720,
     val subtitleOptions: SubtitleRetranslateOptions = SubtitleRetranslateOptions(),
+    val playlistGroupName: String? = null,
+    val playlistSourceUrl: String? = null,
     val enqueuedAtMs: Long = System.currentTimeMillis(),
 )
 
@@ -303,6 +305,7 @@ data class SavedPack(
     val artist: String? = null,
     val album: String? = null,
     val uploadYear: String? = null,
+    val durationMs: Long = 0L,
     val availableAudioFormats: List<AudioFormatOption> = emptyList(),
     val availableVideoHeights: List<Int> = emptyList(),
     val srtDisplayPath: String? = null,
@@ -315,9 +318,12 @@ data class SavedPack(
     val origVttUriString: String? = null,
     val internalEnSrtPath: String? = null,
     val internalOrigSrtPath: String? = null,
+    val internalLyricsPath: String? = null,
     val internalVideoPath: String? = null,
     val thumbnailUrl: String? = null,
     val thumbnailPath: String? = null,
+    val playlistGroupName: String? = null,
+    val playlistSourceUrl: String? = null,
     val isCancelled: Boolean = false,
     val createdAtMs: Long,
 ) {
@@ -337,7 +343,84 @@ data class SavedPack(
         get() = !audioUriString.isNullOrBlank() || !internalAudioPath.isNullOrBlank()
 
     val hasSubtitles: Boolean
-        get() = cueCount > 0 && (!srtDisplayPath.isNullOrBlank() || !internalEnSrtPath.isNullOrBlank())
+        get() = (cueCount > 0 || origCueCount > 0) && (
+            !srtDisplayPath.isNullOrBlank() ||
+                !internalEnSrtPath.isNullOrBlank() ||
+                !origSrtDisplayPath.isNullOrBlank() ||
+                !internalOrigSrtPath.isNullOrBlank()
+            )
+
+    val effectiveLyricsPath: String?
+        get() = internalLyricsPath?.takeIf { it.isNotBlank() }
+            ?: internalEnSrtPath?.takeIf { it.isNotBlank() }
+            ?: internalOrigSrtPath?.takeIf { it.isNotBlank() }
+}
+
+@Serializable
+data class SavedAudioFolder(
+    val treeUriString: String,
+    val displayName: String,
+    val addedAtMs: Long = System.currentTimeMillis(),
+)
+
+@Serializable
+data class AudioPlaylist(
+    val id: String,
+    val name: String,
+    val trackIds: List<String> = emptyList(),
+    val sourcePlaylistUrl: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis(),
+)
+
+data class AudioTrackItem(
+    val id: String,
+    val title: String,
+    val artist: String? = null,
+    val album: String? = null,
+    val durationMs: Long = 0L,
+    val uriString: String,
+    val filePath: String? = null,
+    val coverArtPath: String? = null,
+    val ext: String = "opus",
+    val qualityLabel: String? = null,
+    val sourceUrl: String? = null,
+    val packId: String? = null,
+    val lyricsPath: String? = null,
+    val isFromSubcolab: Boolean = true,
+    val folderLabel: String? = null,
+    val playlistGroupName: String? = null,
+    val createdAtMs: Long = 0L,
+)
+
+enum class RepeatMode {
+    OFF,
+    ALL,
+    ONE,
+}
+
+data class LyricsLine(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+)
+
+data class MusicPlaybackState(
+    val currentTrack: AudioTrackItem? = null,
+    val queue: List<AudioTrackItem> = emptyList(),
+    val currentIndex: Int = -1,
+    val isPlaying: Boolean = false,
+    val isPaused: Boolean = false,
+    val isPrepared: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val playbackSpeed: Float = 1.0f,
+    val isShuffle: Boolean = false,
+    val repeatMode: RepeatMode = RepeatMode.OFF,
+    val lyrics: List<LyricsLine> = emptyList(),
+    val statusNotice: String? = null,
+) {
+    val isActiveSession: Boolean
+        get() = currentTrack != null && (isPlaying || isPaused || isPrepared)
 }
 
 @Serializable
@@ -356,6 +439,7 @@ data class PersistedJobSession(
     val selectedLocalVideoName: String? = null,
     val previousJob: PreviousJobCache? = null,
     val savedPacks: List<SavedPack> = emptyList(),
+    val playlists: List<AudioPlaylist> = emptyList(),
     val wasCompleted: Boolean = false,
     val resumeFromSec: Double = 0.0,
 )
@@ -411,6 +495,7 @@ data class JobProgressState(
     val errorMessage: String? = null,
     val previousJob: PreviousJobCache? = null,
     val savedPacks: List<SavedPack> = emptyList(),
+    val playlists: List<AudioPlaylist> = emptyList(),
     val logTail: List<String> = emptyList(),
     val resumeFromSec: Double = 0.0,
     val queuedJobs: List<QueuedJobItem> = emptyList(),
@@ -453,4 +538,5 @@ data class AppSettings(
     val subtitleBoxEnabled: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val quickTipsDismissed: Boolean = false,
+    val customAudioFolders: List<SavedAudioFolder> = emptyList(),
 )

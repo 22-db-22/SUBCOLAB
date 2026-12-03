@@ -2,4 +2,5 @@
     <string name="app_name">SUBCOLAB</string>
     <string name="channel_progress_name">Download &amp; Translation Progress</string>
     <string name="channel_ready_name">Ready to Watch Alerts</string>
+    <string name="channel_music_name">Music Player Controls</string>
 </resources>

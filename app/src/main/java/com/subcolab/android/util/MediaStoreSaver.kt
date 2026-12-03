@@ -87,16 +87,111 @@ object MediaStoreSaver {
         }
     }
 
+    /**
+     * Pure collision-resolver usable on any platform/unit test: appends `__1`, `__2`, ...
+     * if [desired] (case-insensitively) already exists in [existingItems] or fails [externalExists].
+     */
+    fun allocateUniqueName(
+        desired: String,
+        existingItems: Set<String>,
+        externalExists: (String) -> Boolean = { false },
+    ): String {
+        val base = desired.trim().ifBlank { "SUBCOLAB_Media" }
+        val normalizedExisting = existingItems.mapTo(HashSet()) { it.trim().lowercase() }
+        fun taken(candidate: String): Boolean {
+            return normalizedExisting.contains(candidate.lowercase()) || externalExists(candidate)
+        }
+        if (!taken(base)) return base
+        var idx = 1
+        while (idx <= 9999) {
+            val candidate = "${base}__${idx}"
+            if (!taken(candidate)) return candidate
+            idx++
+        }
+        return "${base}__${System.currentTimeMillis()}"
+    }
+
+    /**
+     * Resolves a unique display stem and subfolder pair (`__1`, `__2`, ...) checking both in-memory
+     * packs and actual MediaStore/disk entries so identically titled clips (e.g. from Instagram creators)
+     * never overwrite previously saved files.
+     */
+    fun resolveUniqueStemAndFolder(
+        context: Context,
+        desiredStem: String,
+        desiredFolder: String,
+        isMusic: Boolean,
+        existingStems: Set<String>,
+        existingFolders: Set<String>,
+    ): Pair<String, String> {
+        val cleanStem = sanitizeFileStem(desiredStem)
+        val cleanFolder = buildShortFolderName(desiredFolder)
+
+        val uniqueFolder = allocateUniqueName(cleanFolder, existingFolders) { candFolder ->
+            doesSubfolderHaveFiles(context, candFolder, isMusic)
+        }
+        val uniqueStem = allocateUniqueName(cleanStem, existingStems) { candStem ->
+            doesStemExistOnStorage(context, uniqueFolder, candStem, isMusic)
+        }
+        return uniqueStem to uniqueFolder
+    }
+
+    private fun doesSubfolderHaveFiles(context: Context, subfolder: String, isMusic: Boolean): Boolean {
+        val cleanSub = cleanSubfolder(subfolder)
+        if (cleanSub.isBlank()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relPath = if (isMusic) resolveMusicRelativePath(cleanSub) else resolveRelativePath(cleanSub)
+            val uri = if (isMusic) MediaStore.Audio.Media.EXTERNAL_CONTENT_URI else MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val col = MediaStore.MediaColumns.RELATIVE_PATH
+            return runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.MediaColumns._ID),
+                    "$col = ? OR $col = ?",
+                    arrayOf(relPath, "$relPath/"),
+                    null,
+                )?.use { it.count > 0 } ?: false
+            }.getOrDefault(false)
+        } else {
+            val rootType = if (isMusic) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_DOWNLOADS
+            val dir = File(File(Environment.getExternalStoragePublicDirectory(rootType), ROOT_FOLDER_NAME), cleanSub)
+            return dir.exists() && !(dir.list().isNullOrEmpty())
+        }
+    }
+
+    private fun doesStemExistOnStorage(context: Context, subfolder: String, stem: String, isMusic: Boolean): Boolean {
+        val cleanSub = cleanSubfolder(subfolder)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relPath = if (isMusic) resolveMusicRelativePath(cleanSub) else resolveRelativePath(cleanSub)
+            val uri = if (isMusic) MediaStore.Audio.Media.EXTERNAL_CONTENT_URI else MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            return runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.MediaColumns._ID),
+                    "(${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} = ?) AND ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?",
+                    arrayOf(relPath, "$relPath/", "$stem.%"),
+                    null,
+                )?.use { it.count > 0 } ?: false
+            }.getOrDefault(false)
+        } else {
+            val rootType = if (isMusic) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_DOWNLOADS
+            val base = File(Environment.getExternalStoragePublicDirectory(rootType), ROOT_FOLDER_NAME)
+            val dir = if (cleanSub.isNotBlank()) File(base, cleanSub) else base
+            return dir.listFiles()?.any { it.nameWithoutExtension.equals(stem, ignoreCase = true) } == true
+        }
+    }
+
     fun saveTextFile(
         context: Context,
         fileName: String,
         mimeType: String,
         content: String,
         subfolder: String = "",
+        overwriteExisting: Boolean = true,
     ): SavedMediaResult? {
         if (content.isBlank()) return null
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            saveViaMediaStore(context, fileName, mimeType, subfolder) { output ->
+            saveViaMediaStore(context, fileName, mimeType, subfolder, overwriteExisting) { output ->
                 output.write(content.toByteArray(Charsets.UTF_8))
             }
         } else {
@@ -106,9 +201,9 @@ object MediaStoreSaver {
             )
             val targetDir = if (subfolder.isNotBlank()) File(baseDir, subfolder) else baseDir
             targetDir.mkdirs()
-            val out = File(targetDir, fileName)
+            val out = if (overwriteExisting) File(targetDir, fileName) else resolveUniqueLegacyFile(targetDir, fileName)
             out.writeText(content, Charsets.UTF_8)
-            SavedMediaResult(resolveDisplayPath(subfolder, fileName), Uri.fromFile(out).toString())
+            SavedMediaResult(resolveDisplayPath(subfolder, out.name), Uri.fromFile(out).toString())
         }
     }
 
@@ -118,10 +213,11 @@ object MediaStoreSaver {
         targetFileName: String,
         mimeType: String = "video/mp4",
         subfolder: String = "",
+        overwriteExisting: Boolean = true,
     ): SavedMediaResult? {
         if (!sourceFile.exists() || sourceFile.length() == 0L) return null
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            saveViaMediaStore(context, targetFileName, mimeType, subfolder) { output ->
+            saveViaMediaStore(context, targetFileName, mimeType, subfolder, overwriteExisting) { output ->
                 sourceFile.inputStream().use { input ->
                     input.copyTo(output, bufferSize = 64 * 1024)
                 }
@@ -133,9 +229,9 @@ object MediaStoreSaver {
             )
             val targetDir = if (subfolder.isNotBlank()) File(baseDir, subfolder) else baseDir
             targetDir.mkdirs()
-            val out = File(targetDir, targetFileName)
+            val out = if (overwriteExisting) File(targetDir, targetFileName) else resolveUniqueLegacyFile(targetDir, targetFileName)
             sourceFile.copyTo(out, overwrite = true)
-            SavedMediaResult(resolveDisplayPath(subfolder, targetFileName), Uri.fromFile(out).toString())
+            SavedMediaResult(resolveDisplayPath(subfolder, out.name), Uri.fromFile(out).toString())
         }
     }
 
@@ -148,6 +244,7 @@ object MediaStoreSaver {
         title: String? = null,
         artist: String? = null,
         album: String? = null,
+        overwriteExisting: Boolean = true,
     ): SavedMediaResult? {
         if (!sourceFile.exists() || sourceFile.length() == 0L) return null
         val cleanTitle = title?.trim()?.takeIf { it.isNotBlank() }
@@ -155,17 +252,22 @@ object MediaStoreSaver {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val relPath = resolveMusicRelativePath(subfolder)
-            val existingSelection =
-                "${MediaStore.Audio.Media.DISPLAY_NAME} = ? AND ${MediaStore.Audio.Media.RELATIVE_PATH} = ?"
-            runCatching {
-                resolver.delete(
-                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                    existingSelection,
-                    arrayOf(targetFileName, "$relPath/"),
-                )
+            val finalFileName = if (overwriteExisting) {
+                val existingSelection =
+                    "${MediaStore.Audio.Media.DISPLAY_NAME} = ? AND (${MediaStore.Audio.Media.RELATIVE_PATH} = ? OR ${MediaStore.Audio.Media.RELATIVE_PATH} = ?)"
+                runCatching {
+                    resolver.delete(
+                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                        existingSelection,
+                        arrayOf(targetFileName, relPath, "$relPath/"),
+                    )
+                }
+                targetFileName
+            } else {
+                findAvailableMediaStoreFileName(resolver, MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, relPath, targetFileName)
             }
             val values = ContentValues().apply {
-                put(MediaStore.Audio.Media.DISPLAY_NAME, targetFileName)
+                put(MediaStore.Audio.Media.DISPLAY_NAME, finalFileName)
                 put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
                 put(MediaStore.Audio.Media.RELATIVE_PATH, relPath)
                 put(MediaStore.Audio.Media.IS_MUSIC, 1)
@@ -180,12 +282,12 @@ object MediaStoreSaver {
                     sourceFile.inputStream().use { input ->
                         input.copyTo(out, bufferSize = 64 * 1024)
                     }
-                } ?: throw IllegalStateException("Failed to open Music output stream for $targetFileName")
+                } ?: throw IllegalStateException("Failed to open Music output stream for $finalFileName")
                 val doneValues = ContentValues().apply {
                     put(MediaStore.Audio.Media.IS_PENDING, 0)
                 }
                 resolver.update(uri, doneValues, null, null)
-                SavedMediaResult(resolveMusicDisplayPath(subfolder, targetFileName), uri.toString())
+                SavedMediaResult(resolveMusicDisplayPath(subfolder, finalFileName), uri.toString())
             } catch (t: Throwable) {
                 resolver.delete(uri, null, null)
                 throw t
@@ -198,11 +300,56 @@ object MediaStoreSaver {
             val cleanSub = cleanSubfolder(subfolder)
             val targetDir = if (cleanSub.isNotBlank()) File(baseDir, cleanSub) else baseDir
             targetDir.mkdirs()
-            val out = File(targetDir, targetFileName)
+            val out = if (overwriteExisting) File(targetDir, targetFileName) else resolveUniqueLegacyFile(targetDir, targetFileName)
             sourceFile.copyTo(out, overwrite = true)
             MediaScannerConnection.scanFile(context, arrayOf(out.absolutePath), arrayOf(mimeType), null)
-            SavedMediaResult(resolveMusicDisplayPath(subfolder, targetFileName), Uri.fromFile(out).toString())
+            SavedMediaResult(resolveMusicDisplayPath(subfolder, out.name), Uri.fromFile(out).toString())
         }
+    }
+
+    private fun resolveUniqueLegacyFile(dir: File, targetFileName: String): File {
+        val candidate = File(dir, targetFileName)
+        if (!candidate.exists()) return candidate
+        val stem = targetFileName.substringBeforeLast('.', targetFileName)
+        val ext = targetFileName.substringAfterLast('.', "")
+        val dotExt = if (ext.isNotBlank() && stem != targetFileName) ".$ext" else ""
+        var idx = 1
+        while (idx <= 9999) {
+            val next = File(dir, "${stem}__${idx}${dotExt}")
+            if (!next.exists()) return next
+            idx++
+        }
+        return File(dir, "${stem}__${System.currentTimeMillis()}${dotExt}")
+    }
+
+    private fun findAvailableMediaStoreFileName(
+        resolver: android.content.ContentResolver,
+        collectionUri: Uri,
+        relPath: String,
+        targetFileName: String,
+    ): String {
+        fun exists(name: String): Boolean {
+            return runCatching {
+                resolver.query(
+                    collectionUri,
+                    arrayOf(MediaStore.MediaColumns._ID),
+                    "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND (${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} = ?)",
+                    arrayOf(name, relPath, "$relPath/"),
+                    null,
+                )?.use { it.count > 0 } ?: false
+            }.getOrDefault(false)
+        }
+        if (!exists(targetFileName)) return targetFileName
+        val stem = targetFileName.substringBeforeLast('.', targetFileName)
+        val ext = targetFileName.substringAfterLast('.', "")
+        val dotExt = if (ext.isNotBlank() && stem != targetFileName) ".$ext" else ""
+        var idx = 1
+        while (idx <= 9999) {
+            val nextName = "${stem}__${idx}${dotExt}"
+            if (!exists(nextName)) return nextName
+            idx++
+        }
+        return "${stem}__${System.currentTimeMillis()}${dotExt}"
     }
 
     fun renameSavedEntry(
@@ -331,22 +478,30 @@ object MediaStoreSaver {
         fileName: String,
         mimeType: String,
         subfolder: String,
+        overwriteExisting: Boolean = true,
         writer: (java.io.OutputStream) -> Unit,
     ): SavedMediaResult? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         val resolver = context.contentResolver
         val relPath = resolveRelativePath(subfolder)
 
-        // Remove any previous copy with the same display name in this subfolder
-        val existingSelection = "${MediaStore.Downloads.DISPLAY_NAME} = ? AND ${MediaStore.Downloads.RELATIVE_PATH} = ?"
-        resolver.delete(
-            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-            existingSelection,
-            arrayOf(fileName, "$relPath/"),
-        )
+        val finalFileName = if (overwriteExisting) {
+            val existingSelection =
+                "${MediaStore.Downloads.DISPLAY_NAME} = ? AND (${MediaStore.Downloads.RELATIVE_PATH} = ? OR ${MediaStore.Downloads.RELATIVE_PATH} = ?)"
+            runCatching {
+                resolver.delete(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    existingSelection,
+                    arrayOf(fileName, relPath, "$relPath/"),
+                )
+            }
+            fileName
+        } else {
+            findAvailableMediaStoreFileName(resolver, MediaStore.Downloads.EXTERNAL_CONTENT_URI, relPath, fileName)
+        }
 
         val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.DISPLAY_NAME, finalFileName)
             put(MediaStore.Downloads.MIME_TYPE, mimeType)
             put(MediaStore.Downloads.RELATIVE_PATH, relPath)
             put(MediaStore.Downloads.IS_PENDING, 1)
@@ -356,13 +511,13 @@ object MediaStoreSaver {
         return try {
             resolver.openOutputStream(uri)?.use { out ->
                 writer(out)
-            } ?: throw IllegalStateException("Failed to open output stream for $fileName")
+            } ?: throw IllegalStateException("Failed to open output stream for $finalFileName")
 
             val doneValues = ContentValues().apply {
                 put(MediaStore.Downloads.IS_PENDING, 0)
             }
             resolver.update(uri, doneValues, null, null)
-            SavedMediaResult(resolveDisplayPath(subfolder, fileName), uri.toString())
+            SavedMediaResult(resolveDisplayPath(subfolder, finalFileName), uri.toString())
         } catch (t: Throwable) {
             resolver.delete(uri, null, null)
             throw t

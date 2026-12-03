@@ -59,25 +59,26 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 
 ## Core Features (`v2.0`)
 
-- **Native Standalone Android App:** Built with Kotlin + Jetpack Compose + Material 3 (`arm64-v8a`, Android 8.0+)—zero browser tabs or Termux required.
+- **Native Standalone Android App:** Built with Kotlin + Jetpack Compose + Material 3 (`arm64-v8a`, Android 8.0+)—zero browser tabs or Termux required, installing directly over `v1.0`.
 - **2-Tab Swipeable Share Overlay (`Translate` | `Save Media`):** Share from **Instagram, Reddit, Dailymotion, Bilibili, YouTube / YT Music, or your browser → SUBCOLAB** with a visible top tab bar and smooth horizontal swipe:
-  - **Tab 1 — Translate:** One-row quick language presets (**Auto**, **Chinese**, **Korean**, **Jap**) + searchable **All ~99** Whisper languages, **`large-v3` / `turbo`** toggle, **Clean Audio**, **Vocal Boost / Cut Music**, and **High-Precision Beam Search** -> **Watch Now** or **Download**.
+  - **Tab 1 — Translate:** One-row quick language presets (**Auto**, **Chinese**, **Korean**, **Jap**) + searchable **All ~99** Whisper languages, **`large-v3` / `turbo`** toggle, **Clean Audio**, **Vocal Boost / Cut Music**, and **High-Precision Beam Search** → **Watch Now** or **Download**.
   - **Tab 2 — Save Media (Phone Network Only — Zero Colab):** Pick `480p` / `720p` / `1080p` and tap **Download Video (MP4 + Audio)** or **Download Audio Only (Music Track)** without waking or routing through Google Colab.
-- **Music-Player Ready Audio Tracks + Saved `-F` Formats:**
-  - Audio-only mode automatically picks **Lossless (`flac` / `alac` / `wav`) > best `opus` > best available** directly in one tap.
-  - Downloads cover art *(or extracts the first video frame if missing)*, embeds album artwork + `title` / `artist` / `album` / `date` tags (`METADATA_BLOCK_PICTURE` for Opus/OGG, `attached_pic` for FLAC/M4A/MP3), and saves to `Music/SUBCOLAB/<folder>/`.
-  - Saves inspected `yt-dlp` format options (`-F` / `-J`) inside each Downloads card so you can switch audio bitrate/codec or video resolution later without re-sharing.
-- **In-Downloads File Renaming & Explicit Playlist Queueing:**
-  - Rename any downloaded pack directly inside the **Downloads** tab *(renames the pack title and actual MediaStore MP4, Audio track, and subtitle files cleanly)*.
-  - Sharing explicit playlist or album links (e.g. YouTube / YT Music `/playlist?list=...`, SoundCloud `/sets/...`, Bandcamp `/album/...`) into **Save Media** expands entries cleanly on the phone network *(capped at 50 items, skipping endless radio mixes)* and queues them sequentially.
-- **Two Translation Workflows (`Watch Now` & `Download`):**
-  - **Watch Now:** Streams directly via a local `127.0.0.1` loopback proxy with adaptive `15s–60s` audio-only Whisper chunks and automatically opens `libmpv` as soon as the first English subtitles arrive.
-  - **Download:** Saves a `<=720p` `.mp4` *(or re-download at 360p/480p/720p/1080p)* plus `.srt`, `.ass`, and `.vtt` subtitle files to `Downloads/SUBCOLAB/<title>/`.
-- **Smart Multi-Video Queue & Efficient Background Execution:**
-  - Sharing additional links while a job runs queues them in order (**Queued No. 1**, **Queued No. 2**, ...) with dedicated queue cards and non-interrupting ready notifications.
-  - Releases the `WakeLock` and stops the Foreground Service automatically once all active and queued jobs finish, and avoids warming Colab unless you actually use Translation.
-- **Cinema-Grade `libmpv` Player & Customization:**
-  - Hardware-accelerated video decoding + music-track cover-art view, live `sub-reload`, **Seek-Ahead Jump**, live CC size/border/box & `±` timing offset adjustments, background saving mid-watch, fullscreen, Picture-in-Picture (PiP), **System / Light / Dark** themes, and crash/debug log export.
+- **Built-In `Videos` & `Audio` Music Player Tabs (In-App Playback):**
+  - **Videos Tab:** Dedicated view for downloaded videos and translated subtitle packs with inline renaming, resolution switching, audio extraction, and subtitle generation—all played inside SUBCOLAB's `libmpv` player.
+  - **Audio Music Player Tab:** Compact, clutter-free song rows for downloaded music tracks **plus any device folders you add in Settings → Audio Library Folders** *(recursively scanned)*.
+  - **Playlists & Interactive `Up Next` Queue:** Create, rename, and delete custom playlists; shared playlist links automatically group their downloaded tracks into a matching playlist; reorder the **Up Next** queue or swipe tracks left/right to remove them.
+  - **3-Dot Track Menu:** Play Next, Add to Up Next Queue, Add to Playlist, View Synced Lyrics, **Download Video** *(fetches video into the Videos tab or reports if unavailable)*, Copy Link, Switch Audio Quality (`-F`), Rename, and Delete.
+- **Persistent Background Music + Notification + Wide Floating Bar:**
+  - Keeps playing cleanly across tabs or when switching to your home screen, with **Prev / Play-Pause / Next / Stop** media notification controls.
+  - When backgrounded *(with overlay permission enabled)*, displays a **compact full-width horizontal floating music bar** featuring an interactive **SeekBar slider, Shuffle, Prev, Play/Pause, Next, and Stop**.
+- **Direct Captions & Synced Audio Lyrics + Music Tagging:**
+  - Non-translation **Video** downloads automatically save existing manual captions/subtitles alongside the MP4 *(zero Whisper/Colab)*.
+  - Non-translation **Audio** downloads save existing captions as **interactive timed Lyrics** *(tap any lyric line in the in-app music player to seek)*, pick **Lossless (`flac` / `alac` / `wav`) > best `opus` > best available**, embed album artwork + metadata tags into `Music/SUBCOLAB/<folder>/`, and cache `yt-dlp` `-F` formats for quality switching later.
+- **Duplicate-Safe Naming & Isolated Player Brightness:**
+  - Videos or tracks sharing identical creator titles automatically get clean unique names (`Title__1`, `Title__2`, ...) instead of overwriting previous downloads.
+  - Gesture brightness changes inside the video player stay strictly isolated to the player and reset immediately on exit.
+- **Two Translation Workflows (`Watch Now` & `Download`) + Multi-Video Queue:**
+  - **Watch Now** streams via `127.0.0.1` loopback proxy with adaptive `15s–60s` Whisper chunks; **Download** saves `<=720p` `.mp4` + `.srt`/`.ass`/`.vtt` to `Downloads/SUBCOLAB/`. Extra shared links queue as **Queued No. 1**, **Queued No. 2**, and release WakeLocks/services cleanly when idle.
 
 ---
 
@@ -92,6 +93,7 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 │       ▼                                                                     │
 │  2. Embedded yt-dlp + Loopback HTTP Proxy (127.0.0.1) + Sequential Queue    │
 │       ├──► Video Stream / Cached Chunks / Local URI ──► Embedded libmpv     │
+│       ├──► Direct Video+Subs / Lossless+Opus+Lyrics  ──► Videos / Audio Tab │
 │       └──► Adaptive 15–60s Audio-Only Chunks (.aac)     ▲  (live            │
 │                 │                                       │   sub-reload)     │
 └─────────────────┼───────────────────────────────────────┼───────────────────┘
@@ -110,19 +112,19 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 
 1. Download **`SUBCOLAB-v2.0-arm64-v8a.apk`** from **[GitHub Releases](https://github.com/22-db-22/SUBCOLAB/releases)** or **[GitHub Actions](https://github.com/22-db-22/SUBCOLAB/actions)** *(Android 8.0+, 64-bit `arm64-v8a` — installs directly over `v1.0`)* .
 2. Tap the `.apk` to install *(allow **Install unknown apps** if prompted)*.
-3. Open **SUBCOLAB**, allow **Notifications** *(and optionally **Display over other apps** so Watch Now pops open automatically over other apps)*.
-4. Optional for AI translation: go to **Settings → Sign in with Google** to authorize your own Google Colab session *(not required if you only use the **Save Media** tab for Video or Music Track downloads)*.
-5. Share a video or music link from **Instagram, Reddit, Dailymotion, Bilibili, YouTube Music, or your browser → SUBCOLAB** *(or pick a local file / paste a URL)*, choose **Translate** or swipe to **Save Media**, and tap your action.
+3. Open **SUBCOLAB**, allow **Notifications** *(and optionally **Display over other apps** for the floating background music control bar and Watch Now auto-open over other apps)*.
+4. Optional for AI translation: go to **Settings → Sign in with Google** to authorize your own Google Colab session *(not required for **Save Media**, **Videos**, or **Audio** music playback)*. Optional for your own MP3/FLAC/Opus collection: add device folders under **Settings → Audio Library Folders**.
+5. Share a video, music link, or playlist *(or pick a local file / paste a URL)*, choose **Translate** or swipe to **Save Media**, and manage your library in the **Videos** and **Audio** tabs.
 
 ---
 
 ## Player Controls & Gestures
 
-Inside the cinema-black `libmpv` player:
+Inside the cinema-black `libmpv` video player:
 
 | Gesture / Control | Action |
 | :--- | :--- |
-| **Vertical Swipe (Left Half)** | Adjust screen brightness smoothly |
+| **Vertical Swipe (Left Half)** | Adjust player brightness smoothly *(isolated to player screen only)* |
 | **Vertical Swipe (Right Half)** | Adjust media volume smoothly |
 | **Double-Tap Left / Right** | Seek backward / forward `10s` |
 | **Scrub Timeline Ahead** | Triggers **Seek-Ahead Jump** on Colab from your target timestamp |

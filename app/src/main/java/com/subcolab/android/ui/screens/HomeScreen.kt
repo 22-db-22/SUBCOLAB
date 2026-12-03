@@ -63,6 +63,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.WarningAmber
@@ -127,8 +128,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.subcolab.android.colab.AuthUiState
 import com.subcolab.android.model.AppSettings
+import com.subcolab.android.model.AudioPlaylist
+import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
+import com.subcolab.android.model.LyricsLine
+import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.SavePackStatus
 import com.subcolab.android.model.SavedPack
 import com.subcolab.android.model.SubtitleRetranslateOptions
@@ -185,12 +190,37 @@ fun HomeScreen(
     onSwitchToQueuedOffer: (queueId: String) -> Unit = {},
     onCancelQueuedOffer: (queueId: String) -> Unit = {},
     onTranslateTabVisible: () -> Unit = {},
+    audioTracks: List<AudioTrackItem> = emptyList(),
+    musicState: MusicPlaybackState = MusicPlaybackState(),
+    openAudioTabSignal: Int = 0,
+    onPlayAudioTrack: (AudioTrackItem, List<AudioTrackItem>) -> Unit = { _, _ -> },
+    onPlayNextAudio: (AudioTrackItem) -> Unit = {},
+    onAddAudioToQueue: (AudioTrackItem) -> Unit = {},
+    onJumpToQueueIndex: (Int) -> Unit = {},
+    onMoveQueueItem: (Int, Int) -> Unit = { _, _ -> },
+    onRemoveQueueItem: (Int) -> Unit = {},
+    onToggleMusicPlayPause: () -> Unit = {},
+    onSeekMusic: (Long) -> Unit = {},
+    onNextMusic: () -> Unit = {},
+    onPrevMusic: () -> Unit = {},
+    onToggleMusicShuffle: () -> Unit = {},
+    onCycleMusicRepeat: () -> Unit = {},
+    onSetMusicSpeed: (Float) -> Unit = {},
+    onStopMusic: () -> Unit = {},
+    onCreatePlaylist: (String, List<String>) -> AudioPlaylist? = { _, _ -> null },
+    onRenamePlaylist: (String, String) -> Boolean = { _, _ -> false },
+    onDeletePlaylist: (String) -> Unit = {},
+    onAddTrackToPlaylist: (String, String) -> Unit = { _, _ -> },
+    onRemoveTrackFromPlaylist: (String, String) -> Unit = { _, _ -> },
+    onDownloadVideoForAudioTrack: (String?) -> String? = { null },
+    onLoadLyricsForTrack: suspend (AudioTrackItem) -> List<LyricsLine> = { emptyList() },
+    onRescanAudioLibrary: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val uriHandler = LocalUriHandler.current
     val coroutineScope = rememberCoroutineScope()
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
     var prewarmRequestedForTranslate by remember { mutableStateOf(false) }
     LaunchedEffect(pagerState.currentPage) {
         if (pagerState.currentPage == 0 && !prewarmRequestedForTranslate) {
@@ -198,10 +228,21 @@ fun HomeScreen(
             onTranslateTabVisible()
         }
     }
+    LaunchedEffect(openAudioTabSignal) {
+        if (openAudioTabSignal > 0 && pagerState.currentPage != 2) {
+            pagerState.animateScrollToPage(2)
+        }
+    }
+
+    val videoPacks = remember(jobState.savedPacks) {
+        jobState.savedPacks.filter { it.hasVideo || it.hasSubtitles || !it.hasAudioTrack }
+    }
 
     var showLanguagePickerDialog by remember { mutableStateOf(false) }
     var languagePickerTargetForPack by remember { mutableStateOf<((String) -> Unit)?>(null) }
     var showAboutDialog by remember { mutableStateOf(false) }
+    var showNowPlayingSheet by remember { mutableStateOf(false) }
+    var nowPlayingInitialTab by remember { mutableIntStateOf(0) }
 
     var videoResolutionDialogPack by remember { mutableStateOf<SavedPack?>(null) }
     var audioQualityDialogPackId by remember { mutableStateOf<String?>(null) }
@@ -340,20 +381,55 @@ fun HomeScreen(
                         text = {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
-                                Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(16.dp))
-                                val count = jobState.savedPacks.size
+                                Icon(Icons.Default.VideoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Text(
-                                    text = if (count > 0) "Downloads ($count)" else "Downloads",
+                                    text = if (videoPacks.isNotEmpty()) "Videos (${videoPacks.size})" else "Videos",
                                     fontWeight = if (pagerState.currentPage == 1) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         },
                         selectedContentColor = SubcolabColors.GpuCyan,
                         unselectedContentColor = SubcolabColors.TextSecondary,
                     )
+                    Tab(
+                        selected = pagerState.currentPage == 2,
+                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(2) } },
+                        text = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(Icons.Default.MusicNote, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = if (audioTracks.isNotEmpty()) "Audio (${audioTracks.size})" else "Audio",
+                                    fontWeight = if (pagerState.currentPage == 2) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        },
+                        selectedContentColor = SubcolabColors.SagePrimary,
+                        unselectedContentColor = SubcolabColors.TextSecondary,
+                    )
                 }
+            }
+        },
+        bottomBar = {
+            if (musicState.isActiveSession) {
+                MusicMiniPlayerBar(
+                    musicState = musicState,
+                    onTogglePlayPause = onToggleMusicPlayPause,
+                    onNext = onNextMusic,
+                    onStop = onStopMusic,
+                    onOpenNowPlaying = {
+                        nowPlayingInitialTab = 0
+                        showNowPlayingSheet = true
+                    },
+                )
             }
         },
     ) { padding ->
@@ -363,8 +439,8 @@ fun HomeScreen(
                 .fillMaxSize()
                 .padding(padding),
         ) { page ->
-            if (page == 0) {
-                TranslateTabContent(
+            when (page) {
+                0 -> TranslateTabContent(
                     urlInput = urlInput,
                     selectedLang = selectedLang,
                     selectedLocalVideoUri = selectedLocalVideoUri,
@@ -409,12 +485,13 @@ fun HomeScreen(
                     onSwitchToQueuedOffer = onSwitchToQueuedOffer,
                     onCancelQueuedOffer = onCancelQueuedOffer,
                     onJumpToDownloads = {
-                        coroutineScope.launch { pagerState.animateScrollToPage(1) }
+                        val targetPage = if (jobState.mode == WorkflowMode.DIRECT_AUDIO_ONLY) 2 else 1
+                        coroutineScope.launch { pagerState.animateScrollToPage(targetPage) }
                     },
                 )
-            } else {
-                DownloadsTabContent(
-                    savedPacks = jobState.savedPacks,
+
+                1 -> VideosTabContent(
+                    savedPacks = videoPacks,
                     activePackId = jobState.activePackId,
                     isRunning = isRunning,
                     jobStatusText = jobState.translationProgressText ?: jobState.saveStatusText ?: jobState.statusMessage,
@@ -438,30 +515,62 @@ fun HomeScreen(
                         subtitleOptionsDialogPack = pack
                     },
                     onPlayPack = { pack -> onPlaySavedPack(pack.effectiveId) },
-                    onOpenInMusicPlayer = { pack ->
-                        val uriStr = pack.audioUriString
-                        if (!uriStr.isNullOrBlank() && uriStr.startsWith("content://")) {
-                            val mime = MediaStoreSaver.mimeTypeForAudioExt(pack.audioExt ?: "opus")
-                            val launched = runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(Uri.parse(uriStr), mime)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(Intent.createChooser(intent, "Open in Music Player"))
-                                true
-                            }.getOrDefault(false)
-                            if (!launched) {
-                                onPlaySavedPack(pack.effectiveId)
-                            }
-                        } else {
-                            onPlaySavedPack(pack.effectiveId)
-                        }
-                    },
                     onDeletePack = { pack -> onDeleteSavedPack(pack.effectiveId) },
                     onCancelJob = onCancelJob,
                 )
+
+                else -> AudioPlayerTabContent(
+                    audioTracks = audioTracks,
+                    playlists = jobState.playlists,
+                    musicState = musicState,
+                    isDownloadJobRunning = isRunning,
+                    onPlayTrack = onPlayAudioTrack,
+                    onPlayNext = onPlayNextAudio,
+                    onAddToQueue = onAddAudioToQueue,
+                    onDownloadVideoForPack = onDownloadVideoForAudioTrack,
+                    onOpenAudioQuality = { packId -> audioQualityDialogPackId = packId },
+                    onRenamePack = { packId ->
+                        jobState.savedPacks.firstOrNull { it.effectiveId == packId }?.let { renameDialogPack = it }
+                    },
+                    onDeletePack = onDeleteSavedPack,
+                    onCreatePlaylist = onCreatePlaylist,
+                    onRenamePlaylist = onRenamePlaylist,
+                    onDeletePlaylist = onDeletePlaylist,
+                    onAddTrackToPlaylist = onAddTrackToPlaylist,
+                    onRemoveTrackFromPlaylist = onRemoveTrackFromPlaylist,
+                    onLoadLyricsForTrack = onLoadLyricsForTrack,
+                    onToggleShuffleAndPlayAll = { tracks ->
+                        if (!musicState.isShuffle) onToggleMusicShuffle()
+                        onPlayAudioTrack(tracks.random(), tracks)
+                    },
+                    onOpenNowPlayingSheet = { tabIdx ->
+                        nowPlayingInitialTab = tabIdx
+                        showNowPlayingSheet = true
+                    },
+                    onOpenSettingsForFolders = onOpenSettings,
+                    onRescanAudio = onRescanAudioLibrary,
+                )
             }
         }
+    }
+
+    if (showNowPlayingSheet && musicState.isActiveSession) {
+        NowPlayingSheetDialog(
+            musicState = musicState,
+            initialTab = nowPlayingInitialTab,
+            onDismiss = { showNowPlayingSheet = false },
+            onTogglePlayPause = onToggleMusicPlayPause,
+            onSeekTo = onSeekMusic,
+            onNext = onNextMusic,
+            onPrevious = onPrevMusic,
+            onToggleShuffle = onToggleMusicShuffle,
+            onCycleRepeat = onCycleMusicRepeat,
+            onSetSpeed = onSetMusicSpeed,
+            onStop = onStopMusic,
+            onJumpToQueueIndex = onJumpToQueueIndex,
+            onMoveQueueItem = onMoveQueueItem,
+            onRemoveQueueItem = onRemoveQueueItem,
+        )
     }
 
     // Video Resolution Picker Dialog (triggered when clicking Lit Video badge)
@@ -1308,7 +1417,7 @@ private fun TranslateTabContent(
                                     border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.6f)),
                                 ) {
                                     Text(
-                                        text = "Downloads (${jobState.savedPacks.size})",
+                                        text = if (jobState.mode == WorkflowMode.DIRECT_AUDIO_ONLY) "Open Audio" else "Videos (${jobState.savedPacks.size})",
                                         color = SubcolabColors.GpuCyan,
                                         fontSize = 12.sp,
                                         maxLines = 1,
@@ -1959,7 +2068,7 @@ private fun TranslateTabContent(
 }
 
 @Composable
-private fun DownloadsTabContent(
+private fun VideosTabContent(
     savedPacks: List<SavedPack>,
     activePackId: String?,
     isRunning: Boolean,
@@ -1970,7 +2079,6 @@ private fun DownloadsTabContent(
     onClickAudio: (SavedPack) -> Unit,
     onClickSubtitles: (SavedPack) -> Unit,
     onPlayPack: (SavedPack) -> Unit,
-    onOpenInMusicPlayer: (SavedPack) -> Unit,
     onDeletePack: (SavedPack) -> Unit,
     onCancelJob: () -> Unit,
 ) {
@@ -1992,7 +2100,7 @@ private fun DownloadsTabContent(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Default.FolderZip,
+                            imageVector = Icons.Default.VideoLibrary,
                             contentDescription = null,
                             tint = SubcolabColors.GpuCyan,
                             modifier = Modifier.size(36.dp),
@@ -2000,13 +2108,14 @@ private fun DownloadsTabContent(
                     }
                 }
                 Text(
-                    text = "No Downloads Yet",
+                    text = "No Videos Yet",
                     style = MaterialTheme.typography.titleLarge,
                 )
                 Text(
-                    text = "Downloaded videos, music tracks with cover art, and subtitle packs appear here so you can rename, play, or switch formats anytime.",
+                    text = "Downloaded videos and translated subtitle packs appear here so you can rename, play in SUBCOLAB, or switch resolutions. Audio-only tracks live in the Audio tab.",
                     fontSize = 13.sp,
                     color = SubcolabColors.TextSecondary,
+                    textAlign = TextAlign.Center,
                 )
             }
         }
@@ -2020,7 +2129,7 @@ private fun DownloadsTabContent(
     ) {
         item {
             Text(
-                text = "Saved Packs (Downloads/SUBCOLAB & Music/SUBCOLAB)",
+                text = "Saved Videos (Downloads/SUBCOLAB)",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = SubcolabColors.TextSecondary,
@@ -2372,7 +2481,7 @@ private fun DownloadsTabContent(
                         }
                     }
 
-                    // Bottom Row: Play / Listen + Open in Music Player (when audio content URI exists) + Delete
+                    // Bottom Row: Play in SUBCOLAB + Delete (external Player button removed)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2392,43 +2501,16 @@ private fun DownloadsTabContent(
                             ),
                         ) {
                             Icon(
-                                imageVector = if (hasAudio && !hasVideo) Icons.Default.MusicNote else Icons.Default.PlayArrow,
+                                imageVector = Icons.Default.PlayArrow,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
-                                text = if (hasAudio && !hasVideo) "Listen" else "Play",
+                                text = "Play",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp,
                             )
-                        }
-
-                        if (hasAudio && pack.audioUriString?.startsWith("content://") == true) {
-                            OutlinedButton(
-                                onClick = { onOpenInMusicPlayer(pack) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(42.dp),
-                                shape = RoundedCornerShape(11.dp),
-                                border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.65f)),
-                                contentPadding = PaddingValues(horizontal = 6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                    contentDescription = "Open in Music Player",
-                                    tint = SubcolabColors.GpuCyan,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Player",
-                                    color = SubcolabColors.GpuCyan,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                )
-                            }
                         }
 
                         OutlinedButton(

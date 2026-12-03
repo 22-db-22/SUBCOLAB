@@ -86,11 +86,17 @@ data class InspectedMediaFormats(
     val httpHeaders: Map<String, String> = emptyMap(),
     val audioFormats: List<AudioFormatOption> = emptyList(),
     val videoHeights: List<Int> = emptyList(),
+    val manualSubtitles: List<SubtitleTrackCandidate> = emptyList(),
 )
 
 data class PlaylistEntry(
     val url: String,
     val title: String? = null,
+)
+
+data class PlaylistInspectionResult(
+    val title: String? = null,
+    val entries: List<PlaylistEntry> = emptyList(),
 )
 
 class StreamExtractor {
@@ -257,6 +263,7 @@ class StreamExtractor {
                 val durationSec = root["duration"]?.jsonPrimitive?.doubleOrNull ?: 0.0
                 val thumbUrl = extractThumbFromRoot(root)
                 val topHeaders = extractHeadersFromObj(root["http_headers"] as? JsonObject)
+                val manualSubs = extractManualSubtitles(root["subtitles"] as? JsonObject)
 
                 val formatsArr = root["formats"]?.jsonArray
                 val pureAudio = ArrayList<AudioFormatOption>()
@@ -368,8 +375,32 @@ class StreamExtractor {
                     httpHeaders = topHeaders,
                     audioFormats = rankedAudio,
                     videoHeights = heightSet.toList(),
+                    manualSubtitles = manualSubs,
                 )
             }.getOrNull()
+        }
+
+        fun extractManualSubtitles(subObj: JsonObject?): List<SubtitleTrackCandidate> {
+            if (subObj == null || subObj.isEmpty()) return emptyList()
+            val list = ArrayList<SubtitleTrackCandidate>()
+            for ((lang, tracksEl) in subObj) {
+                val cleanLang = lang.trim()
+                if (cleanLang.isBlank() || cleanLang.equals("live_chat", ignoreCase = true) || cleanLang.equals("danmaku", ignoreCase = true)) continue
+                val tracks = runCatching { tracksEl.jsonArray }.getOrNull() ?: continue
+                val candidates = tracks.mapNotNull { el ->
+                    val o = el as? JsonObject ?: return@mapNotNull null
+                    val ext = o["ext"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+                    val url = o["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") } ?: return@mapNotNull null
+                    if (ext != "srt" && ext != "vtt") return@mapNotNull null
+                    val name = o["name"]?.jsonPrimitive?.contentOrNull
+                    SubtitleTrackCandidate(lang = cleanLang, ext = ext, url = url, name = name)
+                }
+                val preferred = candidates.minByOrNull { if (it.ext == "srt") 0 else 1 }
+                if (preferred != null) {
+                    list.add(preferred)
+                }
+            }
+            return list
         }
 
         fun selectBestAudioFormat(formats: List<AudioFormatOption>): AudioFormatOption? {
@@ -388,10 +419,19 @@ class StreamExtractor {
             sourcePlaylistUrl: String = "",
             maxItems: Int = 50,
         ): List<PlaylistEntry> {
+            return parseFlatPlaylistWithTitle(rawOutput, sourcePlaylistUrl, maxItems).entries
+        }
+
+        internal fun parseFlatPlaylistWithTitle(
+            rawOutput: String,
+            sourcePlaylistUrl: String = "",
+            maxItems: Int = 50,
+        ): PlaylistInspectionResult {
             val trimmed = rawOutput.trim()
-            if (trimmed.isEmpty()) return emptyList()
+            if (trimmed.isEmpty()) return PlaylistInspectionResult()
             val results = ArrayList<PlaylistEntry>()
             val seenUrls = HashSet<String>()
+            var playlistTitle: String? = null
 
             fun resolveEntryUrl(entryObj: JsonObject): String? {
                 val webpage = entryObj["webpage_url"]?.jsonPrimitive?.contentOrNull?.trim()
@@ -415,6 +455,10 @@ class StreamExtractor {
             fun collectFromObj(obj: JsonObject) {
                 val entriesArr = runCatching { obj["entries"]?.jsonArray }.getOrNull()
                 if (entriesArr != null) {
+                    if (playlistTitle == null) {
+                        playlistTitle = (obj["title"] ?: obj["playlist_title"] ?: obj["album"])
+                            ?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                    }
                     for (el in entriesArr) {
                         if (results.size >= maxItems) break
                         val child = el as? JsonObject ?: continue
@@ -431,6 +475,9 @@ class StreamExtractor {
                     }
                     return
                 }
+                if (playlistTitle == null) {
+                    playlistTitle = obj["playlist_title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                }
                 val entryUrl = resolveEntryUrl(obj) ?: return
                 if (seenUrls.add(entryUrl) && results.size < maxItems) {
                     val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
@@ -442,7 +489,7 @@ class StreamExtractor {
             val wholeDoc = runCatching { Json.parseToJsonElement(trimmed).jsonObject }.getOrNull()
             if (wholeDoc != null) {
                 collectFromObj(wholeDoc)
-                return results.take(maxItems)
+                return PlaylistInspectionResult(title = playlistTitle, entries = results.take(maxItems))
             }
 
             val jsonLines = trimmed.lineSequence()
@@ -454,7 +501,7 @@ class StreamExtractor {
                 val parsedObj = runCatching { Json.parseToJsonElement(line).jsonObject }.getOrNull() ?: continue
                 collectFromObj(parsedObj)
             }
-            return results.take(maxItems)
+            return PlaylistInspectionResult(title = playlistTitle, entries = results.take(maxItems))
         }
 
         fun buildFlacPictureBlockBase64(jpegBytes: ByteArray, width: Int, height: Int): String {
@@ -914,28 +961,7 @@ class StreamExtractor {
         return null
     }
 
-    private fun extractManualSubtitles(subObj: JsonObject?): List<SubtitleTrackCandidate> {
-        if (subObj == null || subObj.isEmpty()) return emptyList()
-        val list = ArrayList<SubtitleTrackCandidate>()
-        for ((lang, tracksEl) in subObj) {
-            val cleanLang = lang.trim()
-            if (cleanLang.isBlank() || cleanLang.equals("live_chat", ignoreCase = true)) continue
-            val tracks = runCatching { tracksEl.jsonArray }.getOrNull() ?: continue
-            val candidates = tracks.mapNotNull { el ->
-                val o = el as? JsonObject ?: return@mapNotNull null
-                val ext = o["ext"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
-                val url = o["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") } ?: return@mapNotNull null
-                if (ext != "srt" && ext != "vtt") return@mapNotNull null
-                val name = o["name"]?.jsonPrimitive?.contentOrNull
-                SubtitleTrackCandidate(lang = cleanLang, ext = ext, url = url, name = name)
-            }
-            val preferred = candidates.minByOrNull { if (it.ext == "srt") 0 else 1 }
-            if (preferred != null) {
-                list.add(preferred)
-            }
-        }
-        return list
-    }
+    // Deleted instance extractManualSubtitles (now on Companion)
 
     private fun extractHeaders(obj: JsonObject?): Map<String, String> {
         if (obj == null) return emptyMap()
@@ -1729,12 +1755,12 @@ class StreamExtractor {
      * Expands an explicit playlist/album link into individual track/video URLs strictly on the phone network
      * via `yt-dlp --flat-playlist -J`, capped at [maxItems] items so mobile bandwidth/storage stay predictable.
      */
-    suspend fun extractPlaylistEntries(
+    suspend fun extractPlaylistWithTitle(
         url: String,
         cookiesFile: File?,
         maxItems: Int = 50,
         processId: String = "inspect_playlist",
-    ): List<PlaylistEntry> = withContext(Dispatchers.IO) {
+    ): PlaylistInspectionResult = withContext(Dispatchers.IO) {
         waitForAnyPendingUpdate()
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
         val isYt = isYouTubeUrl(url)
@@ -1756,11 +1782,18 @@ class StreamExtractor {
                 if (cookiesArg != null) addOption("--cookies", cookiesArg)
             }
             val rawOut = YoutubeDL.getInstance().execute(req, processId, null).out
-            parseFlatPlaylistJson(rawOut, sourcePlaylistUrl = url, maxItems = cap)
+            parseFlatPlaylistWithTitle(rawOut, sourcePlaylistUrl = url, maxItems = cap)
         }.onFailure { err ->
-            AppLogger.w(TAG, "extractPlaylistEntries failed: ${err.message}")
-        }.getOrDefault(emptyList())
+            AppLogger.w(TAG, "extractPlaylistWithTitle failed: ${err.message}")
+        }.getOrDefault(PlaylistInspectionResult())
     }
+
+    suspend fun extractPlaylistEntries(
+        url: String,
+        cookiesFile: File?,
+        maxItems: Int = 50,
+        processId: String = "inspect_playlist",
+    ): List<PlaylistEntry> = extractPlaylistWithTitle(url, cookiesFile, maxItems, processId).entries
 
     /**
      * Downloads an audio-only track directly on phone mobile/Wi-Fi.
