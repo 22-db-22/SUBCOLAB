@@ -147,21 +147,19 @@ class MediaAndQueueUpgradeTest {
             id = "t1",
             title = "Track 1",
             artist = "IU feat. SUGA",
-            filePath = "/tmp/t1.opus",
-            uriString = null,
             durationMs = 180_000L,
-            sizeBytes = 1024L,
-            isSubcolab = true,
+            uriString = "file:///tmp/t1.opus",
+            filePath = "/tmp/t1.opus",
+            isFromSubcolab = true,
         )
         val t2 = AudioTrackItem(
             id = "t2",
             title = "Track 2",
             artist = "IU",
-            filePath = "/tmp/t2.opus",
-            uriString = null,
             durationMs = 200_000L,
-            sizeBytes = 2048L,
-            isSubcolab = true,
+            uriString = "file:///tmp/t2.opus",
+            filePath = "/tmp/t2.opus",
+            isFromSubcolab = true,
         )
         val groups = AudioLibraryHelpers.groupTracksByArtist(listOf(t1, t2))
         val iuGroup = groups.first { it.first == "IU" }.second

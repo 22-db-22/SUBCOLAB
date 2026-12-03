@@ -126,8 +126,8 @@ fun SettingsScreen(
     var manualCodeInput by remember { mutableStateOf("") }
     var cookiesStatusMsg by remember { mutableStateOf<String?>(null) }
     var audioFolderStatusMsg by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(audioScanStatus.isScanning, audioScanStatus.lastCompletedAtMs) {
-        if (!audioScanStatus.isScanning && audioScanStatus.lastCompletedAtMs > 0L) {
+    LaunchedEffect(audioScanStatus.isScanning, audioScanStatus.message) {
+        if (!audioScanStatus.isScanning && !audioScanStatus.message.isNullOrBlank()) {
             audioFolderStatusMsg = null
         }
     }
@@ -781,9 +781,9 @@ fun SettingsScreen(
                     }
 
                     val liveScanLine = when {
-                        audioScanStatus.isScanning -> audioScanStatus.message.ifBlank { "Scanning audio folders..." }
+                        audioScanStatus.isScanning -> audioScanStatus.message?.takeIf { it.isNotBlank() } ?: "Scanning audio folders..."
                         audioFolderStatusMsg != null -> audioFolderStatusMsg
-                        audioScanStatus.message.isNotBlank() -> audioScanStatus.message
+                        !audioScanStatus.message.isNullOrBlank() -> audioScanStatus.message
                         else -> null
                     }
                     liveScanLine?.let { msg ->

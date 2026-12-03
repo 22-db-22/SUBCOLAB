@@ -51,7 +51,7 @@ object LocalAudioExtractor {
             trimmed.substring(dotIdx + 1).all { it.isLetterOrDigit() }
         val noExt = if (hasExt) trimmed.substring(0, dotIdx).ifBlank { trimmed } else trimmed
         val cleaned = noExt
-            .replace(Regex("[^\\p{L}\\p{N}()]+"), "_")
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}()]+"), "_")
             .replace(Regex("_+"), "_")
             .trim('_')
         return cleaned.take(96).ifBlank { "SUBCOLAB_Local_Video" }

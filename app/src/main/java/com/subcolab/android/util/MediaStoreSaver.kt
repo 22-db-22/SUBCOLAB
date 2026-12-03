@@ -27,7 +27,7 @@ object MediaStoreSaver {
 
     fun buildShortFolderName(rawSlug: String): String {
         val cleaned = rawSlug
-            .replace(Regex("[^\\p{L}\\p{N}._()\\-]+"), "_")
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}._()\\-]+"), "_")
             .trim('_', '.', '-')
             .replace(Regex("_+"), "_")
         if (cleaned.isBlank()) return "SUBCOLAB_Video"
@@ -57,7 +57,7 @@ object MediaStoreSaver {
     }
 
     private fun cleanSubfolder(subfolder: String): String =
-        subfolder.trim().trim('/').replace(Regex("[^\\p{L}\\p{N}._()\\-]+"), "_").trim('_')
+        subfolder.trim().trim('/').replace(Regex("[^\\p{L}\\p{M}\\p{N}._()\\-]+"), "_").trim('_')
 
     private fun resolveRelativePath(subfolder: String): String {
         val cleanSub = cleanSubfolder(subfolder)
