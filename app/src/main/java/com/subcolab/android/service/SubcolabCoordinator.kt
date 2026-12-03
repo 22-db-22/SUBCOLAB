@@ -5058,6 +5058,7 @@ class SubcolabCoordinator(
                     persistSession()
                 }
             }
+            is WorkerEvent.TranslitCueArrived -> Unit
             is WorkerEvent.ChunkCompleted -> {
                 val chunks = subtitleManager.getCompletedChunks()
                 mutateState { it.copy(completedChunks = chunks) }
