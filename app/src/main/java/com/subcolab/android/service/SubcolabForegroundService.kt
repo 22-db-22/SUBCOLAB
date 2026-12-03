@@ -8,30 +8,55 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.Settings
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.media.app.NotificationCompat.MediaStyle
 import com.subcolab.android.MainActivity
 import com.subcolab.android.R
 import com.subcolab.android.SubcolabApp
+import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.util.AppLogger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 class ReadyDismissReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val app = context.applicationContext as? SubcolabApp
-        if (intent?.action == SubcolabForegroundService.ACTION_CANCEL_QUEUED ||
-            intent?.action == SubcolabForegroundService.ACTION_HIDE_QUEUED
-        ) {
-            val queueId = intent.getStringExtra(SubcolabForegroundService.EXTRA_QUEUE_ID).orEmpty()
-            if (queueId.isNotBlank()) {
-                SubcolabForegroundService.cancelQueuedNotification(context, queueId)
-                app?.coordinator?.cancelQueuedReadyOffer(queueId)
+        when (intent?.action) {
+            SubcolabForegroundService.ACTION_CANCEL_QUEUED,
+            SubcolabForegroundService.ACTION_HIDE_QUEUED -> {
+                val queueId = intent.getStringExtra(SubcolabForegroundService.EXTRA_QUEUE_ID).orEmpty()
+                if (queueId.isNotBlank()) {
+                    SubcolabForegroundService.cancelQueuedNotification(context, queueId)
+                    app?.coordinator?.cancelQueuedReadyOffer(queueId)
+                }
             }
-            return
+            SubcolabForegroundService.ACTION_MUSIC_STOP -> {
+                app?.musicController?.stopAndClear()
+                SubcolabForegroundService.cancelMusicNotification(context)
+            }
+            else -> {
+                SubcolabForegroundService.cancelReadyNotification(context)
+                app?.coordinator?.dismissReadyPrompt()
+            }
         }
-        SubcolabForegroundService.cancelReadyNotification(context)
-        app?.coordinator?.dismissReadyPrompt()
     }
 }
 
@@ -45,12 +70,38 @@ class SubcolabForegroundService : Service() {
         const val ACTION_DISMISS_READY = "com.subcolab.android.action.DISMISS_READY"
         const val ACTION_CANCEL_QUEUED = "com.subcolab.android.action.CANCEL_QUEUED"
         const val ACTION_HIDE_QUEUED = "com.subcolab.android.action.HIDE_QUEUED"
+
+        const val ACTION_MUSIC_START = "com.subcolab.android.action.MUSIC_START"
+        const val ACTION_MUSIC_PREV = "com.subcolab.android.action.MUSIC_PREV"
+        const val ACTION_MUSIC_TOGGLE = "com.subcolab.android.action.MUSIC_TOGGLE"
+        const val ACTION_MUSIC_NEXT = "com.subcolab.android.action.MUSIC_NEXT"
+        const val ACTION_MUSIC_STOP = "com.subcolab.android.action.MUSIC_STOP"
+
         const val EXTRA_QUEUE_ID = "com.subcolab.android.extra.QUEUE_ID"
         private const val NOTIFICATION_PROGRESS_ID = 1001
         const val NOTIFICATION_READY_ID = 1002
+        const val NOTIFICATION_MUSIC_ID = 1003
         private const val NOTIFICATION_QUEUED_BASE_ID = 1100
 
         private val activeQueuedNotificationIds = mutableSetOf<Int>()
+
+        fun startMusicService(context: Context) {
+            runCatching {
+                val intent = Intent(context, SubcolabForegroundService::class.java).apply {
+                    action = ACTION_MUSIC_START
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }.onFailure { err ->
+                AppLogger.w(TAG, "startMusicService failed: ${err.message}")
+            }
+        }
+
+        fun cancelMusicNotification(context: Context) {
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.cancel(NOTIFICATION_MUSIC_ID)
+            }
+        }
 
         fun queuedNotificationId(queueId: String): Int =
             NOTIFICATION_QUEUED_BASE_ID + ((queueId.hashCode() and 0x7FFFFFFF) % 900)
@@ -87,38 +138,109 @@ class SubcolabForegroundService : Service() {
         }
     }
 
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var notificationManager: NotificationManager
+    private lateinit var floatingMusicOverlay: FloatingMusicOverlay
+
+    private var overlayDismissedForBg = false
+    private var lastRearmSeq = 0L
+    private var lastMusicNotifSignature: String? = null
+    private var cachedArtPath: String? = null
+    private var cachedArtBitmap: Bitmap? = null
+    private var mediaSessionCompat: MediaSessionCompat? = null
+
+    private fun acquireWakeLockIfNeeded() {
+        runCatching {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Subcolab::T4WorkerWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(4 * 60 * 60 * 1000L) // up to 4h max safety timeout
+            }
+        }
+    }
+
+    private fun releaseWakeLockSafely() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
+    }
+
+    private fun stopServiceIfIdle(app: SubcolabApp) {
+        if (!app.coordinator.hasActiveJob() &&
+            !app.coordinator.hasQueuedJobs() &&
+            !app.musicController.isSessionActive()
+        ) {
+            releaseWakeLockSafely()
+            stopSelf()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         AppLogger.i(TAG, "onCreate")
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Subcolab::T4WorkerWakeLock")
-            .apply {
-                setReferenceCounted(false)
-                acquire(4 * 60 * 60 * 1000L) // up to 4h max safety timeout
-            }
-
-        promoteToForeground(
-            title = "SUBCOLAB",
-            body = "Starting background download & translation...",
-        )
-
         val app = application as SubcolabApp
+        mediaSessionCompat = MediaSessionCompat(this, "SUBCOLAB_Music").apply {
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPlay() { app.musicController.togglePlayPause() }
+                override fun onPause() { app.musicController.togglePlayPause() }
+                override fun onSkipToNext() { app.musicController.next() }
+                override fun onSkipToPrevious() { app.musicController.previous() }
+                override fun onStop() { app.musicController.stopAndClear() }
+                override fun onSeekTo(pos: Long) { app.musicController.seekTo(pos) }
+            })
+            isActive = true
+        }
+
+        floatingMusicOverlay = FloatingMusicOverlay(
+            context = this,
+            musicController = app.musicController,
+            onDismissRequested = {
+                overlayDismissedForBg = true
+            },
+        ).apply {
+            updateOpacity(app.settingsRepository.settings.value.floatingBarOpacity)
+        }
+
+        if (app.coordinator.hasActiveJob() || app.coordinator.hasQueuedJobs()) {
+            acquireWakeLockIfNeeded()
+            promoteToForeground(
+                title = "SUBCOLAB",
+                body = "Starting background task...",
+            )
+        } else if (app.musicController.isSessionActive()) {
+            promoteMusicToForeground(app.musicController.state.value, cachedArtBitmap)
+        } else {
+            promoteToForeground(
+                title = "SUBCOLAB",
+                body = "Ready",
+            )
+        }
+
         app.coordinator.attachServiceCallbacks(
             onProgressNotify = { title, body, ongoing ->
                 runCatching {
                     val stillOngoing = ongoing || app.coordinator.hasQueuedJobs()
                     if (!stillOngoing) {
-                        stopForeground(STOP_FOREGROUND_DETACH)
+                        releaseWakeLockSafely()
+                        val musicState = app.musicController.state.value
+                        if (musicState.isPlaying) {
+                            promoteMusicToForeground(musicState, cachedArtBitmap)
+                        } else {
+                            stopForeground(STOP_FOREGROUND_DETACH)
+                        }
                     }
                     notificationManager.notify(
                         NOTIFICATION_PROGRESS_ID,
                         buildProgressNotification(title, body, stillOngoing),
                     )
+                    if (!stillOngoing) {
+                        stopServiceIfIdle(app)
+                    }
                 }.onFailure { err ->
                     AppLogger.w(TAG, "Progress notify failed", err)
                 }
@@ -126,10 +248,19 @@ class SubcolabForegroundService : Service() {
             onPlayerReadyNotify = { titleSlug, cueCount, isComplete, isLiveStream, useFullScreenIntent ->
                 runCatching {
                     if (isComplete && !app.coordinator.hasQueuedJobs()) {
-                        stopForeground(STOP_FOREGROUND_DETACH)
+                        releaseWakeLockSafely()
+                        val musicState = app.musicController.state.value
+                        if (musicState.isPlaying) {
+                            promoteMusicToForeground(musicState, cachedArtBitmap)
+                        } else {
+                            stopForeground(STOP_FOREGROUND_DETACH)
+                        }
                         notificationManager.cancel(NOTIFICATION_PROGRESS_ID)
                     }
                     postPlayerReadyNotification(titleSlug, cueCount, isComplete, isLiveStream, useFullScreenIntent)
+                    if (isComplete) {
+                        stopServiceIfIdle(app)
+                    }
                 }.onFailure { err ->
                     AppLogger.w(TAG, "PlayerReady notify failed", err)
                 }
@@ -142,30 +273,330 @@ class SubcolabForegroundService : Service() {
                 }
             },
         )
+
+        app.musicController.setServiceCallbacks(
+            onUpdated = { musicState ->
+                handleMusicStateUpdate(app, musicState)
+            },
+            onStopped = {
+                lastMusicNotifSignature = null
+                floatingMusicOverlay.dismiss()
+                cancelMusicNotification(this)
+                if (!app.coordinator.hasActiveJob() && !app.coordinator.hasQueuedJobs()) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
+                stopServiceIfIdle(app)
+            },
+        )
+
+        // Observe foreground/Audio-tab state + playback state to drive FloatingMusicOverlay cleanly:
+        // Closing with (X) keeps it dismissed in background (even across track changes or share sheets),
+        // and returning to the Audio tab / re-initiating playback re-arms it for the next Home press.
+        serviceScope.launch {
+            val musicAndOpacity = combine(
+                app.musicController.state,
+                app.settingsRepository.settings.map { it.floatingBarOpacity }.distinctUntilChanged(),
+            ) { musicState, opacity ->
+                musicState to opacity
+            }
+            combine(
+                SubcolabApp.isAppInForegroundFlow,
+                SubcolabApp.isMainActivityForegroundFlow,
+                SubcolabApp.isAudioTabSelectedFlow,
+                SubcolabApp.floatingBarRearmSeq,
+                musicAndOpacity,
+            ) { inFg, mainInFg, audioTabSelected, rearmSeq, (musicState, opacity) ->
+                OverlayUiTrigger(inFg, mainInFg, audioTabSelected, rearmSeq, musicState, opacity)
+            }.collect { (inFg, mainInFg, audioTabSelected, rearmSeq, musicState, opacity) ->
+                floatingMusicOverlay.updateOpacity(opacity)
+                if (mainInFg && audioTabSelected) {
+                    overlayDismissedForBg = false
+                }
+                if (rearmSeq != lastRearmSeq) {
+                    lastRearmSeq = rearmSeq
+                    overlayDismissedForBg = false
+                }
+                if (!musicState.isActiveSession) {
+                    overlayDismissedForBg = false
+                }
+
+                if (inFg) {
+                    if (floatingMusicOverlay.isShowing) {
+                        floatingMusicOverlay.dismiss()
+                    }
+                } else if (
+                    !overlayDismissedForBg &&
+                    Settings.canDrawOverlays(this@SubcolabForegroundService) &&
+                    (musicState.isPlaying || (floatingMusicOverlay.isShowing && musicState.isActiveSession))
+                ) {
+                    floatingMusicOverlay.showOrUpdate(musicState)
+                } else if (floatingMusicOverlay.isShowing) {
+                    floatingMusicOverlay.dismiss()
+                }
+            }
+        }
     }
+
+    private data class OverlayUiTrigger(
+        val inFg: Boolean,
+        val mainInFg: Boolean,
+        val audioTabSelected: Boolean,
+        val rearmSeq: Long,
+        val musicState: MusicPlaybackState,
+        val opacity: Float,
+    )
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as SubcolabApp
         when (intent?.action) {
             ACTION_START_JOB -> {
+                acquireWakeLockIfNeeded()
                 promoteToForeground(
                     title = "SUBCOLAB",
                     body = app.coordinator.state.value.statusMessage.ifBlank {
-                        "Downloading & translating in background..."
+                        "Running background download..."
                     },
                 )
             }
             ACTION_CANCEL_JOB -> app.coordinator.cancelCurrentJob()
             ACTION_STOP_GPU -> {
                 app.coordinator.stopT4Gpu()
-                stopSelf()
+                releaseWakeLockSafely()
+                stopServiceIfIdle(app)
             }
             ACTION_DISMISS_READY -> {
                 cancelReadyNotification(this)
                 app.coordinator.dismissReadyPrompt()
             }
+            ACTION_MUSIC_START -> {
+                val st = app.musicController.state.value
+                if (st.isActiveSession) {
+                    handleMusicStateUpdate(app, st)
+                } else {
+                    promoteMusicToForeground(st, cachedArtBitmap)
+                    stopServiceIfIdle(app)
+                }
+            }
+            ACTION_MUSIC_PREV -> {
+                if (!app.coordinator.hasActiveJob()) {
+                    promoteMusicToForeground(app.musicController.state.value, cachedArtBitmap)
+                }
+                app.musicController.previous()
+            }
+            ACTION_MUSIC_TOGGLE -> {
+                if (!app.coordinator.hasActiveJob()) {
+                    promoteMusicToForeground(app.musicController.state.value, cachedArtBitmap)
+                }
+                app.musicController.togglePlayPause()
+            }
+            ACTION_MUSIC_NEXT -> {
+                if (!app.coordinator.hasActiveJob()) {
+                    promoteMusicToForeground(app.musicController.state.value, cachedArtBitmap)
+                }
+                app.musicController.next()
+            }
+            ACTION_MUSIC_STOP -> {
+                app.musicController.stopAndClear()
+            }
         }
         return START_NOT_STICKY
+    }
+
+    private fun handleMusicStateUpdate(app: SubcolabApp, musicState: MusicPlaybackState) {
+        if (!musicState.isActiveSession) {
+            floatingMusicOverlay.dismiss()
+            cancelMusicNotification(this)
+            stopServiceIfIdle(app)
+            return
+        }
+
+        val track = musicState.currentTrack
+        val sig = "${track?.id}|${track?.title}|${musicState.isPlaying}|${musicState.isShuffle}|${musicState.queue.size}|${musicState.currentIndex}"
+        val artPath = track?.coverArtPath
+
+        serviceScope.launch {
+            val artBmp = resolveArtBitmap(artPath)
+            val downloadBusy = app.coordinator.hasActiveJob() || app.coordinator.hasQueuedJobs()
+            val notif = buildMusicNotification(musicState, artBmp)
+
+            if (musicState.isPlaying && !downloadBusy) {
+                promoteMusicToForeground(musicState, artBmp)
+            } else {
+                if (!downloadBusy && !musicState.isPlaying) {
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                }
+                if (sig != lastMusicNotifSignature) {
+                    notificationManager.notify(NOTIFICATION_MUSIC_ID, notif)
+                }
+            }
+            lastMusicNotifSignature = sig
+        }
+    }
+
+    private suspend fun resolveArtBitmap(artPath: String?): Bitmap? {
+        if (artPath.isNullOrBlank()) {
+            cachedArtPath = null
+            cachedArtBitmap = null
+            return null
+        }
+        if (artPath == cachedArtPath && cachedArtBitmap != null) {
+            return cachedArtBitmap
+        }
+        val decoded = withContext(Dispatchers.IO) {
+            runCatching {
+                val file = File(artPath)
+                if (!file.exists()) return@runCatching null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                var sample = 1
+                while (bounds.outWidth / sample > 256 || bounds.outHeight / sample > 256) {
+                    sample *= 2
+                }
+                BitmapFactory.decodeFile(
+                    file.absolutePath,
+                    BitmapFactory.Options().apply { inSampleSize = sample },
+                )
+            }.getOrNull()
+        }
+        cachedArtPath = artPath
+        cachedArtBitmap = decoded
+        return decoded
+    }
+
+    private fun promoteMusicToForeground(state: MusicPlaybackState, artBitmap: Bitmap?) {
+        val notification = buildMusicNotification(state, artBitmap)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_MUSIC_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                )
+            } else {
+                startForeground(NOTIFICATION_MUSIC_ID, notification)
+            }
+        }.onFailure { err ->
+            AppLogger.w(TAG, "promoteMusicToForeground failed: ${err.message}")
+        }
+    }
+
+    private fun buildMusicNotification(state: MusicPlaybackState, artBitmap: Bitmap?): Notification {
+        val track = state.currentTrack
+        val openAudioPending = PendingIntent.getActivity(
+            this,
+            30,
+            MainActivity.createOpenAudioIntent(this),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        val prevPending = serviceActionPendingIntent(31, ACTION_MUSIC_PREV)
+        val togglePending = serviceActionPendingIntent(32, ACTION_MUSIC_TOGGLE)
+        val nextPending = serviceActionPendingIntent(33, ACTION_MUSIC_NEXT)
+        val stopPending = PendingIntent.getBroadcast(
+            this,
+            34,
+            Intent(this, ReadyDismissReceiver::class.java).apply { action = ACTION_MUSIC_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        val title = track?.title ?: "SUBCOLAB Music"
+        val queueInfo = if (state.queue.size > 1 && state.currentIndex >= 0) {
+            " • ${state.currentIndex + 1}/${state.queue.size}"
+        } else ""
+        val subtitle = (track?.artist?.takeIf { it.isNotBlank() } ?: "Audio Track") + queueInfo
+
+        updateMediaSessionState(state, artBitmap, title, subtitle)
+
+        val builder = NotificationCompat.Builder(this, SubcolabApp.CHANNEL_MUSIC_ID)
+            .setSmallIcon(R.drawable.ic_stat_subcolab)
+            .setContentTitle(title)
+            .setContentText(subtitle)
+            .setContentIntent(openAudioPending)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(state.isPlaying)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setDeleteIntent(stopPending)
+            .addAction(R.drawable.ic_music_prev, "Prev", prevPending)
+            .addAction(
+                if (state.isPlaying) R.drawable.ic_music_pause else R.drawable.ic_music_play,
+                if (state.isPlaying) "Pause" else "Play",
+                togglePending,
+            )
+            .addAction(R.drawable.ic_music_next, "Next", nextPending)
+            .addAction(R.drawable.ic_music_close, "Stop", stopPending)
+
+        mediaSessionCompat?.let { session ->
+            builder.setStyle(
+                MediaStyle()
+                    .setMediaSession(session.sessionToken)
+                    .setShowActionsInCompactView(0, 1, 2),
+            )
+        }
+
+        if (artBitmap != null) {
+            builder.setLargeIcon(artBitmap)
+        }
+        return builder.build()
+    }
+
+    private fun updateMediaSessionState(
+        state: MusicPlaybackState,
+        artBitmap: Bitmap?,
+        title: String,
+        subtitle: String,
+    ) {
+        val session = mediaSessionCompat ?: return
+        runCatching {
+            val pbState = when {
+                state.isPlaying -> PlaybackStateCompat.STATE_PLAYING
+                state.isActiveSession -> PlaybackStateCompat.STATE_PAUSED
+                else -> PlaybackStateCompat.STATE_STOPPED
+            }
+            val actions = PlaybackStateCompat.ACTION_PLAY or
+                PlaybackStateCompat.ACTION_PAUSE or
+                PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+                PlaybackStateCompat.ACTION_STOP or
+                PlaybackStateCompat.ACTION_SEEK_TO
+            session.setPlaybackState(
+                PlaybackStateCompat.Builder()
+                    .setActions(actions)
+                    .setState(pbState, state.positionMs.coerceAtLeast(0L), state.playbackSpeed)
+                    .build(),
+            )
+            val dur = state.durationMs.coerceAtLeast(state.currentTrack?.durationMs ?: 0L).coerceAtLeast(0L)
+            val metaBuilder = MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, subtitle)
+                .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, state.currentTrack?.album ?: "SUBCOLAB")
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, dur)
+            if (artBitmap != null) {
+                metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artBitmap)
+            }
+            session.setMetadata(metaBuilder.build())
+            session.isActive = state.isActiveSession
+        }
+    }
+
+    private fun serviceActionPendingIntent(requestCode: Int, actionStr: String): PendingIntent {
+        val intent = Intent(this, SubcolabForegroundService::class.java).apply { action = actionStr }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(
+                this,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        } else {
+            PendingIntent.getService(
+                this,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        }
     }
 
     private fun promoteToForeground(title: String, body: String) {
@@ -194,6 +625,14 @@ class SubcolabForegroundService : Service() {
         AppLogger.i(TAG, "onDestroy")
         val app = application as SubcolabApp
         app.coordinator.detachServiceCallbacks()
+        app.musicController.clearServiceCallbacks()
+        floatingMusicOverlay.dismiss()
+        runCatching {
+            mediaSessionCompat?.isActive = false
+            mediaSessionCompat?.release()
+        }
+        mediaSessionCompat = null
+        serviceScope.cancel()
         runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }

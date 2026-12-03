@@ -5,14 +5,18 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -34,6 +38,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AddLink
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
@@ -44,6 +49,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -52,14 +58,16 @@ import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.WarningAmber
@@ -82,6 +90,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
@@ -111,6 +120,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -123,16 +133,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.subcolab.android.colab.AuthUiState
+import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.model.AppSettings
+import com.subcolab.android.model.AudioPlaylist
+import com.subcolab.android.model.AudioScanStatus
+import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
+import com.subcolab.android.model.LyricsVariant
+import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.SavePackStatus
 import com.subcolab.android.model.SavedPack
 import com.subcolab.android.model.SubtitleRetranslateOptions
+import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.model.WhisperLanguages
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
 import com.subcolab.android.ui.theme.SubcolabColors
+import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.UrlUnwrapper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -153,6 +171,8 @@ fun HomeScreen(
     onSelectLang: (String) -> Unit,
     onStartWatchNowJob: () -> Unit,
     onStartDownloadJob: () -> Unit,
+    onStartDirectVideoJob: (maxHeight: Int) -> Unit = {},
+    onStartDirectAudioJob: () -> Unit = {},
     onPickLocalVideo: (Uri) -> Unit,
     onClearLocalVideo: () -> Unit,
     onStartLocalVideoJob: () -> Unit,
@@ -160,9 +180,12 @@ fun HomeScreen(
     onResumePrevious: () -> Unit = {},
     onPrepareNewLink: () -> Unit,
     onCancelJob: () -> Unit,
+    onCancelAllJobs: () -> Unit = {},
+    onClearCancelledPacks: () -> Unit = {},
     onStopT4Gpu: () -> Unit,
     onOpenPlayer: () -> Unit,
     onRedownloadPackVideo: (packId: String, maxHeight: Int) -> Unit = { _, _ -> },
+    onRenameSavedPack: (packId: String, newName: String) -> Boolean = { _, _ -> false },
     onRetranslatePackSubtitles: (packId: String, options: SubtitleRetranslateOptions) -> Unit = { _, _ -> },
     onPlaySavedPack: (packId: String) -> Unit = {},
     onDeleteSavedPack: (packId: String) -> Unit = {},
@@ -175,18 +198,111 @@ fun HomeScreen(
     onRemoveQueuedJob: (queueId: String) -> Unit = {},
     onSwitchToQueuedOffer: (queueId: String) -> Unit = {},
     onCancelQueuedOffer: (queueId: String) -> Unit = {},
+    onTranslateTabVisible: () -> Unit = {},
+    audioTracks: List<AudioTrackItem> = emptyList(),
+    musicState: MusicPlaybackState = MusicPlaybackState(),
+    trackLyricsStates: Map<String, TrackLyricsState> = emptyMap(),
+    audioScanStatus: AudioScanStatus = AudioScanStatus(),
+    openAudioTabSignal: Int = 0,
+    onPlayAudioTrack: (AudioTrackItem, List<AudioTrackItem>) -> Unit = { _, _ -> },
+    onPlayAllAudioTracks: (List<AudioTrackItem>) -> Unit = {},
+    onPlayNextAudio: (AudioTrackItem) -> Unit = {},
+    onAddAudioToQueue: (AudioTrackItem) -> Unit = {},
+    onJumpToQueueIndex: (Int) -> Unit = {},
+    onMoveQueueItem: (Int, Int) -> Unit = { _, _ -> },
+    onRemoveQueueItem: (Int) -> Unit = {},
+    onToggleMusicPlayPause: () -> Unit = {},
+    onSeekMusic: (Long) -> Unit = {},
+    onNextMusic: () -> Unit = {},
+    onPrevMusic: () -> Unit = {},
+    onToggleMusicShuffle: () -> Unit = {},
+    onCycleMusicRepeat: () -> Unit = {},
+    onSetMusicSpeed: (Float) -> Unit = {},
+    onStopMusic: () -> Unit = {},
+    onCreatePlaylist: (String, List<String>) -> AudioPlaylist? = { _, _ -> null },
+    onRenamePlaylist: (String, String) -> Boolean = { _, _ -> false },
+    onDeletePlaylist: (String) -> Unit = {},
+    onAddTrackToPlaylist: (String, String) -> Unit = { _, _ -> },
+    onRemoveTrackFromPlaylist: (String, String) -> Unit = { _, _ -> },
+    onDownloadVideoForAudioTrack: (String?) -> String? = { null },
+    onResolveLyricsQuery: suspend (AudioTrackItem) -> ExtractedTrackQuery = {
+        ExtractedTrackQuery(it.title, it.artist.orEmpty())
+    },
+    onLoadTrackLyricsState: (AudioTrackItem, Boolean) -> Unit = { _, _ -> },
+    onSearchLyricsOnline: (AudioTrackItem, String?, String?) -> Unit = { _, _, _ -> },
+    onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit = { _, _ -> },
+    onGenerateWhisperLyrics: (AudioTrackItem) -> Unit = {},
+    onStopWhisperLyrics: (String) -> Unit = {},
+    onRescanAudioLibrary: () -> Unit = {},
+    onAudioTabSelectedChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val uriHandler = LocalUriHandler.current
     val coroutineScope = rememberCoroutineScope()
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
+
+    val cancelledOrErrorPacks = remember(jobState.savedPacks) {
+        jobState.savedPacks.filter { it.isCancelled || it.isError }
+    }
+    val videoPacks = remember(jobState.savedPacks) {
+        jobState.savedPacks.filter { !it.isCancelled && !it.isError && (it.hasVideo || it.hasSubtitles) }
+    }
+
+    val hasCancelledTab = cancelledOrErrorPacks.isNotEmpty()
+    val pageCount = if (hasCancelledTab) 4 else 3
+    val cancelledTabIdx = if (hasCancelledTab) 0 else -1
+    val generalTabIdx = if (hasCancelledTab) 1 else 0
+    val videosTabIdx = if (hasCancelledTab) 2 else 1
+    val audioTabIdx = if (hasCancelledTab) 3 else 2
+
+    val pagerState = rememberPagerState(initialPage = generalTabIdx, pageCount = { pageCount })
+    var prevHasCancelledTab by remember { mutableStateOf(hasCancelledTab) }
+    LaunchedEffect(hasCancelledTab) {
+        if (hasCancelledTab != prevHasCancelledTab) {
+            val cur = pagerState.currentPage
+            val target = if (hasCancelledTab) {
+                (cur + 1).coerceIn(1, 3)
+            } else {
+                (cur - 1).coerceIn(0, 2)
+            }
+            prevHasCancelledTab = hasCancelledTab
+            pagerState.scrollToPage(target)
+        }
+    }
+
+    var prewarmRequestedForTranslate by remember { mutableStateOf(false) }
+    LaunchedEffect(pagerState.currentPage, hasCancelledTab) {
+        onAudioTabSelectedChange(pagerState.currentPage == audioTabIdx)
+        if (pagerState.currentPage == generalTabIdx && !prewarmRequestedForTranslate) {
+            prewarmRequestedForTranslate = true
+            onTranslateTabVisible()
+        }
+    }
+    LaunchedEffect(openAudioTabSignal) {
+        if (openAudioTabSignal > 0 && pagerState.currentPage != audioTabIdx) {
+            pagerState.animateScrollToPage(audioTabIdx)
+        }
+    }
 
     var showLanguagePickerDialog by remember { mutableStateOf(false) }
     var languagePickerTargetForPack by remember { mutableStateOf<((String) -> Unit)?>(null) }
     var showAboutDialog by remember { mutableStateOf(false) }
+    var nowPlayingInitialTab by remember { mutableIntStateOf(0) }
+    val sheetReveal = remember { Animatable(0f) }
+
+    LaunchedEffect(musicState.isActiveSession) {
+        if (!musicState.isActiveSession && sheetReveal.value > 0f) {
+            sheetReveal.snapTo(0f)
+        }
+    }
+    BackHandler(enabled = musicState.isActiveSession && sheetReveal.value > 0.05f) {
+        coroutineScope.launch {
+            sheetReveal.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 380f))
+        }
+    }
 
     var videoResolutionDialogPack by remember { mutableStateOf<SavedPack?>(null) }
+    var renameDialogPack by remember { mutableStateOf<SavedPack?>(null) }
     var subtitleOptionsDialogPack by remember { mutableStateOf<SavedPack?>(null) }
 
     val localVideoPicker = rememberLauncherForActivityResult(
@@ -211,8 +327,12 @@ fun HomeScreen(
         JobPhase.SAVING_PACK,
     )
 
-    Scaffold(
-        containerColor = SubcolabColors.Obsidian,
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val sheetMaxHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = SubcolabColors.Obsidian,
         topBar = {
             Column(modifier = Modifier.background(SubcolabColors.Obsidian)) {
                 TopAppBar(
@@ -280,26 +400,39 @@ fun HomeScreen(
                     },
                 )
 
-                TabRow(
-                    selectedTabIndex = pagerState.currentPage,
-                    containerColor = SubcolabColors.Obsidian,
-                    contentColor = SubcolabColors.SubtitleYellow,
-                    indicator = { tabPositions ->
-                        if (pagerState.currentPage < tabPositions.size) {
-                            TabRowDefaults.SecondaryIndicator(
-                                modifier = Modifier.tabIndicatorOffset(tabPositions[pagerState.currentPage]),
-                                height = 3.dp,
-                                color = SubcolabColors.SubtitleYellow,
-                            )
-                        }
-                    },
-                    divider = {
-                        HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.6f))
-                    },
-                ) {
+                val tabIndicatorColor = when (pagerState.currentPage) {
+                    cancelledTabIdx -> SubcolabColors.DangerRed
+                    videosTabIdx -> SubcolabColors.GpuCyan
+                    audioTabIdx -> SubcolabColors.SagePrimary
+                    else -> SubcolabColors.SubtitleYellow
+                }
+                val tabsContent: @Composable () -> Unit = {
+                    if (hasCancelledTab) {
+                        Tab(
+                            selected = pagerState.currentPage == cancelledTabIdx,
+                            onClick = { coroutineScope.launch { pagerState.animateScrollToPage(cancelledTabIdx) } },
+                            text = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Default.ErrorOutline, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Text(
+                                        text = "Canceled / Error (${cancelledOrErrorPacks.size})",
+                                        fontSize = 11.sp,
+                                        fontWeight = if (pagerState.currentPage == cancelledTabIdx) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            },
+                            selectedContentColor = SubcolabColors.DangerRed,
+                            unselectedContentColor = SubcolabColors.TextSecondary,
+                        )
+                    }
                     Tab(
-                        selected = pagerState.currentPage == 0,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(0) } },
+                        selected = pagerState.currentPage == generalTabIdx,
+                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(generalTabIdx) } },
                         text = {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -307,8 +440,10 @@ fun HomeScreen(
                             ) {
                                 Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Text(
-                                    text = "Translate",
-                                    fontWeight = if (pagerState.currentPage == 0) FontWeight.Bold else FontWeight.Medium,
+                                    text = "General",
+                                    fontWeight = if (pagerState.currentPage == generalTabIdx) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         },
@@ -316,25 +451,119 @@ fun HomeScreen(
                         unselectedContentColor = SubcolabColors.TextSecondary,
                     )
                     Tab(
-                        selected = pagerState.currentPage == 1,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(1) } },
+                        selected = pagerState.currentPage == videosTabIdx,
+                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(videosTabIdx) } },
                         text = {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
-                                Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(16.dp))
-                                val count = jobState.savedPacks.size
+                                Icon(Icons.Default.VideoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Text(
-                                    text = if (count > 0) "Downloads ($count)" else "Downloads",
-                                    fontWeight = if (pagerState.currentPage == 1) FontWeight.Bold else FontWeight.Medium,
+                                    text = if (videoPacks.isNotEmpty()) "Videos (${videoPacks.size})" else "Videos",
+                                    fontWeight = if (pagerState.currentPage == videosTabIdx) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         },
                         selectedContentColor = SubcolabColors.GpuCyan,
                         unselectedContentColor = SubcolabColors.TextSecondary,
                     )
+                    Tab(
+                        selected = pagerState.currentPage == audioTabIdx,
+                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(audioTabIdx) } },
+                        text = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(Icons.Default.MusicNote, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = if (audioTracks.isNotEmpty()) "Audio (${audioTracks.size})" else "Audio",
+                                    fontWeight = if (pagerState.currentPage == audioTabIdx) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        },
+                        selectedContentColor = SubcolabColors.SagePrimary,
+                        unselectedContentColor = SubcolabColors.TextSecondary,
+                    )
                 }
+
+                if (hasCancelledTab) {
+                    ScrollableTabRow(
+                        selectedTabIndex = pagerState.currentPage.coerceIn(0, pageCount - 1),
+                        edgePadding = 8.dp,
+                        containerColor = SubcolabColors.Obsidian,
+                        contentColor = tabIndicatorColor,
+                        indicator = { tabPositions ->
+                            val idx = pagerState.currentPage.coerceIn(0, (tabPositions.size - 1).coerceAtLeast(0))
+                            if (idx < tabPositions.size) {
+                                TabRowDefaults.SecondaryIndicator(
+                                    modifier = Modifier.tabIndicatorOffset(tabPositions[idx]),
+                                    height = 3.dp,
+                                    color = tabIndicatorColor,
+                                )
+                            }
+                        },
+                        divider = {
+                            HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.6f))
+                        },
+                        tabs = tabsContent,
+                    )
+                } else {
+                    TabRow(
+                        selectedTabIndex = pagerState.currentPage.coerceIn(0, pageCount - 1),
+                        containerColor = SubcolabColors.Obsidian,
+                        contentColor = tabIndicatorColor,
+                        indicator = { tabPositions ->
+                            val idx = pagerState.currentPage.coerceIn(0, (tabPositions.size - 1).coerceAtLeast(0))
+                            if (idx < tabPositions.size) {
+                                TabRowDefaults.SecondaryIndicator(
+                                    modifier = Modifier.tabIndicatorOffset(tabPositions[idx]),
+                                    height = 3.dp,
+                                    color = tabIndicatorColor,
+                                )
+                            }
+                        },
+                        divider = {
+                            HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.6f))
+                        },
+                        tabs = tabsContent,
+                    )
+                }
+            }
+        },
+        bottomBar = {
+            if (musicState.isActiveSession) {
+                MusicMiniPlayerBar(
+                    musicState = musicState,
+                    onTogglePlayPause = onToggleMusicPlayPause,
+                    onNext = onNextMusic,
+                    onStop = onStopMusic,
+                    onOpenNowPlaying = {
+                        nowPlayingInitialTab = 0
+                        coroutineScope.launch {
+                            sheetReveal.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 360f))
+                        }
+                    },
+                    onVerticalDragDeltaPx = { deltaY ->
+                        coroutineScope.launch {
+                            sheetReveal.snapTo((sheetReveal.value - deltaY / sheetMaxHeightPx).coerceIn(0f, 1f))
+                        }
+                    },
+                    onVerticalDragEnd = {
+                        coroutineScope.launch {
+                            if (sheetReveal.value > 0.14f) {
+                                sheetReveal.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 360f))
+                            } else {
+                                sheetReveal.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 380f))
+                            }
+                        }
+                    },
+                )
             }
         },
     ) { padding ->
@@ -344,8 +573,13 @@ fun HomeScreen(
                 .fillMaxSize()
                 .padding(padding),
         ) { page ->
-            if (page == 0) {
-                TranslateTabContent(
+            when (page) {
+                cancelledTabIdx -> CanceledErrorTabContent(
+                    packs = cancelledOrErrorPacks,
+                    onClearAll = onClearCancelledPacks,
+                )
+
+                generalTabIdx -> GeneralTabContent(
                     urlInput = urlInput,
                     selectedLang = selectedLang,
                     selectedLocalVideoUri = selectedLocalVideoUri,
@@ -355,6 +589,7 @@ fun HomeScreen(
                     settings = settings,
                     lastCrashText = lastCrashText,
                     isRunning = isRunning,
+                    completedVideoCount = videoPacks.size,
                     onUrlChange = onUrlChange,
                     onSelectLang = onSelectLang,
                     onOpenAllLanguages = {
@@ -363,6 +598,8 @@ fun HomeScreen(
                     },
                     onStartWatchNowJob = onStartWatchNowJob,
                     onStartDownloadJob = onStartDownloadJob,
+                    onStartDirectVideoJob = onStartDirectVideoJob,
+                    onStartDirectAudioJob = onStartDirectAudioJob,
                     onPickLocalVideo = { localVideoPicker.launch(arrayOf("video/*")) },
                     onClearLocalVideo = onClearLocalVideo,
                     onStartLocalVideoJob = onStartLocalVideoJob,
@@ -370,6 +607,7 @@ fun HomeScreen(
                     onResumePrevious = onResumePrevious,
                     onPrepareNewLink = onPrepareNewLink,
                     onCancelJob = onCancelJob,
+                    onCancelAllJobs = onCancelAllJobs,
                     onStopT4Gpu = onStopT4Gpu,
                     onOpenPlayer = onOpenPlayer,
                     onOpenSettings = onOpenSettings,
@@ -388,16 +626,18 @@ fun HomeScreen(
                     onSwitchToQueuedOffer = onSwitchToQueuedOffer,
                     onCancelQueuedOffer = onCancelQueuedOffer,
                     onJumpToDownloads = {
-                        coroutineScope.launch { pagerState.animateScrollToPage(1) }
+                        val targetPage = if (jobState.mode == WorkflowMode.DIRECT_AUDIO_ONLY) audioTabIdx else videosTabIdx
+                        coroutineScope.launch { pagerState.animateScrollToPage(targetPage) }
                     },
                 )
-            } else {
-                DownloadsTabContent(
-                    savedPacks = jobState.savedPacks,
+
+                videosTabIdx -> VideosTabContent(
+                    savedPacks = videoPacks,
                     activePackId = jobState.activePackId,
                     isRunning = isRunning,
                     jobStatusText = jobState.translationProgressText ?: jobState.saveStatusText ?: jobState.statusMessage,
                     onEnsurePackThumbnail = onEnsurePackThumbnail,
+                    onRenamePack = { pack -> renameDialogPack = pack },
                     onClickVideo = { pack ->
                         if (pack.hasVideo) {
                             if (!pack.isLocalVideo) {
@@ -414,6 +654,106 @@ fun HomeScreen(
                     onDeletePack = { pack -> onDeleteSavedPack(pack.effectiveId) },
                     onCancelJob = onCancelJob,
                 )
+
+                else -> AudioPlayerTabContent(
+                    audioTracks = audioTracks,
+                    playlists = jobState.playlists,
+                    musicState = musicState,
+                    trackLyricsStates = trackLyricsStates,
+                    audioScanStatus = audioScanStatus,
+                    isDownloadJobRunning = isRunning,
+                    onPlayTrack = onPlayAudioTrack,
+                    onPlayAllTracks = onPlayAllAudioTracks,
+                    onPlayNext = onPlayNextAudio,
+                    onAddToQueue = onAddAudioToQueue,
+                    onDownloadVideoForPack = onDownloadVideoForAudioTrack,
+                    onRenamePack = { packId ->
+                        jobState.savedPacks.firstOrNull { it.effectiveId == packId }?.let { renameDialogPack = it }
+                    },
+                    onDeletePack = onDeleteSavedPack,
+                    onCreatePlaylist = onCreatePlaylist,
+                    onRenamePlaylist = onRenamePlaylist,
+                    onDeletePlaylist = onDeletePlaylist,
+                    onAddTrackToPlaylist = onAddTrackToPlaylist,
+                    onRemoveTrackFromPlaylist = onRemoveTrackFromPlaylist,
+                    onResolveLyricsQuery = onResolveLyricsQuery,
+                    onLoadTrackLyricsState = onLoadTrackLyricsState,
+                    onSearchLyricsOnline = onSearchLyricsOnline,
+                    onSetActiveLyricsVariant = onSetActiveLyricsVariant,
+                    onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+                    onStopWhisperLyrics = onStopWhisperLyrics,
+                    onToggleShuffleAndPlayAll = { tracks ->
+                        if (!musicState.isShuffle) onToggleMusicShuffle()
+                        onPlayAudioTrack(tracks.random(), tracks)
+                    },
+                    onOpenNowPlayingSheet = { tabIdx ->
+                        nowPlayingInitialTab = tabIdx
+                        coroutineScope.launch {
+                            sheetReveal.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 360f))
+                        }
+                    },
+                    onOpenSettingsForFolders = onOpenSettings,
+                    onRescanAudio = onRescanAudioLibrary,
+                )
+            }
+        }
+    }
+
+        if (musicState.isActiveSession && sheetReveal.value > 0.005f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.65f * sheetReveal.value)),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationY = (1f - sheetReveal.value) * sheetMaxHeightPx
+                    },
+            ) {
+                NowPlayingSheetDialog(
+                    musicState = musicState,
+                    trackLyricsStates = trackLyricsStates,
+                    initialTab = nowPlayingInitialTab,
+                    sheetRevealFraction = sheetReveal.value,
+                    onDragSheetDeltaPx = { deltaY ->
+                        coroutineScope.launch {
+                            sheetReveal.snapTo((sheetReveal.value - deltaY / sheetMaxHeightPx).coerceIn(0f, 1f))
+                        }
+                    },
+                    onDragSheetEnd = {
+                        coroutineScope.launch {
+                            if (sheetReveal.value < 0.78f) {
+                                sheetReveal.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 380f))
+                            } else {
+                                sheetReveal.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 360f))
+                            }
+                        }
+                    },
+                    onDismiss = {
+                        coroutineScope.launch {
+                            sheetReveal.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 380f))
+                        }
+                    },
+                    onTogglePlayPause = onToggleMusicPlayPause,
+                    onSeekTo = onSeekMusic,
+                    onNext = onNextMusic,
+                    onPrevious = onPrevMusic,
+                    onToggleShuffle = onToggleMusicShuffle,
+                    onCycleRepeat = onCycleMusicRepeat,
+                    onSetSpeed = onSetMusicSpeed,
+                    onStop = onStopMusic,
+                    onJumpToQueueIndex = onJumpToQueueIndex,
+                    onMoveQueueItem = onMoveQueueItem,
+                    onRemoveQueueItem = onRemoveQueueItem,
+                    onResolveLyricsQuery = onResolveLyricsQuery,
+                    onLoadTrackLyricsState = onLoadTrackLyricsState,
+                    onSearchLyricsOnline = onSearchLyricsOnline,
+                    onSetActiveLyricsVariant = onSetActiveLyricsVariant,
+                    onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+                    onStopWhisperLyrics = onStopWhisperLyrics,
+                )
             }
         }
     }
@@ -427,6 +767,18 @@ fun HomeScreen(
             onStartDownload = { resHeight ->
                 onRedownloadPackVideo(targetPack.effectiveId, resHeight)
                 videoResolutionDialogPack = null
+            },
+        )
+    }
+
+    // Rename Downloaded Pack Dialog (updates display name + MediaStore / disk filenames)
+    renameDialogPack?.let { targetPack ->
+        RenameDownloadedPackDialog(
+            pack = targetPack,
+            onDismiss = { renameDialogPack = null },
+            onConfirmRename = { newName ->
+                onRenameSavedPack(targetPack.effectiveId, newName)
+                renameDialogPack = null
             },
         )
     }
@@ -577,7 +929,7 @@ fun HomeScreen(
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                text = "v1.0",
+                                text = "v2.0",
                                 color = SubcolabColors.SagePrimary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -628,7 +980,7 @@ fun HomeScreen(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Icon(
-                                imageVector = Icons.Default.OpenInNew,
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                                 contentDescription = "Open GitHub",
                                 tint = SubcolabColors.SkyTextStrong,
                                 modifier = Modifier.size(16.dp),
@@ -674,7 +1026,7 @@ private fun SwipeDismissibleBanner(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TranslateTabContent(
+private fun GeneralTabContent(
     urlInput: String,
     selectedLang: String,
     selectedLocalVideoUri: String?,
@@ -684,11 +1036,14 @@ private fun TranslateTabContent(
     settings: AppSettings,
     lastCrashText: String?,
     isRunning: Boolean,
+    completedVideoCount: Int,
     onUrlChange: (String) -> Unit,
     onSelectLang: (String) -> Unit,
     onOpenAllLanguages: () -> Unit,
     onStartWatchNowJob: () -> Unit,
     onStartDownloadJob: () -> Unit,
+    onStartDirectVideoJob: (maxHeight: Int) -> Unit,
+    onStartDirectAudioJob: () -> Unit,
     onPickLocalVideo: () -> Unit,
     onClearLocalVideo: () -> Unit,
     onStartLocalVideoJob: () -> Unit,
@@ -696,6 +1051,7 @@ private fun TranslateTabContent(
     onResumePrevious: () -> Unit,
     onPrepareNewLink: () -> Unit,
     onCancelJob: () -> Unit,
+    onCancelAllJobs: () -> Unit,
     onStopT4Gpu: () -> Unit,
     onOpenPlayer: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -959,7 +1315,7 @@ private fun TranslateTabContent(
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text(
-                                    text = "• Instant Colab T4 startup: SUBCOLAB pre-warms your GPU right after Google sign-in and when the Share popup opens, automatically adopting slow-booting runtimes and reusing warm sessions across videos.",
+                                    text = "• On-demand Colab T4 GPU: T4 only starts when you tap Watch Now, Download (translated subs), Generate Subtitles, or Get Lyrics from Whisper AI — direct Video/Audio downloads stay 100% on your phone.",
                                     color = SubcolabColors.TextSecondary,
                                     fontSize = 11.sp,
                                     lineHeight = 16.sp,
@@ -1220,7 +1576,7 @@ private fun TranslateTabContent(
                                     )
                                 }
                             }
-                            if (jobState.savedPacks.isNotEmpty() && !isRunning) {
+                            if (!isRunning && (jobState.mode == WorkflowMode.DIRECT_AUDIO_ONLY || completedVideoCount > 0)) {
                                 OutlinedButton(
                                     onClick = onJumpToDownloads,
                                     modifier = Modifier.weight(1f),
@@ -1229,7 +1585,7 @@ private fun TranslateTabContent(
                                     border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.6f)),
                                 ) {
                                     Text(
-                                        text = "Downloads (${jobState.savedPacks.size})",
+                                        text = if (jobState.mode == WorkflowMode.DIRECT_AUDIO_ONLY) "Open Audio" else "Videos ($completedVideoCount)",
                                         color = SubcolabColors.GpuCyan,
                                         fontSize = 12.sp,
                                         maxLines = 1,
@@ -1253,6 +1609,24 @@ private fun TranslateTabContent(
                                         softWrap = false,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                }
+                                if (jobState.queuedJobs.isNotEmpty()) {
+                                    OutlinedButton(
+                                        onClick = onCancelAllJobs,
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.7f)),
+                                    ) {
+                                        Text(
+                                            text = "Cancel All",
+                                            color = SubcolabColors.DangerRed,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                             if (jobState.phase == JobPhase.ERROR) {
@@ -1294,7 +1668,35 @@ private fun TranslateTabContent(
             }
         }
 
-        // Queued Job Process Boxes ("Queued No. 1", "Queued No. 2", ...) — next box promotes to Active Job when current finishes
+        // Queued Job Process Boxes ("Queued No. 1", "Queued No. 2", ...) + Cancel All button
+        if (jobState.queuedJobs.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Queue (${jobState.queuedJobs.size} waiting)",
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                OutlinedButton(
+                    onClick = onCancelAllJobs,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.65f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp),
+                ) {
+                    Text(
+                        text = "Cancel All",
+                        color = SubcolabColors.DangerRed,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
         jobState.queuedJobs.forEachIndexed { idx, item ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
@@ -1329,10 +1731,20 @@ private fun TranslateTabContent(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        val modeLabel = if (item.mode == WorkflowMode.WATCH_NOW) "Watch Now" else "Download"
-                        val modelLabel = WhisperModels.normalize(item.subtitleOptions.modelId)
+                        val modeLabel = when (item.mode) {
+                            WorkflowMode.WATCH_NOW -> "Watch Now"
+                            WorkflowMode.DOWNLOAD_AND_TRANSLATE -> "Download"
+                            WorkflowMode.DIRECT_VIDEO_ONLY -> "Video ${item.videoMaxHeight}p"
+                            WorkflowMode.DIRECT_AUDIO_ONLY -> "Audio Music"
+                            WorkflowMode.LOCAL_VIDEO_SUBTITLES -> "Local Video"
+                        }
+                        val subMeta = if (item.mode.usesColab) {
+                            "${item.sourceLang} • ${WhisperModels.normalize(item.subtitleOptions.modelId)}"
+                        } else {
+                            "Phone Network Only"
+                        }
                         Text(
-                            text = "$modeLabel • ${item.sourceLang} • $modelLabel",
+                            text = "$modeLabel • $subMeta",
                             color = SubcolabColors.TextSecondary,
                             fontSize = 11.sp,
                             maxLines = 1,
@@ -1393,12 +1805,30 @@ private fun TranslateTabContent(
                         cursorColor = SubcolabColors.SubtitleYellow,
                     ),
                     trailingIcon = {
-                        IconButton(onClick = onPasteClipboard) {
-                            Icon(
-                                imageVector = Icons.Default.ContentPaste,
-                                contentDescription = "Paste URL",
-                                tint = SubcolabColors.GpuCyan,
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (urlInput.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { onUrlChange("") },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Clear URL",
+                                        tint = SubcolabColors.TextSecondary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = onPasteClipboard,
+                                modifier = Modifier.size(38.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ContentPaste,
+                                    contentDescription = "Paste URL",
+                                    tint = SubcolabColors.GpuCyan,
+                                )
+                            }
                         }
                     },
                 )
@@ -1479,10 +1909,10 @@ private fun TranslateTabContent(
                         enabled = urlInput.isNotBlank(),
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 50.dp),
+                            .heightIn(min = 56.dp),
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(1.dp, SubcolabColors.SkyAccent.copy(alpha = 0.8f)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 7.dp),
                     ) {
                         Icon(
                             Icons.Default.Download,
@@ -1491,25 +1921,33 @@ private fun TranslateTabContent(
                             modifier = Modifier.size(17.dp),
                         )
                         Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = "Download",
-                            color = SubcolabColors.SkyTextStrong,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Column(horizontalAlignment = Alignment.Start) {
+                            Text(
+                                text = "Download",
+                                color = SubcolabColors.SkyTextStrong,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Text(
+                                text = "(Video + Translated Subs)",
+                                color = SubcolabColors.SkyTextStrong.copy(alpha = 0.85f),
+                                fontSize = 9.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
 
                     Button(
                         onClick = onStartWatchNowJob,
                         enabled = urlInput.isNotBlank(),
                         modifier = Modifier
-                            .weight(1.2f)
-                            .heightIn(min = 50.dp),
+                            .weight(1.1f)
+                            .heightIn(min = 56.dp),
                         shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 7.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SubcolabColors.SagePrimary,
                             contentColor = Color.White,
@@ -1517,10 +1955,80 @@ private fun TranslateTabContent(
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(5.dp))
+                        Column(horizontalAlignment = Alignment.Start) {
+                            Text(
+                                text = "Watch Now",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Text(
+                                text = "(With Translated Subs)",
+                                color = Color.White.copy(alpha = 0.9f),
+                                fontSize = 9.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                // Direct Phone-Network Media Save Row (Video + Audio OR Audio-Only Music Track, zero Colab)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { onStartDirectVideoJob(720) },
+                        enabled = urlInput.isNotBlank(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 42.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.65f)),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Videocam,
+                            contentDescription = null,
+                            tint = SubcolabColors.GpuCyan,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = "Watch Now",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
+                            text = "Video (No Sub)",
+                            color = SubcolabColors.GpuCyan,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onStartDirectAudioJob,
+                        enabled = urlInput.isNotBlank(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 42.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.SagePrimary.copy(alpha = 0.7f)),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MusicNote,
+                            contentDescription = null,
+                            tint = SubcolabColors.SagePrimary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Audio (Music)",
+                            color = SubcolabColors.SagePrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,
@@ -1808,12 +2316,148 @@ private fun TranslateTabContent(
 }
 
 @Composable
-private fun DownloadsTabContent(
+private fun CanceledErrorTabContent(
+    packs: List<SavedPack>,
+    onClearAll: () -> Unit,
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Canceled / Error (${packs.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    text = "Auto-cleared whenever yt-dlp updates, or clear manually below.",
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 11.sp,
+                )
+            }
+            OutlinedButton(
+                onClick = onClearAll,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.65f)),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.DeleteForever,
+                    contentDescription = null,
+                    tint = SubcolabColors.DangerRed,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "Clear All",
+                    color = SubcolabColors.DangerRed,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(packs, key = { it.effectiveId }) { pack ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+                    border = BorderStroke(
+                        1.dp,
+                        if (pack.isError) SubcolabColors.DangerRed.copy(alpha = 0.55f)
+                        else SubcolabColors.SubtitleYellow.copy(alpha = 0.45f),
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = pack.displayName,
+                                color = SubcolabColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val badgeText = when {
+                                pack.isError && !pack.errorSummary.isNullOrBlank() -> "Error: ${pack.errorSummary}"
+                                pack.isError -> "Error"
+                                else -> "Canceled"
+                            }
+                            Surface(
+                                color = if (pack.isError) {
+                                    SubcolabColors.DangerRed.copy(alpha = 0.16f)
+                                } else {
+                                    SubcolabColors.SubtitleYellowDark
+                                },
+                                shape = RoundedCornerShape(6.dp),
+                            ) {
+                                Text(
+                                    text = badgeText,
+                                    color = if (pack.isError) SubcolabColors.DangerRed else SubcolabColors.SubtitleYellow,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                        if (pack.sourceUrl.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(pack.sourceUrl))
+                                    android.widget.Toast.makeText(context, "Link copied", android.widget.Toast.LENGTH_SHORT).show()
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.65f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ContentCopy,
+                                    contentDescription = null,
+                                    tint = SubcolabColors.GpuCyan,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Copy Link", color = SubcolabColors.GpuCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            }
+            item { Spacer(modifier = Modifier.height(20.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun VideosTabContent(
     savedPacks: List<SavedPack>,
     activePackId: String?,
     isRunning: Boolean,
     jobStatusText: String,
     onEnsurePackThumbnail: (packId: String) -> Unit,
+    onRenamePack: (SavedPack) -> Unit,
     onClickVideo: (SavedPack) -> Unit,
     onClickSubtitles: (SavedPack) -> Unit,
     onPlayPack: (SavedPack) -> Unit,
@@ -1838,7 +2482,7 @@ private fun DownloadsTabContent(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Default.FolderZip,
+                            imageVector = Icons.Default.VideoLibrary,
                             contentDescription = null,
                             tint = SubcolabColors.GpuCyan,
                             modifier = Modifier.size(36.dp),
@@ -1846,13 +2490,14 @@ private fun DownloadsTabContent(
                     }
                 }
                 Text(
-                    text = "No Downloads Yet",
+                    text = "No Videos Yet",
                     style = MaterialTheme.typography.titleLarge,
                 )
                 Text(
-                    text = "Each downloaded or cancelled video lives here with English + original subtitles so you can play or re-download anytime.",
+                    text = "Downloaded videos and translated subtitle packs appear here so you can rename, play in SUBCOLAB, or switch resolutions. Audio-only tracks live in the Audio tab.",
                     fontSize = 13.sp,
                     color = SubcolabColors.TextSecondary,
+                    textAlign = TextAlign.Center,
                 )
             }
         }
@@ -1866,7 +2511,7 @@ private fun DownloadsTabContent(
     ) {
         item {
             Text(
-                text = "Saved & Cancelled Packs (Downloads/SUBCOLAB/<title>/)",
+                text = "Saved Videos (Downloads/SUBCOLAB)",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = SubcolabColors.TextSecondary,
@@ -1877,6 +2522,7 @@ private fun DownloadsTabContent(
         items(savedPacks, key = { it.effectiveId }) { pack ->
             val isThisPackRunning = isRunning && activePackId == pack.effectiveId
             val hasVideo = pack.hasVideo
+            val hasAudio = pack.hasAudioTrack
             val hasSubs = pack.hasSubtitles
 
             LaunchedEffect(pack.effectiveId, pack.thumbnailPath, pack.mp4UriString, pack.internalVideoPath) {
@@ -1913,7 +2559,7 @@ private fun DownloadsTabContent(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    // Header: Video Thumbnail (or 1st frame) + Short Name + Folder Meta
+                    // Header: Video Thumbnail / Album Cover Art + Editable Title + Metadata
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1928,13 +2574,17 @@ private fun DownloadsTabContent(
                             if (thumbBitmap != null) {
                                 Image(
                                     bitmap = thumbBitmap!!,
-                                    contentDescription = pack.titleSlug.replace('_', ' '),
+                                    contentDescription = pack.displayName,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize(),
                                 )
                             } else {
                                 Icon(
-                                    imageVector = if (hasVideo) Icons.Default.Videocam else Icons.Default.VideoFile,
+                                    imageVector = when {
+                                        hasAudio && !hasVideo -> Icons.Default.MusicNote
+                                        hasVideo -> Icons.Default.Videocam
+                                        else -> Icons.Default.VideoFile
+                                    },
                                     contentDescription = null,
                                     tint = SubcolabColors.TextSecondary.copy(alpha = 0.65f),
                                     modifier = Modifier.size(24.dp),
@@ -1956,21 +2606,62 @@ private fun DownloadsTabContent(
                                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
                                     )
                                 }
+                            } else if (hasAudio && !hasVideo) {
+                                Surface(
+                                    color = SubcolabColors.SagePrimary.copy(alpha = 0.9f),
+                                    shape = RoundedCornerShape(5.dp),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(4.dp),
+                                ) {
+                                    Text(
+                                        text = (pack.audioExt ?: "AUDIO").uppercase(),
+                                        color = Color.White,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                    )
+                                }
                             }
                         }
 
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = pack.titleSlug.replace('_', ' '),
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp,
-                                color = SubcolabColors.TextPrimary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = pack.displayName,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp,
+                                    color = SubcolabColors.TextPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                IconButton(
+                                    onClick = { onRenamePack(pack) },
+                                    enabled = !isThisPackRunning,
+                                    modifier = Modifier.size(28.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = "Rename file",
+                                        tint = SubcolabColors.GpuCyan,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
                             val langSummary = buildList {
-                                if (pack.isCancelled && !hasVideo && !hasSubs) add("Canceled • Tap Get Video / Subs")
-                                else add("Folder: ${pack.effectiveFolder}")
+                                if (pack.isCancelled && !hasVideo && !hasAudio && !hasSubs) {
+                                    add("Canceled • Tap Get Video / Audio / Subs")
+                                } else {
+                                    pack.artist?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                        ?: add("Folder: ${pack.effectiveFolder}")
+                                }
+                                if (hasAudio) {
+                                    add(pack.audioQualityLabel ?: (pack.audioExt ?: "Audio").uppercase())
+                                }
                                 if (pack.cueCount > 0) add("${pack.cueCount} EN")
                                 if (pack.origCueCount > 0) {
                                     add("${pack.origCueCount} ${(pack.detectedLang ?: "ORIG").uppercase()}")
@@ -1979,7 +2670,11 @@ private fun DownloadsTabContent(
                             Text(
                                 text = langSummary,
                                 fontSize = 11.sp,
-                                color = if (pack.isCancelled && !hasVideo && !hasSubs) SubcolabColors.DangerRed.copy(alpha = 0.85f) else SubcolabColors.TextSecondary,
+                                color = if (pack.isCancelled && !hasVideo && !hasAudio && !hasSubs) {
+                                    SubcolabColors.DangerRed.copy(alpha = 0.85f)
+                                } else {
+                                    SubcolabColors.TextSecondary
+                                },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -2110,16 +2805,16 @@ private fun DownloadsTabContent(
                         }
                     }
 
-                    // Bottom Row: Play + Permanent Delete (no confirmation dialog)
+                    // Bottom Row: Play in SUBCOLAB + Delete (external Player button & -F audio block removed)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Button(
                             onClick = { onPlayPack(pack) },
-                            enabled = hasVideo,
+                            enabled = hasVideo || hasAudio,
                             modifier = Modifier
-                                .weight(1.4f)
+                                .weight(1.3f)
                                 .height(42.dp),
                             shape = RoundedCornerShape(11.dp),
                             colors = ButtonDefaults.buttonColors(
@@ -2129,19 +2824,28 @@ private fun DownloadsTabContent(
                                 disabledContentColor = SubcolabColors.TextSecondary,
                             ),
                         ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Play", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Play",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                            )
                         }
 
                         OutlinedButton(
                             onClick = { onDeletePack(pack) },
                             enabled = !isThisPackRunning,
                             modifier = Modifier
-                                .weight(1f)
+                                .weight(0.95f)
                                 .height(42.dp),
                             shape = RoundedCornerShape(11.dp),
                             border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.65f)),
+                            contentPadding = PaddingValues(horizontal = 6.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Default.DeleteForever,
@@ -2160,6 +2864,89 @@ private fun DownloadsTabContent(
         item { Spacer(modifier = Modifier.height(20.dp)) }
     }
 }
+
+@Composable
+private fun RenameDownloadedPackDialog(
+    pack: SavedPack,
+    onDismiss: () -> Unit,
+    onConfirmRename: (String) -> Unit,
+) {
+    var nameInput by remember(pack.effectiveId) { mutableStateOf(pack.displayName) }
+    val cleanPreview = remember(nameInput) { MediaStoreSaver.sanitizeFileStem(nameInput) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = SubcolabColors.SurfaceDark,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = null, tint = SubcolabColors.GpuCyan)
+                    Text(
+                        text = "Rename Downloaded File",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                }
+                Text(
+                    text = "Updates the display name and renames saved video, audio, and subtitle files cleanly.",
+                    fontSize = 12.sp,
+                    color = SubcolabColors.TextSecondary,
+                )
+                OutlinedTextField(
+                    value = nameInput,
+                    onValueChange = { nameInput = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("New File Name", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = SubcolabColors.GpuCyan,
+                        unfocusedBorderColor = SubcolabColors.BorderSubtle,
+                        focusedTextColor = SubcolabColors.TextPrimary,
+                        unfocusedTextColor = SubcolabColors.TextPrimary,
+                    ),
+                )
+                if (nameInput.isNotBlank()) {
+                    Text(
+                        text = "Saved stem: $cleanPreview",
+                        fontSize = 11.sp,
+                        color = SubcolabColors.GpuCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel", color = SubcolabColors.TextSecondary)
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = { onConfirmRename(cleanPreview) },
+                        enabled = nameInput.trim().isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SubcolabColors.GpuCyan,
+                            contentColor = SubcolabColors.Obsidian,
+                        ),
+                    ) {
+                        Text("Save Name", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+
 
 @Composable
 private fun VideoResolutionDialog(
@@ -2191,7 +2978,7 @@ private fun VideoResolutionDialog(
                     style = MaterialTheme.typography.titleLarge,
                 )
                 Text(
-                    text = pack.titleSlug.replace('_', ' '),
+                    text = pack.displayName,
                     fontSize = 12.sp,
                     color = SubcolabColors.TextSecondary,
                     maxLines = 2,
@@ -2199,6 +2986,7 @@ private fun VideoResolutionDialog(
                 )
 
                 options.forEach { (height, label) ->
+                    val availableHint = if (height in pack.availableVideoHeights) " • Available" else ""
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2212,7 +3000,7 @@ private fun VideoResolutionDialog(
                             onClick = { selectedHeight = height },
                             colors = RadioButtonDefaults.colors(selectedColor = SubcolabColors.GpuCyan),
                         )
-                        Text(text = label, color = SubcolabColors.TextPrimary, fontSize = 14.sp)
+                        Text(text = label + availableHint, color = SubcolabColors.TextPrimary, fontSize = 14.sp)
                     }
                 }
 

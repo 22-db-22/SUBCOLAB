@@ -1,14 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   Download,
   ExternalLink,
+  Film,
   Info,
   Lightbulb,
   Loader2,
   Maximize2,
   Minimize2,
+  Music,
   Pause,
+  Pencil,
   Play,
   RotateCcw,
   Search,
@@ -18,6 +22,7 @@ import {
   Square,
   Subtitles,
   Trash2,
+  Wifi,
   X,
 } from 'lucide-react';
 import {
@@ -25,7 +30,9 @@ import {
   DEFAULT_SHARE_SUBTITLE_OPTIONS,
   QUICK_LANG_CHIPS,
   QueueSimulationState,
+  SavedPackSim,
   ShareSubtitleOptions,
+  VideoResolution,
   WHISPER_MODELS,
   WORKFLOW_MODES,
   WhisperModelId,
@@ -38,6 +45,7 @@ import {
   extractAndUnwrapUrl,
   formatMmSs,
   formatSubtitleDelay,
+  isExplicitPlaylistUrl,
   isTimestampTranslated,
   normalizeWhisperModel,
   onActiveJobMediaReady,
@@ -45,7 +53,9 @@ import {
   readQuickTipsDismissed,
   redownloadPackInSim,
   removeQueuedJobById,
+  renameSavedPackInSim,
   searchWhisperLanguages,
+  selectBestAudioFormat,
   submitJobToQueueState,
   switchToReadyOffer,
 } from '../lib/subcolabLogic';
@@ -69,8 +79,8 @@ const SAMPLE_PLATFORMS: { label: string; url: string }[] = [
   { label: 'Dailymotion', url: 'https://www.dailymotion.com/video/x8m7q2p' },
   { label: 'Bilibili', url: 'https://www.bilibili.com/video/BV1GJ411x7h7' },
   { label: 'Vimeo', url: 'https://vimeo.com/76979871' },
-  { label: 'TikTok', url: 'https://www.tiktok.com/@scout2015/video/6718335390845095173' },
-  { label: 'Twitch VOD', url: 'https://www.twitch.tv/videos/1984729104' },
+  { label: 'Bandcamp Album', url: 'https://artist.bandcamp.com/album/lofi-nights' },
+  { label: 'YT Music Playlist', url: 'https://music.youtube.com/playlist?list=OLAK5uy_subcolab' },
   { label: 'NicoNico', url: 'https://www.nicovideo.jp/watch/sm9' },
   { label: 'YouTube (Fallback)', url: 'https://www.google.com/goto?url=https%3A%2F%2Fwww.youtube.com%2Fshorts%2FdQw4w9WgXcQ' },
 ];
@@ -91,6 +101,13 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
   const [selectedMode, setSelectedMode] = useState<WorkflowModeId>('WATCH_NOW');
   const [screen, setScreen] = useState<SimScreen>('home');
   const [homeTab, setHomeTab] = useState<'translate' | 'downloads'>('translate');
+  const [shareTab, setShareTab] = useState<'translate' | 'media'>('translate');
+  const [directVideoRes, setDirectVideoRes] = useState<VideoResolution>(720);
+  const swipeStartXRef = useRef<number | null>(null);
+  const [editingPackId, setEditingPackId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [audioQualityPackId, setAudioQualityPackId] = useState<string | null>(null);
+  const [videoQualityPackId, setVideoQualityPackId] = useState<string | null>(null);
   const [showAbout, setShowAbout] = useState(false);
   const [showQuickTip, setShowQuickTip] = useState<boolean>(() =>
     typeof window !== 'undefined' ? !readQuickTipsDismissed(window.localStorage) : true,
@@ -123,7 +140,7 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
   const isRunning = activeJob?.status === 'running';
   const cueCount = queueState.playingVideo?.cueCount ?? activeJob?.cueCount ?? 0;
 
-  const openShareSheet = (prefillUrl?: string) => {
+  const openShareSheet = (prefillUrl?: string, initialTab: 'translate' | 'media' = 'translate') => {
     if (prefillUrl) setRawUrl(prefillUrl);
     setShareOptions({
       sourceLang: selectedLang || 'auto',
@@ -133,28 +150,90 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
       highPrecisionBeam: false,
       includeOriginal: false,
     });
+    setShareTab(initialTab);
     setScreen('sheet');
   };
 
-  const handleStartOrQueue = (mode: WorkflowModeId, opts: ShareSubtitleOptions, customUrl?: string) => {
+  const handleStartOrQueue = (
+    mode: WorkflowModeId,
+    opts: ShareSubtitleOptions,
+    customUrl?: string,
+    videoRes: VideoResolution = directVideoRes,
+  ) => {
     const targetUrl = customUrl ?? rawUrl;
-    const nextId = `job_${jobSeq}`;
-    setJobSeq((n) => n + 1);
+    const unwrapped = extractAndUnwrapUrl(targetUrl);
+    const modeInfo = WORKFLOW_MODES.find((m) => m.id === mode);
     setSelectedMode(mode);
     setSelectedLang(opts.sourceLang || 'auto');
 
+    // Expand explicit playlists cleanly into sequential queue items for phone-network Save Media
+    if (modeInfo && !modeInfo.usesColab && isExplicitPlaylistUrl(unwrapped)) {
+      let nextState = queueState;
+      let seq = jobSeq;
+      for (let idx = 1; idx <= 3; idx++) {
+        const trackTitle = `Playlist Track ${idx}`;
+        const submitted = submitJobToQueueState(nextState, {
+          id: `job_${seq}`,
+          url: `${unwrapped}#track=${idx}`,
+          title: trackTitle,
+          mode,
+          videoResolution: videoRes,
+          options: opts,
+        });
+        nextState = submitted.state;
+        seq += 1;
+      }
+      setJobSeq(seq);
+      setQueueState(nextState);
+      setScreen('home');
+      setQueueToast('Playlist expanded: 3 tracks queued sequentially (Phone Net)');
+      window.setTimeout(() => setQueueToast(null), 2800);
+      return;
+    }
+
+    const nextId = `job_${jobSeq}`;
+    setJobSeq((n) => n + 1);
     const result = submitJobToQueueState(queueState, {
       id: nextId,
       url: targetUrl,
       mode,
+      videoResolution: videoRes,
       options: opts,
     });
     setQueueState(result.state);
     setScreen('home');
     if (result.queuePosition > 0) {
-      setQueueToast(`Added as Queued No. ${result.queuePosition} (${mode === 'WATCH_NOW' ? 'Watch Now' : 'Download'})`);
+      const label =
+        mode === 'WATCH_NOW'
+          ? 'Watch Now'
+          : mode === 'DIRECT_AUDIO_ONLY'
+            ? 'Audio (Music)'
+            : mode === 'DIRECT_VIDEO_ONLY'
+              ? `Video ${videoRes}p`
+              : 'Download';
+      setQueueToast(`Added as Queued No. ${result.queuePosition} (${label})`);
       window.setTimeout(() => setQueueToast(null), 2600);
     }
+  };
+
+  const handleOpenSavedPackInSimPlayer = (pack: SavedPackSim) => {
+    setQueueState((prev) => ({
+      ...prev,
+      playingVideo: {
+        id: pack.id,
+        title: pack.title,
+        url: pack.url,
+        cueCount: pack.cueCount,
+        modelId: pack.modelId,
+        isAudioOnly: pack.hasAudioTrack && !pack.hasVideo,
+        artist: pack.artist,
+        coverDataUrl: pack.thumbnailDataUrl,
+      },
+      shouldAutoOpenPlayer: false,
+    }));
+    setPlayTimeSec(2);
+    setIsPaused(false);
+    setScreen('player');
   };
 
   useEffect(() => {
@@ -168,6 +247,40 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
       }, delayMs);
       timers.push(id);
     };
+
+    const modeInfo = WORKFLOW_MODES.find((m) => m.id === activeJob.mode);
+    const usesColab = modeInfo?.usesColab ?? true;
+
+    if (!usesColab) {
+      // Direct Video Only / Audio Only: NEVER wake or warm Colab T4 GPU!
+      const isAudio = activeJob.mode === 'DIRECT_AUDIO_ONLY';
+      setStatusLine(
+        isAudio
+          ? `Inspecting -F audio formats for ${activeJob.title} on phone network...`
+          : `Inspecting <=${activeJob.videoResolution ?? 720}p streams for ${activeJob.title} (Phone Net)...`,
+      );
+      run(500, () =>
+        setStatusLine(
+          isAudio
+            ? `Fetching best Lossless/Opus + cover art for ${activeJob.title}...`
+            : `Downloading <=${activeJob.videoResolution ?? 720}p MP4 (with audio)...`,
+        ),
+      );
+      run(1150, () => {
+        setStatusLine(
+          isAudio
+            ? `Saved ${activeJob.title} music track with cover art & -F info`
+            : `Saved ${activeJob.title} (${activeJob.videoResolution ?? 720}p MP4) to Downloads/SUBCOLAB`,
+        );
+        setQueueState((prev) =>
+          prev.activeJob?.id === activeJob.id ? completeActiveAndPromoteQueue(prev, 0) : prev,
+        );
+      });
+      return () => {
+        cancelled = true;
+        timers.forEach((t) => window.clearTimeout(t));
+      };
+    }
 
     setCompletedChunks([]);
     setIsGpuWarm(true);
@@ -295,8 +408,8 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
                 Interactive Android Flow Preview
               </h2>
               <p className={`mt-1 text-sm ${isDark ? 'text-[#94A3B8]' : 'text-[#5A6860]'}`}>
-                Test SUBCOLAB v1.0 in Light or Dark mode — while keeping the embedded libmpv player
-                cinema-black with high-contrast yellow subtitles.
+                Test SUBCOLAB v2.0 in Light or Dark mode — including the 2-tab swipeable Share
+                overlay, direct phone-net Video &amp; Music Track downloads, and Downloads rename/quality tools.
               </p>
             </div>
             <button
@@ -483,7 +596,7 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
                   isDark ? 'text-[#60A5FA]' : 'text-[#2E7D5B]'
                 }`}
               >
-                SUBCOLAB v1.0
+                SUBCOLAB v2.0
               </p>
             </div>
             <span
@@ -782,6 +895,28 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
                       </p>
                     </div>
                   </div>
+                ) : queueState.playingVideo?.isAudioOnly ? (
+                  <div className="flex flex-col items-center gap-2 text-center">
+                    <div className="h-28 w-28 overflow-hidden rounded-2xl border border-[#38BDF8]/50 shadow-lg">
+                      {queueState.playingVideo.coverDataUrl ? (
+                        <img
+                          src={queueState.playingVideo.coverDataUrl}
+                          alt="Track cover art"
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center bg-slate-900 text-[#38BDF8]">
+                          <Music className="h-10 w-10" />
+                        </div>
+                      )}
+                    </div>
+                    <p className="max-w-[240px] truncate text-xs font-bold text-white">
+                      {queueState.playingVideo.title}
+                    </p>
+                    <p className="text-[10px] text-[#38BDF8]">
+                      {queueState.playingVideo.artist || 'Music Track'} • {formatMmSs(playTimeSec)}
+                    </p>
+                  </div>
                 ) : (
                   <div className="text-center">
                     <p className="text-xs uppercase tracking-widest text-slate-500">
@@ -793,7 +928,7 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
                   </div>
                 )}
 
-                {subsVisible && !isSeekingAhead && (
+                {subsVisible && !isSeekingAhead && !queueState.playingVideo?.isAudioOnly && (
                   <div className="absolute bottom-4 left-2 right-2 text-center">
                     <span
                       style={{
@@ -968,7 +1103,7 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
                   }`}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-bold">SUBCOLAB v1.0</span>
+                    <span className="font-bold">SUBCOLAB v2.0</span>
                     <button
                       type="button"
                       onClick={() => setShowAbout(false)}
@@ -1085,17 +1220,27 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
                 </div>
               )}
 
-              {/* Share Overlay Card: Single non-scrolling frame (App Name -> Language row -> Subtitle settings -> Download/Watch Now) */}
+              {/* Share Overlay Card: 2 Swipeable Tabs ("Translate" | "Save Media") */}
               {screen === 'sheet' ? (
                 <div
                   data-testid="share-overlay-card"
-                  className={`space-y-2 rounded-2xl border p-3 shadow-sm ${
+                  onPointerDown={(e) => {
+                    swipeStartXRef.current = e.clientX;
+                  }}
+                  onPointerUp={(e) => {
+                    if (swipeStartXRef.current === null) return;
+                    const dx = e.clientX - swipeStartXRef.current;
+                    swipeStartXRef.current = null;
+                    if (dx <= -40) setShareTab('media');
+                    if (dx >= 40) setShareTab('translate');
+                  }}
+                  className={`space-y-2 rounded-2xl border p-3 shadow-sm select-none ${
                     isDark
                       ? 'border-[#2563EB]/45 bg-[#131A26] text-white'
                       : 'border-[#2E7D5B]/45 bg-white text-[#1C2621]'
                   }`}
                 >
-                  <div className="flex items-center justify-between border-b border-slate-700/20 pb-1.5">
+                  <div className="flex items-center justify-between">
                     <div className="flex items-center gap-1.5">
                       <Subtitles className="h-4 w-4 text-[#EAB308]" />
                       <span className="text-sm font-bold">SUBCOLAB</span>
@@ -1109,158 +1254,279 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
                     </button>
                   </div>
 
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold">Language</span>
-                    <div className="flex items-center gap-1.5">
-                      {QUICK_LANG_CHIPS.every((c) => c.code !== shareOptions.sourceLang) && (
-                        <span className="rounded bg-[#0C2A3E] px-1.5 py-0.5 text-[10px] font-bold text-[#60A5FA]">
-                          {shareOptions.sourceLang}
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => setShowLangSearch((s) => !s)}
-                        className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
-                          isDark ? 'text-[#60A5FA]' : 'text-[#2B6CB0]'
-                        }`}
-                      >
-                        <Search className="h-3 w-3" />
-                        {showLangSearch ? 'Hide Search' : 'All ~99'}
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Single horizontal row: Auto, Chinese, Korean, Jap */}
+                  {/* Visible Top Tab Bar (Swipe left/right or tap) */}
                   <div
-                    data-testid="share-lang-row"
-                    className="grid grid-cols-4 gap-1"
+                    role="tablist"
+                    aria-label="Share overlay modes"
+                    className={`grid grid-cols-2 gap-1 rounded-xl border p-1 text-[11px] font-bold ${
+                      isDark ? 'border-[#283449] bg-[#0B0F17]' : 'border-[#E2DCCD] bg-[#F1ECE1]'
+                    }`}
                   >
-                    {QUICK_LANG_CHIPS.map((lang) => (
-                      <button
-                        key={lang.code}
-                        type="button"
-                        onClick={() =>
-                          setShareOptions((o) => ({ ...o, sourceLang: lang.code }))
-                        }
-                        className={`truncate rounded-lg px-1 py-1.5 text-center text-[11px] font-semibold transition ${
-                          shareOptions.sourceLang === lang.code
-                            ? isDark
-                              ? 'bg-[#172554] text-[#60A5FA] ring-1 ring-[#2563EB]/60'
-                              : 'bg-[#DCEFE5] text-[#2E7D5B] ring-1 ring-[#2E7D5B]/50'
-                            : isDark
-                              ? 'bg-[#0B0F17] text-[#94A3B8]'
-                              : 'bg-[#F1ECE1] text-[#5A6860]'
-                        }`}
-                      >
-                        {lang.shortLabel ?? lang.code}
-                      </button>
-                    ))}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={shareTab === 'translate'}
+                      onClick={() => setShareTab('translate')}
+                      className={`rounded-lg py-1 transition ${
+                        shareTab === 'translate'
+                          ? isDark
+                            ? 'bg-[#2563EB] text-white'
+                            : 'bg-white text-[#1C2621] shadow-xs'
+                          : isDark
+                            ? 'text-[#94A3B8]'
+                            : 'text-[#5A6860]'
+                      }`}
+                    >
+                      Translate
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={shareTab === 'media'}
+                      onClick={() => setShareTab('media')}
+                      className={`rounded-lg py-1 transition ${
+                        shareTab === 'media'
+                          ? isDark
+                            ? 'bg-[#0284C7] text-white'
+                            : 'bg-[#DDF0FB] text-[#2B6CB0] shadow-xs'
+                          : isDark
+                            ? 'text-[#94A3B8]'
+                            : 'text-[#5A6860]'
+                      }`}
+                    >
+                      Save Media →
+                    </button>
                   </div>
 
-                  {showLangSearch && (
-                    <div className="space-y-1">
-                      <input
-                        type="text"
-                        aria-label="Search Whisper language"
-                        placeholder="Search e.g. spanish, yue, hangul..."
-                        value={langQuery}
-                        onChange={(e) => setLangQuery(e.target.value)}
-                        className={`w-full rounded-lg border px-2.5 py-1 text-xs ${
-                          isDark
-                            ? 'border-[#283449] bg-[#0B0F17] text-white'
-                            : 'border-[#E2DCCD] bg-[#FAF7F0] text-[#1C2621]'
-                        }`}
-                      />
-                      <div className="max-h-20 space-y-0.5 overflow-y-auto">
-                        {filteredLanguages.slice(0, 6).map((l) => (
+                  {shareTab === 'translate' ? (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold">Language</span>
+                        <div className="flex items-center gap-1.5">
+                          {QUICK_LANG_CHIPS.every((c) => c.code !== shareOptions.sourceLang) && (
+                            <span className="rounded bg-[#0C2A3E] px-1.5 py-0.5 text-[10px] font-bold text-[#60A5FA]">
+                              {shareOptions.sourceLang}
+                            </span>
+                          )}
                           <button
-                            key={l.code}
                             type="button"
-                            onClick={() => {
-                              setShareOptions((o) => ({ ...o, sourceLang: l.code }));
-                              setShowLangSearch(false);
-                            }}
-                            className={`flex w-full items-center justify-between rounded px-2 py-1 text-left text-[11px] ${
-                              isDark ? 'text-white hover:bg-[#1B2434]' : 'text-[#1C2621] hover:bg-[#F1ECE1]'
+                            onClick={() => setShowLangSearch((s) => !s)}
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+                              isDark ? 'text-[#60A5FA]' : 'text-[#2B6CB0]'
                             }`}
                           >
-                            <span>{l.name}</span>
-                            <span className={`font-mono font-semibold ${isDark ? 'text-[#60A5FA]' : 'text-[#2B6CB0]'}`}>
-                              {l.code}
-                            </span>
+                            <Search className="h-3 w-3" />
+                            {showLangSearch ? 'Hide Search' : 'All ~99'}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div data-testid="share-lang-row" className="grid grid-cols-4 gap-1">
+                        {QUICK_LANG_CHIPS.map((lang) => (
+                          <button
+                            key={lang.code}
+                            type="button"
+                            onClick={() =>
+                              setShareOptions((o) => ({ ...o, sourceLang: lang.code }))
+                            }
+                            className={`truncate rounded-lg px-1 py-1.5 text-center text-[11px] font-semibold transition ${
+                              shareOptions.sourceLang === lang.code
+                                ? isDark
+                                  ? 'bg-[#172554] text-[#60A5FA] ring-1 ring-[#2563EB]/60'
+                                  : 'bg-[#DCEFE5] text-[#2E7D5B] ring-1 ring-[#2E7D5B]/50'
+                                : isDark
+                                  ? 'bg-[#0B0F17] text-[#94A3B8]'
+                                  : 'bg-[#F1ECE1] text-[#5A6860]'
+                            }`}
+                          >
+                            {lang.shortLabel ?? lang.code}
                           </button>
                         ))}
                       </div>
-                    </div>
-                  )}
 
-                  <div className="space-y-1 border-t border-slate-700/20 pt-1.5">
-                    <p className="text-[11px] font-bold">Whisper Model</p>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {WHISPER_MODELS.map((m) => (
+                      {showLangSearch && (
+                        <div className="space-y-1">
+                          <input
+                            type="text"
+                            aria-label="Search Whisper language"
+                            placeholder="Search e.g. spanish, yue, hangul..."
+                            value={langQuery}
+                            onChange={(e) => setLangQuery(e.target.value)}
+                            className={`w-full rounded-lg border px-2.5 py-1 text-xs ${
+                              isDark
+                                ? 'border-[#283449] bg-[#0B0F17] text-white'
+                                : 'border-[#E2DCCD] bg-[#FAF7F0] text-[#1C2621]'
+                            }`}
+                          />
+                          <div className="max-h-20 space-y-0.5 overflow-y-auto">
+                            {filteredLanguages.slice(0, 6).map((l) => (
+                              <button
+                                key={l.code}
+                                type="button"
+                                onClick={() => {
+                                  setShareOptions((o) => ({ ...o, sourceLang: l.code }));
+                                  setShowLangSearch(false);
+                                }}
+                                className={`flex w-full items-center justify-between rounded px-2 py-1 text-left text-[11px] ${
+                                  isDark ? 'text-white hover:bg-[#1B2434]' : 'text-[#1C2621] hover:bg-[#F1ECE1]'
+                                }`}
+                              >
+                                <span>{l.name}</span>
+                                <span className={`font-mono font-semibold ${isDark ? 'text-[#60A5FA]' : 'text-[#2B6CB0]'}`}>
+                                  {l.code}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="space-y-1 border-t border-slate-700/20 pt-1.5">
+                        <p className="text-[11px] font-bold">Whisper Model</p>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {WHISPER_MODELS.map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() =>
+                                setShareOptions((o) => ({ ...o, modelId: m.id }))
+                              }
+                              className={`rounded-lg px-2 py-1.5 text-[11px] font-semibold transition ${
+                                shareOptions.modelId === m.id
+                                  ? isDark
+                                    ? 'bg-[#0C2A3E] text-[#38BDF8] ring-1 ring-[#38BDF8]/60'
+                                    : 'bg-[#DDF0FB] text-[#2B6CB0] ring-1 ring-[#2B6CB0]/40'
+                                  : isDark
+                                    ? 'bg-[#0B0F17] text-[#94A3B8]'
+                                    : 'bg-[#F1ECE1] text-[#5A6860]'
+                              }`}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1 text-[11px]">
+                        {[
+                          { key: 'cleanAudio' as const, label: 'Clean Audio' },
+                          { key: 'vocalBoost' as const, label: 'Vocal Boost / Cut Music' },
+                          { key: 'highPrecisionBeam' as const, label: 'High-Precision Beam Search' },
+                        ].map((opt) => (
+                          <label
+                            key={opt.key}
+                            className="flex cursor-pointer items-center justify-between gap-2 py-0.5"
+                          >
+                            <span className="font-medium">{opt.label}</span>
+                            <input
+                              type="checkbox"
+                              checked={shareOptions[opt.key]}
+                              onChange={(e) =>
+                                setShareOptions((prev) => ({ ...prev, [opt.key]: e.target.checked }))
+                              }
+                              className="h-3.5 w-3.5 accent-[#2E7D5B]"
+                            />
+                          </label>
+                        ))}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 border-t border-slate-700/20 pt-2">
                         <button
-                          key={m.id}
+                          type="button"
+                          onClick={() => handleStartOrQueue('DOWNLOAD_AND_TRANSLATE', shareOptions)}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#5B9BD5] bg-[#DDF0FB] py-2 text-xs font-bold text-[#2B6CB0] transition hover:bg-[#cde6f8]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Download
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleStartOrQueue('WATCH_NOW', shareOptions)}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#2E7D5B] py-2 text-xs font-bold text-white transition hover:bg-[#25694c]"
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          Watch Now
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="space-y-2.5 pt-0.5">
+                      <div
+                        className={`flex items-start gap-2 rounded-xl border p-2 text-[11px] ${
+                          isDark
+                            ? 'border-[#38BDF8]/40 bg-[#0C2A3E]/50 text-[#BAE6FD]'
+                            : 'border-[#5B9BD5]/50 bg-[#DDF0FB]/60 text-[#1E3A8A]'
+                        }`}
+                      >
+                        <Wifi className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <p>
+                          <strong>Phone Network Only (No Colab):</strong> Fast direct downloads
+                          without waking Colab. Swipe left anytime for Translate.
+                        </p>
+                      </div>
+
+                      <div>
+                        <p className="mb-1 text-[11px] font-bold">Video Quality (MP4 + Audio)</p>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {([480, 720, 1080] as VideoResolution[]).map((h) => (
+                            <button
+                              key={h}
+                              type="button"
+                              onClick={() => setDirectVideoRes(h)}
+                              className={`rounded-lg py-1.5 text-[11px] font-bold transition ${
+                                directVideoRes === h
+                                  ? isDark
+                                    ? 'bg-[#0C2A3E] text-[#38BDF8] ring-1 ring-[#38BDF8]/60'
+                                    : 'bg-[#DDF0FB] text-[#2B6CB0] ring-1 ring-[#2B6CB0]/50'
+                                  : isDark
+                                    ? 'bg-[#0B0F17] text-[#94A3B8]'
+                                    : 'bg-[#F1ECE1] text-[#5A6860]'
+                              }`}
+                            >
+                              {h}p
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div
+                        className={`rounded-xl border p-2 text-[10px] leading-relaxed ${
+                          isDark
+                            ? 'border-[#283449] bg-[#0B0F17] text-[#94A3B8]'
+                            : 'border-[#E2DCCD] bg-[#FAF7F0] text-[#5A6860]'
+                        }`}
+                      >
+                        <strong className={isDark ? 'text-white' : 'text-[#1C2621]'}>
+                          Music Track Mode:
+                        </strong>{' '}
+                        Auto-picks best Lossless &gt; Opus &gt; Best, embeds thumbnail (or 1st video
+                        frame) + title/artist tags, and saves <code>-F</code> formats for Downloads.
+                      </div>
+
+                      <div className="space-y-1.5 border-t border-slate-700/20 pt-2">
+                        <button
                           type="button"
                           onClick={() =>
-                            setShareOptions((o) => ({ ...o, modelId: m.id }))
+                            handleStartOrQueue('DIRECT_VIDEO_ONLY', shareOptions, rawUrl, directVideoRes)
                           }
-                          className={`rounded-lg px-2 py-1.5 text-[11px] font-semibold transition ${
-                            shareOptions.modelId === m.id
-                              ? isDark
-                                ? 'bg-[#0C2A3E] text-[#38BDF8] ring-1 ring-[#38BDF8]/60'
-                                : 'bg-[#DDF0FB] text-[#2B6CB0] ring-1 ring-[#2B6CB0]/40'
-                              : isDark
-                                ? 'bg-[#0B0F17] text-[#94A3B8]'
-                                : 'bg-[#F1ECE1] text-[#5A6860]'
-                          }`}
+                          className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#2563EB] py-2 text-xs font-bold text-white transition hover:bg-[#1D4ED8]"
                         >
-                          {m.label}
+                          <Film className="h-3.5 w-3.5" />
+                          Download Video ({directVideoRes}p MP4 + Audio)
                         </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="space-y-1 text-[11px]">
-                    {[
-                      { key: 'cleanAudio' as const, label: 'Clean Audio' },
-                      { key: 'vocalBoost' as const, label: 'Vocal Boost / Cut Music' },
-                      { key: 'highPrecisionBeam' as const, label: 'High-Precision Beam Search' },
-                    ].map((opt) => (
-                      <label
-                        key={opt.key}
-                        className="flex cursor-pointer items-center justify-between gap-2 py-0.5"
-                      >
-                        <span className="font-medium">{opt.label}</span>
-                        <input
-                          type="checkbox"
-                          checked={shareOptions[opt.key]}
-                          onChange={(e) =>
-                            setShareOptions((prev) => ({ ...prev, [opt.key]: e.target.checked }))
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleStartOrQueue('DIRECT_AUDIO_ONLY', shareOptions, rawUrl, directVideoRes)
                           }
-                          className="h-3.5 w-3.5 accent-[#2E7D5B]"
-                        />
-                      </label>
-                    ))}
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2 border-t border-slate-700/20 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => handleStartOrQueue('DOWNLOAD_AND_TRANSLATE', shareOptions)}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#5B9BD5] bg-[#DDF0FB] py-2 text-xs font-bold text-[#2B6CB0] transition hover:bg-[#cde6f8]"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      Download
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleStartOrQueue('WATCH_NOW', shareOptions)}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#2E7D5B] py-2 text-xs font-bold text-white transition hover:bg-[#25694c]"
-                    >
-                      <Play className="h-3.5 w-3.5" />
-                      Watch Now
-                    </button>
-                  </div>
+                          className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#2E7D5B] py-2 text-xs font-bold text-white transition hover:bg-[#25694c]"
+                        >
+                          <Music className="h-3.5 w-3.5" />
+                          Download Audio Only (Music Track)
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : homeTab === 'downloads' ? (
                 <div className="space-y-2.5" data-testid="downloads-tab-panel">
@@ -1272,104 +1538,281 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
                           : 'border-[#E2DCCD] bg-white text-[#5A6860]'
                       }`}
                     >
-                      Completed &amp; canceled jobs appear here with video thumbnails so you can
-                      download video or subtitles anytime.
+                      Saved videos, music tracks, and canceled packs appear here so you can rename
+                      files, switch <code>-F</code> audio quality, change video resolution, or listen.
                     </div>
                   ) : (
-                    queueState.savedPacks.map((pack) => (
-                      <div
-                        key={pack.id}
-                        data-testid={`saved-pack-${pack.id}`}
-                        className={`space-y-2 rounded-2xl border p-2.5 text-xs shadow-xs ${
-                          isDark ? 'border-[#283449] bg-[#131A26]' : 'border-[#E2DCCD] bg-white'
-                        }`}
-                      >
-                        <div className="flex items-start gap-2.5">
-                          <div className="relative h-14 w-24 shrink-0 overflow-hidden rounded-lg border border-slate-700/30 bg-black">
-                            <img
-                              src={pack.thumbnailDataUrl}
-                              alt={`${pack.title} thumbnail`}
-                              className="h-full w-full object-cover"
-                            />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-start justify-between gap-1">
-                              <p
-                                className={`truncate font-bold ${
-                                  isDark ? 'text-white' : 'text-[#1C2621]'
-                                }`}
-                              >
-                                {pack.title}
-                              </p>
-                              <span
-                                className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
-                                  pack.status === 'canceled'
-                                    ? 'bg-[#DC2626]/15 text-[#F87171]'
-                                    : 'bg-[#16A34A]/15 text-[#22C55E]'
-                                }`}
-                              >
-                                {pack.status === 'canceled' ? 'Canceled' : 'Saved'}
-                              </span>
+                    queueState.savedPacks.map((pack) => {
+                      const isRenaming = editingPackId === pack.id;
+                      const showAudioFormats = audioQualityPackId === pack.id;
+                      const showVideoRes = videoQualityPackId === pack.id;
+                      return (
+                        <div
+                          key={pack.id}
+                          data-testid={`saved-pack-${pack.id}`}
+                          className={`space-y-2 rounded-2xl border p-2.5 text-xs shadow-xs ${
+                            isDark ? 'border-[#283449] bg-[#131A26]' : 'border-[#E2DCCD] bg-white'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2.5">
+                            <div className="relative h-14 w-24 shrink-0 overflow-hidden rounded-lg border border-slate-700/30 bg-black">
+                              <img
+                                src={pack.thumbnailDataUrl}
+                                alt={`${pack.title} thumbnail`}
+                                className="h-full w-full object-cover"
+                              />
                             </div>
-                            <p
-                              className={`mt-0.5 truncate text-[10px] ${
-                                isDark ? 'text-[#94A3B8]' : 'text-[#5A6860]'
+                            <div className="min-w-0 flex-1">
+                              {isRenaming ? (
+                                <div className="flex items-center gap-1">
+                                  <input
+                                    type="text"
+                                    aria-label="New file name"
+                                    value={renameDraft}
+                                    onChange={(e) => setRenameDraft(e.target.value)}
+                                    className={`min-w-0 flex-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                                      isDark
+                                        ? 'border-[#38BDF8] bg-[#0B0F17] text-white'
+                                        : 'border-[#2E7D5B] bg-[#FAF7F0] text-[#1C2621]'
+                                    }`}
+                                  />
+                                  <button
+                                    type="button"
+                                    aria-label="Save rename"
+                                    onClick={() => {
+                                      setQueueState((prev) =>
+                                        renameSavedPackInSim(prev, pack.id, renameDraft),
+                                      );
+                                      setEditingPackId(null);
+                                    }}
+                                    className="rounded bg-[#2E7D5B] p-1 text-white"
+                                  >
+                                    <Check className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label="Cancel rename"
+                                    onClick={() => setEditingPackId(null)}
+                                    className="rounded bg-slate-700 p-1 text-slate-200"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-start justify-between gap-1">
+                                  <p
+                                    className={`truncate font-bold ${
+                                      isDark ? 'text-white' : 'text-[#1C2621]'
+                                    }`}
+                                  >
+                                    {pack.title}
+                                  </p>
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    <button
+                                      type="button"
+                                      aria-label={`Rename ${pack.title}`}
+                                      onClick={() => {
+                                        setEditingPackId(pack.id);
+                                        setRenameDraft(pack.title);
+                                      }}
+                                      className={`rounded p-0.5 ${
+                                        isDark
+                                          ? 'text-[#94A3B8] hover:text-white'
+                                          : 'text-[#5A6860] hover:text-[#1C2621]'
+                                      }`}
+                                    >
+                                      <Pencil className="h-3 w-3" />
+                                    </button>
+                                    <span
+                                      className={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                                        pack.status === 'canceled'
+                                          ? 'bg-[#DC2626]/15 text-[#F87171]'
+                                          : 'bg-[#16A34A]/15 text-[#22C55E]'
+                                      }`}
+                                    >
+                                      {pack.status === 'canceled' ? 'Canceled' : 'Saved'}
+                                    </span>
+                                  </div>
+                                </div>
+                              )}
+                              <p
+                                className={`mt-0.5 truncate text-[10px] ${
+                                  isDark ? 'text-[#94A3B8]' : 'text-[#5A6860]'
+                                }`}
+                              >
+                                {pack.hasAudioTrack && pack.audioQualityLabel
+                                  ? `${pack.audioQualityLabel}${pack.artist ? ` • ${pack.artist}` : ''}`
+                                  : pack.status === 'canceled' && !pack.hasVideo && pack.cueCount === 0
+                                    ? 'Canceled • Tap Get Video / Audio / Subs'
+                                    : `${pack.hasVideo ? `${pack.videoResolution}p MP4` : 'Stream'} • ${pack.cueCount} cues • ${pack.thumbLabel}`}
+                              </p>
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                                {(pack.hasVideo || pack.hasAudioTrack) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenSavedPackInSimPlayer(pack)}
+                                    className="inline-flex items-center gap-0.5 rounded-md bg-[#2E7D5B] px-2 py-1 text-[10px] font-bold text-white"
+                                  >
+                                    <Play className="h-2.5 w-2.5" />
+                                    {pack.hasAudioTrack && !pack.hasVideo ? 'Listen' : 'Play'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setVideoQualityPackId((cur) => (cur === pack.id ? null : pack.id))
+                                  }
+                                  className={`rounded-md px-2 py-1 text-[10px] font-semibold ${
+                                    pack.hasVideo
+                                      ? isDark
+                                        ? 'bg-[#172554] text-[#60A5FA]'
+                                        : 'bg-[#DCEFE5] text-[#2E7D5B]'
+                                      : isDark
+                                        ? 'bg-[#0B0F17] text-[#E2E8F0] ring-1 ring-[#283449]'
+                                        : 'bg-[#FAF7F0] text-[#1C2621] ring-1 ring-[#E2DCCD]'
+                                  }`}
+                                >
+                                  {pack.hasVideo ? `Video ${pack.videoResolution}p` : 'Get Video'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAudioQualityPackId((cur) => (cur === pack.id ? null : pack.id))
+                                  }
+                                  className={`rounded-md px-2 py-1 text-[10px] font-semibold ${
+                                    pack.hasAudioTrack
+                                      ? isDark
+                                        ? 'bg-[#14332A] text-[#34D399]'
+                                        : 'bg-[#DCEFE5] text-[#2E7D5B]'
+                                      : isDark
+                                        ? 'bg-[#0B0F17] text-[#E2E8F0] ring-1 ring-[#283449]'
+                                        : 'bg-[#FAF7F0] text-[#1C2621] ring-1 ring-[#E2DCCD]'
+                                  }`}
+                                >
+                                  {pack.hasAudioTrack
+                                    ? `Audio (${pack.audioExt?.toUpperCase() ?? 'Best'})`
+                                    : 'Get Audio (-F)'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setQueueState((prev) => redownloadPackInSim(prev, pack.id, 'subs'))
+                                  }
+                                  className={`rounded-md px-2 py-1 text-[10px] font-semibold ${
+                                    pack.cueCount > 0
+                                      ? isDark
+                                        ? 'bg-[#0C2A3E] text-[#38BDF8]'
+                                        : 'bg-[#DDF0FB] text-[#2B6CB0]'
+                                      : isDark
+                                        ? 'bg-[#0B0F17] text-[#E2E8F0] ring-1 ring-[#283449]'
+                                        : 'bg-[#FAF7F0] text-[#1C2621] ring-1 ring-[#E2DCCD]'
+                                  }`}
+                                >
+                                  {pack.cueCount > 0 ? `Subs (${pack.cueCount})` : 'Get Subs'}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Delete ${pack.title}`}
+                                  onClick={() =>
+                                    setQueueState((prev) => deleteSavedPackById(prev, pack.id))
+                                  }
+                                  className="ml-auto rounded-md p-1 text-[#94A3B8] hover:text-[#DC2626]"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+
+                          {showVideoRes && (
+                            <div
+                              className={`flex flex-wrap items-center gap-1 rounded-xl border p-1.5 text-[10px] ${
+                                isDark ? 'border-[#283449] bg-[#0B0F17]' : 'border-[#E2DCCD] bg-[#FAF7F0]'
                               }`}
                             >
-                              {pack.status === 'canceled' && !pack.hasVideo && pack.cueCount === 0
-                                ? 'Canceled • Tap Get Video / Subs'
-                                : `${pack.hasVideo ? '720p MP4' : 'Stream'} • ${pack.cueCount} cues • ${pack.thumbLabel}`}
-                            </p>
-                            <div className="mt-1.5 flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setQueueState((prev) => redownloadPackInSim(prev, pack.id, 'video'))
-                                }
-                                className={`rounded-md px-2 py-1 text-[10px] font-semibold ${
-                                  pack.hasVideo
-                                    ? isDark
-                                      ? 'bg-[#172554] text-[#60A5FA]'
-                                      : 'bg-[#DCEFE5] text-[#2E7D5B]'
-                                    : isDark
-                                      ? 'bg-[#0B0F17] text-[#E2E8F0] ring-1 ring-[#283449]'
-                                      : 'bg-[#FAF7F0] text-[#1C2621] ring-1 ring-[#E2DCCD]'
-                                }`}
-                              >
-                                {pack.hasVideo ? 'Video ✓' : 'Get Video'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setQueueState((prev) => redownloadPackInSim(prev, pack.id, 'subs'))
-                                }
-                                className={`rounded-md px-2 py-1 text-[10px] font-semibold ${
-                                  pack.cueCount > 0
-                                    ? isDark
-                                      ? 'bg-[#0C2A3E] text-[#38BDF8]'
-                                      : 'bg-[#DDF0FB] text-[#2B6CB0]'
-                                    : isDark
-                                      ? 'bg-[#0B0F17] text-[#E2E8F0] ring-1 ring-[#283449]'
-                                      : 'bg-[#FAF7F0] text-[#1C2621] ring-1 ring-[#E2DCCD]'
-                                }`}
-                              >
-                                {pack.cueCount > 0 ? `Subs (${pack.cueCount})` : 'Get Subtitles'}
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={`Delete ${pack.title}`}
-                                onClick={() =>
-                                  setQueueState((prev) => deleteSavedPackById(prev, pack.id))
-                                }
-                                className="ml-auto rounded-md p-1 text-[#94A3B8] hover:text-[#DC2626]"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
+                              <span className="font-semibold">MP4 Quality:</span>
+                              {(pack.availableVideoHeights.length > 0
+                                ? pack.availableVideoHeights
+                                : ([360, 480, 720, 1080] as VideoResolution[])
+                              ).map((h) => (
+                                <button
+                                  key={h}
+                                  type="button"
+                                  onClick={() => {
+                                    setQueueState((prev) =>
+                                      redownloadPackInSim(prev, pack.id, 'video', {
+                                        videoResolution: h,
+                                      }),
+                                    );
+                                    setVideoQualityPackId(null);
+                                  }}
+                                  className="rounded bg-[#2563EB] px-2 py-0.5 font-bold text-white"
+                                >
+                                  {h}p
+                                </button>
+                              ))}
                             </div>
-                          </div>
+                          )}
+
+                          {showAudioFormats && (
+                            <div
+                              className={`space-y-1 rounded-xl border p-2 text-[10px] ${
+                                isDark ? 'border-[#283449] bg-[#0B0F17]' : 'border-[#E2DCCD] bg-[#FAF7F0]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between">
+                                <span className="font-bold">Saved -F Audio Formats</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const best = selectBestAudioFormat(pack.availableAudioFormats);
+                                    setQueueState((prev) =>
+                                      redownloadPackInSim(prev, pack.id, 'audio', {
+                                        formatId: best?.formatId,
+                                      }),
+                                    );
+                                    setAudioQualityPackId(null);
+                                  }}
+                                  className="rounded bg-[#2E7D5B] px-2 py-0.5 font-bold text-white"
+                                >
+                                  Auto Best
+                                </button>
+                              </div>
+                              <div className="space-y-1">
+                                {pack.availableAudioFormats.map((fmt) => (
+                                  <button
+                                    key={fmt.formatId}
+                                    type="button"
+                                    onClick={() => {
+                                      setQueueState((prev) =>
+                                        redownloadPackInSim(prev, pack.id, 'audio', {
+                                          formatId: fmt.formatId,
+                                        }),
+                                      );
+                                      setAudioQualityPackId(null);
+                                    }}
+                                    className={`flex w-full items-center justify-between rounded-lg px-2 py-1 text-left ${
+                                      pack.audioFormatId === fmt.formatId
+                                        ? isDark
+                                          ? 'bg-[#172554] text-[#60A5FA]'
+                                          : 'bg-[#DCEFE5] text-[#2E7D5B]'
+                                        : isDark
+                                          ? 'bg-[#131A26] text-[#CBD5E1] hover:bg-[#1B2434]'
+                                          : 'bg-white text-[#1C2621] hover:bg-[#F1ECE1]'
+                                    }`}
+                                  >
+                                    <span className="truncate font-semibold">{fmt.label}</span>
+                                    <span className="ml-2 shrink-0 font-mono text-[9px] opacity-75">
+                                      #{fmt.formatId}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               ) : (
@@ -1386,7 +1829,7 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
                         isDark ? 'text-white' : 'text-[#1C2621]'
                       }`}
                     >
-                      Video Link
+                      Video / Music / Playlist Link
                     </label>
                     <input
                       id="sim-url"
@@ -1401,7 +1844,7 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
                     />
                     <button
                       type="button"
-                      onClick={() => openShareSheet()}
+                      onClick={() => openShareSheet(undefined, 'translate')}
                       className={`mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-bold text-white transition ${
                         isDark
                           ? 'bg-[#2563EB] hover:bg-[#1D4ED8]'
@@ -1413,6 +1856,36 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
                         ? `Queue Next Link (No. ${queueState.queuedJobs.length + 1})`
                         : 'Configure & Start Translation'}
                     </button>
+                    <div className="mt-2 grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleStartOrQueue('DIRECT_VIDEO_ONLY', shareOptions, rawUrl, directVideoRes)
+                        }
+                        className={`inline-flex items-center justify-center gap-1 rounded-xl border py-1.5 text-[11px] font-semibold transition ${
+                          isDark
+                            ? 'border-[#38BDF8]/40 bg-[#0C2A3E]/50 text-[#38BDF8]'
+                            : 'border-[#5B9BD5] bg-[#DDF0FB] text-[#2B6CB0]'
+                        }`}
+                      >
+                        <Film className="h-3 w-3" />
+                        Video (No Sub)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleStartOrQueue('DIRECT_AUDIO_ONLY', shareOptions, rawUrl, directVideoRes)
+                        }
+                        className={`inline-flex items-center justify-center gap-1 rounded-xl border py-1.5 text-[11px] font-semibold transition ${
+                          isDark
+                            ? 'border-[#34D399]/40 bg-[#14332A]/60 text-[#34D399]'
+                            : 'border-[#2E7D5B]/50 bg-[#DCEFE5] text-[#2E7D5B]'
+                        }`}
+                      >
+                        <Music className="h-3 w-3" />
+                        Audio (Music)
+                      </button>
+                    </div>
                   </div>
 
                   {/* Active Job Progress Card */}

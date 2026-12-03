@@ -3,6 +3,7 @@ package com.subcolab.android.ui.screens
 import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -11,6 +12,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -37,6 +39,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Close
@@ -45,12 +48,12 @@ import androidx.compose.material.icons.filled.ClosedCaptionDisabled
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -71,17 +74,23 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -94,8 +103,10 @@ import com.subcolab.android.model.JobProgressState
 import com.subcolab.android.model.ReadyQueuedOffer
 import com.subcolab.android.player.MpvPlayerController
 import com.subcolab.android.ui.theme.SubcolabColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -172,6 +183,13 @@ fun PlayerScreen(
             val window = activity?.window
             if (window != null) {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                runCatching {
+                    val lp = window.attributes
+                    if (lp.screenBrightness != WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                        lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                        window.attributes = lp
+                    }
+                }
                 WindowCompat.getInsetsController(window, view)
                     .show(WindowInsetsCompat.Type.systemBars())
             }
@@ -293,6 +311,102 @@ fun PlayerScreen(
             },
         )
 
+        // Audio-Only Music Track Cover Art View
+        if (jobState.activeIsAudioOnly) {
+            val coverBitmap by produceState<ImageBitmap?>(
+                initialValue = null,
+                key1 = jobState.activeCoverArtPath,
+                key2 = jobState.activePackId,
+            ) {
+                val path = jobState.activeCoverArtPath
+                value = if (!path.isNullOrBlank()) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+                    }
+                } else null
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color(0xFF111827), Color(0xFF070B12)),
+                        ),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.padding(24.dp),
+                ) {
+                    Surface(
+                        color = Color(0xFF1E293B),
+                        shape = RoundedCornerShape(22.dp),
+                        border = BorderStroke(1.5.dp, SubcolabColors.CinemaSkyBlue.copy(alpha = 0.45f)),
+                        modifier = Modifier.size(if (isInPictureInPicture) 110.dp else 210.dp),
+                    ) {
+                        if (coverBitmap != null) {
+                            Image(
+                                bitmap = coverBitmap!!,
+                                contentDescription = jobState.titleSlug.replace('_', ' '),
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                Icon(
+                                    imageVector = Icons.Default.MusicNote,
+                                    contentDescription = null,
+                                    tint = SubcolabColors.CinemaSkyBlue,
+                                    modifier = Modifier.size(if (isInPictureInPicture) 44.dp else 72.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    if (!isInPictureInPicture) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = jobState.titleSlug.replace('_', ' '),
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp,
+                                maxLines = 2,
+                                textAlign = TextAlign.Center,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!jobState.activeArtist.isNullOrBlank()) {
+                                Text(
+                                    text = jobState.activeArtist.orEmpty(),
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Surface(
+                                color = SubcolabColors.CinemaSkyBlue.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text(
+                                    text = "Music Track • Audio Only",
+                                    color = SubcolabColors.CinemaSkyBlue,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Gesture capture layer (tap to toggle HUD, double-tap left/right +/-10s, vertical drag brightness/volume)
         if (!isInPictureInPicture) {
             Box(
@@ -365,7 +479,7 @@ fun PlayerScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Icon(
-                        imageVector = if (gestureHudIsBrightness) Icons.Default.Brightness6 else Icons.Default.VolumeUp,
+                        imageVector = if (gestureHudIsBrightness) Icons.Default.Brightness6 else Icons.AutoMirrored.Filled.VolumeUp,
                         contentDescription = null,
                         tint = SubcolabColors.CinemaSubtitleYellow,
                     )
@@ -528,9 +642,13 @@ fun PlayerScreen(
                             fontSize = 15.sp,
                             maxLines = 1,
                         )
-                        val baseTrackLabel = when (playerState.activeSubtitleTrack) {
-                            "orig" -> "${(playerState.origLangCode ?: "ORIG").uppercase()} subtitles (${jobState.origCueCount} cues)"
-                            "off" -> "Subtitles OFF"
+                        val baseTrackLabel = when {
+                            jobState.activeIsAudioOnly && jobState.cueCount == 0 && jobState.origCueCount == 0 ->
+                                jobState.activeArtist?.takeIf { it.isNotBlank() }?.let { "$it • Music Track" }
+                                    ?: "Music Track • Audio Only"
+                            playerState.activeSubtitleTrack == "orig" ->
+                                "${(playerState.origLangCode ?: "ORIG").uppercase()} subtitles (${jobState.origCueCount} cues)"
+                            playerState.activeSubtitleTrack == "off" -> "Subtitles OFF"
                             else -> "EN subtitles (${jobState.cueCount} cues)"
                         }
                         val streamSuffix = when {
@@ -543,7 +661,9 @@ fun PlayerScreen(
                         val trackLabel = baseTrackLabel + streamSuffix
                         Text(
                             text = trackLabel,
-                            color = if (playerState.activeSubtitleTrack == "off") {
+                            color = if (jobState.activeIsAudioOnly && jobState.cueCount == 0) {
+                                SubcolabColors.CinemaSkyBlue
+                            } else if (playerState.activeSubtitleTrack == "off") {
                                 Color(0xFFCBD5E1)
                             } else if (playerState.activeSubtitleTrack == "orig") {
                                 SubcolabColors.CinemaSkyBlue

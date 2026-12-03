@@ -35,6 +35,7 @@ class SettingsRepository(private val context: Context) {
         return base.copy(
             modelId = WhisperModels.normalize(base.modelId),
             hasCookiesFile = cookiesFile.exists() && cookiesFile.length() > 0L,
+            floatingBarOpacity = base.floatingBarOpacity.coerceIn(0.25f, 1.0f),
         )
     }
 
@@ -43,6 +44,7 @@ class SettingsRepository(private val context: Context) {
         val updated = next.copy(
             modelId = WhisperModels.normalize(next.modelId),
             hasCookiesFile = cookiesFile.exists() && cookiesFile.length() > 0L,
+            floatingBarOpacity = next.floatingBarOpacity.coerceIn(0.25f, 1.0f),
         )
         _settings.value = updated
         prefs.edit().putString("settings_json", json.encodeToString(updated)).apply()

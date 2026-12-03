@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -47,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -81,12 +83,20 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_OPEN_PLAYER = "com.subcolab.android.extra.OPEN_PLAYER"
+        const val EXTRA_OPEN_AUDIO = "com.subcolab.android.extra.OPEN_AUDIO"
         const val EXTRA_SWITCH_QUEUE_ID = "com.subcolab.android.extra.SWITCH_QUEUE_ID"
 
         fun createOpenPlayerIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra(EXTRA_OPEN_PLAYER, true)
+            }
+        }
+
+        fun createOpenAudioIntent(context: Context): Intent {
+            return Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_AUDIO, true)
             }
         }
 
@@ -100,13 +110,24 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
     private var openPlayerSignal by mutableStateOf(false)
+    private var openAudioTabSignal by mutableIntStateOf(0)
     private var switchQueueIdSignal by mutableStateOf<String?>(null)
     private var isInPipMode by mutableStateOf(false)
     private var currentRoute by mutableStateOf("home")
+    private var isAudioTabSelectedInHome by mutableStateOf(false)
+    private var hasRequestedAudioPermission by mutableStateOf(false)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { /* Best-effort runtime permission on Android 13+ */ }
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            viewModel.rescanAudioLibrary()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -132,11 +153,28 @@ class MainActivity : ComponentActivity() {
 
             SubcolabTheme(themeMode = settings.themeMode) {
                 val rootView = LocalView.current
+                LaunchedEffect(currentRoute, isAudioTabSelectedInHome) {
+                    val onAudioTab = currentRoute == "home" && isAudioTabSelectedInHome
+                    SubcolabApp.setAudioTabSelected(onAudioTab)
+                    if (onAudioTab && !hasRequestedAudioPermission) {
+                        hasRequestedAudioPermission = true
+                        requestAudioPermissionIfNeeded()
+                    }
+                }
                 LaunchedEffect(currentRoute, isDarkTheme) {
                     val isLightBars = !isDarkTheme && currentRoute != "player"
                     val insetsController = WindowCompat.getInsetsController(window, rootView)
                     insetsController.isAppearanceLightStatusBars = isLightBars
                     insetsController.isAppearanceLightNavigationBars = isLightBars
+                    if (currentRoute != "player") {
+                        runCatching {
+                            val lp = window.attributes
+                            if (lp.screenBrightness != WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                                window.attributes = lp
+                            }
+                        }
+                    }
                 }
 
                 Crossfade(
@@ -156,6 +194,10 @@ class MainActivity : ComponentActivity() {
                         val playerJobState by viewModel.playerState.collectAsState()
                         val liveSrtRevision by viewModel.liveSrtRevision.collectAsState()
                         val playerSrtRevision by viewModel.playerSrtRevision.collectAsState()
+                        val musicState by viewModel.musicState.collectAsState()
+                        val audioTracks by viewModel.audioTracks.collectAsState()
+                        val audioScanStatus by viewModel.audioScanStatus.collectAsState()
+                        val trackLyricsStates by viewModel.trackLyricsStates.collectAsState()
                         val authState by viewModel.authState.collectAsState()
                         val lastCrashText by viewModel.lastCrashText.collectAsState()
                         val debugLogs by viewModel.debugLogs.collectAsState()
@@ -245,7 +287,9 @@ class MainActivity : ComponentActivity() {
                                     onUrlChange = viewModel::setUrlInput,
                                     onSelectLang = viewModel::setSelectedLang,
                                     onStartWatchNowJob = viewModel::startWatchNowJob,
-                                    onStartDownloadJob = viewModel::startDownloadJob,
+                                    onStartDownloadJob = { viewModel.startDownloadJob() },
+                                    onStartDirectVideoJob = viewModel::startDirectVideoJob,
+                                    onStartDirectAudioJob = viewModel::startDirectAudioJob,
                                     onPickLocalVideo = viewModel::selectLocalVideo,
                                     onClearLocalVideo = viewModel::clearSelectedLocalVideo,
                                     onStartLocalVideoJob = viewModel::startLocalVideoJob,
@@ -253,6 +297,8 @@ class MainActivity : ComponentActivity() {
                                     onResumePrevious = viewModel::resumePreviousJob,
                                     onPrepareNewLink = viewModel::prepareNewLink,
                                     onCancelJob = viewModel::cancelCurrentJob,
+                                    onCancelAllJobs = viewModel::cancelAllJobs,
+                                    onClearCancelledPacks = viewModel::clearCancelledAndErrorPacks,
                                     onStopT4Gpu = viewModel::stopT4Gpu,
                                     onOpenPlayer = {
                                         viewModel.onPlayerOpened(this@MainActivity)
@@ -262,6 +308,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onRedownloadPackVideo = viewModel::redownloadPackVideo,
+                                    onRenameSavedPack = viewModel::renameSavedPack,
                                     onRetranslatePackSubtitles = viewModel::retranslatePackSubtitles,
                                     onPlaySavedPack = { packId ->
                                         if (viewModel.openSavedPackInPlayer(packId)) {
@@ -293,6 +340,49 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onCancelQueuedOffer = { queueId ->
                                         viewModel.cancelQueuedOffer(this@MainActivity, queueId)
+                                    },
+                                    onTranslateTabVisible = {},
+                                    audioTracks = audioTracks,
+                                    musicState = musicState,
+                                    trackLyricsStates = trackLyricsStates,
+                                    audioScanStatus = audioScanStatus,
+                                    openAudioTabSignal = openAudioTabSignal,
+                                    onPlayAudioTrack = { track, queue ->
+                                        SubcolabApp.rearmFloatingMusicBar()
+                                        viewModel.playAudioTrack(track, queue)
+                                    },
+                                    onPlayAllAudioTracks = { tracks ->
+                                        SubcolabApp.rearmFloatingMusicBar()
+                                        viewModel.playAllAudioTracks(tracks)
+                                    },
+                                    onPlayNextAudio = viewModel::playNextAudio,
+                                    onAddAudioToQueue = viewModel::addAudioToQueue,
+                                    onJumpToQueueIndex = viewModel::jumpToQueueIndex,
+                                    onMoveQueueItem = viewModel::moveQueueItem,
+                                    onRemoveQueueItem = viewModel::removeQueueItem,
+                                    onToggleMusicPlayPause = viewModel::toggleMusicPlayPause,
+                                    onSeekMusic = viewModel::seekMusic,
+                                    onNextMusic = viewModel::nextMusic,
+                                    onPrevMusic = viewModel::prevMusic,
+                                    onToggleMusicShuffle = viewModel::toggleMusicShuffle,
+                                    onCycleMusicRepeat = viewModel::cycleMusicRepeat,
+                                    onSetMusicSpeed = viewModel::setMusicSpeed,
+                                    onStopMusic = viewModel::stopMusic,
+                                    onCreatePlaylist = viewModel::createPlaylist,
+                                    onRenamePlaylist = viewModel::renamePlaylist,
+                                    onDeletePlaylist = viewModel::deletePlaylist,
+                                    onAddTrackToPlaylist = viewModel::addTrackToPlaylist,
+                                    onRemoveTrackFromPlaylist = viewModel::removeTrackFromPlaylist,
+                                    onDownloadVideoForAudioTrack = viewModel::downloadVideoForAudioTrack,
+                                    onResolveLyricsQuery = viewModel::resolveLyricsQuery,
+                                    onLoadTrackLyricsState = viewModel::loadTrackLyricsState,
+                                    onSearchLyricsOnline = viewModel::searchLyricsOnline,
+                                    onSetActiveLyricsVariant = viewModel::setActiveLyricsVariant,
+                                    onGenerateWhisperLyrics = viewModel::generateWhisperLyrics,
+                                    onStopWhisperLyrics = viewModel::stopWhisperLyrics,
+                                    onRescanAudioLibrary = viewModel::rescanAudioLibrary,
+                                    onAudioTabSelectedChange = { selected ->
+                                        isAudioTabSelectedInHome = selected
                                     },
                                 )
                             }
@@ -336,6 +426,7 @@ class MainActivity : ComponentActivity() {
                                 SettingsScreen(
                                     authState = authState,
                                     settings = settings,
+                                    audioScanStatus = audioScanStatus,
                                     lastCrashText = lastCrashText,
                                     onSignInLoopback = { viewModel.signInWithLoopback(this@MainActivity) },
                                     onLaunchCopyPasteAuth = { viewModel.launchCopyPasteAuth(this@MainActivity) },
@@ -351,6 +442,11 @@ class MainActivity : ComponentActivity() {
                                     onSetSubtitleFontSize = viewModel::setSubtitleFontSize,
                                     onSetModelId = viewModel::setModelId,
                                     onSetThemeMode = viewModel::setThemeMode,
+                                    onSetAudioQualityPreference = viewModel::setAudioQualityPreference,
+                                    onSetFloatingBarOpacity = viewModel::setFloatingBarOpacity,
+                                    onAddAudioFolder = viewModel::addCustomAudioFolder,
+                                    onRemoveAudioFolder = viewModel::removeCustomAudioFolder,
+                                    onRescanAudioLibrary = viewModel::rescanAudioLibrary,
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
                                     onCopyAllLogs = viewModel::buildFullLogReport,
                                     onBack = {
@@ -480,6 +576,8 @@ class MainActivity : ComponentActivity() {
             switchQueueIdSignal = switchQueueId
         } else if (intent.getBooleanExtra(EXTRA_OPEN_PLAYER, false)) {
             openPlayerSignal = true
+        } else if (intent.getBooleanExtra(EXTRA_OPEN_AUDIO, false)) {
+            openAudioTabSignal++
         }
     }
 
@@ -492,6 +590,18 @@ class MainActivity : ComponentActivity() {
             if (!granted) {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
+        }
+    }
+
+    private fun requestAudioPermissionIfNeeded() {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        val granted = ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            audioPermissionLauncher.launch(perm)
         }
     }
 }

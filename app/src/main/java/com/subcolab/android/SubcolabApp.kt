@@ -11,7 +11,9 @@ import com.subcolab.android.colab.ColabAuthManager
 import com.subcolab.android.colab.ColabClient
 import com.subcolab.android.data.SettingsRepository
 import com.subcolab.android.media.StreamExtractor
+import com.subcolab.android.player.MusicPlaybackController
 import com.subcolab.android.service.SubcolabCoordinator
+import com.subcolab.android.service.SubcolabForegroundService
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.SubtitleManager
 import com.yausername.aria2c.Aria2c
@@ -32,11 +34,29 @@ class SubcolabApp : Application() {
     companion object {
         const val CHANNEL_PROGRESS_ID = "subcolab_progress"
         const val CHANNEL_READY_ID = "subcolab_ready"
+        const val CHANNEL_MUSIC_ID = "subcolab_music"
         private const val TAG = "SubcolabApp"
 
         private val startedActivitiesCount = AtomicInteger(0)
+        private val mainStartedCount = AtomicInteger(0)
+        private val _isAppInForegroundFlow = MutableStateFlow(false)
+        val isAppInForegroundFlow: StateFlow<Boolean> = _isAppInForegroundFlow.asStateFlow()
+        private val _isMainActivityForegroundFlow = MutableStateFlow(false)
+        val isMainActivityForegroundFlow: StateFlow<Boolean> = _isMainActivityForegroundFlow.asStateFlow()
+        private val _isAudioTabSelectedFlow = MutableStateFlow(false)
+        val isAudioTabSelectedFlow: StateFlow<Boolean> = _isAudioTabSelectedFlow.asStateFlow()
+        private val _floatingBarRearmSeq = MutableStateFlow(0L)
+        val floatingBarRearmSeq: StateFlow<Long> = _floatingBarRearmSeq.asStateFlow()
         val isAppInForeground: Boolean
             get() = startedActivitiesCount.get() > 0
+
+        fun setAudioTabSelected(selected: Boolean) {
+            _isAudioTabSelectedFlow.value = selected
+        }
+
+        fun rearmFloatingMusicBar() {
+            _floatingBarRearmSeq.value = _floatingBarRearmSeq.value + 1L
+        }
     }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -56,6 +76,8 @@ class SubcolabApp : Application() {
         private set
     lateinit var coordinator: SubcolabCoordinator
         private set
+    lateinit var musicController: MusicPlaybackController
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -65,12 +87,21 @@ class SubcolabApp : Application() {
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
             override fun onActivityStarted(activity: Activity) {
-                startedActivitiesCount.incrementAndGet()
+                val count = startedActivitiesCount.incrementAndGet()
+                _isAppInForegroundFlow.value = count > 0
+                if (activity is MainActivity) {
+                    _isMainActivityForegroundFlow.value = mainStartedCount.incrementAndGet() > 0
+                }
             }
             override fun onActivityResumed(activity: Activity) = Unit
             override fun onActivityPaused(activity: Activity) = Unit
             override fun onActivityStopped(activity: Activity) {
-                startedActivitiesCount.updateAndGet { current -> maxOf(0, current - 1) }
+                val count = startedActivitiesCount.updateAndGet { current -> maxOf(0, current - 1) }
+                _isAppInForegroundFlow.value = count > 0
+                if (activity is MainActivity) {
+                    val mCount = mainStartedCount.updateAndGet { current -> maxOf(0, current - 1) }
+                    _isMainActivityForegroundFlow.value = mCount > 0
+                }
             }
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) = Unit
@@ -90,6 +121,19 @@ class SubcolabApp : Application() {
             streamExtractor = streamExtractor,
             subtitleManager = subtitleManager,
         )
+        musicController = MusicPlaybackController(this)
+
+        // Start SubcolabForegroundService lazily whenever music becomes active so background audio + controls work
+        appScope.launch {
+            var wasMusicActive = false
+            musicController.state.collect { st ->
+                val isActive = st.isActiveSession
+                if (isActive && !wasMusicActive) {
+                    SubcolabForegroundService.startMusicService(this@SubcolabApp)
+                }
+                wasMusicActive = isActive
+            }
+        }
 
         // Initialize embedded yt-dlp, FFmpeg, and Aria2c off the Main UI thread so launch is instant
         appScope.launch {
@@ -105,16 +149,26 @@ class SubcolabApp : Application() {
             }
             _enginesReady.value = true
 
-            // Quietly pre-warm Colab T4 GPU right at boot if already signed in (never blocks share)
-            prewarmT4IfSignedIn("app_startup")
-
             if (ytInitialized) {
                 // Delay background yt-dlp update so the first shared video starts immediately without lock contention
                 delay(15_000L)
                 if (!coordinator.hasActiveJob()) {
-                    streamExtractor.updateYtDlpIfDue(this@SubcolabApp)
+                    streamExtractor.updateYtDlpIfDue(this@SubcolabApp) {
+                        coordinator.clearCancelledAndErrorPacks()
+                    }
                 }
             }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND &&
+            !coordinator.hasActiveJob() &&
+            !coordinator.hasQueuedJobs() &&
+            !musicController.isSessionActive()
+        ) {
+            System.gc()
         }
     }
 
@@ -158,7 +212,18 @@ class SubcolabApp : Application() {
             description = "Alerts when 4 English subtitle cues are ready to watch"
         }
 
+        val musicChannel = NotificationChannel(
+            CHANNEL_MUSIC_ID,
+            getString(R.string.channel_music_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "Playback controls for background music tracks"
+            setShowBadge(false)
+            setSound(null, null)
+        }
+
         nm.createNotificationChannel(progressChannel)
         nm.createNotificationChannel(readyChannel)
+        nm.createNotificationChannel(musicChannel)
     }
 }

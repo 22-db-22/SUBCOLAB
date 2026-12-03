@@ -18,6 +18,8 @@ import {
   filterWhisperHallucination,
   formatMmSs,
   formatSubtitleDelay,
+  generateInspectedFormatsForUrl,
+  isExplicitPlaylistUrl,
   isTimestampTranslated,
   normalizeWhisperModel,
   onActiveJobMediaReady,
@@ -26,7 +28,10 @@ import {
   readQuickTipsDismissed,
   redownloadPackInSim,
   removeQueuedJobById,
+  renameSavedPackInSim,
+  sanitizeDownloadFilename,
   searchWhisperLanguages,
+  selectBestAudioFormat,
   submitJobToQueueState,
   switchToReadyOffer,
 } from './subcolabLogic';
@@ -266,5 +271,53 @@ test('persists Quick Tips dismissal across reloads', () => {
   assert.equal(map.get(QUICK_TIPS_DISMISSED_KEY), '1');
   assert.equal(readQuickTipsDismissed(mockStorage), true);
 });
+
+test('ranks Lossless > Opus > Best and supports v2.0 direct Save Media, -F quality switch, rename, and playlist detection', () => {
+  // Workflow mode usesColab flags
+  assert.equal(WORKFLOW_MODES.find((m) => m.id === 'DIRECT_VIDEO_ONLY')?.usesColab, false);
+  assert.equal(WORKFLOW_MODES.find((m) => m.id === 'DIRECT_AUDIO_ONLY')?.usesColab, false);
+  assert.equal(WORKFLOW_MODES.find((m) => m.id === 'WATCH_NOW')?.usesColab, true);
+
+  // Explicit playlist detection ignores radio mixes
+  assert.equal(isExplicitPlaylistUrl('https://music.youtube.com/playlist?list=OLAK5uy_abc'), true);
+  assert.equal(isExplicitPlaylistUrl('https://artist.bandcamp.com/album/lofi-nights'), true);
+  assert.equal(isExplicitPlaylistUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ'), false);
+
+  // Audio ranking: Lossless > Opus > Best
+  const inspectedStd = generateInspectedFormatsForUrl('https://www.dailymotion.com/video/x8m7q2p');
+  assert.equal(selectBestAudioFormat(inspectedStd.audioFormats)?.formatId, '251');
+
+  const inspectedLossless = generateInspectedFormatsForUrl('https://artist.bandcamp.com/album/lofi-nights');
+  assert.equal(selectBestAudioFormat(inspectedLossless.audioFormats)?.formatId, 'flac-hi');
+
+  // Direct Audio Only completes with 0 subtitle cues, saves -F formats, supports rename & -F switch
+  let q = createInitialQueueState();
+  const sub = submitJobToQueueState(q, {
+    id: 'aud1',
+    url: 'https://www.dailymotion.com/video/x8m7q2p',
+    title: 'Original Track Name',
+    mode: 'DIRECT_AUDIO_ONLY',
+    options: DEFAULT_SHARE_SUBTITLE_OPTIONS,
+  });
+  q = completeActiveAndPromoteQueue(sub.state, 5);
+  const pack = q.savedPacks.find((p) => p.id === 'aud1');
+  assert.ok(pack);
+  assert.equal(pack.hasAudioTrack, true);
+  assert.equal(pack.hasVideo, false);
+  assert.equal(pack.cueCount, 0);
+  assert.equal(pack.audioFormatId, '251');
+  assert.equal(pack.availableAudioFormats.length >= 3, true);
+
+  // Rename downloaded pack safely
+  assert.equal(sanitizeDownloadFilename('My: Track / Remix?'), 'My Track Remix');
+  q = renameSavedPackInSim(q, 'aud1', 'My: Track / Remix?');
+  assert.equal(q.savedPacks.find((p) => p.id === 'aud1')?.title, 'My Track Remix');
+
+  // Switch audio quality from saved -F formats
+  q = redownloadPackInSim(q, 'aud1', 'audio', { formatId: '140' });
+  assert.equal(q.savedPacks.find((p) => p.id === 'aud1')?.audioFormatId, '140');
+  assert.equal(q.savedPacks.find((p) => p.id === 'aud1')?.audioExt, 'm4a');
+});
+
 
 

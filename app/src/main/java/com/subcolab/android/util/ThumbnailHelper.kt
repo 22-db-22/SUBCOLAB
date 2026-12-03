@@ -102,7 +102,87 @@ object ThumbnailHelper {
         return null
     }
 
-    private fun downloadAndSaveBitmap(imageUrl: String, destFile: File): Boolean {
+    /**
+     * Resolves a high-resolution (max 720px wide) JPEG suitable for embedding as album cover art
+     * in audio music tracks, also ensuring the 360px pack card thumbnail is cached.
+     */
+    fun resolveHighResCoverArt(
+        context: Context,
+        packId: String,
+        destJpegFile: File,
+        thumbnailUrl: String? = null,
+        sourceUrl: String = "",
+        mp4UriString: String? = null,
+        internalVideoPath: String? = null,
+    ): File? {
+        val candidates = buildList {
+            if (!thumbnailUrl.isNullOrBlank()) add(thumbnailUrl)
+            if (UrlUnwrapper.isValidVideoUrl(sourceUrl)) {
+                deriveYoutubeHighResThumbnailUrls(sourceUrl).forEach { add(it) }
+            }
+        }.distinct()
+
+        for (imgUrl in candidates) {
+            if (downloadAndSaveBitmap(imgUrl, destJpegFile, maxWidth = 720)) {
+                cacheCardThumbFromFile(context, packId, destJpegFile)
+                return destJpegFile
+            }
+        }
+
+        val videoUri = mp4UriString?.takeIf { it.isNotBlank() }
+        if (extractFirstFrameToFile(context, internalVideoPath, videoUri, destJpegFile, maxWidth = 720)) {
+            cacheCardThumbFromFile(context, packId, destJpegFile)
+            return destJpegFile
+        }
+
+        if (UrlUnwrapper.isValidVideoUrl(sourceUrl)) {
+            fetchOgImageUrl(sourceUrl)?.let { ogUrl ->
+                if (downloadAndSaveBitmap(ogUrl, destJpegFile, maxWidth = 720)) {
+                    cacheCardThumbFromFile(context, packId, destJpegFile)
+                    return destJpegFile
+                }
+            }
+        }
+
+        // Last resort: use already cached card thumbnail if present
+        thumbPathIfExists(context, packId, null)?.let { existing ->
+            runCatching { File(existing).copyTo(destJpegFile, overwrite = true) }
+            if (destJpegFile.exists() && destJpegFile.length() > 0L) return destJpegFile
+        }
+        return null
+    }
+
+    fun cacheCardThumbFromFile(context: Context, packId: String, coverJpegFile: File): String? {
+        if (!coverJpegFile.exists() || coverJpegFile.length() == 0L) return null
+        val cardFile = thumbFileFor(context, packId)
+        val bmp = BitmapFactory.decodeFile(coverJpegFile.absolutePath) ?: return null
+        return if (saveScaledBitmap(bmp, cardFile, maxWidth = MAX_THUMB_WIDTH)) {
+            cardFile.absolutePath
+        } else null
+    }
+
+    fun decodeJpegDimensions(file: File): Pair<Int, Int> {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, opts)
+        return opts.outWidth.coerceAtLeast(0) to opts.outHeight.coerceAtLeast(0)
+    }
+
+    private fun deriveYoutubeHighResThumbnailUrls(url: String): List<String> {
+        val match = Regex(
+            "(?:v=|youtu\\.be/|youtube\\.com/(?:shorts|live|embed)/)([A-Za-z0-9_-]{11})",
+        ).find(url) ?: return emptyList()
+        val videoId = match.groupValues.getOrNull(1)?.takeIf { it.length == 11 } ?: return emptyList()
+        return listOf(
+            "https://i.ytimg.com/vi/$videoId/sddefault.jpg",
+            "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+        )
+    }
+
+    private fun downloadAndSaveBitmap(
+        imageUrl: String,
+        destFile: File,
+        maxWidth: Int = MAX_THUMB_WIDTH,
+    ): Boolean {
         return runCatching {
             val req = Request.Builder()
                 .url(imageUrl)
@@ -117,7 +197,7 @@ object ThumbnailHelper {
                 val bytes = resp.body?.bytes() ?: return@use false
                 if (bytes.isEmpty()) return@use false
                 val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@use false
-                saveScaledBitmap(decoded, destFile)
+                saveScaledBitmap(decoded, destFile, maxWidth)
             }
         }.getOrDefault(false)
     }
@@ -127,6 +207,7 @@ object ThumbnailHelper {
         internalVideoPath: String?,
         videoUriString: String?,
         destFile: File,
+        maxWidth: Int = MAX_THUMB_WIDTH,
     ): Boolean {
         val hasInternal = !internalVideoPath.isNullOrBlank() &&
             File(internalVideoPath).let { it.exists() && it.length() > 0L }
@@ -145,7 +226,7 @@ object ThumbnailHelper {
                 ?: retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 ?: retriever.frameAtTime
             if (frame != null) {
-                saveScaledBitmap(frame, destFile)
+                saveScaledBitmap(frame, destFile, maxWidth)
             } else {
                 false
             }
@@ -157,19 +238,23 @@ object ThumbnailHelper {
         }
     }
 
-    private fun saveScaledBitmap(bitmap: Bitmap, destFile: File): Boolean {
+    private fun saveScaledBitmap(
+        bitmap: Bitmap,
+        destFile: File,
+        maxWidth: Int = MAX_THUMB_WIDTH,
+    ): Boolean {
         return try {
             destFile.parentFile?.mkdirs()
-            val scaled = if (bitmap.width > MAX_THUMB_WIDTH && bitmap.height > 0) {
-                val targetHeight = ((bitmap.height.toFloat() / bitmap.width.toFloat()) * MAX_THUMB_WIDTH)
+            val scaled = if (bitmap.width > maxWidth && bitmap.height > 0) {
+                val targetHeight = ((bitmap.height.toFloat() / bitmap.width.toFloat()) * maxWidth)
                     .toInt()
                     .coerceAtLeast(1)
-                Bitmap.createScaledBitmap(bitmap, MAX_THUMB_WIDTH, targetHeight, true)
+                Bitmap.createScaledBitmap(bitmap, maxWidth, targetHeight, true)
             } else {
                 bitmap
             }
             FileOutputStream(destFile).use { out ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)
             }
             if (scaled !== bitmap) scaled.recycle()
             bitmap.recycle()

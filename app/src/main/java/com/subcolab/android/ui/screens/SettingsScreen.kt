@@ -25,20 +25,25 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Cookie
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -60,6 +65,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,6 +82,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.subcolab.android.colab.AuthUiState
 import com.subcolab.android.model.AppSettings
+import com.subcolab.android.model.AudioQualityPreference
+import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.ThemeMode
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.ui.theme.SubcolabColors
@@ -85,6 +93,7 @@ import com.subcolab.android.ui.theme.SubcolabColors
 fun SettingsScreen(
     authState: AuthUiState,
     settings: AppSettings,
+    audioScanStatus: AudioScanStatus = AudioScanStatus(),
     lastCrashText: String? = null,
     onSignInLoopback: () -> Unit,
     onLaunchCopyPasteAuth: () -> Unit,
@@ -100,6 +109,11 @@ fun SettingsScreen(
     onSetSubtitleFontSize: (Int) -> Unit,
     onSetModelId: (String) -> Unit,
     onSetThemeMode: (ThemeMode) -> Unit = {},
+    onSetAudioQualityPreference: (AudioQualityPreference) -> Unit = {},
+    onSetFloatingBarOpacity: (Float) -> Unit = {},
+    onAddAudioFolder: (Uri) -> Unit = {},
+    onRemoveAudioFolder: (String) -> Unit = {},
+    onRescanAudioLibrary: () -> Unit = {},
     onOpenDebugLogs: () -> Unit = {},
     onCopyAllLogs: () -> String = { "" },
     onBack: () -> Unit,
@@ -111,6 +125,12 @@ fun SettingsScreen(
         runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
     var manualCodeInput by remember { mutableStateOf("") }
     var cookiesStatusMsg by remember { mutableStateOf<String?>(null) }
+    var audioFolderStatusMsg by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(audioScanStatus.isScanning, audioScanStatus.message) {
+        if (!audioScanStatus.isScanning && !audioScanStatus.message.isNullOrBlank()) {
+            audioFolderStatusMsg = null
+        }
+    }
     var tunnelUrlInput by remember(settings.customTunnelUrl) { mutableStateOf(settings.customTunnelUrl) }
     var tunnelTokenInput by remember(settings.customTunnelToken) { mutableStateOf(settings.customTunnelToken) }
     var customClientIdInput by remember(settings.customOauthClientId) { mutableStateOf(settings.customOauthClientId) }
@@ -123,6 +143,21 @@ fun SettingsScreen(
         if (uri != null) {
             val ok = onImportCookies(uri)
             cookiesStatusMsg = if (ok) "cookies.txt imported to app internal storage" else "Failed to read selected file"
+        }
+    }
+
+    val audioFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            audioFolderStatusMsg = "Folder added — scanning audio files..."
+            onAddAudioFolder(uri)
         }
     }
 
@@ -591,7 +626,219 @@ fun SettingsScreen(
                 }
             }
 
-            // 4b. Auto-Open Player Over Other Apps (Android 10+ BAL exemption)
+            // 4a. Audio Download Quality (Phone Network — Used by Direct Audio & Share)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+                border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                shape = RoundedCornerShape(18.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.LibraryMusic, contentDescription = null, tint = SubcolabColors.GpuCyan)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text("Audio Download Quality", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Used directly when downloading music tracks (no extra -F step). Saved flat in Music/SUBCOLAB/.",
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+
+                    AudioQualityPreference.entries.forEach { pref ->
+                        val selected = settings.audioQualityPreference == pref
+                        Surface(
+                            onClick = { onSetAudioQualityPreference(pref) },
+                            color = if (selected) SubcolabColors.SagePrimary.copy(alpha = 0.16f) else SubcolabColors.SurfaceElevated,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) SubcolabColors.SagePrimary.copy(alpha = 0.8f) else SubcolabColors.BorderSubtle.copy(alpha = 0.5f),
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = pref.label,
+                                    color = if (selected) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                )
+                                Text(
+                                    text = pref.description,
+                                    color = SubcolabColors.TextSecondary,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4b. Audio Library Folders (Music Player Tab Scanner)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+                border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                shape = RoundedCornerShape(18.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.LibraryMusic, contentDescription = null, tint = SubcolabColors.SagePrimary)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Audio Library Folders", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Text(
+                        text = "The Audio music player automatically includes tracks downloaded in Music/SUBCOLAB plus any device folders you add below (scanned recursively).",
+                        color = SubcolabColors.TextSecondary,
+                        fontSize = 12.sp,
+                    )
+
+                    Surface(
+                        color = SubcolabColors.SurfaceElevated,
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = SubcolabColors.GpuCyan,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Music/SUBCOLAB",
+                                    color = SubcolabColors.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = "Built-in SUBCOLAB audio folder",
+                                    color = SubcolabColors.TextSecondary,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    }
+
+                    settings.customAudioFolders.forEach { folder ->
+                        Surface(
+                            color = SubcolabColors.SurfaceElevated,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, SubcolabColors.SagePrimary.copy(alpha = 0.35f)),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderOpen,
+                                    contentDescription = null,
+                                    tint = SubcolabColors.SagePrimary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = folder.displayName,
+                                    color = SubcolabColors.TextPrimary,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                IconButton(
+                                    onClick = {
+                                        onRemoveAudioFolder(folder.treeUriString)
+                                        audioFolderStatusMsg = "Removed ${folder.displayName}"
+                                    },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.DeleteOutline,
+                                        contentDescription = "Remove folder",
+                                        tint = SubcolabColors.DangerRed,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    val liveScanLine = when {
+                        audioScanStatus.isScanning -> audioScanStatus.message?.takeIf { it.isNotBlank() } ?: "Scanning audio folders..."
+                        audioFolderStatusMsg != null -> audioFolderStatusMsg
+                        !audioScanStatus.message.isNullOrBlank() -> audioScanStatus.message
+                        else -> null
+                    }
+                    liveScanLine?.let { msg ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (audioScanStatus.isScanning) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    color = SubcolabColors.GpuCyan,
+                                    strokeWidth = 2.dp,
+                                )
+                            }
+                            Text(
+                                text = msg,
+                                color = if (audioScanStatus.isScanning) SubcolabColors.GpuCyan else SubcolabColors.SuccessGreen,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { audioFolderPicker.launch(null) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SubcolabColors.SagePrimary,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Add Folder", fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            enabled = !audioScanStatus.isScanning,
+                            onClick = {
+                                audioFolderStatusMsg = null
+                                onRescanAudioLibrary()
+                            },
+                            border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.6f)),
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, tint = SubcolabColors.GpuCyan, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (audioScanStatus.isScanning) "Scanning..." else "Rescan",
+                                color = SubcolabColors.GpuCyan,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 4c. Auto-Open Player & Floating Music Bar Over Other Apps
             Card(
                 colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
                 border = BorderStroke(
@@ -605,12 +852,12 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("Auto-Open Player Over Other Apps", style = MaterialTheme.typography.titleMedium)
+                    Text("Floating Music Bar & Auto-Open Over Apps", style = MaterialTheme.typography.titleMedium)
                     Text(
                         text = if (canDrawOverlays) {
-                            "Enabled — when you share a link and tap Watch Now, SUBCOLAB will automatically pop open over Dailymotion, Bilibili, browsers, or YouTube as soon as initial subtitles are ready."
+                            "Enabled — shows the floating music player bar when leaving SUBCOLAB during audio playback, and opens Watch Now over other apps when ready."
                         } else {
-                            "Allow 'Display over other apps' so Watch Now can automatically open the video player over Dailymotion, Bilibili, browsers, or YouTube when initial subtitles arrive."
+                            "Allow 'Display over other apps' for the floating rectangular music control bar when pressing Home, and auto-opening Watch Now over other apps."
                         },
                         color = if (canDrawOverlays) SubcolabColors.SuccessGreen else SubcolabColors.TextSecondary,
                         fontSize = 12.sp,
@@ -629,11 +876,37 @@ fun SettingsScreen(
                             border = BorderStroke(1.dp, SubcolabColors.SkyAccent.copy(alpha = 0.7f)),
                         ) {
                             Text(
-                                text = if (canDrawOverlays) "Manage Overlay Permission" else "Enable Auto-Open Permission",
+                                text = if (canDrawOverlays) "Manage Overlay Permission" else "Enable Overlay Permission",
                                 color = SubcolabColors.SkyTextStrong,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
+                    }
+
+                    HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.45f))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        val opacityPercent = (settings.floatingBarOpacity.coerceIn(0.25f, 1.0f) * 100f).toInt()
+                        Text(
+                            text = "Floating Music Bar Opacity: $opacityPercent%",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = SubcolabColors.TextPrimary,
+                        )
+                        Text(
+                            text = "Adjust transparency (25% translucent to 100% solid) live.",
+                            fontSize = 11.sp,
+                            color = SubcolabColors.TextSecondary,
+                        )
+                        Slider(
+                            value = settings.floatingBarOpacity.coerceIn(0.25f, 1.0f),
+                            onValueChange = { onSetFloatingBarOpacity(it.coerceIn(0.25f, 1.0f)) },
+                            valueRange = 0.25f..1.0f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = SubcolabColors.GpuCyan,
+                                activeTrackColor = SubcolabColors.GpuCyan,
+                            ),
+                        )
                     }
                 }
             }
@@ -718,7 +991,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("About SUBCOLAB", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = "SUBCOLAB v1.0",
+                                text = "SUBCOLAB v2.0",
                                 color = SubcolabColors.SagePrimary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -784,7 +1057,7 @@ fun SettingsScreen(
                                 )
                             }
                             Icon(
-                                imageVector = Icons.Default.OpenInNew,
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                                 contentDescription = "Open GitHub Repository",
                                 tint = SubcolabColors.SkyTextStrong,
                                 modifier = Modifier.size(18.dp),

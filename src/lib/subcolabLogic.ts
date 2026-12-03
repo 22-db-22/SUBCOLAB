@@ -1,4 +1,10 @@
-export type WorkflowModeId = 'WATCH_NOW' | 'DOWNLOAD_AND_TRANSLATE';
+export type WorkflowModeId =
+  | 'WATCH_NOW'
+  | 'DOWNLOAD_AND_TRANSLATE'
+  | 'DIRECT_VIDEO_ONLY'
+  | 'DIRECT_AUDIO_ONLY';
+
+export type VideoResolution = 360 | 480 | 720 | 1080;
 
 export interface WorkflowModeInfo {
   id: WorkflowModeId;
@@ -6,6 +12,7 @@ export interface WorkflowModeInfo {
   subtitle: string;
   opensPlayer: boolean;
   savesOfflinePack: boolean;
+  usesColab: boolean;
 }
 
 export const WORKFLOW_MODES: WorkflowModeInfo[] = [
@@ -15,6 +22,7 @@ export const WORKFLOW_MODES: WorkflowModeInfo[] = [
     subtitle: 'Smooth live video via loopback proxy + adaptive audio-only subtitle chunks, auto-opens over other apps',
     opensPlayer: true,
     savesOfflinePack: false,
+    usesColab: true,
   },
   {
     id: 'DOWNLOAD_AND_TRANSLATE',
@@ -22,6 +30,23 @@ export const WORKFLOW_MODES: WorkflowModeInfo[] = [
     subtitle: 'Save full <=720p MP4 + English & original subtitles quietly in background',
     opensPlayer: false,
     savesOfflinePack: true,
+    usesColab: true,
+  },
+  {
+    id: 'DIRECT_VIDEO_ONLY',
+    title: 'Download Video (With Audio)',
+    subtitle: 'Phone network only — saves MP4 with audio + thumbnail & -F format info without waking Colab',
+    opensPlayer: false,
+    savesOfflinePack: true,
+    usesColab: false,
+  },
+  {
+    id: 'DIRECT_AUDIO_ONLY',
+    title: 'Download Audio Only (Music Track)',
+    subtitle: 'Phone network only — auto-picks best lossless/Opus, embeds cover art & tags, saves -F formats',
+    opensPlayer: false,
+    savesOfflinePack: true,
+    usesColab: false,
   },
 ];
 
@@ -106,6 +131,28 @@ export function extractAndUnwrapUrl(rawInput: string): string {
     return `https://www.youtube.com/watch?v=${liveMatch[1]}`;
   }
   return current;
+}
+
+export function isExplicitPlaylistUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL((rawUrl || '').trim());
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.toLowerCase();
+    const query = u.search.toLowerCase();
+
+    if (host.includes('youtube.com') || host.includes('youtu.be')) {
+      if (path.startsWith('/playlist') && query.includes('list=')) return true;
+      if (host.startsWith('music.youtube.') && path.startsWith('/browse/vl')) return true;
+      return false;
+    }
+    if (host.includes('soundcloud.com') && path.includes('/sets/')) return true;
+    if (host.includes('bandcamp.com') && path.includes('/album/')) return true;
+    if (host.includes('vimeo.com') && path.includes('/showcase/')) return true;
+    if (host.includes('bilibili.com') && (path.includes('/lists/') || path.includes('/medialist/'))) return true;
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export interface ChunkRange {
@@ -336,11 +383,123 @@ export const DEFAULT_SHARE_SUBTITLE_OPTIONS: ShareSubtitleOptions = {
   includeOriginal: false,
 };
 
+export interface AudioFormatOptionSim {
+  formatId: string;
+  ext: string;
+  acodec: string;
+  abrKbps: number;
+  asrHz: number;
+  filesizeMb?: number;
+  isLossless: boolean;
+  isOpus: boolean;
+  label: string;
+}
+
+export function selectBestAudioFormat(formats: AudioFormatOptionSim[]): AudioFormatOptionSim | null {
+  if (formats.length === 0) return null;
+  const sorted = [...formats].sort((a, b) => {
+    if (a.isLossless !== b.isLossless) return a.isLossless ? -1 : 1;
+    if (a.isOpus !== b.isOpus) return a.isOpus ? -1 : 1;
+    if (a.abrKbps !== b.abrKbps) return b.abrKbps - a.abrKbps;
+    return b.asrHz - a.asrHz;
+  });
+  return sorted[0] ?? null;
+}
+
+export function generateInspectedFormatsForUrl(rawUrl: string): {
+  artist: string;
+  album: string;
+  audioFormats: AudioFormatOptionSim[];
+  availableVideoHeights: VideoResolution[];
+} {
+  const clean = extractAndUnwrapUrl(rawUrl).toLowerCase();
+  const isLosslessCapable =
+    clean.includes('bandcamp') ||
+    clean.includes('soundcloud') ||
+    clean.includes('bilibili') ||
+    clean.includes('flac');
+  const artist = clean.includes('bilibili')
+    ? 'Bilibili Creator'
+    : clean.includes('vimeo')
+      ? 'Vimeo Artist'
+      : clean.includes('dailymotion')
+        ? 'Dailymotion Studio'
+        : 'SUBCOLAB Artist';
+
+  const baseFormats: AudioFormatOptionSim[] = [
+    ...(isLosslessCapable
+      ? [
+          {
+            formatId: 'flac-hi',
+            ext: 'flac',
+            acodec: 'flac',
+            abrKbps: 1024,
+            asrHz: 48000,
+            filesizeMb: 28.4,
+            isLossless: true,
+            isOpus: false,
+            label: 'FLAC • Lossless 48kHz • 28.4 MB',
+          },
+        ]
+      : []),
+    {
+      formatId: '251',
+      ext: 'opus',
+      acodec: 'opus',
+      abrKbps: 160,
+      asrHz: 48000,
+      filesizeMb: 4.8,
+      isLossless: false,
+      isOpus: true,
+      label: 'Opus • 160 kbps • 4.8 MB',
+    },
+    {
+      formatId: '250',
+      ext: 'opus',
+      acodec: 'opus',
+      abrKbps: 72,
+      asrHz: 48000,
+      filesizeMb: 2.3,
+      isLossless: false,
+      isOpus: true,
+      label: 'Opus • 72 kbps • 2.3 MB',
+    },
+    {
+      formatId: '140',
+      ext: 'm4a',
+      acodec: 'mp4a.40.2',
+      abrKbps: 128,
+      asrHz: 44100,
+      filesizeMb: 3.9,
+      isLossless: false,
+      isOpus: false,
+      label: 'AAC (m4a) • 128 kbps • 3.9 MB',
+    },
+  ];
+
+  return {
+    artist,
+    album: 'SUBCOLAB',
+    audioFormats: baseFormats,
+    availableVideoHeights: [360, 480, 720, 1080],
+  };
+}
+
+export function sanitizeDownloadFilename(raw: string): string {
+  const cleaned = (raw || '')
+    .replace(/[/\\:*?"<>|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+|\.+$/g, '');
+  return cleaned.slice(0, 80).trim() || 'SUBCOLAB_Media';
+}
+
 export interface QueuedJob {
   queueId: string;
   title: string;
   url: string;
   mode: WorkflowModeId;
+  videoResolution?: VideoResolution;
   options: ShareSubtitleOptions;
 }
 
@@ -357,6 +516,7 @@ export interface ActiveSimJob {
   title: string;
   url: string;
   mode: WorkflowModeId;
+  videoResolution?: VideoResolution;
   options: ShareSubtitleOptions;
   isFromQueue: boolean;
   cueCount: number;
@@ -369,6 +529,9 @@ export interface PlayingSimVideo {
   url: string;
   cueCount: number;
   modelId: WhisperModelId;
+  isAudioOnly?: boolean;
+  artist?: string;
+  coverDataUrl?: string;
 }
 
 export interface SavedPackSim {
@@ -378,6 +541,14 @@ export interface SavedPackSim {
   sourceLang: string;
   modelId: WhisperModelId;
   hasVideo: boolean;
+  hasAudioTrack: boolean;
+  audioExt?: string;
+  audioQualityLabel?: string;
+  audioFormatId?: string;
+  artist?: string;
+  availableAudioFormats: AudioFormatOptionSim[];
+  availableVideoHeights: VideoResolution[];
+  videoResolution: VideoResolution;
   cueCount: number;
   status: 'saved' | 'canceled';
   thumbnailDataUrl: string;
@@ -415,8 +586,21 @@ function upsertSavedPack(packs: SavedPackSim[], next: SavedPackSim): SavedPackSi
     ...prev,
     ...next,
     hasVideo: prev.hasVideo || next.hasVideo,
+    hasAudioTrack: prev.hasAudioTrack || next.hasAudioTrack,
+    audioExt: next.audioExt ?? prev.audioExt,
+    audioQualityLabel: next.audioQualityLabel ?? prev.audioQualityLabel,
+    audioFormatId: next.audioFormatId ?? prev.audioFormatId,
+    artist: next.artist ?? prev.artist,
+    availableAudioFormats:
+      next.availableAudioFormats.length > 0 ? next.availableAudioFormats : prev.availableAudioFormats,
+    availableVideoHeights:
+      next.availableVideoHeights.length > 0 ? next.availableVideoHeights : prev.availableVideoHeights,
+    videoResolution: next.hasVideo ? next.videoResolution : prev.videoResolution,
     cueCount: Math.max(prev.cueCount, next.cueCount),
-    status: next.status === 'saved' || prev.hasVideo || next.hasVideo ? next.status : 'canceled',
+    status:
+      next.status === 'saved' || prev.hasVideo || next.hasVideo || prev.hasAudioTrack || next.hasAudioTrack
+        ? next.status
+        : 'canceled',
   };
   return [merged, ...packs.filter((p) => p.id !== next.id)];
 }
@@ -454,6 +638,7 @@ export function submitJobToQueueState(
     url: string;
     title?: string;
     mode: WorkflowModeId;
+    videoResolution?: VideoResolution;
     options: ShareSubtitleOptions;
   },
 ): { state: QueueSimulationState; queuePosition: number } {
@@ -465,12 +650,15 @@ export function submitJobToQueueState(
     modelId: normalizeWhisperModel(params.options.modelId),
   };
 
+  const videoRes: VideoResolution = params.videoResolution ?? 720;
+
   if (state.activeJob && state.activeJob.status === 'running') {
     const queued: QueuedJob = {
       queueId: params.id,
       title,
       url: cleanUrl,
       mode: params.mode,
+      videoResolution: videoRes,
       options: normalizedOptions,
     };
     const nextQueue = [...state.queuedJobs, queued];
@@ -492,6 +680,7 @@ export function submitJobToQueueState(
         title,
         url: cleanUrl,
         mode: params.mode,
+        videoResolution: videoRes,
         options: normalizedOptions,
         isFromQueue: false,
         cueCount: 0,
@@ -567,23 +756,52 @@ export function completeActiveAndPromoteQueue(
       ? { ...state.playingVideo, cueCount: finalCueCount }
       : state.playingVideo;
 
+  const buildCompletedPack = (job: ActiveSimJob): SavedPackSim => {
+    const inspected = generateInspectedFormatsForUrl(job.url);
+    const hasVideo =
+      job.mode === 'DOWNLOAD_AND_TRANSLATE' || job.mode === 'DIRECT_VIDEO_ONLY';
+    const hasAudioTrack = job.mode === 'DIRECT_AUDIO_ONLY';
+    const pickedAudio = hasAudioTrack ? selectBestAudioFormat(inspected.audioFormats) : null;
+    const isDirectNoSub =
+      job.mode === 'DIRECT_VIDEO_ONLY' || job.mode === 'DIRECT_AUDIO_ONLY';
+    const cueCount = isDirectNoSub ? 0 : finalCueCount;
+    const thumbBadge = hasAudioTrack
+      ? 'Album Cover'
+      : hasVideo
+        ? '1st Frame'
+        : 'Thumbnail';
+    return {
+      id: job.id,
+      title: job.title,
+      url: job.url,
+      sourceLang: job.options.sourceLang,
+      modelId: job.options.modelId,
+      hasVideo,
+      hasAudioTrack,
+      audioExt: pickedAudio?.ext,
+      audioQualityLabel: pickedAudio?.label,
+      audioFormatId: pickedAudio?.formatId,
+      artist: inspected.artist,
+      availableAudioFormats: inspected.audioFormats,
+      availableVideoHeights: inspected.availableVideoHeights,
+      videoResolution: job.videoResolution ?? 720,
+      cueCount,
+      status: 'saved',
+      thumbnailDataUrl: buildSampleThumbnailDataUrl(
+        job.title,
+        thumbBadge,
+        hasVideo || hasAudioTrack,
+      ),
+      thumbLabel: hasAudioTrack
+        ? 'Embedded Cover'
+        : hasVideo
+          ? '1st Frame'
+          : 'Video Thumb',
+    };
+  };
+
   const nextSavedPacks = active
-    ? upsertSavedPack(state.savedPacks, {
-        id: active.id,
-        title: active.title,
-        url: active.url,
-        sourceLang: active.options.sourceLang,
-        modelId: active.options.modelId,
-        hasVideo: active.mode === 'DOWNLOAD_AND_TRANSLATE',
-        cueCount: finalCueCount,
-        status: 'saved',
-        thumbnailDataUrl: buildSampleThumbnailDataUrl(
-          active.title,
-          active.mode === 'DOWNLOAD_AND_TRANSLATE' ? '1st Frame' : 'Thumbnail',
-          active.mode === 'DOWNLOAD_AND_TRANSLATE',
-        ),
-        thumbLabel: active.mode === 'DOWNLOAD_AND_TRANSLATE' ? '1st Frame' : 'Video Thumb',
-      })
+    ? upsertSavedPack(state.savedPacks, buildCompletedPack(active))
     : state.savedPacks;
 
   const [nextQueued, ...remainingQueue] = state.queuedJobs;
@@ -605,6 +823,7 @@ export function completeActiveAndPromoteQueue(
       title: nextQueued.title,
       url: nextQueued.url,
       mode: nextQueued.mode,
+      videoResolution: nextQueued.videoResolution ?? 720,
       options: nextQueued.options,
       isFromQueue: true,
       cueCount: 0,
@@ -692,6 +911,10 @@ export function cancelReadyOffer(
           sourceLang,
           modelId: sourceModel,
           hasVideo: false,
+          hasAudioTrack: false,
+          availableAudioFormats: [],
+          availableVideoHeights: [],
+          videoResolution: 720,
           cueCount,
           status: 'canceled',
           thumbnailDataUrl: buildSampleThumbnailDataUrl(sourceTitle, 'Thumbnail', true),
@@ -727,6 +950,10 @@ export function cancelActiveJob(state: QueueSimulationState): QueueSimulationSta
     sourceLang: active.options.sourceLang,
     modelId: active.options.modelId,
     hasVideo: false,
+    hasAudioTrack: false,
+    availableAudioFormats: [],
+    availableVideoHeights: [],
+    videoResolution: active.videoResolution ?? 720,
     cueCount: active.cueCount,
     status: 'canceled',
     thumbnailDataUrl: buildSampleThumbnailDataUrl(active.title, '1st Frame', true),
@@ -754,6 +981,10 @@ export function removeQueuedJobById(
         sourceLang: target.options.sourceLang,
         modelId: target.options.modelId,
         hasVideo: false,
+        hasAudioTrack: false,
+        availableAudioFormats: [],
+        availableVideoHeights: [],
+        videoResolution: target.videoResolution ?? 720,
         cueCount: 0,
         status: 'canceled',
         thumbnailDataUrl: buildSampleThumbnailDataUrl(target.title, 'Thumbnail', true),
@@ -768,28 +999,81 @@ export function removeQueuedJobById(
   };
 }
 
+export function renameSavedPackInSim(
+  state: QueueSimulationState,
+  packId: string,
+  newTitle: string,
+): QueueSimulationState {
+  const sanitized = sanitizeDownloadFilename(newTitle);
+  return {
+    ...state,
+    playingVideo:
+      state.playingVideo && state.playingVideo.id === packId
+        ? { ...state.playingVideo, title: sanitized }
+        : state.playingVideo,
+    savedPacks: state.savedPacks.map((pack) => {
+      if (pack.id !== packId) return pack;
+      const badge = pack.hasAudioTrack && !pack.hasVideo ? 'Album Cover' : pack.hasVideo ? '1st Frame' : 'Thumbnail';
+      return {
+        ...pack,
+        title: sanitized,
+        thumbnailDataUrl: buildSampleThumbnailDataUrl(sanitized, badge, pack.hasVideo || pack.hasAudioTrack),
+      };
+    }),
+  };
+}
+
 export function redownloadPackInSim(
   state: QueueSimulationState,
   packId: string,
-  target: 'video' | 'subs',
+  target: 'video' | 'audio' | 'subs',
+  options?: { formatId?: string; videoResolution?: VideoResolution },
 ): QueueSimulationState {
   return {
     ...state,
     savedPacks: state.savedPacks.map((pack) => {
       if (pack.id !== packId) return pack;
+      const inspected =
+        pack.availableAudioFormats.length > 0
+          ? {
+              artist: pack.artist ?? 'SUBCOLAB Artist',
+              audioFormats: pack.availableAudioFormats,
+              availableVideoHeights: pack.availableVideoHeights,
+            }
+          : generateInspectedFormatsForUrl(pack.url);
+
       const nextHasVideo = target === 'video' ? true : pack.hasVideo;
+      const nextVideoRes =
+        target === 'video' ? (options?.videoResolution ?? pack.videoResolution ?? 720) : pack.videoResolution;
+      const nextHasAudio = target === 'audio' ? true : pack.hasAudioTrack;
+      const pickedAudio =
+        target === 'audio'
+          ? (options?.formatId
+              ? inspected.audioFormats.find((f) => f.formatId === options.formatId)
+              : null) ?? selectBestAudioFormat(inspected.audioFormats)
+          : null;
       const nextCueCount = target === 'subs' ? Math.max(pack.cueCount, 5) : pack.cueCount;
+
       return {
         ...pack,
         hasVideo: nextHasVideo,
+        hasAudioTrack: nextHasAudio,
+        videoResolution: nextVideoRes,
+        audioExt: pickedAudio?.ext ?? pack.audioExt,
+        audioQualityLabel: pickedAudio?.label ?? pack.audioQualityLabel,
+        audioFormatId: pickedAudio?.formatId ?? pack.audioFormatId,
+        artist: pack.artist ?? inspected.artist,
+        availableAudioFormats: inspected.audioFormats,
+        availableVideoHeights:
+          inspected.availableVideoHeights.length > 0 ? inspected.availableVideoHeights : [360, 480, 720, 1080],
         cueCount: nextCueCount,
         status: 'saved',
         thumbnailDataUrl: buildSampleThumbnailDataUrl(
           pack.title,
-          nextHasVideo ? '1st Frame' : 'Thumbnail',
-          nextHasVideo,
+          nextHasAudio && !nextHasVideo ? 'Album Cover' : nextHasVideo ? '1st Frame' : 'Thumbnail',
+          nextHasVideo || nextHasAudio,
         ),
-        thumbLabel: nextHasVideo ? '1st Frame' : pack.thumbLabel,
+        thumbLabel: nextHasAudio && !nextHasVideo ? 'Embedded Cover' : nextHasVideo ? '1st Frame' : pack.thumbLabel,
       };
     }),
   };

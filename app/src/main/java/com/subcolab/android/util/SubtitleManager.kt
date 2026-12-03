@@ -1,6 +1,7 @@
 package com.subcolab.android.util
 
 import com.subcolab.android.model.ChunkRange
+import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.SubtitleCue
 import java.io.File
 import java.util.Locale
@@ -12,6 +13,7 @@ sealed class WorkerEvent {
     data class OrigLang(val langCode: String) : WorkerEvent()
     data class CueArrived(val cue: SubtitleCue, val totalCount: Int) : WorkerEvent()
     data class OrigCueArrived(val cue: SubtitleCue, val totalCount: Int) : WorkerEvent()
+    data class TranslitCueArrived(val cue: SubtitleCue, val totalCount: Int) : WorkerEvent()
     data class ChunkCompleted(val range: ChunkRange) : WorkerEvent()
     data class RemoteChunkReady(
         val index: Int,
@@ -39,10 +41,12 @@ class SubtitleManager {
 
     private val cuesByStartMs = ConcurrentHashMap<Long, SubtitleCue>()
     private val origCuesByStartMs = ConcurrentHashMap<Long, SubtitleCue>()
+    private val translitCuesByStartMs = ConcurrentHashMap<Long, SubtitleCue>()
     private val completedChunks = mutableListOf<ChunkRange>()
 
     private var inEnBlock = false
     private var inOrigBlock = false
+    private var inTranslitBlock = false
     private var currentStartMs: Long = 0L
     private val blockLines = mutableListOf<String>()
 
@@ -58,9 +62,11 @@ class SubtitleManager {
     fun reset() {
         cuesByStartMs.clear()
         origCuesByStartMs.clear()
+        translitCuesByStartMs.clear()
         completedChunks.clear()
         inEnBlock = false
         inOrigBlock = false
+        inTranslitBlock = false
         currentStartMs = 0L
         blockLines.clear()
         latestTitleSlug = null
@@ -140,6 +146,7 @@ class SubtitleManager {
             line.startsWith("@@SUBCOLAB_SRT_BEGIN@@") -> {
                 inEnBlock = true
                 inOrigBlock = false
+                inTranslitBlock = false
                 currentStartMs = line.removePrefix("@@SUBCOLAB_SRT_BEGIN@@").trim().toLongOrNull() ?: 0L
                 blockLines.clear()
                 null
@@ -156,6 +163,7 @@ class SubtitleManager {
             line.startsWith("@@SUBCOLAB_ORIG_SRT_BEGIN@@") -> {
                 inOrigBlock = true
                 inEnBlock = false
+                inTranslitBlock = false
                 currentStartMs = line.removePrefix("@@SUBCOLAB_ORIG_SRT_BEGIN@@").trim().toLongOrNull() ?: 0L
                 blockLines.clear()
                 null
@@ -169,7 +177,24 @@ class SubtitleManager {
                     WorkerEvent.OrigCueArrived(normalized, origCuesByStartMs.size)
                 } else null
             }
-            inEnBlock || inOrigBlock -> {
+            line.startsWith("@@SUBCOLAB_TRANSLIT_SRT_BEGIN@@") -> {
+                inTranslitBlock = true
+                inEnBlock = false
+                inOrigBlock = false
+                currentStartMs = line.removePrefix("@@SUBCOLAB_TRANSLIT_SRT_BEGIN@@").trim().toLongOrNull() ?: 0L
+                blockLines.clear()
+                null
+            }
+            line == "@@SUBCOLAB_TRANSLIT_SRT_END@@" -> {
+                inTranslitBlock = false
+                val cue = parseBlock(currentStartMs, blockLines, translitCuesByStartMs.size + 1)
+                blockLines.clear()
+                if (cue != null) {
+                    val normalized = insertDedupCue(translitCuesByStartMs, cue)
+                    WorkerEvent.TranslitCueArrived(normalized, translitCuesByStartMs.size)
+                } else null
+            }
+            inEnBlock || inOrigBlock || inTranslitBlock -> {
                 blockLines.add(line)
                 null
             }
@@ -221,10 +246,20 @@ class SubtitleManager {
     }
 
     @Synchronized
+    fun getSortedTranslitCues(): List<SubtitleCue> {
+        return translitCuesByStartMs.values
+            .sortedBy { it.startMs }
+            .mapIndexed { idx, cue -> cue.copy(index = idx + 1) }
+    }
+
+    @Synchronized
     fun cueCount(): Int = cuesByStartMs.size
 
     @Synchronized
     fun origCueCount(): Int = origCuesByStartMs.size
+
+    @Synchronized
+    fun translitCueCount(): Int = translitCuesByStartMs.size
 
     @Synchronized
     fun getCompletedChunks(): List<ChunkRange> = completedChunks.toList()
@@ -246,6 +281,13 @@ class SubtitleManager {
 
     @Synchronized
     fun buildOrigSrtContent(): String = buildSrtFromCues(getSortedOrigCues())
+
+    @Synchronized
+    fun buildTranslitSrtContent(): String = buildSrtFromCues(getSortedTranslitCues())
+
+    @Synchronized
+    fun buildPlainTextFromCues(cues: List<SubtitleCue>): String =
+        cues.joinToString("\n") { it.text.trim() }.trim()
 
     @Synchronized
     fun buildVttContent(): String = buildVttFromCues(getSortedCues())
@@ -317,6 +359,12 @@ class SubtitleManager {
 
     fun writeOrigSrt(targetFile: File): File {
         val content = buildOrigSrtContent()
+        writeAtomic(targetFile, content)
+        return targetFile
+    }
+
+    fun writeTranslitSrt(targetFile: File): File {
+        val content = buildTranslitSrtContent()
         writeAtomic(targetFile, content)
         return targetFile
     }
@@ -488,6 +536,63 @@ class SubtitleManager {
             val s = (clamped % 60_000L) / 1_000L
             val cs = (clamped % 1_000L) / 10L
             return String.format(Locale.US, "%d:%02d:%02d.%02d", h, m, s, cs)
+        }
+
+        fun buildSrtContentFromCues(cues: List<SubtitleCue>): String = buildString {
+            cues.forEachIndexed { i, cue ->
+                append(i + 1).append('\n')
+                append(formatTimestamp(cue.startMs, ',')).append(" --> ").append(formatTimestamp(cue.endMs, ',')).append('\n')
+                append(cue.text).append("\n\n")
+            }
+        }
+
+        fun buildVttContentFromCues(cues: List<SubtitleCue>): String = buildString {
+            append("WEBVTT\n\n")
+            cues.forEachIndexed { i, cue ->
+                append(i + 1).append('\n')
+                append(formatTimestamp(cue.startMs, '.')).append(" --> ").append(formatTimestamp(cue.endMs, '.')).append('\n')
+                append(cue.text).append("\n\n")
+            }
+        }
+
+        fun buildAssContentFromCues(cues: List<SubtitleCue>, titleSlug: String): String = buildString {
+            append("[Script Info]\nTitle: ").append(titleSlug).append('\n')
+            append("ScriptType: v4.00+\nWrapStyle: 0\nScaledBorderAndShadow: yes\nPlayResX: 1920\nPlayResY: 1080\n\n")
+            append("[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
+            append("Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,2,40,40,48,1\n\n")
+            append("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            cues.forEach { cue ->
+                val cleanText = cue.text.replace("\n", "\\N")
+                append("Dialogue: 0,")
+                append(formatAssTimestamp(cue.startMs)).append(',')
+                append(formatAssTimestamp(cue.endMs)).append(",Default,,0,0,0,,")
+                append(cleanText).append('\n')
+            }
+        }
+
+        fun loadLyricsFromFile(file: File?): List<LyricsLine> {
+            if (file == null || !file.exists() || file.length() == 0L) return emptyList()
+            val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+            if (raw.isBlank()) return emptyList()
+            val parsedCues = parseVttOrSrtToCues(raw)
+            if (parsedCues.isNotEmpty()) {
+                return parsedCues.map { cue ->
+                    LyricsLine(startMs = cue.startMs, endMs = cue.endMs, text = cue.text)
+                }
+            }
+            return parsePlainTextToLyricsLines(raw)
+        }
+
+        fun parsePlainTextToLyricsLines(rawText: String): List<LyricsLine> {
+            val normalized = rawText
+                .removePrefix("\uFEFF")
+                .replace("\r\n", "\n")
+                .replace('\r', '\n')
+            if (normalized.isBlank()) return emptyList()
+            return normalized.lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { line -> LyricsLine(startMs = -1L, endMs = -1L, text = line) }
         }
     }
 }

@@ -7,21 +7,37 @@ enum class WorkflowMode(
     val title: String,
     val subtitle: String,
     val isLocalVideo: Boolean,
+    val usesColab: Boolean = true,
 ) {
     WATCH_NOW(
         title = "Watch Now (Live)",
         subtitle = "Smooth live video stream + adaptive chunked subtitles, auto-opens when ready",
         isLocalVideo = false,
+        usesColab = true,
     ),
     DOWNLOAD_AND_TRANSLATE(
         title = "Download + Translate",
         subtitle = "Save full <=720p MP4 + English & original subtitles to Downloads/SUBCOLAB",
         isLocalVideo = false,
+        usesColab = true,
     ),
     LOCAL_VIDEO_SUBTITLES(
         title = "Saved Device Video",
         subtitle = "Generate English & original subtitles for a video already saved on phone/Drive",
         isLocalVideo = true,
+        usesColab = true,
+    ),
+    DIRECT_VIDEO_ONLY(
+        title = "Video Only (With Audio)",
+        subtitle = "Save MP4 with audio directly on phone network without Colab translation",
+        isLocalVideo = false,
+        usesColab = false,
+    ),
+    DIRECT_AUDIO_ONLY(
+        title = "Audio Only (Music Track)",
+        subtitle = "Best lossless/Opus + embedded cover art & tags saved directly on phone network",
+        isLocalVideo = false,
+        usesColab = false,
     ),
 }
 
@@ -164,6 +180,39 @@ data class ChunkRange(
     val endSec: Double,
 )
 
+@Serializable
+data class AudioFormatOption(
+    val formatId: String,
+    val ext: String,
+    val acodec: String,
+    val abrKbps: Double = 0.0,
+    val asrHz: Int = 0,
+    val filesizeBytes: Long? = null,
+    val isLossless: Boolean = false,
+    val isOpus: Boolean = false,
+    val note: String = "",
+    val label: String = "",
+)
+
+@Serializable
+enum class AudioQualityPreference(
+    val label: String,
+    val description: String,
+) {
+    BEST_OPUS(
+        label = "Best Opus (Default)",
+        description = "Prioritize highest-quality Opus track, falling back to best available audio",
+    ),
+    BEST_MP3(
+        label = "Best MP3",
+        description = "Prioritize MP3 (or encode high-bitrate 320 kbps MP3) with ID3 tags & cover art",
+    ),
+    BEST_OVERALL(
+        label = "Best Overall (Lossless/Opus)",
+        description = "Prioritize FLAC/ALAC/WAV lossless if available, else highest-bitrate Opus/M4A",
+    ),
+}
+
 enum class JobPhase {
     IDLE,
     BOOTING_GPU,
@@ -215,7 +264,10 @@ data class QueuedJobItem(
     val sourceLang: String = "auto",
     val mode: WorkflowMode = WorkflowMode.WATCH_NOW,
     val fromExternalShare: Boolean = false,
+    val videoMaxHeight: Int = 720,
     val subtitleOptions: SubtitleRetranslateOptions = SubtitleRetranslateOptions(),
+    val playlistGroupName: String? = null,
+    val playlistSourceUrl: String? = null,
     val enqueuedAtMs: Long = System.currentTimeMillis(),
 )
 
@@ -263,6 +315,18 @@ data class SavedPack(
     val videoResolution: Int = 720,
     val mp4DisplayPath: String? = null,
     val mp4UriString: String? = null,
+    val audioDisplayPath: String? = null,
+    val audioUriString: String? = null,
+    val internalAudioPath: String? = null,
+    val audioExt: String? = null,
+    val audioQualityLabel: String? = null,
+    val audioFormatId: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    val uploadYear: String? = null,
+    val durationMs: Long = 0L,
+    val availableAudioFormats: List<AudioFormatOption> = emptyList(),
+    val availableVideoHeights: List<Int> = emptyList(),
     val srtDisplayPath: String? = null,
     val enSrtUriString: String? = null,
     val enAssUriString: String? = null,
@@ -273,10 +337,15 @@ data class SavedPack(
     val origVttUriString: String? = null,
     val internalEnSrtPath: String? = null,
     val internalOrigSrtPath: String? = null,
+    val internalLyricsPath: String? = null,
     val internalVideoPath: String? = null,
     val thumbnailUrl: String? = null,
     val thumbnailPath: String? = null,
+    val playlistGroupName: String? = null,
+    val playlistSourceUrl: String? = null,
     val isCancelled: Boolean = false,
+    val isError: Boolean = false,
+    val errorSummary: String? = null,
     val createdAtMs: Long,
 ) {
     val effectiveId: String
@@ -285,11 +354,260 @@ data class SavedPack(
     val effectiveFolder: String
         get() = folderName.ifBlank { titleSlug.take(42).trim('_').ifBlank { "SUBCOLAB_Video" } }
 
+    val displayName: String
+        get() = titleSlug.replace('_', ' ').trim().ifBlank { effectiveFolder.replace('_', ' ') }
+
     val hasVideo: Boolean
         get() = !mp4UriString.isNullOrBlank() || !internalVideoPath.isNullOrBlank() || isLocalVideo
 
+    val hasAudioTrack: Boolean
+        get() = !audioUriString.isNullOrBlank() || !internalAudioPath.isNullOrBlank()
+
     val hasSubtitles: Boolean
-        get() = cueCount > 0 && (!srtDisplayPath.isNullOrBlank() || !internalEnSrtPath.isNullOrBlank())
+        get() = (cueCount > 0 || origCueCount > 0) && (
+            !srtDisplayPath.isNullOrBlank() ||
+                !internalEnSrtPath.isNullOrBlank() ||
+                !origSrtDisplayPath.isNullOrBlank() ||
+                !internalOrigSrtPath.isNullOrBlank()
+            )
+
+    val effectiveLyricsPath: String?
+        get() = internalLyricsPath?.takeIf { it.isNotBlank() }
+            ?: internalEnSrtPath?.takeIf { it.isNotBlank() }
+            ?: internalOrigSrtPath?.takeIf { it.isNotBlank() }
+}
+
+@Serializable
+data class SavedAudioFolder(
+    val treeUriString: String,
+    val displayName: String,
+    val addedAtMs: Long = System.currentTimeMillis(),
+)
+
+@Serializable
+data class AudioPlaylist(
+    val id: String,
+    val name: String,
+    val trackIds: List<String> = emptyList(),
+    val sourcePlaylistUrl: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis(),
+)
+
+data class AudioTrackItem(
+    val id: String,
+    val title: String,
+    val artist: String? = null,
+    val album: String? = null,
+    val durationMs: Long = 0L,
+    val uriString: String,
+    val filePath: String? = null,
+    val coverArtPath: String? = null,
+    val ext: String = "opus",
+    val qualityLabel: String? = null,
+    val sourceUrl: String? = null,
+    val packId: String? = null,
+    val lyricsPath: String? = null,
+    val isFromSubcolab: Boolean = true,
+    val folderLabel: String? = null,
+    val playlistGroupName: String? = null,
+    val createdAtMs: Long = 0L,
+) {
+    val hasLyrics: Boolean
+        get() = !lyricsPath.isNullOrBlank()
+}
+
+data class AudioScanStatus(
+    val isScanning: Boolean = false,
+    val message: String? = null,
+    val trackCount: Int = 0,
+)
+
+enum class AudioBrowseMode(val label: String) {
+    ALL_SONGS("All Songs"),
+    FOLDERS("Folders"),
+    PLAYLISTS("Playlists"),
+    ARTISTS("Artists"),
+}
+
+enum class RepeatMode {
+    OFF,
+    ALL,
+    ONE,
+}
+
+data class LyricsLine(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+)
+
+data class LyricsCueGroup(
+    val startMs: Long,
+    val endMs: Long,
+    val originalText: String? = null,
+    val englishText: String? = null,
+    val translitText: String? = null,
+)
+
+enum class LyricsVariant(val label: String) {
+    ALL_INTERLEAVED("All (3 Lines)"),
+    ORIGINAL("Original"),
+    ENGLISH_TRANSLATION("English"),
+    ENGLISH_TRANSLITERATION("Transliteration"),
+}
+
+data class TrackLyricsState(
+    val trackId: String,
+    val isLoading: Boolean = false,
+    val isSearchingOnline: Boolean = false,
+    val isGeneratingWhisper: Boolean = false,
+    val notFoundOnline: Boolean = false,
+    val sourceLabel: String? = null,
+    val errorMessage: String? = null,
+    val whisperStatusText: String? = null,
+    val activeVariant: LyricsVariant = LyricsVariant.ORIGINAL,
+    val variantLines: Map<LyricsVariant, List<LyricsLine>> = emptyMap(),
+) {
+    val currentLines: List<LyricsLine>
+        get() = variantLines[activeVariant]
+            ?: variantLines[LyricsVariant.ORIGINAL]
+            ?: variantLines.values.firstOrNull { it.isNotEmpty() }
+            ?: emptyList()
+
+    val hasAnyLyrics: Boolean
+        get() = variantLines.values.any { it.isNotEmpty() }
+}
+
+object AudioLibraryHelpers {
+    private val ARTIST_SPLIT_REGEX = Regex(
+        """\s*(?:[,;•]|\s+&\s+|\s+/\s+|\s+(?:feat\.?|ft\.?|featuring|with|vs\.?)\s+)\s*""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun parseArtistTokens(rawArtist: String?): List<String> {
+        val raw = rawArtist?.trim().orEmpty()
+        if (raw.isBlank() || raw.equals("SUBCOLAB", ignoreCase = true)) {
+            return listOf("Unknown Artist")
+        }
+        val parts = raw.split(ARTIST_SPLIT_REGEX)
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.equals("SUBCOLAB", ignoreCase = true) }
+        if (parts.isEmpty()) return listOf("Unknown Artist")
+        val seenLower = HashSet<String>()
+        val deduped = ArrayList<String>(parts.size)
+        for (p in parts) {
+            if (seenLower.add(p.lowercase())) {
+                deduped.add(p)
+            }
+        }
+        return deduped.ifEmpty { listOf("Unknown Artist") }
+    }
+
+    fun groupTracksByArtist(tracks: List<AudioTrackItem>): List<Pair<String, List<AudioTrackItem>>> {
+        val displayNames = LinkedHashMap<String, String>()
+        val grouped = LinkedHashMap<String, MutableList<AudioTrackItem>>()
+        for (track in tracks) {
+            val tokens = parseArtistTokens(track.artist)
+            for (token in tokens) {
+                val key = token.lowercase()
+                displayNames.putIfAbsent(key, token)
+                val bucket = grouped.getOrPut(key) { ArrayList() }
+                if (bucket.none { it.id == track.id }) {
+                    bucket.add(track)
+                }
+            }
+        }
+        return grouped.entries
+            .sortedWith(
+                compareBy<Map.Entry<String, MutableList<AudioTrackItem>>> { it.key == "unknown artist" }
+                    .thenBy { displayNames[it.key]?.lowercase().orEmpty() },
+            )
+            .map { (key, list) -> (displayNames[key] ?: "Unknown Artist") to list.toList() }
+    }
+
+    fun buildInterleavedLyricsGroups(
+        origLines: List<LyricsLine>,
+        enLines: List<LyricsLine>,
+        translitLines: List<LyricsLine>,
+    ): List<LyricsCueGroup> {
+        val baseLines = when {
+            origLines.isNotEmpty() -> origLines
+            enLines.isNotEmpty() -> enLines
+            else -> translitLines
+        }
+        if (baseLines.isEmpty()) return emptyList()
+
+        val hasTiming = baseLines.any { it.startMs >= 0L }
+        if (!hasTiming) {
+            val maxSize = maxOf(origLines.size, enLines.size, translitLines.size)
+            return (0 until maxSize).mapNotNull { i ->
+                val o = origLines.getOrNull(i)?.text?.takeIf { it.isNotBlank() }
+                val e = enLines.getOrNull(i)?.text?.takeIf { it.isNotBlank() }
+                val t = translitLines.getOrNull(i)?.text?.takeIf { it.isNotBlank() }
+                if (o == null && e == null && t == null) null
+                else LyricsCueGroup(startMs = -1L, endMs = -1L, originalText = o, englishText = e, translitText = t)
+            }
+        }
+
+        fun findBestMatch(targetStart: Long, targetEnd: Long, candidates: List<LyricsLine>, fallbackIdx: Int): String? {
+            if (candidates.isEmpty()) return null
+            // 1. Exact or near-exact start timestamp
+            val exact = candidates.minByOrNull { kotlin.math.abs(it.startMs - targetStart) }
+            if (exact != null && kotlin.math.abs(exact.startMs - targetStart) <= 450L) {
+                return exact.text.takeIf { it.isNotBlank() }
+            }
+            // 2. Maximum interval overlap
+            val overlapping = candidates.mapNotNull { cand ->
+                if (cand.startMs < 0L || cand.endMs < cand.startMs) return@mapNotNull null
+                val overlap = minOf(targetEnd, cand.endMs) - maxOf(targetStart, cand.startMs)
+                if (overlap > 0L) cand to overlap else null
+            }.maxByOrNull { it.second }?.first
+            if (overlapping != null) return overlapping.text.takeIf { it.isNotBlank() }
+            // 3. Nearest cue within 2.5s
+            if (exact != null && kotlin.math.abs(exact.startMs - targetStart) <= 2_500L) {
+                return exact.text.takeIf { it.isNotBlank() }
+            }
+            // 4. Positional fallback only if same list size and timing sparse
+            return if (candidates.size == baseLines.size) {
+                candidates.getOrNull(fallbackIdx)?.text?.takeIf { it.isNotBlank() }
+            } else null
+        }
+
+        return baseLines.mapIndexed { idx, base ->
+            val origTxt = if (origLines === baseLines) base.text.takeIf { it.isNotBlank() }
+            else findBestMatch(base.startMs, base.endMs, origLines, idx)
+            val enTxt = if (enLines === baseLines) base.text.takeIf { it.isNotBlank() }
+            else findBestMatch(base.startMs, base.endMs, enLines, idx)
+            val trTxt = if (translitLines === baseLines) base.text.takeIf { it.isNotBlank() }
+            else findBestMatch(base.startMs, base.endMs, translitLines, idx)
+            LyricsCueGroup(
+                startMs = base.startMs,
+                endMs = maxOf(base.endMs, base.startMs + 200L),
+                originalText = origTxt,
+                englishText = enTxt,
+                translitText = trTxt,
+            )
+        }
+    }
+}
+
+data class MusicPlaybackState(
+    val currentTrack: AudioTrackItem? = null,
+    val queue: List<AudioTrackItem> = emptyList(),
+    val currentIndex: Int = -1,
+    val isPlaying: Boolean = false,
+    val isPaused: Boolean = false,
+    val isPrepared: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val playbackSpeed: Float = 1.0f,
+    val isShuffle: Boolean = false,
+    val repeatMode: RepeatMode = RepeatMode.OFF,
+    val lyrics: List<LyricsLine> = emptyList(),
+    val statusNotice: String? = null,
+) {
+    val isActiveSession: Boolean
+        get() = currentTrack != null && (isPlaying || isPaused || isPrepared)
 }
 
 @Serializable
@@ -308,6 +626,7 @@ data class PersistedJobSession(
     val selectedLocalVideoName: String? = null,
     val previousJob: PreviousJobCache? = null,
     val savedPacks: List<SavedPack> = emptyList(),
+    val playlists: List<AudioPlaylist> = emptyList(),
     val wasCompleted: Boolean = false,
     val resumeFromSec: Double = 0.0,
 )
@@ -363,12 +682,16 @@ data class JobProgressState(
     val errorMessage: String? = null,
     val previousJob: PreviousJobCache? = null,
     val savedPacks: List<SavedPack> = emptyList(),
+    val playlists: List<AudioPlaylist> = emptyList(),
     val logTail: List<String> = emptyList(),
     val resumeFromSec: Double = 0.0,
     val queuedJobs: List<QueuedJobItem> = emptyList(),
     val readyQueuedOffers: List<ReadyQueuedOffer> = emptyList(),
     val activeJobQueueId: String? = null,
     val isActiveJobQueued: Boolean = false,
+    val activeCoverArtPath: String? = null,
+    val activeArtist: String? = null,
+    val activeIsAudioOnly: Boolean = false,
 ) {
     val resumableFromSec: Double
         get() = maxOf(
@@ -402,4 +725,7 @@ data class AppSettings(
     val subtitleBoxEnabled: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val quickTipsDismissed: Boolean = false,
+    val customAudioFolders: List<SavedAudioFolder> = emptyList(),
+    val audioQualityPreference: AudioQualityPreference = AudioQualityPreference.BEST_OPUS,
+    val floatingBarOpacity: Float = 0.92f,
 )

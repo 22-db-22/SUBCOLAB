@@ -15,5 +15,13 @@ class LocalAudioExtractorTest {
             "SUBCOLAB_Local_Video",
             LocalAudioExtractor.buildTitleSlug("...mkv"),
         )
+        assertEquals(
+            "봄날_Spring_Day",
+            LocalAudioExtractor.buildTitleSlug("봄날 Spring Day.opus"),
+        )
+        assertEquals(
+            "तुम_ही_हो",
+            LocalAudioExtractor.buildTitleSlug("तुम ही हो.mp3"),
+        )
     }
 }
