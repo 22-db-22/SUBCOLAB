@@ -379,17 +379,43 @@ object LyricsResolver {
         track: AudioTrackItem,
         cues: List<StructuredMusicCue>,
     ): Map<LyricsVariant, List<LyricsLine>> {
-        val origCues = cues.mapNotNull { cue ->
-            val txt = cue.original.trim()
-            if (txt.isBlank()) null else SubtitleCue(startMs = cue.startMs, endMs = cue.endMs, text = txt)
-        }
-        val enCues = cues.mapNotNull { cue ->
-            val txt = cue.english.trim()
-            if (txt.isBlank()) null else SubtitleCue(startMs = cue.startMs, endMs = cue.endMs, text = txt)
-        }
-        val translitCues = cues.mapNotNull { cue ->
-            val txt = cue.transliteration.trim()
-            if (txt.isBlank()) null else SubtitleCue(startMs = cue.startMs, endMs = cue.endMs, text = txt)
+        val origCues = ArrayList<SubtitleCue>(cues.size)
+        val enCues = ArrayList<SubtitleCue>(cues.size)
+        val translitCues = ArrayList<SubtitleCue>(cues.size)
+        for (cue in cues) {
+            val origTxt = cue.original.trim()
+            if (origTxt.isNotBlank()) {
+                origCues.add(
+                    SubtitleCue(
+                        index = origCues.size + 1,
+                        startMs = cue.startMs,
+                        endMs = cue.endMs,
+                        text = origTxt,
+                    ),
+                )
+            }
+            val enTxt = cue.english.trim()
+            if (enTxt.isNotBlank()) {
+                enCues.add(
+                    SubtitleCue(
+                        index = enCues.size + 1,
+                        startMs = cue.startMs,
+                        endMs = cue.endMs,
+                        text = enTxt,
+                    ),
+                )
+            }
+            val trTxt = cue.transliteration.trim()
+            if (trTxt.isNotBlank()) {
+                translitCues.add(
+                    SubtitleCue(
+                        index = translitCues.size + 1,
+                        startMs = cue.startMs,
+                        endMs = cue.endMs,
+                        text = trTxt,
+                    ),
+                )
+            }
         }
         return saveWhisperLyricsCues(
             context = context,

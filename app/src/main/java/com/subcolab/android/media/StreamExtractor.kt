@@ -1720,7 +1720,7 @@ class StreamExtractor {
         maxHeight: Int = 720,
         processId: String = "save_mp4",
         onTransferProgress: ((YtDlpTransferProgress) -> Unit)? = null,
-        onProgress: (Float, String) -> Unit,
+        onProgress: (Float, String) -> Unit = { _, _ -> },
     ): File = withContext(Dispatchers.IO) {
         waitForAnyPendingUpdate()
         outputMp4.parentFile?.mkdirs()

@@ -168,7 +168,7 @@ object WhisperLanguages {
 }
 
 data class SubtitleCue(
-    val index: Int,
+    val index: Int = 0,
     val startMs: Long,
     val endMs: Long,
     val text: String,
