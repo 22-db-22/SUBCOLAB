@@ -245,6 +245,107 @@ object WhisperModels {
 }
 
 @Serializable
+enum class ProcessingEngine(
+    val label: String,
+    val description: String,
+) {
+    AUTO_GEMINI_THEN_COLAB(
+        label = "Auto: Gemini -> Colab (Default)",
+        description = "Uses your Gemini API key first with instant Colab Whisper fallback on quota/errors",
+    ),
+    GEMINI_ONLY(
+        label = "Gemini API Only",
+        description = "Uses Google AI Studio Gemini API exclusively without waking Colab T4",
+    ),
+    COLAB_ONLY(
+        label = "Colab Whisper Only",
+        description = "Runs privately on your own Google Colab T4 Whisper runtime",
+    ),
+}
+
+@Serializable
+enum class SubtitleQualityMode(
+    val label: String,
+    val description: String,
+) {
+    FAST(
+        label = "Fast (Default)",
+        description = "Prioritizes Flash-Lite -> Flash -> Normal for speedy low-latency results",
+    ),
+    QUALITY(
+        label = "Quality",
+        description = "Prioritizes Normal -> Flash -> Flash-Lite for maximum translation & nuance",
+    ),
+}
+
+@Serializable
+enum class GeminiModelTier(val label: String) {
+    FLASH_LITE("Flash-Lite"),
+    FLASH("Flash"),
+    NORMAL("Pro / Normal"),
+}
+
+@Serializable
+enum class GeminiCooldownReason {
+    RATE_LIMITED,
+    PAID_OR_UNAVAILABLE,
+}
+
+@Serializable
+data class GeminiModelInfo(
+    val id: String,
+    val displayName: String = "",
+    val tier: GeminiModelTier = GeminiModelTier.FLASH,
+    val outputTokenLimit: Int = 8192,
+    val isPreviewOrExp: Boolean = false,
+    val majorVersion: Int = 0,
+    val minorVersion: Int = 0,
+)
+
+@Serializable
+data class GeminiModelCooldown(
+    val reason: GeminiCooldownReason,
+    val expiresAtMs: Long,
+    val detail: String? = null,
+)
+
+@Serializable
+data class GeminiRegistryCache(
+    val models: List<GeminiModelInfo> = emptyList(),
+    val lastSyncMs: Long = 0L,
+    val cooldowns: Map<String, GeminiModelCooldown> = emptyMap(),
+)
+
+@Serializable
+data class PodcastResumeState(
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+)
+
+@Serializable
+data class LibraryPrefsState(
+    val podcastKeys: Set<String> = emptySet(),
+    val hiddenAudioKeys: Set<String> = emptySet(),
+    val podcastResume: Map<String, PodcastResumeState> = emptyMap(),
+    val dismissedBannerIds: Set<String> = emptySet(),
+)
+
+data class StructuredVideoCue(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+)
+
+data class StructuredMusicCue(
+    val startMs: Long,
+    val endMs: Long,
+    val original: String,
+    val english: String,
+    val transliteration: String,
+)
+
+@Serializable
 data class SubtitleRetranslateOptions(
     val sourceLang: String = "auto",
     val cleanAudio: Boolean = false,
@@ -253,6 +354,7 @@ data class SubtitleRetranslateOptions(
     val modelId: String = WhisperModels.DEFAULT_MODEL_ID,
     val beamSize: Int = 5,
     val initialPrompt: String = "",
+    val qualityMode: SubtitleQualityMode = SubtitleQualityMode.FAST,
 )
 
 @Serializable
@@ -268,6 +370,8 @@ data class QueuedJobItem(
     val subtitleOptions: SubtitleRetranslateOptions = SubtitleRetranslateOptions(),
     val playlistGroupName: String? = null,
     val playlistSourceUrl: String? = null,
+    val playlistItemIndex: Int = 0,
+    val playlistItemTotal: Int = 0,
     val enqueuedAtMs: Long = System.currentTimeMillis(),
 )
 
@@ -411,6 +515,10 @@ data class AudioTrackItem(
     val folderLabel: String? = null,
     val playlistGroupName: String? = null,
     val createdAtMs: Long = 0L,
+    val isPodcast: Boolean = false,
+    val resumePositionMs: Long = 0L,
+    val lastPlayedAtMs: Long = 0L,
+    val matchKeys: Set<String> = emptySet(),
 ) {
     val hasLyrics: Boolean
         get() = !lyricsPath.isNullOrBlank()
@@ -427,6 +535,7 @@ enum class AudioBrowseMode(val label: String) {
     FOLDERS("Folders"),
     PLAYLISTS("Playlists"),
     ARTISTS("Artists"),
+    PODCASTS("Podcasts"),
 }
 
 enum class RepeatMode {
@@ -692,6 +801,12 @@ data class JobProgressState(
     val activeCoverArtPath: String? = null,
     val activeArtist: String? = null,
     val activeIsAudioOnly: Boolean = false,
+    val downloadPercent: Int = -1,
+    val downloadSpeedText: String? = null,
+    val downloadEtaText: String? = null,
+    val playlistItemIndex: Int = 0,
+    val playlistItemTotal: Int = 0,
+    val bannerEventId: String? = null,
 ) {
     val resumableFromSec: Double
         get() = maxOf(
@@ -728,4 +843,9 @@ data class AppSettings(
     val customAudioFolders: List<SavedAudioFolder> = emptyList(),
     val audioQualityPreference: AudioQualityPreference = AudioQualityPreference.BEST_OPUS,
     val floatingBarOpacity: Float = 0.92f,
+    val processingEngine: ProcessingEngine = ProcessingEngine.AUTO_GEMINI_THEN_COLAB,
+    val subtitleQualityMode: SubtitleQualityMode = SubtitleQualityMode.FAST,
+    val preferColabOver10Min: Boolean = false,
+    val raceWhenColabWarm: Boolean = false,
+    val hasGeminiApiKey: Boolean = false,
 )

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
@@ -35,10 +36,13 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -78,15 +82,24 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.subcolab.android.colab.AuthUiState
 import com.subcolab.android.model.AppSettings
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.AudioScanStatus
+import com.subcolab.android.model.GeminiModelTier
+import com.subcolab.android.model.GeminiRegistryCache
+import com.subcolab.android.model.ProcessingEngine
+import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.ThemeMode
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.ui.theme.SubcolabColors
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -94,6 +107,7 @@ fun SettingsScreen(
     authState: AuthUiState,
     settings: AppSettings,
     audioScanStatus: AudioScanStatus = AudioScanStatus(),
+    geminiRegistry: GeminiRegistryCache = GeminiRegistryCache(),
     lastCrashText: String? = null,
     onSignInLoopback: () -> Unit,
     onLaunchCopyPasteAuth: () -> Unit,
@@ -111,6 +125,13 @@ fun SettingsScreen(
     onSetThemeMode: (ThemeMode) -> Unit = {},
     onSetAudioQualityPreference: (AudioQualityPreference) -> Unit = {},
     onSetFloatingBarOpacity: (Float) -> Unit = {},
+    onSaveGeminiApiKey: (String) -> Unit = {},
+    onClearGeminiApiKey: () -> Unit = {},
+    onRefreshGeminiModelsNow: ((Boolean, String) -> Unit) -> Unit = {},
+    onSetProcessingEngine: (ProcessingEngine) -> Unit = {},
+    onSetSubtitleQualityMode: (SubtitleQualityMode) -> Unit = {},
+    onSetPreferColabOver10Min: (Boolean) -> Unit = {},
+    onSetRaceWhenColabWarm: (Boolean) -> Unit = {},
     onAddAudioFolder: (Uri) -> Unit = {},
     onRemoveAudioFolder: (String) -> Unit = {},
     onRescanAudioLibrary: () -> Unit = {},
@@ -126,6 +147,10 @@ fun SettingsScreen(
     var manualCodeInput by remember { mutableStateOf("") }
     var cookiesStatusMsg by remember { mutableStateOf<String?>(null) }
     var audioFolderStatusMsg by remember { mutableStateOf<String?>(null) }
+    var geminiKeyInput by remember { mutableStateOf("") }
+    var showGeminiKeyPlaintext by remember { mutableStateOf(false) }
+    var isRefreshingModels by remember { mutableStateOf(false) }
+    var geminiStatusMsg by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(audioScanStatus.isScanning, audioScanStatus.message) {
         if (!audioScanStatus.isScanning && !audioScanStatus.message.isNullOrBlank()) {
             audioFolderStatusMsg = null
@@ -466,6 +491,357 @@ fun SettingsScreen(
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text("Remove", color = SubcolabColors.DangerRed)
                             }
+                        }
+                    }
+                }
+            }
+
+            // 2b. AI Subtitle & Lyrics Engine (Gemini API + Colab Fallback)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+                border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                shape = RoundedCornerShape(18.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = SubcolabColors.SubtitleYellow)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("AI Subtitle & Lyrics Engine (Gemini + Colab)", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = if (settings.hasGeminiApiKey) {
+                                    "Encrypted Google AI Studio key saved locally"
+                                } else {
+                                    "Add a free Google AI Studio key for fast instant subtitles & 3-line lyrics"
+                                },
+                                color = if (settings.hasGeminiApiKey) SubcolabColors.SuccessGreen else SubcolabColors.TextSecondary,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+
+                    // Privacy Notice
+                    Surface(
+                        color = SubcolabColors.SkyContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.SkyAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Privacy Notice: Google AI Studio Free-Tier requests may be logged by Google to improve their products, whereas Colab Whisper runs privately on your own Colab session.",
+                            color = SubcolabColors.TextPrimary,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        )
+                    }
+
+                    // Encrypted Gemini API Key Input
+                    OutlinedTextField(
+                        value = geminiKeyInput,
+                        onValueChange = { geminiKeyInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = {
+                            Text(
+                                text = if (settings.hasGeminiApiKey) {
+                                    "Replace Google AI Studio API Key"
+                                } else {
+                                    "Google AI Studio API Key"
+                                },
+                                fontSize = 12.sp,
+                            )
+                        },
+                        placeholder = { Text("AIza...", fontSize = 12.sp) },
+                        singleLine = true,
+                        visualTransformation = if (showGeminiKeyPlaintext) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Default.Key, contentDescription = null, tint = SubcolabColors.SubtitleYellow, modifier = Modifier.size(18.dp))
+                        },
+                        trailingIcon = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = { showGeminiKeyPlaintext = !showGeminiKeyPlaintext }) {
+                                    Icon(
+                                        imageVector = if (showGeminiKeyPlaintext) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                        contentDescription = "Toggle key visibility",
+                                        tint = SubcolabColors.TextSecondary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        clipboard.getText()?.text?.let { pasted ->
+                                            geminiKeyInput = pasted.trim()
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentPaste,
+                                        contentDescription = "Paste API Key",
+                                        tint = SubcolabColors.GpuCyan,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = SubcolabColors.SubtitleYellow,
+                            unfocusedBorderColor = SubcolabColors.BorderSubtle,
+                            focusedTextColor = SubcolabColors.TextPrimary,
+                            unfocusedTextColor = SubcolabColors.TextPrimary,
+                        ),
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                val cleaned = geminiKeyInput.trim()
+                                if (cleaned.isNotEmpty()) {
+                                    onSaveGeminiApiKey(cleaned)
+                                    geminiKeyInput = ""
+                                    geminiStatusMsg = "API key encrypted & saved; syncing models..."
+                                }
+                            },
+                            enabled = geminiKeyInput.trim().isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SubcolabColors.SagePrimary,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Text("Save Key", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                        if (settings.hasGeminiApiKey) {
+                            OutlinedButton(
+                                onClick = {
+                                    onClearGeminiApiKey()
+                                    geminiKeyInput = ""
+                                    geminiStatusMsg = "Encrypted API key removed."
+                                },
+                                border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.6f)),
+                            ) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = SubcolabColors.DangerRed, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Clear Key", color = SubcolabColors.DangerRed, fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.45f))
+
+                    // Processing Engine Selector
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Processing Engine",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SubcolabColors.TextPrimary,
+                        )
+                        ProcessingEngine.entries.forEach { engine ->
+                            val selected = settings.processingEngine == engine
+                            Surface(
+                                onClick = { onSetProcessingEngine(engine) },
+                                color = if (selected) SubcolabColors.SagePrimary.copy(alpha = 0.16f) else SubcolabColors.SurfaceElevated,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) SubcolabColors.SagePrimary.copy(alpha = 0.8f) else SubcolabColors.BorderSubtle.copy(alpha = 0.5f),
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = engine.label,
+                                        color = if (selected) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                        fontSize = 13.sp,
+                                    )
+                                    Text(
+                                        text = engine.description,
+                                        color = SubcolabColors.TextSecondary,
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Subtitle & Lyrics Quality Mode Selector
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Subtitle & Lyrics Quality Mode",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SubcolabColors.TextPrimary,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SubtitleQualityMode.entries.forEach { mode ->
+                                val selected = settings.subtitleQualityMode == mode
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onSetSubtitleQualityMode(mode) },
+                                    label = {
+                                        Text(
+                                            text = mode.label,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            fontSize = 12.sp,
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = SubcolabColors.GpuCyanDark,
+                                        selectedLabelColor = SubcolabColors.GpuCyan,
+                                        containerColor = SubcolabColors.SurfaceElevated,
+                                        labelColor = SubcolabColors.TextPrimary,
+                                    ),
+                                )
+                            }
+                        }
+                        Text(
+                            text = settings.subtitleQualityMode.description,
+                            color = SubcolabColors.TextSecondary,
+                            fontSize = 11.sp,
+                        )
+                    }
+
+                    // Prefer Colab for Videos > 10 min
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Prefer Colab for Videos > 10 min",
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 13.sp,
+                                color = SubcolabColors.TextPrimary,
+                            )
+                            Text(
+                                text = "Automatically routes videos over 10 minutes directly to Colab Whisper instead of chunked Gemini calls.",
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        Switch(
+                            checked = settings.preferColabOver10Min,
+                            onCheckedChange = onSetPreferColabOver10Min,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = SubcolabColors.GpuCyan,
+                            ),
+                        )
+                    }
+
+                    // Race When Colab Warm (Experimental)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Race When Colab Warm (Experimental)",
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 13.sp,
+                                color = SubcolabColors.TextPrimary,
+                            )
+                            Text(
+                                text = "Runs Gemini & already-warm Colab in parallel and takes whichever finishes first (only when Engine is Auto & Colab is already warm).",
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        Switch(
+                            checked = settings.raceWhenColabWarm,
+                            onCheckedChange = onSetRaceWhenColabWarm,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = SubcolabColors.SubtitleYellow,
+                            ),
+                        )
+                    }
+
+                    HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.45f))
+
+                    // Weekly Auto-Updating Gemini Model Catalog + Manual Refresh
+                    val nowMs = System.currentTimeMillis()
+                    val liteCount = geminiRegistry.models.count { it.tier == GeminiModelTier.FLASH_LITE }
+                    val flashCount = geminiRegistry.models.count { it.tier == GeminiModelTier.FLASH }
+                    val normalCount = geminiRegistry.models.count { it.tier == GeminiModelTier.NORMAL }
+                    val activeCooldowns = geminiRegistry.cooldowns.filterValues { it.expiresAtMs > nowMs }
+                    val syncLabel = if (geminiRegistry.lastSyncMs > 0L) {
+                        runCatching {
+                            SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(geminiRegistry.lastSyncMs))
+                        }.getOrDefault("Synced")
+                    } else {
+                        "Using cold-start catalog (auto-syncs weekly)"
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Gemini Model Catalog (Auto-syncs every 7 days)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SubcolabColors.TextPrimary,
+                        )
+                        Text(
+                            text = "Flash-Lite: $liteCount • Flash: $flashCount • Pro/Normal: $normalCount • Last sync: $syncLabel",
+                            color = SubcolabColors.GpuCyan,
+                            fontSize = 11.sp,
+                        )
+                        if (activeCooldowns.isNotEmpty()) {
+                            Text(
+                                text = "Cooldown active (${activeCooldowns.size}): ${activeCooldowns.keys.take(3).joinToString(", ")}",
+                                color = SubcolabColors.SubtitleYellow,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        geminiStatusMsg?.let { msg ->
+                            Text(
+                                text = msg,
+                                color = SubcolabColors.SuccessGreen,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        OutlinedButton(
+                            enabled = !isRefreshingModels && settings.hasGeminiApiKey,
+                            onClick = {
+                                isRefreshingModels = true
+                                geminiStatusMsg = "Refreshing available Gemini models..."
+                                onRefreshGeminiModelsNow { _, msg ->
+                                    isRefreshingModels = false
+                                    geminiStatusMsg = msg
+                                }
+                            },
+                            border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.65f)),
+                        ) {
+                            if (isRefreshingModels) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    color = SubcolabColors.GpuCyan,
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                Icon(Icons.Default.Refresh, contentDescription = null, tint = SubcolabColors.GpuCyan, modifier = Modifier.size(16.dp))
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isRefreshingModels) "Refreshing..." else "Refresh Models Now",
+                                color = SubcolabColors.GpuCyan,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
                     }
                 }

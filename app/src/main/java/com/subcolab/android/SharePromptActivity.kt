@@ -1,7 +1,10 @@
 package com.subcolab.android
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
@@ -32,6 +35,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -69,6 +73,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.subcolab.android.media.LocalAudioExtractor
+import com.subcolab.android.media.LocalMediaProbe
+import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.model.WhisperLanguages
 import com.subcolab.android.model.WhisperModels
@@ -76,13 +83,14 @@ import com.subcolab.android.model.WorkflowMode
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.ui.theme.SubcolabTheme
 import com.subcolab.android.util.UrlUnwrapper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * Single-frame 2-tab dialog shown over Dailymotion, Bilibili, browsers, or YouTube when sharing a link.
- * Tab 1 ("General"): Language, Whisper model & toggles -> Download / Watch Now via Colab T4.
- * Tab 2 ("Save Media"): Direct phone-network Video (MP4 + audio) or Audio Only (Music Track + cover art) without waking Colab.
+ * Single-frame 2-tab dialog shown over Dailymotion, Bilibili, browsers, or YouTube when sharing a link,
+ * or when opening/sharing a local video or audio file via ACTION_SEND / ACTION_VIEW.
  */
 class SharePromptActivity : ComponentActivity() {
 
@@ -90,11 +98,23 @@ class SharePromptActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setFinishOnTouchOutside(true)
 
-        val rawInput = extractSharedText(intent)
-        val cleanUrl = UrlUnwrapper.extractAndUnwrap(rawInput)
-        if (!UrlUnwrapper.isValidVideoUrl(cleanUrl)) {
+        val sharedMediaUri = extractSharedMediaUri(intent)
+        val rawInput = if (sharedMediaUri == null) extractSharedText(intent) else ""
+        val cleanUrl = if (sharedMediaUri == null) UrlUnwrapper.extractAndUnwrap(rawInput) else ""
+        val hasValidUrl = sharedMediaUri == null && UrlUnwrapper.isValidVideoUrl(cleanUrl)
+
+        if (sharedMediaUri == null && !hasValidUrl) {
             finish()
             return
+        }
+
+        if (sharedMediaUri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    sharedMediaUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
         }
 
         val app = application as SubcolabApp
@@ -102,56 +122,115 @@ class SharePromptActivity : ComponentActivity() {
 
         setContent {
             val settings by app.settingsRepository.settings.collectAsState()
-            var showWatchNowNotice by remember { mutableStateOf(false) }
-            var queuedNoticePosition by remember { mutableStateOf<Int?>(null) }
-            var activeShareTab by remember { mutableIntStateOf(0) }
-            var startedNonColabJob by remember { mutableStateOf(false) }
 
             SubcolabTheme(themeMode = settings.themeMode) {
-                val qPos = queuedNoticePosition
-                if (qPos != null) {
-                    LaunchedEffect(qPos) {
-                        delay(2_200L)
-                        finish()
-                    }
-                    QueuedJobNotice(
-                        queuePosition = qPos,
-                        onDismiss = { finish() },
-                    )
-                } else if (showWatchNowNotice) {
-                    LaunchedEffect(Unit) {
-                        delay(2_000L)
-                        finish()
-                    }
-                    WatchNowStartedNotice(onDismiss = { finish() })
-                } else {
-                    ShareOverlayCard(
-                        initialLang = initialLang,
-                        defaultCleanAudio = settings.cleanAudio,
-                        defaultModelId = WhisperModels.normalize(settings.modelId),
-                        audioQualityLabel = settings.audioQualityPreference.label,
-                        onPageChanged = { activeShareTab = it },
-                        onCancel = { finish() },
-                        onStart = { selectedOptions, workflowMode, videoMaxHeight ->
-                            if (!workflowMode.usesColab) {
-                                startedNonColabJob = true
+                if (sharedMediaUri != null) {
+                    var probeResult by remember { mutableStateOf<LocalMediaProbe?>(null) }
+                    var isImportingAudio by remember { mutableStateOf(false) }
+
+                    LaunchedEffect(sharedMediaUri) {
+                        val probe = withContext(Dispatchers.IO) {
+                            LocalAudioExtractor.inspectLocalMediaUri(this@SharePromptActivity, sharedMediaUri)
+                        }
+                        if (!probe.hasVideo && probe.hasAudio) {
+                            isImportingAudio = true
+                            val imported = withContext(Dispatchers.IO) {
+                                app.coordinator.importSharedOrLocalAudioTrack(sharedMediaUri)
                             }
-                            val queuePos = app.coordinator.startUrlJob(
-                                rawUrl = cleanUrl,
-                                sourceLang = selectedOptions.sourceLang,
-                                workflowMode = workflowMode,
-                                fromExternalShare = true,
-                                reusePreviousCache = false,
-                                subtitleOptions = selectedOptions,
-                                videoMaxHeight = videoMaxHeight,
+                            if (imported != null) {
+                                SubcolabApp.rearmFloatingMusicBar()
+                                app.musicController.playTrack(imported, listOf(imported))
+                                startActivity(MainActivity.createOpenAudioIntent(this@SharePromptActivity))
+                                finish()
+                            } else {
+                                Toast.makeText(
+                                    this@SharePromptActivity,
+                                    "Could not import shared audio file",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                finish()
+                            }
+                        } else {
+                            probeResult = probe
+                        }
+                    }
+
+                    val readyProbe = probeResult
+                    when {
+                        readyProbe == null || isImportingAudio -> {
+                            LocalMediaProbingCard(
+                                label = if (isImportingAudio) {
+                                    "Adding audio to SUBCOLAB library..."
+                                } else {
+                                    "Inspecting media file..."
+                                },
+                                onCancel = { finish() },
                             )
-                            when {
-                                queuePos > 0 -> queuedNoticePosition = queuePos
-                                workflowMode == WorkflowMode.WATCH_NOW -> showWatchNowNotice = true
-                                else -> finish()
-                            }
-                        },
-                    )
+                        }
+
+                        else -> {
+                            LocalVideoShareCard(
+                                displayName = readyProbe.displayName,
+                                initialLang = initialLang,
+                                defaultQualityMode = settings.subtitleQualityMode,
+                                onCancel = { finish() },
+                                onStart = { lang, qualityMode ->
+                                    app.coordinator.startLocalVideoJob(
+                                        videoUriString = sharedMediaUri.toString(),
+                                        sourceLang = lang,
+                                        qualityMode = qualityMode,
+                                    )
+                                    finish()
+                                },
+                            )
+                        }
+                    }
+                } else {
+                    var showWatchNowNotice by remember { mutableStateOf(false) }
+                    var queuedNoticePosition by remember { mutableStateOf<Int?>(null) }
+
+                    val qPos = queuedNoticePosition
+                    if (qPos != null) {
+                        LaunchedEffect(qPos) {
+                            delay(2_200L)
+                            finish()
+                        }
+                        QueuedJobNotice(
+                            queuePosition = qPos,
+                            onDismiss = { finish() },
+                        )
+                    } else if (showWatchNowNotice) {
+                        LaunchedEffect(Unit) {
+                            delay(2_000L)
+                            finish()
+                        }
+                        WatchNowStartedNotice(onDismiss = { finish() })
+                    } else {
+                        ShareOverlayCard(
+                            initialLang = initialLang,
+                            defaultCleanAudio = settings.cleanAudio,
+                            defaultModelId = WhisperModels.normalize(settings.modelId),
+                            defaultQualityMode = settings.subtitleQualityMode,
+                            audioQualityLabel = settings.audioQualityPreference.label,
+                            onCancel = { finish() },
+                            onStart = { selectedOptions, workflowMode, videoMaxHeight ->
+                                val queuePos = app.coordinator.startUrlJob(
+                                    rawUrl = cleanUrl,
+                                    sourceLang = selectedOptions.sourceLang,
+                                    workflowMode = workflowMode,
+                                    fromExternalShare = true,
+                                    reusePreviousCache = false,
+                                    subtitleOptions = selectedOptions,
+                                    videoMaxHeight = videoMaxHeight,
+                                )
+                                when {
+                                    queuePos > 0 -> queuedNoticePosition = queuePos
+                                    workflowMode == WorkflowMode.WATCH_NOW -> showWatchNowNotice = true
+                                    else -> finish()
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -166,6 +245,233 @@ class SharePromptActivity : ComponentActivity() {
             Intent.ACTION_VIEW -> intent.dataString.orEmpty()
             else -> ""
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSharedMediaUri(intent: Intent?): Uri? {
+        if (intent == null) return null
+        return when (intent.action) {
+            Intent.ACTION_SEND -> {
+                if (intent.type != "text/plain") {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                    }
+                } else null
+            }
+            Intent.ACTION_VIEW -> {
+                val data = intent.data
+                val scheme = data?.scheme?.lowercase()
+                if (data != null && (scheme == "content" || scheme == "file")) data else null
+            }
+            else -> null
+        }
+    }
+}
+
+@Composable
+private fun LocalMediaProbingCard(
+    label: String,
+    onCancel: () -> Unit,
+) {
+    Surface(
+        color = SubcolabColors.SurfaceDark,
+        shape = RoundedCornerShape(22.dp),
+        border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.65f)),
+        modifier = Modifier
+            .widthIn(min = 300.dp, max = 400.dp)
+            .fillMaxWidth()
+            .clickable { onCancel() },
+    ) {
+        Row(
+            modifier = Modifier.padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(26.dp),
+                color = SubcolabColors.GpuCyan,
+                strokeWidth = 3.dp,
+            )
+            Text(
+                text = label,
+                color = SubcolabColors.TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun LocalVideoShareCard(
+    displayName: String,
+    initialLang: String,
+    defaultQualityMode: SubtitleQualityMode,
+    onCancel: () -> Unit,
+    onStart: (String, SubtitleQualityMode) -> Unit,
+) {
+    var selectedLang by remember { mutableStateOf(initialLang) }
+    var qualityMode by remember { mutableStateOf(defaultQualityMode) }
+    var showLanguagePicker by remember { mutableStateOf(false) }
+
+    Surface(
+        color = SubcolabColors.SurfaceDark,
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+        modifier = Modifier
+            .widthIn(min = 310.dp, max = 420.dp)
+            .fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.VideoFile,
+                    contentDescription = null,
+                    tint = SubcolabColors.GpuCyan,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Generate Subtitles for Video",
+                        color = SubcolabColors.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                    )
+                    Text(
+                        text = displayName,
+                        color = SubcolabColors.TextSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TextButton(onClick = onCancel) {
+                    Text("Cancel", color = SubcolabColors.TextSecondary, fontSize = 12.sp)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Spoken Language",
+                    color = SubcolabColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp,
+                )
+                Text(
+                    text = "All ~99",
+                    color = SubcolabColors.SkyTextStrong,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clickable { showLanguagePicker = true }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                SHARE_QUICK_CHIPS.forEach { chip ->
+                    val selected = selectedLang.equals(chip.code, ignoreCase = true)
+                    Surface(
+                        onClick = { selectedLang = chip.code },
+                        shape = RoundedCornerShape(9.dp),
+                        color = if (selected) SubcolabColors.SubtitleYellowDark else SubcolabColors.SurfaceElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (selected) SubcolabColors.SubtitleYellow else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
+                        ),
+                        modifier = Modifier
+                            .weight(chip.weight)
+                            .height(30.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                            Text(
+                                text = chip.label,
+                                color = if (selected) SubcolabColors.SubtitleYellow else SubcolabColors.TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                SubtitleQualityMode.entries.forEach { mode ->
+                    val selected = qualityMode == mode
+                    Surface(
+                        onClick = { qualityMode = mode },
+                        shape = RoundedCornerShape(9.dp),
+                        color = if (selected) SubcolabColors.GpuCyanDark else SubcolabColors.SurfaceElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (selected) SubcolabColors.GpuCyan else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(32.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
+                            Text(
+                                text = mode.label,
+                                color = if (selected) SubcolabColors.GpuCyan else SubcolabColors.TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Button(
+                onClick = { onStart(selectedLang.ifBlank { "auto" }, qualityMode) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = SubcolabColors.SagePrimary,
+                    contentColor = Color.White,
+                ),
+            ) {
+                Icon(Icons.Default.ClosedCaption, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Generate Subtitles", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
+        }
+    }
+
+    if (showLanguagePicker) {
+        ShareLanguagePickerDialog(
+            onSelect = { code ->
+                selectedLang = code
+                showLanguagePicker = false
+            },
+            onDismiss = { showLanguagePicker = false },
+        )
     }
 }
 
@@ -277,13 +583,14 @@ private fun ShareOverlayCard(
     initialLang: String,
     defaultCleanAudio: Boolean,
     defaultModelId: String,
+    defaultQualityMode: SubtitleQualityMode,
     audioQualityLabel: String,
-    onPageChanged: (Int) -> Unit = {},
     onCancel: () -> Unit,
     onStart: (SubtitleRetranslateOptions, WorkflowMode, Int) -> Unit,
 ) {
     var selectedLang by remember { mutableStateOf(initialLang) }
     var modelId by remember { mutableStateOf(WhisperModels.normalize(defaultModelId)) }
+    var qualityMode by remember { mutableStateOf(defaultQualityMode) }
     var cleanAudio by remember { mutableStateOf(defaultCleanAudio) }
     var vocalBoost by remember { mutableStateOf(false) }
     var highPrecisionBeam by remember { mutableStateOf(false) }
@@ -293,10 +600,6 @@ private fun ShareOverlayCard(
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
     val coroutineScope = rememberCoroutineScope()
 
-    LaunchedEffect(pagerState.currentPage) {
-        onPageChanged(pagerState.currentPage)
-    }
-
     fun buildOptions(): SubtitleRetranslateOptions = SubtitleRetranslateOptions(
         sourceLang = selectedLang.ifBlank { "auto" },
         cleanAudio = cleanAudio,
@@ -304,6 +607,7 @@ private fun ShareOverlayCard(
         includeOriginal = false,
         modelId = WhisperModels.normalize(modelId),
         beamSize = if (highPrecisionBeam) 8 else 5,
+        qualityMode = qualityMode,
     )
 
     val isCustomLangSelected = SHARE_QUICK_CHIPS.none { it.code.equals(selectedLang, ignoreCase = true) }
@@ -500,6 +804,39 @@ private fun ShareOverlayCard(
                         }
 
                         HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.4f))
+
+                        // Quality Mode (Fast vs Quality)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            SubtitleQualityMode.entries.forEach { mode ->
+                                val selected = qualityMode == mode
+                                Surface(
+                                    onClick = { qualityMode = mode },
+                                    shape = RoundedCornerShape(9.dp),
+                                    color = if (selected) SubcolabColors.SagePrimary.copy(alpha = 0.22f) else SubcolabColors.SurfaceElevated,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) SubcolabColors.SagePrimary else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(28.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                                        Text(
+                                            text = mode.label,
+                                            color = if (selected) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary,
+                                            fontSize = 10.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
 
                         // Whisper Model + 3 Subtitle Toggles
                         Text(
@@ -768,68 +1105,79 @@ private fun ShareOverlayCard(
     }
 
     if (showLanguagePicker) {
-        var searchQuery by remember { mutableStateOf("") }
-        val filtered = remember(searchQuery) { WhisperLanguages.search(searchQuery) }
+        ShareLanguagePickerDialog(
+            onSelect = { code ->
+                selectedLang = code
+                showLanguagePicker = false
+            },
+            onDismiss = { showLanguagePicker = false },
+        )
+    }
+}
 
-        Dialog(onDismissRequest = { showLanguagePicker = false }) {
-            Surface(
-                color = SubcolabColors.SurfaceDark,
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 460.dp),
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Text(
-                        text = "Whisper Source Language",
-                        color = SubcolabColors.TextPrimary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp,
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("Type language or ISO code") },
-                        singleLine = true,
-                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = SubcolabColors.GpuCyan,
-                            unfocusedBorderColor = SubcolabColors.BorderSubtle,
-                            focusedTextColor = SubcolabColors.TextPrimary,
-                            unfocusedTextColor = SubcolabColors.TextPrimary,
-                        ),
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
-                        items(filtered) { lang ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        selectedLang = lang.code
-                                        showLanguagePicker = false
-                                    }
-                                    .padding(vertical = 10.dp, horizontal = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = lang.name,
-                                    color = SubcolabColors.TextPrimary,
-                                    fontSize = 14.sp,
-                                )
-                                Text(
-                                    text = lang.code,
-                                    color = SubcolabColors.GpuCyan,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            }
-                            HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.4f))
+@Composable
+private fun ShareLanguagePickerDialog(
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var searchQuery by remember { mutableStateOf("") }
+    val filtered = remember(searchQuery) { WhisperLanguages.search(searchQuery) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = SubcolabColors.SurfaceDark,
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 460.dp),
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(
+                    text = "Source Language",
+                    color = SubcolabColors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("Type language or ISO code") },
+                    singleLine = true,
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = SubcolabColors.GpuCyan,
+                        unfocusedBorderColor = SubcolabColors.BorderSubtle,
+                        focusedTextColor = SubcolabColors.TextPrimary,
+                        unfocusedTextColor = SubcolabColors.TextPrimary,
+                    ),
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
+                    items(filtered) { lang ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelect(lang.code) }
+                                .padding(vertical = 10.dp, horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = lang.name,
+                                color = SubcolabColors.TextPrimary,
+                                fontSize = 14.sp,
+                            )
+                            Text(
+                                text = lang.code,
+                                color = SubcolabColors.GpuCyan,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
                         }
+                        HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.4f))
                     }
                 }
             }

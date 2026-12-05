@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.subcolab.android.SubcolabApp
 import com.subcolab.android.colab.AuthUiState
+import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.media.AudioLibraryScanner
 import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.media.LocalAudioExtractor
@@ -16,11 +17,15 @@ import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.GeminiRegistryCache
 import com.subcolab.android.model.JobProgressState
+import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MusicPlaybackState
+import com.subcolab.android.model.ProcessingEngine
 import com.subcolab.android.model.SavedAudioFolder
+import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.model.ThemeMode
 import com.subcolab.android.model.TrackLyricsState
@@ -65,6 +70,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val musicState: StateFlow<MusicPlaybackState> = musicController.state
     val authState: StateFlow<AuthUiState> = authManager.authState
     val settings: StateFlow<AppSettings> = settingsRepo.settings
+    val libraryPrefs: StateFlow<LibraryPrefsState> = app.privateStateStore.libraryPrefs
+    val geminiRegistry: StateFlow<GeminiRegistryCache> = app.privateStateStore.geminiRegistry
     val lastCrashText: StateFlow<String?> = AppLogger.lastCrashText
     val debugLogs: StateFlow<List<String>> = AppLogger.logs
 
@@ -75,16 +82,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val audioTracks: StateFlow<List<AudioTrackItem>> = combine(
         coordinator.state.map { it.savedPacks }.distinctUntilChanged(),
         settingsRepo.settings.map { it.customAudioFolders }.distinctUntilChanged(),
+        app.privateStateStore.libraryPrefs,
         audioRescanSignal,
-    ) { packs, folders, _ ->
-        packs to folders
-    }.mapLatest { (packs, folders) ->
+    ) { packs, folders, prefs, _ ->
+        Triple(packs, folders, prefs)
+    }.mapLatest { (packs, folders, prefs) ->
         _audioScanStatus.value = AudioScanStatus(
             isScanning = true,
             message = "Scanning audio folders...",
             trackCount = _audioScanStatus.value.trackCount,
         )
-        val tracks = AudioLibraryScanner.buildUnifiedAudioLibrary(app, packs, folders)
+        val tracks = AudioLibraryScanner.buildUnifiedAudioLibrary(app, packs, folders, prefs)
         _audioScanStatus.value = AudioScanStatus(
             isScanning = false,
             message = "Scanned ${tracks.size} audio track${if (tracks.size == 1) "" else "s"}",
@@ -123,24 +131,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startTranslationJob(workflowMode: WorkflowMode = WorkflowMode.WATCH_NOW) {
+        val s = settingsRepo.settings.value
         coordinator.startUrlJob(
             rawUrl = _urlInput.value,
             sourceLang = _selectedLang.value,
             workflowMode = workflowMode,
             fromExternalShare = false,
             reusePreviousCache = false,
+            subtitleOptions = SubtitleRetranslateOptions(
+                sourceLang = _selectedLang.value,
+                cleanAudio = s.cleanAudio,
+                modelId = WhisperModels.normalize(s.modelId),
+                qualityMode = s.subtitleQualityMode,
+            ),
         )
     }
 
     fun startWatchNowJob() = startTranslationJob(WorkflowMode.WATCH_NOW)
 
     fun startDownloadJob(maxHeight: Int = 720) {
+        val s = settingsRepo.settings.value
         coordinator.startUrlJob(
             rawUrl = _urlInput.value,
             sourceLang = _selectedLang.value,
             workflowMode = WorkflowMode.DOWNLOAD_AND_TRANSLATE,
             fromExternalShare = false,
             reusePreviousCache = false,
+            subtitleOptions = SubtitleRetranslateOptions(
+                sourceLang = _selectedLang.value,
+                cleanAudio = s.cleanAudio,
+                modelId = WhisperModels.normalize(s.modelId),
+                qualityMode = s.subtitleQualityMode,
+            ),
             videoMaxHeight = maxHeight,
         )
     }
@@ -181,6 +203,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         coordinator.startLocalVideoJob(
             videoUriString = uri,
             sourceLang = _selectedLang.value,
+            qualityMode = settingsRepo.settings.value.subtitleQualityMode,
         )
     }
 
@@ -307,6 +330,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun downloadVideoForAudioTrack(packId: String?): String? {
         return coordinator.downloadVideoForAudioTrack(packId, maxHeight = 720)
+    }
+
+    fun moveTrackToPodcasts(track: AudioTrackItem) {
+        app.privateStateStore.setTrackPodcast(track, true)
+        rescanAudioLibrary()
+    }
+
+    fun removeTrackFromPodcasts(track: AudioTrackItem) {
+        app.privateStateStore.setTrackPodcast(track, false)
+        rescanAudioLibrary()
+    }
+
+    fun hideAudioTrack(track: AudioTrackItem) {
+        app.privateStateStore.hideAudioTrack(track)
+        musicController.removeHiddenTrackMatching(AppPrivateStateStore.buildTrackMatchKeys(track))
+        rescanAudioLibrary()
+    }
+
+    fun dismissBannerEvent(eventId: String?) {
+        app.privateStateStore.dismissBannerEvent(eventId)
+    }
+
+    suspend fun importLocalOrSharedAudioUri(uri: Uri): AudioTrackItem? = withContext(Dispatchers.IO) {
+        coordinator.importSharedOrLocalAudioTrack(uri)?.also {
+            withContext(Dispatchers.Main) { rescanAudioLibrary() }
+        }
     }
 
     private val _trackLyricsStates = MutableStateFlow<Map<String, TrackLyricsState>>(emptyMap())
@@ -663,6 +712,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setFloatingBarOpacity(opacity: Float) {
         settingsRepo.update { it.copy(floatingBarOpacity = opacity.coerceIn(0.25f, 1.0f)) }
+    }
+
+    fun saveGeminiApiKey(rawKey: String) {
+        val clean = rawKey.trim()
+        settingsRepo.saveGeminiApiKey(clean)
+        if (clean.isNotEmpty()) {
+            viewModelScope.launch {
+                app.geminiModelRegistry.refreshCatalog(clean, force = true)
+            }
+        }
+    }
+
+    fun clearGeminiApiKey() {
+        settingsRepo.clearGeminiApiKey()
+    }
+
+    fun refreshGeminiModelsNow(onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
+        val key = settingsRepo.getGeminiApiKey()
+        if (key.isNullOrBlank()) {
+            onComplete(false, "Save your Google AI Studio API key first.")
+            return
+        }
+        viewModelScope.launch {
+            val res = app.geminiModelRegistry.refreshCatalog(key, force = true)
+            res.onSuccess { cache ->
+                onComplete(true, "Synced ${cache.models.size} Gemini models.")
+            }.onFailure { err ->
+                onComplete(false, err.message ?: "Model sync failed.")
+            }
+        }
+    }
+
+    fun setProcessingEngine(engine: ProcessingEngine) {
+        settingsRepo.update { it.copy(processingEngine = engine) }
+    }
+
+    fun setSubtitleQualityMode(mode: SubtitleQualityMode) {
+        settingsRepo.update { it.copy(subtitleQualityMode = mode) }
+    }
+
+    fun setPreferColabOver10Min(enabled: Boolean) {
+        settingsRepo.update { it.copy(preferColabOver10Min = enabled) }
+    }
+
+    fun setRaceWhenColabWarm(enabled: Boolean) {
+        settingsRepo.update { it.copy(raceWhenColabWarm = enabled) }
     }
 
     fun clearLastCrash() {

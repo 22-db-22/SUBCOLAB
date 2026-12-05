@@ -8,7 +8,9 @@ import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.RepeatMode
@@ -33,7 +35,10 @@ import kotlin.random.Random
  * Supports .opus, .flac, .m4a, .aac, .mp3, .ogg, .wav with AudioFocus, WakeMode during playback,
  * interactive Up Next queue reordering/removal, shuffle/repeat, playback speed, and timed lyrics.
  */
-class MusicPlaybackController(private val appContext: Context) {
+class MusicPlaybackController(
+    private val appContext: Context,
+    private val privateStateStore: AppPrivateStateStore? = null,
+) {
 
     companion object {
         private const val TAG = "MusicPlaybackCtrl"
@@ -120,6 +125,7 @@ class MusicPlaybackController(private val appContext: Context) {
     fun isSessionActive(): Boolean = _state.value.isActiveSession
 
     fun playTrack(track: AudioTrackItem, playlistQueue: List<AudioTrackItem> = listOf(track)) {
+        persistCurrentPodcastPositionSnapshot()
         val cleanQueue = playlistQueue.ifEmpty { listOf(track) }
         val idx = cleanQueue.indexOfFirst { it.id == track.id }.takeIf { it >= 0 } ?: 0
         _state.update {
@@ -134,6 +140,7 @@ class MusicPlaybackController(private val appContext: Context) {
     }
 
     fun jumpToQueueIndex(index: Int) {
+        persistCurrentPodcastPositionSnapshot()
         val q = _state.value.queue
         if (index !in q.indices) return
         val target = q[index]
@@ -221,13 +228,15 @@ class MusicPlaybackController(private val appContext: Context) {
         runCatching {
             if (mp.isPlaying) mp.pause()
         }
+        val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(_state.value.positionMs)
         _state.update {
             it.copy(
                 isPlaying = false,
                 isPaused = true,
-                positionMs = runCatching { mp.currentPosition.toLong() }.getOrDefault(it.positionMs),
+                positionMs = pos,
             )
         }
+        savePodcastResumeForTrack(_state.value.currentTrack, pos, _state.value.durationMs)
         stopTicker()
         notifyService()
     }
@@ -261,11 +270,15 @@ class MusicPlaybackController(private val appContext: Context) {
         runCatching {
             mp.seekTo(target.toInt())
             _state.update { it.copy(positionMs = target) }
+            savePodcastResumeForTrack(_state.value.currentTrack, target, _state.value.durationMs)
             notifyService()
         }
     }
 
     fun next(autoAdvance: Boolean = false) {
+        if (!autoAdvance) {
+            persistCurrentPodcastPositionSnapshot()
+        }
         val cur = _state.value
         val q = cur.queue
         if (q.isEmpty()) return
@@ -308,6 +321,7 @@ class MusicPlaybackController(private val appContext: Context) {
             seekTo(0L)
             return
         }
+        persistCurrentPodcastPositionSnapshot()
         val prevIdx = when {
             cur.currentIndex - 1 >= 0 -> cur.currentIndex - 1
             q.isNotEmpty() -> q.lastIndex
@@ -364,7 +378,77 @@ class MusicPlaybackController(private val appContext: Context) {
         _state.update { it.copy(statusNotice = null) }
     }
 
+    fun syncTrackLibraryPrefs(prefs: LibraryPrefsState) {
+        val cur = _state.value
+        if (cur.queue.isEmpty() && cur.currentTrack == null) return
+        val updatedQueue = cur.queue.mapNotNull { tr ->
+            val keys = AppPrivateStateStore.buildTrackMatchKeys(tr)
+            if (keys.any { it in prefs.hiddenAudioKeys }) {
+                null
+            } else {
+                val isPod = keys.any { it in prefs.podcastKeys }
+                if (isPod != tr.isPodcast) tr.copy(isPodcast = isPod, matchKeys = keys) else tr
+            }
+        }
+        val curTrack = cur.currentTrack
+        val curIsHidden = curTrack != null &&
+            AppPrivateStateStore.buildTrackMatchKeys(curTrack).any { it in prefs.hiddenAudioKeys }
+        if (curIsHidden) {
+            if (updatedQueue.isEmpty()) {
+                stopAndClear()
+            } else {
+                val nextIdx = cur.currentIndex.coerceIn(0, updatedQueue.lastIndex)
+                val nextTr = updatedQueue[nextIdx]
+                _state.update { it.copy(queue = updatedQueue, currentIndex = nextIdx, currentTrack = nextTr) }
+                loadAndStartTrack(nextTr)
+            }
+            return
+        }
+        val updatedCurrent = updatedQueue.getOrNull(
+            updatedQueue.indexOfFirst { it.id == curTrack?.id },
+        ) ?: curTrack?.let { tr ->
+            val keys = AppPrivateStateStore.buildTrackMatchKeys(tr)
+            tr.copy(isPodcast = keys.any { it in prefs.podcastKeys }, matchKeys = keys)
+        }
+        val newIdx = updatedCurrent?.let { uc -> updatedQueue.indexOfFirst { it.id == uc.id } }?.takeIf { it >= 0 }
+            ?: cur.currentIndex.coerceIn(-1, updatedQueue.lastIndex)
+        _state.update {
+            it.copy(
+                queue = updatedQueue,
+                currentIndex = newIdx,
+                currentTrack = updatedCurrent,
+            )
+        }
+    }
+
+    fun removeHiddenTrackMatching(keys: Set<String>) {
+        if (keys.isEmpty()) return
+        val cur = _state.value
+        if (cur.queue.isEmpty() && cur.currentTrack == null) return
+        val remaining = cur.queue.filterNot { tr ->
+            AppPrivateStateStore.buildTrackMatchKeys(tr).any { it in keys }
+        }
+        val currentHidden = cur.currentTrack?.let { tr ->
+            AppPrivateStateStore.buildTrackMatchKeys(tr).any { it in keys }
+        } == true
+        if (currentHidden) {
+            if (remaining.isEmpty()) {
+                stopAndClear()
+            } else {
+                val nextIdx = cur.currentIndex.coerceIn(0, remaining.lastIndex)
+                val nextTr = remaining[nextIdx]
+                _state.update { it.copy(queue = remaining, currentIndex = nextIdx, currentTrack = nextTr) }
+                loadAndStartTrack(nextTr)
+            }
+        } else if (remaining.size != cur.queue.size) {
+            val newIdx = cur.currentTrack?.let { ct -> remaining.indexOfFirst { it.id == ct.id } } ?: -1
+            _state.update { it.copy(queue = remaining, currentIndex = newIdx) }
+            notifyService()
+        }
+    }
+
     fun stopAndClear() {
+        persistCurrentPodcastPositionSnapshot()
         stopTicker()
         lyricsLoadJob?.cancel()
         releasePlayer()
@@ -405,7 +489,11 @@ class MusicPlaybackController(private val appContext: Context) {
         mp.setOnPreparedListener { player ->
             if (mediaPlayer !== player) return@setOnPreparedListener
             val durMs = runCatching { player.duration.toLong() }.getOrDefault(track.durationMs).coerceAtLeast(0L)
+            val resumePosMs = resolveInitialPodcastResumeMs(track, durMs)
             runCatching {
+                if (resumePosMs > 0L) {
+                    player.seekTo(resumePosMs.toInt())
+                }
                 player.start()
                 applySpeedInternal(player, speed)
             }
@@ -415,7 +503,7 @@ class MusicPlaybackController(private val appContext: Context) {
                     isPlaying = true,
                     isPaused = false,
                     durationMs = durMs,
-                    positionMs = 0L,
+                    positionMs = resumePosMs,
                 )
             }
             startTicker()
@@ -424,6 +512,7 @@ class MusicPlaybackController(private val appContext: Context) {
 
         mp.setOnCompletionListener { player ->
             if (mediaPlayer !== player) return@setOnCompletionListener
+            savePodcastResumeForTrack(track, 0L, track.durationMs)
             next(autoAdvance = true)
         }
 
@@ -498,22 +587,57 @@ class MusicPlaybackController(private val appContext: Context) {
     private fun startTicker() {
         positionTickerJob?.cancel()
         positionTickerJob = scope.launch {
+            var lastSavedAtMs = 0L
             while (true) {
                 val mp = mediaPlayer
                 if (mp != null && _state.value.isPrepared && _state.value.isPlaying) {
                     val pos = runCatching { mp.currentPosition.toLong() }.getOrNull()
                     val dur = runCatching { mp.duration.toLong() }.getOrNull()
                     if (pos != null) {
+                        val safePos = pos.coerceAtLeast(0L)
+                        val resolvedDur = dur?.takeIf { it > 0L } ?: _state.value.durationMs
                         _state.update { st ->
                             st.copy(
-                                positionMs = pos.coerceAtLeast(0L),
-                                durationMs = dur?.takeIf { it > 0L } ?: st.durationMs,
+                                positionMs = safePos,
+                                durationMs = resolvedDur,
                             )
+                        }
+                        val now = System.currentTimeMillis()
+                        if (now - lastSavedAtMs >= 4_000L) {
+                            lastSavedAtMs = now
+                            savePodcastResumeForTrack(_state.value.currentTrack, safePos, resolvedDur)
                         }
                     }
                 }
                 delay(250L)
             }
+        }
+    }
+
+    private fun resolveInitialPodcastResumeMs(track: AudioTrackItem, preparedDurationMs: Long): Long {
+        val store = privateStateStore ?: return 0L
+        val keys = AppPrivateStateStore.buildTrackMatchKeys(track)
+        val isPod = track.isPodcast || store.isTrackPodcast(keys)
+        if (!isPod) return 0L
+        val saved = store.getPodcastResume(keys) ?: return 0L
+        val effectiveDur = maxOf(preparedDurationMs, saved.durationMs, track.durationMs)
+        return AppPrivateStateStore.resolveValidResumePositionMs(saved.positionMs, effectiveDur)
+    }
+
+    private fun persistCurrentPodcastPositionSnapshot() {
+        val st = _state.value
+        val track = st.currentTrack ?: return
+        if (!st.isPrepared) return
+        val livePos = mediaPlayer?.let { runCatching { it.currentPosition.toLong() }.getOrNull() } ?: st.positionMs
+        savePodcastResumeForTrack(track, livePos, st.durationMs)
+    }
+
+    private fun savePodcastResumeForTrack(track: AudioTrackItem?, positionMs: Long, durationMs: Long) {
+        val store = privateStateStore ?: return
+        if (track == null) return
+        val keys = AppPrivateStateStore.buildTrackMatchKeys(track)
+        if (track.isPodcast || store.isTrackPodcast(keys)) {
+            store.savePodcastResume(keys, positionMs, durationMs)
         }
     }
 

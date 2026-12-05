@@ -4,9 +4,11 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Xml
+import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
+import com.subcolab.android.model.StructuredMusicCue
 import com.subcolab.android.model.SubtitleCue
 import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.util.AppLogger
@@ -56,7 +58,10 @@ object LyricsResolver {
         .build()
 
     fun cacheDir(context: Context): File =
-        File(context.filesDir, "lyrics_cache").apply { mkdirs() }
+        File(AppPrivateStateStore.privateRootDir(context), "lyrics_cache").apply {
+            mkdirs()
+            AppPrivateStateStore.ensureNomedia(this)
+        }
 
     fun trackCacheKey(track: AudioTrackItem): String {
         val raw = track.packId?.takeIf { it.isNotBlank() } ?: track.uriString.ifBlank { track.id }
@@ -94,15 +99,6 @@ object LyricsResolver {
         val clean = content.trim()
         val file = File(cacheDir(context), "${trackCacheKey(track)}$suffix.txt")
         file.writeText(clean, Charsets.UTF_8)
-        if (suffix.isEmpty()) {
-            sidecarFileWithExt(track, "txt")?.let { sidecar ->
-                runCatching {
-                    if (sidecar.parentFile?.canWrite() == true) {
-                        sidecar.writeText(clean, Charsets.UTF_8)
-                    }
-                }
-            }
-        }
         return file
     }
 
@@ -110,13 +106,6 @@ object LyricsResolver {
         val clean = lrcContent.trim()
         val file = File(cacheDir(context), "${trackCacheKey(track)}.lrc")
         file.writeText(clean, Charsets.UTF_8)
-        sidecarFileWithExt(track, "lrc")?.let { sidecar ->
-            runCatching {
-                if (sidecar.parentFile?.canWrite() == true) {
-                    sidecar.writeText(clean, Charsets.UTF_8)
-                }
-            }
-        }
         return file
     }
 
@@ -383,6 +372,32 @@ object LyricsResolver {
             writeCacheTxt(context, track, "", defaultTxt)
         }
         return withInterleavedIfMultiVariant(rawOut)
+    }
+
+    fun saveStructuredMusicLyricsCues(
+        context: Context,
+        track: AudioTrackItem,
+        cues: List<StructuredMusicCue>,
+    ): Map<LyricsVariant, List<LyricsLine>> {
+        val origCues = cues.mapNotNull { cue ->
+            val txt = cue.original.trim()
+            if (txt.isBlank()) null else SubtitleCue(startMs = cue.startMs, endMs = cue.endMs, text = txt)
+        }
+        val enCues = cues.mapNotNull { cue ->
+            val txt = cue.english.trim()
+            if (txt.isBlank()) null else SubtitleCue(startMs = cue.startMs, endMs = cue.endMs, text = txt)
+        }
+        val translitCues = cues.mapNotNull { cue ->
+            val txt = cue.transliteration.trim()
+            if (txt.isBlank()) null else SubtitleCue(startMs = cue.startMs, endMs = cue.endMs, text = txt)
+        }
+        return saveWhisperLyricsCues(
+            context = context,
+            track = track,
+            origCues = origCues,
+            enCues = enCues,
+            translitCues = translitCues,
+        )
     }
 
     fun saveWhisperLyricsVariants(

@@ -15,6 +15,7 @@ import java.io.File
 class SettingsRepository(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("subcolab_settings", Context.MODE_PRIVATE)
+    private val geminiApiKeyStore = GeminiApiKeyStore(context)
     private val json = Json {
         ignoreUnknownKeys = true
         coerceInputValues = true
@@ -36,6 +37,7 @@ class SettingsRepository(private val context: Context) {
             modelId = WhisperModels.normalize(base.modelId),
             hasCookiesFile = cookiesFile.exists() && cookiesFile.length() > 0L,
             floatingBarOpacity = base.floatingBarOpacity.coerceIn(0.25f, 1.0f),
+            hasGeminiApiKey = geminiApiKeyStore.hasApiKey(),
         )
     }
 
@@ -45,9 +47,22 @@ class SettingsRepository(private val context: Context) {
             modelId = WhisperModels.normalize(next.modelId),
             hasCookiesFile = cookiesFile.exists() && cookiesFile.length() > 0L,
             floatingBarOpacity = next.floatingBarOpacity.coerceIn(0.25f, 1.0f),
+            hasGeminiApiKey = geminiApiKeyStore.hasApiKey(),
         )
         _settings.value = updated
         prefs.edit().putString("settings_json", json.encodeToString(updated)).apply()
+    }
+
+    fun getGeminiApiKey(): String? = geminiApiKeyStore.getApiKey()
+
+    fun saveGeminiApiKey(rawKey: String) {
+        geminiApiKeyStore.setApiKey(rawKey)
+        update { it }
+    }
+
+    fun clearGeminiApiKey() {
+        geminiApiKeyStore.clearApiKey()
+        update { it }
     }
 
     fun saveLastJobSession(session: PersistedJobSession) {

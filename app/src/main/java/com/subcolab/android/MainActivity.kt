@@ -198,6 +198,8 @@ class MainActivity : ComponentActivity() {
                         val audioTracks by viewModel.audioTracks.collectAsState()
                         val audioScanStatus by viewModel.audioScanStatus.collectAsState()
                         val trackLyricsStates by viewModel.trackLyricsStates.collectAsState()
+                        val libraryPrefs by viewModel.libraryPrefs.collectAsState()
+                        val geminiRegistry by viewModel.geminiRegistry.collectAsState()
                         val authState by viewModel.authState.collectAsState()
                         val lastCrashText by viewModel.lastCrashText.collectAsState()
                         val debugLogs by viewModel.debugLogs.collectAsState()
@@ -384,6 +386,15 @@ class MainActivity : ComponentActivity() {
                                     onAudioTabSelectedChange = { selected ->
                                         isAudioTabSelectedInHome = selected
                                     },
+                                    libraryPrefs = libraryPrefs,
+                                    onDismissBannerEvent = viewModel::dismissBannerEvent,
+                                    onImportLocalOrSharedAudioUri = { uri ->
+                                        SubcolabApp.rearmFloatingMusicBar()
+                                        viewModel.importLocalOrSharedAudioUri(uri)
+                                    },
+                                    onMoveTrackToPodcasts = viewModel::moveTrackToPodcasts,
+                                    onRemoveTrackFromPodcasts = viewModel::removeTrackFromPodcasts,
+                                    onHideAudioTrack = viewModel::hideAudioTrack,
                                 )
                             }
 
@@ -427,6 +438,7 @@ class MainActivity : ComponentActivity() {
                                     authState = authState,
                                     settings = settings,
                                     audioScanStatus = audioScanStatus,
+                                    geminiRegistry = geminiRegistry,
                                     lastCrashText = lastCrashText,
                                     onSignInLoopback = { viewModel.signInWithLoopback(this@MainActivity) },
                                     onLaunchCopyPasteAuth = { viewModel.launchCopyPasteAuth(this@MainActivity) },
@@ -444,6 +456,13 @@ class MainActivity : ComponentActivity() {
                                     onSetThemeMode = viewModel::setThemeMode,
                                     onSetAudioQualityPreference = viewModel::setAudioQualityPreference,
                                     onSetFloatingBarOpacity = viewModel::setFloatingBarOpacity,
+                                    onSaveGeminiApiKey = viewModel::saveGeminiApiKey,
+                                    onClearGeminiApiKey = viewModel::clearGeminiApiKey,
+                                    onRefreshGeminiModelsNow = viewModel::refreshGeminiModelsNow,
+                                    onSetProcessingEngine = viewModel::setProcessingEngine,
+                                    onSetSubtitleQualityMode = viewModel::setSubtitleQualityMode,
+                                    onSetPreferColabOver10Min = viewModel::setPreferColabOver10Min,
+                                    onSetRaceWhenColabWarm = viewModel::setRaceWhenColabWarm,
                                     onAddAudioFolder = viewModel::addCustomAudioFolder,
                                     onRemoveAudioFolder = viewModel::removeCustomAudioFolder,
                                     onRescanAudioLibrary = viewModel::rescanAudioLibrary,

@@ -4,18 +4,30 @@ import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.util.AppLogger
 import java.io.File
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.UUID
 
 data class ExtractedLocalAudio(
     val audioFile: File,
     val displayTitle: String,
     val titleSlug: String,
+)
+
+data class LocalMediaProbe(
+    val hasVideo: Boolean,
+    val hasAudio: Boolean,
+    val mimeType: String?,
+    val displayName: String,
+    val durationMs: Long,
 )
 
 /**
@@ -55,6 +67,118 @@ object LocalAudioExtractor {
             .replace(Regex("_+"), "_")
             .trim('_')
         return cleaned.take(96).ifBlank { "SUBCOLAB_Local_Video" }
+    }
+
+    fun inspectLocalMediaUri(context: Context, uri: Uri): LocalMediaProbe {
+        val displayName = resolveDisplayName(context, uri)
+        val resolvedMime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+        var hasVideo = false
+        var hasAudio = false
+        var durationMs = 0L
+
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(context, uri, null)
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
+                if (mime.startsWith("video/")) hasVideo = true
+                if (mime.startsWith("audio/")) hasAudio = true
+                if (durationMs <= 0L && fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                    durationMs = (fmt.getLong(MediaFormat.KEY_DURATION) / 1000L).coerceAtLeast(0L)
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            runCatching { extractor.release() }
+        }
+
+        if (!hasVideo || durationMs <= 0L) {
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(context, uri)
+                if (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes") {
+                    hasVideo = true
+                }
+                if (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes") {
+                    hasAudio = true
+                }
+                if (durationMs <= 0L) {
+                    durationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                }
+            } catch (_: Throwable) {
+            } finally {
+                runCatching { mmr.release() }
+            }
+        }
+
+        if (!hasVideo && !hasAudio) {
+            val lowerMime = resolvedMime?.lowercase().orEmpty()
+            val ext = displayName.substringAfterLast('.', "").lowercase()
+            when {
+                lowerMime.startsWith("video/") -> hasVideo = true
+                lowerMime.startsWith("audio/") -> hasAudio = true
+                ext in setOf("mp3", "m4a", "opus", "ogg", "oga", "flac", "wav", "aac", "wma") -> hasAudio = true
+                ext in setOf("mp4", "mkv", "mov", "avi", "flv", "ts", "m4v", "3gp", "webm") -> hasVideo = true
+            }
+        }
+
+        return LocalMediaProbe(
+            hasVideo = hasVideo,
+            hasAudio = hasAudio,
+            mimeType = resolvedMime,
+            displayName = displayName,
+            durationMs = durationMs,
+        )
+    }
+
+    fun stageUriToPrivateMediaFile(context: Context, uri: Uri, destDir: File): File {
+        destDir.mkdirs()
+        AppPrivateStateStore.ensureNomedia(destDir)
+        val rawName = resolveDisplayName(context, uri)
+        val dotIdx = rawName.lastIndexOf('.')
+        val hasValidExt = dotIdx > 0 && (rawName.length - dotIdx) in 2..6 &&
+            rawName.substring(dotIdx + 1).all { it.isLetterOrDigit() }
+        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+        val fallbackExt = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.lowercase()
+            ?.takeIf { it.isNotBlank() } ?: "m4a"
+        val rawBase = if (hasValidExt) rawName.substring(0, dotIdx) else rawName
+        val ext = if (hasValidExt) rawName.substring(dotIdx + 1).lowercase() else fallbackExt
+        val safeBase = rawBase.trim()
+            .replace(Regex("[/\\\\:*?\"<>|\\p{Cntrl}]+"), "_")
+            .replace(Regex("\\s+"), " ")
+            .trim('.', '_', ' ')
+            .take(80)
+            .ifBlank { "Shared_Audio" }
+        val shortHash = MessageDigest.getInstance("SHA-256")
+            .digest(uri.toString().toByteArray(Charsets.UTF_8))
+            .take(4)
+            .joinToString("") { "%02x".format(it) }
+        val targetFile = File(destDir, "${safeBase}_$shortHash.$ext")
+        if (targetFile.exists() && targetFile.length() > 0L) {
+            return targetFile
+        }
+        val partFile = File(destDir, ".staging_${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                partFile.outputStream().use { out ->
+                    input.copyTo(out, bufferSize = 64 * 1024)
+                }
+            } ?: throw IllegalStateException("Cannot open shared media stream.")
+            if (!partFile.exists() || partFile.length() == 0L) {
+                throw IllegalStateException("Shared media file was empty.")
+            }
+            if (targetFile.exists()) targetFile.delete()
+            if (!partFile.renameTo(targetFile)) {
+                partFile.copyTo(targetFile, overwrite = true)
+                partFile.delete()
+            }
+            return targetFile
+        } catch (t: Throwable) {
+            partFile.delete()
+            throw t
+        }
     }
 
     /**

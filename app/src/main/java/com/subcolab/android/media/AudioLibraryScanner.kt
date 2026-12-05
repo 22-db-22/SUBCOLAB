@@ -10,7 +10,9 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.SavedAudioFolder
 import com.subcolab.android.model.SavedPack
 import com.subcolab.android.util.AppLogger
@@ -113,10 +115,40 @@ object AudioLibraryScanner {
         }
     }
 
+    internal fun applyLibraryPrefsAndFilter(
+        tracks: List<AudioTrackItem>,
+        prefs: LibraryPrefsState,
+    ): List<AudioTrackItem> {
+        if (tracks.isEmpty()) return tracks
+        return tracks.mapNotNull { track ->
+            val keys = AppPrivateStateStore.buildTrackMatchKeys(track)
+            if (keys.any { it in prefs.hiddenAudioKeys }) {
+                return@mapNotNull null
+            }
+            val isPod = keys.any { it in prefs.podcastKeys }
+            val resumeEntry = if (isPod) {
+                keys.firstNotNullOfOrNull { prefs.podcastResume[it] }
+            } else null
+            val validResumeMs = if (resumeEntry != null) {
+                AppPrivateStateStore.resolveValidResumePositionMs(
+                    resumeEntry.positionMs,
+                    maxOf(track.durationMs, resumeEntry.durationMs),
+                )
+            } else 0L
+            track.copy(
+                isPodcast = isPod,
+                resumePositionMs = validResumeMs,
+                lastPlayedAtMs = resumeEntry?.updatedAtMs ?: 0L,
+                matchKeys = keys,
+            )
+        }
+    }
+
     suspend fun buildUnifiedAudioLibrary(
         context: Context,
         savedPacks: List<SavedPack>,
         customFolders: List<SavedAudioFolder>,
+        libraryPrefs: LibraryPrefsState = LibraryPrefsState(),
     ): List<AudioTrackItem> = withContext(Dispatchers.IO) {
         val result = ArrayList<AudioTrackItem>()
         val seenUris = HashSet<String>()
@@ -197,7 +229,7 @@ object AudioLibraryScanner {
             result.addAll(scanned)
         }
 
-        result
+        applyLibraryPrefsAndFilter(result, libraryPrefs)
     }
 
     private fun resolveUriDisplayNameAndSize(

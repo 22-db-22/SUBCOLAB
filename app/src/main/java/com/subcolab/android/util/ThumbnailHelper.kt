@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import com.subcolab.android.data.AppPrivateStateStore
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -29,7 +30,10 @@ object ThumbnailHelper {
     }
 
     fun thumbsDir(context: Context): File =
-        File(context.filesDir, "thumbs").apply { mkdirs() }
+        File(context.filesDir, "thumbs").apply {
+            mkdirs()
+            AppPrivateStateStore.ensureNomedia(this)
+        }
 
     fun thumbFileFor(context: Context, packId: String): File {
         val safeId = packId.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "pack" }

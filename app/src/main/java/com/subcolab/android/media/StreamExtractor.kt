@@ -101,6 +101,14 @@ data class PlaylistInspectionResult(
     val entries: List<PlaylistEntry> = emptyList(),
 )
 
+data class YtDlpTransferProgress(
+    val percent: Int = 0,
+    val etaText: String? = null,
+    val speedText: String? = null,
+    val itemIndex: Int = 0,
+    val itemTotal: Int = 0,
+)
+
 class StreamExtractor {
 
     companion object {
@@ -149,6 +157,52 @@ class StreamExtractor {
                 }.replace(Regex("\\s+"), " ").trim()
                 out.takeIf { it.isNotBlank() }
             }.getOrNull()
+        }
+
+        private val YTDLP_PERCENT_REGEX = Regex("""(\d+(?:\.\d+)?)%""")
+        private val YTDLP_SPEED_REGEX = Regex("""\bat\s+([^\s]+/s)\b""", RegexOption.IGNORE_CASE)
+        private val YTDLP_ETA_REGEX = Regex("""\bETA\s+(\d{1,2}:\d{2}(?::\d{2})?)""", RegexOption.IGNORE_CASE)
+        private val YTDLP_ITEM_REGEX = Regex("""\[download\]\s+Downloading\s+(?:item|video)\s+(\d+)\s+of\s+(\d+)""", RegexOption.IGNORE_CASE)
+
+        fun formatEtaSeconds(etaSec: Long): String? {
+            if (etaSec <= 0L) return null
+            val total = etaSec.coerceAtMost(86_400L * 7L)
+            val hrs = total / 3600L
+            val mins = (total % 3600L) / 60L
+            val secs = total % 60L
+            return if (hrs > 0L) {
+                String.format(Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+            } else {
+                String.format(Locale.US, "%02d:%02d", mins, secs)
+            }
+        }
+
+        fun parseYtDlpTransferProgress(
+            progress: Float,
+            etaInSeconds: Long,
+            line: String,
+        ): YtDlpTransferProgress {
+            val pctFromLine = YTDLP_PERCENT_REGEX.find(line)?.groupValues?.getOrNull(1)?.toFloatOrNull()
+            val resolvedPct = when {
+                progress in 0f..100f -> progress.toInt()
+                pctFromLine != null -> pctFromLine.toInt().coerceIn(0, 100)
+                else -> -1
+            }
+            val speed = YTDLP_SPEED_REGEX.find(line)?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { it.isNotBlank() && !it.equals("Unknown", ignoreCase = true) }
+            val etaFromLine = YTDLP_ETA_REGEX.find(line)?.groupValues?.getOrNull(1)?.trim()
+            val eta = etaFromLine?.takeIf { it.isNotBlank() && it != "Unknown" }
+                ?: formatEtaSeconds(etaInSeconds)
+            val itemMatch = YTDLP_ITEM_REGEX.find(line)
+            val itemIndex = itemMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val itemTotal = itemMatch?.groupValues?.getOrNull(2)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            return YtDlpTransferProgress(
+                percent = resolvedPct.coerceIn(0, 100),
+                etaText = eta,
+                speedText = speed,
+                itemIndex = itemIndex,
+                itemTotal = itemTotal,
+            )
         }
 
         internal fun parseSegmentsCsvLine(line: String): Triple<String, Double, Double>? {
@@ -1665,6 +1719,7 @@ class StreamExtractor {
         cookiesFile: File?,
         maxHeight: Int = 720,
         processId: String = "save_mp4",
+        onTransferProgress: ((YtDlpTransferProgress) -> Unit)? = null,
         onProgress: (Float, String) -> Unit,
     ): File = withContext(Dispatchers.IO) {
         waitForAnyPendingUpdate()
@@ -1721,8 +1776,9 @@ class StreamExtractor {
                     }
                     if (cookiesArg != null) addOption("--cookies", cookiesArg)
                 }
-                YoutubeDL.getInstance().execute(req, processId) { progress, _, line ->
+                YoutubeDL.getInstance().execute(req, processId) { progress, etaInSeconds, line ->
                     onProgress(progress, line)
+                    onTransferProgress?.invoke(parseYtDlpTransferProgress(progress, etaInSeconds, line))
                 }
                 if (!outputMp4.exists() || outputMp4.length() == 0L) {
                     throw IllegalStateException("Merged MP4 output file was empty.")
@@ -1886,6 +1942,7 @@ class StreamExtractor {
         qualityPreference: AudioQualityPreference = AudioQualityPreference.BEST_OPUS,
         preferredFormatId: String? = null,
         processId: String = "save_audio",
+        onTransferProgress: ((YtDlpTransferProgress) -> Unit)? = null,
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): File = withContext(Dispatchers.IO) {
         waitForAnyPendingUpdate()
@@ -1942,8 +1999,9 @@ class StreamExtractor {
                     }
                     if (cookiesArg != null) addOption("--cookies", cookiesArg)
                 }
-                YoutubeDL.getInstance().execute(req, processId) { progress, _, line ->
+                YoutubeDL.getInstance().execute(req, processId) { progress, etaInSeconds, line ->
                     onProgress(progress, line)
+                    onTransferProgress?.invoke(parseYtDlpTransferProgress(progress, etaInSeconds, line))
                 }
                 outputDir.listFiles()?.firstOrNull {
                     it.name.startsWith("raw_audio_track.") && it.length() > 0L

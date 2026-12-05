@@ -67,6 +67,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Podcasts
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Search
@@ -77,6 +78,7 @@ import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -118,11 +120,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -131,6 +137,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -181,6 +188,9 @@ fun AudioPlayerTabContent(
     onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit,
     onGenerateWhisperLyrics: (AudioTrackItem) -> Unit,
     onStopWhisperLyrics: (String) -> Unit = {},
+    onMoveToPodcasts: (AudioTrackItem) -> Unit = {},
+    onRemoveFromPodcasts: (AudioTrackItem) -> Unit = {},
+    onHideTrack: (AudioTrackItem) -> Unit = {},
     onToggleShuffleAndPlayAll: (List<AudioTrackItem>) -> Unit,
     onOpenNowPlayingSheet: (initialTab: Int) -> Unit,
     onOpenSettingsForFolders: () -> Unit,
@@ -201,11 +211,13 @@ fun AudioPlayerTabContent(
     var addTrackToPlaylistTarget by remember { mutableStateOf<AudioTrackItem?>(null) }
     var lyricsDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
 
-    val tracksById = remember(audioTracks) { audioTracks.associateBy { it.id } }
+    val musicTracks = remember(audioTracks) { audioTracks.filter { !it.isPodcast } }
+    val podcastTracks = remember(audioTracks) { audioTracks.filter { it.isPodcast } }
+    val tracksById = remember(musicTracks) { musicTracks.associateBy { it.id } }
 
-    val folderBuckets = remember(audioTracks) {
+    val folderBuckets = remember(musicTracks) {
         val grouped = LinkedHashMap<String, MutableList<AudioTrackItem>>()
-        for (track in audioTracks) {
+        for (track in musicTracks) {
             val folderName = track.folderLabel?.takeIf { it.isNotBlank() } ?: "Music/SUBCOLAB"
             grouped.getOrPut(folderName) { ArrayList() }.add(track)
         }
@@ -218,8 +230,8 @@ fun AudioPlayerTabContent(
             .map { it.key to it.value.toList() }
     }
 
-    val artistBuckets = remember(audioTracks) {
-        AudioLibraryHelpers.groupTracksByArtist(audioTracks)
+    val artistBuckets = remember(musicTracks) {
+        AudioLibraryHelpers.groupTracksByArtist(musicTracks)
     }
 
     val selectedPlaylist = playlists.firstOrNull { it.id == selectedPlaylistId }
@@ -247,31 +259,33 @@ fun AudioPlayerTabContent(
         AudioBrowseMode.FOLDERS -> selectedFolderKey
         AudioBrowseMode.PLAYLISTS -> selectedPlaylist?.name
         AudioBrowseMode.ARTISTS -> selectedArtistKey
+        AudioBrowseMode.PODCASTS -> null
     }
 
     val baseTrackList: List<AudioTrackItem> = when (browseMode) {
-        AudioBrowseMode.ALL_SONGS -> audioTracks
+        AudioBrowseMode.ALL_SONGS -> musicTracks
         AudioBrowseMode.FOLDERS -> {
             if (selectedFolderKey != null) {
                 folderBuckets.firstOrNull { it.first == selectedFolderKey }?.second.orEmpty()
             } else {
-                audioTracks
+                musicTracks
             }
         }
         AudioBrowseMode.PLAYLISTS -> {
             if (selectedPlaylist != null) {
                 selectedPlaylist.trackIds.mapNotNull { tracksById[it] }
             } else {
-                audioTracks
+                musicTracks
             }
         }
         AudioBrowseMode.ARTISTS -> {
             if (selectedArtistKey != null) {
                 artistBuckets.firstOrNull { it.first == selectedArtistKey }?.second.orEmpty()
             } else {
-                audioTracks
+                musicTracks
             }
         }
+        AudioBrowseMode.PODCASTS -> podcastTracks
     }
 
     val displayedTracks = remember(baseTrackList, q) {
@@ -305,6 +319,7 @@ fun AudioPlayerTabContent(
         AudioBrowseMode.FOLDERS -> selectedFolderKey == null
         AudioBrowseMode.PLAYLISTS -> selectedPlaylist == null
         AudioBrowseMode.ARTISTS -> selectedArtistKey == null
+        AudioBrowseMode.PODCASTS -> false
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -347,7 +362,7 @@ fun AudioPlayerTabContent(
             ),
         )
 
-        // Bar 2: Browse Mode Switcher (All Songs | Folders | Playlists | Artists)
+        // Bar 2: Browse Mode Switcher (All Songs | Folders | Playlists | Artists | Podcasts)
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
@@ -355,10 +370,11 @@ fun AudioPlayerTabContent(
         ) {
             items(AudioBrowseMode.entries, key = { it.name }) { mode ->
                 val count = when (mode) {
-                    AudioBrowseMode.ALL_SONGS -> audioTracks.size
+                    AudioBrowseMode.ALL_SONGS -> musicTracks.size
                     AudioBrowseMode.FOLDERS -> folderBuckets.size
                     AudioBrowseMode.PLAYLISTS -> playlists.size
                     AudioBrowseMode.ARTISTS -> artistBuckets.size
+                    AudioBrowseMode.PODCASTS -> podcastTracks.size
                 }
                 val isSelected = browseMode == mode
                 FilterChip(
@@ -653,19 +669,22 @@ fun AudioPlayerTabContent(
 
                 displayedTracks.isEmpty() -> {
                     EmptyAudioPlaceholder(
-                        title = if (selectedPlaylist != null) {
-                            "No Tracks in Playlist"
-                        } else if (q.isNotBlank()) {
-                            "No Matching Tracks"
-                        } else {
-                            "No Audio Tracks Yet"
+                        title = when {
+                            browseMode == AudioBrowseMode.PODCASTS && q.isNotBlank() -> "No Matching Podcasts"
+                            browseMode == AudioBrowseMode.PODCASTS -> "No Podcasts Yet"
+                            selectedPlaylist != null -> "No Tracks in Playlist"
+                            q.isNotBlank() -> "No Matching Tracks"
+                            else -> "No Audio Tracks Yet"
                         },
-                        subtitle = if (selectedPlaylist != null) {
-                            "Use the 3-dot menu on any track in All Songs to add songs here."
-                        } else {
-                            "Share audio links -> Audio (Music), or pull down to rescan Music/SUBCOLAB & Settings folders."
+                        subtitle = when {
+                            browseMode == AudioBrowseMode.PODCASTS ->
+                                "Use the 3-dot menu on any track -> Move to Podcasts. Podcasts remember where you left off and stay separate from music, playlists, and shuffle."
+                            selectedPlaylist != null ->
+                                "Use the 3-dot menu on any track in All Songs to add songs here."
+                            else ->
+                                "Share audio links -> Audio (Music), or pull down to rescan Music/SUBCOLAB & Settings folders."
                         },
-                        showActionButtons = selectedPlaylist == null && q.isBlank(),
+                        showActionButtons = browseMode != AudioBrowseMode.PODCASTS && selectedPlaylist == null && q.isBlank(),
                         onOpenSettingsForFolders = onOpenSettingsForFolders,
                         onRescanAudio = onRescanAudio,
                     )
@@ -704,6 +723,18 @@ fun AudioPlayerTabContent(
                                     } else {
                                         lyricsDialogTrack = track
                                     }
+                                },
+                                onMoveToPodcasts = {
+                                    onMoveToPodcasts(track)
+                                    Toast.makeText(context, "Moved to Podcasts", Toast.LENGTH_SHORT).show()
+                                },
+                                onRemoveFromPodcasts = {
+                                    onRemoveFromPodcasts(track)
+                                    Toast.makeText(context, "Moved back to Music library", Toast.LENGTH_SHORT).show()
+                                },
+                                onHideTrack = {
+                                    onHideTrack(track)
+                                    Toast.makeText(context, "Hidden from SUBCOLAB audio library", Toast.LENGTH_SHORT).show()
                                 },
                                 onDownloadVideo = {
                                     val err = onDownloadVideoForPack(track.packId)
@@ -1106,6 +1137,9 @@ private fun CompactAudioTrackRow(
     onAddToPlaylist: () -> Unit,
     onRemoveFromPlaylist: () -> Unit,
     onViewLyrics: () -> Unit,
+    onMoveToPodcasts: () -> Unit,
+    onRemoveFromPodcasts: () -> Unit,
+    onHideTrack: () -> Unit,
     onDownloadVideo: () -> Unit,
     onCopyLink: () -> Unit,
     onRename: () -> Unit,
@@ -1121,6 +1155,11 @@ private fun CompactAudioTrackRow(
         } else null
     }
 
+    val hasPodcastProgress = track.isPodcast && track.resumePositionMs > 0L && track.durationMs > 0L
+    val podcastFraction = if (hasPodcastProgress) {
+        (track.resumePositionMs.toFloat() / track.durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
     Surface(
         onClick = onClick,
         color = if (isCurrent) SubcolabColors.SagePrimary.copy(alpha = 0.14f) else SubcolabColors.SurfaceDark,
@@ -1131,177 +1170,223 @@ private fun CompactAudioTrackRow(
         ),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 8.dp, top = 7.dp, bottom = 7.dp, end = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            // Square 46dp Cover Art
-            Box(
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
                 modifier = Modifier
-                    .size(46.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(SubcolabColors.SurfaceElevated),
-                contentAlignment = Alignment.Center,
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, top = 7.dp, bottom = 7.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (artBitmap != null) {
-                    Image(
-                        bitmap = artBitmap!!,
-                        contentDescription = track.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
+                // Square 46dp Cover Art
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(SubcolabColors.SurfaceElevated),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (artBitmap != null) {
+                        Image(
+                            bitmap = artBitmap!!,
+                            contentDescription = track.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (track.isPodcast) Icons.Default.Podcasts else Icons.Default.MusicNote,
+                            contentDescription = null,
+                            tint = if (isCurrent) SubcolabColors.SagePrimary else SubcolabColors.TextSecondary,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                    if (isCurrent) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x66000000)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Title + Artist / Quality / Duration / Podcast Time Left
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = track.title,
+                        color = if (isCurrent) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary,
+                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                } else {
-                    Icon(
-                        imageVector = Icons.Default.MusicNote,
-                        contentDescription = null,
-                        tint = if (isCurrent) SubcolabColors.SagePrimary else SubcolabColors.TextSecondary,
-                        modifier = Modifier.size(22.dp),
+                    val metaParts = buildList {
+                        track.artist?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        if (!track.isFromSubcolab && !track.folderLabel.isNullOrBlank()) add(track.folderLabel)
+                        add(track.qualityLabel ?: track.ext.uppercase())
+                        if (track.durationMs > 0L) add(formatDurationMs(track.durationMs))
+                        if (hasPodcastProgress) {
+                            val remMs = (track.durationMs - track.resumePositionMs).coerceAtLeast(0L)
+                            val remMins = kotlin.math.ceil(remMs / 60_000.0).toInt().coerceAtLeast(1)
+                            add("${remMins}m left")
+                        }
+                        if (track.hasLyrics) add("Lyrics")
+                    }
+                    Text(
+                        text = metaParts.joinToString(" • "),
+                        color = SubcolabColors.TextSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (isCurrent) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0x66000000)),
-                        contentAlignment = Alignment.Center,
-                    ) {
+
+                // 3-Dot Overflow Action Menu
+                Box {
+                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(36.dp)) {
                         Icon(
-                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = null,
-                            tint = Color.White,
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "Track options",
+                            tint = SubcolabColors.TextSecondary,
                             modifier = Modifier.size(20.dp),
                         )
                     }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Play Next") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onPlayNext()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Add to Up Next Queue") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onAddToQueue()
+                            },
+                        )
+                        if (!track.isPodcast) {
+                            DropdownMenuItem(
+                                text = { Text("Add to Playlist") },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onAddToPlaylist()
+                                },
+                            )
+                        }
+                        if (isInsidePlaylist) {
+                            DropdownMenuItem(
+                                text = { Text("Remove from Playlist") },
+                                leadingIcon = { Icon(Icons.Default.Close, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRemoveFromPlaylist()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("View Lyrics") },
+                            leadingIcon = { Icon(Icons.Default.Subtitles, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onViewLyrics()
+                            },
+                        )
+                        if (track.isPodcast) {
+                            DropdownMenuItem(
+                                text = { Text("Remove from Podcasts") },
+                                leadingIcon = { Icon(Icons.Default.MusicNote, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRemoveFromPodcasts()
+                                },
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Move to Podcasts") },
+                                leadingIcon = { Icon(Icons.Default.Podcasts, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onMoveToPodcasts()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("Don't show this audio here") },
+                            leadingIcon = { Icon(Icons.Default.VisibilityOff, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onHideTrack()
+                            },
+                        )
+                        if (track.packId != null) {
+                            DropdownMenuItem(
+                                text = { Text("Download Video") },
+                                leadingIcon = { Icon(Icons.Default.Videocam, contentDescription = null) },
+                                enabled = !isDownloadJobRunning,
+                                onClick = {
+                                    menuExpanded = false
+                                    onDownloadVideo()
+                                },
+                            )
+                        }
+                        if (!track.sourceUrl.isNullOrBlank()) {
+                            DropdownMenuItem(
+                                text = { Text("Copy Link") },
+                                leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onCopyLink()
+                                },
+                            )
+                        }
+                        if (track.packId != null) {
+                            DropdownMenuItem(
+                                text = { Text("Rename Track") },
+                                leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                                enabled = !isDownloadJobRunning,
+                                onClick = {
+                                    menuExpanded = false
+                                    onRename()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Delete Permanently", color = SubcolabColors.DangerRed) },
+                                leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed) },
+                                enabled = !isDownloadJobRunning,
+                                onClick = {
+                                    menuExpanded = false
+                                    onDelete()
+                                },
+                            )
+                        }
+                    }
                 }
             }
-
-            // Title + Artist / Quality / Duration
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = track.title,
-                    color = if (isCurrent) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary,
-                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            if (hasPodcastProgress) {
+                LinearProgressIndicator(
+                    progress = { podcastFraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.5.dp),
+                    color = SubcolabColors.GpuCyan,
+                    trackColor = SubcolabColors.BorderSubtle.copy(alpha = 0.35f),
                 )
-                val metaParts = buildList {
-                    track.artist?.takeIf { it.isNotBlank() }?.let { add(it) }
-                    if (!track.isFromSubcolab && !track.folderLabel.isNullOrBlank()) add(track.folderLabel)
-                    add(track.qualityLabel ?: track.ext.uppercase())
-                    if (track.durationMs > 0L) add(formatDurationMs(track.durationMs))
-                    if (track.hasLyrics) add("Lyrics")
-                }
-                Text(
-                    text = metaParts.joinToString(" • "),
-                    color = SubcolabColors.TextSecondary,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            // 3-Dot Overflow Action Menu
-            Box {
-                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "Track options",
-                        tint = SubcolabColors.TextSecondary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Play Next") },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onPlayNext()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Add to Up Next Queue") },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onAddToQueue()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Add to Playlist") },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onAddToPlaylist()
-                        },
-                    )
-                    if (isInsidePlaylist) {
-                        DropdownMenuItem(
-                            text = { Text("Remove from Playlist") },
-                            leadingIcon = { Icon(Icons.Default.Close, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onRemoveFromPlaylist()
-                            },
-                        )
-                    }
-                    DropdownMenuItem(
-                        text = { Text("View Lyrics") },
-                        leadingIcon = { Icon(Icons.Default.Subtitles, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onViewLyrics()
-                        },
-                    )
-                    if (track.packId != null) {
-                        DropdownMenuItem(
-                            text = { Text("Download Video") },
-                            leadingIcon = { Icon(Icons.Default.Videocam, contentDescription = null) },
-                            enabled = !isDownloadJobRunning,
-                            onClick = {
-                                menuExpanded = false
-                                onDownloadVideo()
-                            },
-                        )
-                    }
-                    if (!track.sourceUrl.isNullOrBlank()) {
-                        DropdownMenuItem(
-                            text = { Text("Copy Link") },
-                            leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onCopyLink()
-                            },
-                        )
-                    }
-                    if (track.packId != null) {
-                        DropdownMenuItem(
-                            text = { Text("Rename Track") },
-                            leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
-                            enabled = !isDownloadJobRunning,
-                            onClick = {
-                                menuExpanded = false
-                                onRename()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Delete Permanently", color = SubcolabColors.DangerRed) },
-                            leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed) },
-                            enabled = !isDownloadJobRunning,
-                            onClick = {
-                                menuExpanded = false
-                                onDelete()
-                            },
-                        )
-                    }
-                }
             }
         }
     }
@@ -1544,14 +1629,35 @@ fun NowPlayingSheetDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .pointerInput(Unit) {
+                    .pointerInput(activeTab) {
+                        var tab2HandlePull = 0f
                         detectVerticalDragGestures(
+                            onDragStart = { tab2HandlePull = 0f },
                             onVerticalDrag = { change, dragAmount ->
                                 change.consume()
-                                latestOnDragSheetDelta(dragAmount)
+                                if (activeTab == 2) {
+                                    tab2HandlePull = (tab2HandlePull + dragAmount).coerceAtLeast(0f)
+                                } else {
+                                    latestOnDragSheetDelta(dragAmount)
+                                }
                             },
-                            onDragEnd = { latestOnDragSheetEnd() },
-                            onDragCancel = { latestOnDragSheetEnd() },
+                            onDragEnd = {
+                                if (activeTab == 2) {
+                                    if (tab2HandlePull > 65f) {
+                                        activeTab = 0
+                                    }
+                                    tab2HandlePull = 0f
+                                } else {
+                                    latestOnDragSheetEnd()
+                                }
+                            },
+                            onDragCancel = {
+                                if (activeTab == 2) {
+                                    tab2HandlePull = 0f
+                                } else {
+                                    latestOnDragSheetEnd()
+                                }
+                            },
                         )
                     },
             ) {
@@ -2054,6 +2160,51 @@ fun NowPlayingSheetDialog(
                         val latestOnMove by rememberUpdatedState(onMoveQueueItem)
                         var draggedIndex by remember { mutableStateOf<Int?>(null) }
                         var dragOffsetY by remember { mutableFloatStateOf(0f) }
+                        var tab2OverscrollPull by remember { mutableFloatStateOf(0f) }
+
+                        val tab2NestedScroll = remember(queueListState) {
+                            object : NestedScrollConnection {
+                                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                                    if (available.y < 0f && tab2OverscrollPull > 0f) {
+                                        tab2OverscrollPull = (tab2OverscrollPull + available.y).coerceAtLeast(0f)
+                                    }
+                                    return Offset.Zero
+                                }
+
+                                override fun onPostScroll(
+                                    consumed: Offset,
+                                    available: Offset,
+                                    source: NestedScrollSource,
+                                ): Offset {
+                                    val atTop = queueListState.firstVisibleItemIndex == 0 &&
+                                        queueListState.firstVisibleItemScrollOffset == 0
+                                    if (draggedIndex == null && atTop && available.y > 0f) {
+                                        tab2OverscrollPull += available.y
+                                        if (tab2OverscrollPull > 95f) {
+                                            tab2OverscrollPull = 0f
+                                            activeTab = 0
+                                        }
+                                        return Offset(0f, available.y)
+                                    }
+                                    if (consumed.y != 0f || available.y < 0f) {
+                                        tab2OverscrollPull = 0f
+                                    }
+                                    return Offset.Zero
+                                }
+
+                                override suspend fun onPreFling(available: Velocity): Velocity {
+                                    val atTop = queueListState.firstVisibleItemIndex == 0 &&
+                                        queueListState.firstVisibleItemScrollOffset == 0
+                                    if (draggedIndex == null && (tab2OverscrollPull > 45f || (atTop && available.y > 800f))) {
+                                        tab2OverscrollPull = 0f
+                                        activeTab = 0
+                                        return available
+                                    }
+                                    tab2OverscrollPull = 0f
+                                    return Velocity.Zero
+                                }
+                            }
+                        }
 
                         val seenCounts = HashMap<String, Int>()
                         val keyedQueue = musicState.queue.map { item ->
@@ -2062,7 +2213,12 @@ fun NowPlayingSheetDialog(
                             "${item.id}#$occ" to item
                         }
 
-                        Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .nestedScroll(tab2NestedScroll),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
