@@ -84,15 +84,15 @@ class PartAAndPartBUpgradeTest {
         assertEquals(
             listOf(
                 "gemini-3.0-pro",
-                "gemini-2.5-flash",
                 "gemini-2.5-flash-lite",
+                "gemini-2.5-flash",
                 "gemini-2.5-flash-preview-04-17",
             ),
             models.map { it.id },
         )
         assertEquals(GeminiModelTier.NORMAL, models[0].tier)
-        assertEquals(GeminiModelTier.FLASH, models[1].tier)
-        assertEquals(GeminiModelTier.FLASH_LITE, models[2].tier)
+        assertEquals(GeminiModelTier.FLASH_LITE, models[1].tier)
+        assertEquals(GeminiModelTier.FLASH, models[2].tier)
     }
 
     @Test
