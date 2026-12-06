@@ -144,7 +144,9 @@ import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
 import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsVariant
+import com.subcolab.android.model.MediaClipDraftState
 import com.subcolab.android.model.MusicPlaybackState
+import com.subcolab.android.model.QueuePaginationHelpers
 import com.subcolab.android.model.SavePackStatus
 import com.subcolab.android.model.SavedPack
 import com.subcolab.android.model.SubtitleQualityMode
@@ -153,6 +155,7 @@ import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.model.WhisperLanguages
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
+import com.subcolab.android.ui.components.ClipSectionSelector
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.UrlUnwrapper
@@ -167,12 +170,14 @@ fun HomeScreen(
     selectedLang: String,
     selectedLocalVideoUri: String?,
     selectedLocalVideoName: String?,
+    clipDraft: MediaClipDraftState = MediaClipDraftState(),
     jobState: JobProgressState,
     authState: AuthUiState,
     settings: AppSettings,
     lastCrashText: String? = null,
     onUrlChange: (String) -> Unit,
     onSelectLang: (String) -> Unit,
+    onClipDraftChange: ((MediaClipDraftState) -> MediaClipDraftState) -> Unit = {},
     onStartWatchNowJob: () -> Unit,
     onStartDownloadJob: () -> Unit,
     onStartDirectVideoJob: (maxHeight: Int) -> Unit = {},
@@ -227,6 +232,7 @@ fun HomeScreen(
     onRenamePlaylist: (String, String) -> Boolean = { _, _ -> false },
     onDeletePlaylist: (String) -> Unit = {},
     onAddTrackToPlaylist: (String, String) -> Unit = { _, _ -> },
+    onAddTracksToPlaylist: (String, List<String>) -> Unit = { _, _ -> },
     onRemoveTrackFromPlaylist: (String, String) -> Unit = { _, _ -> },
     onDownloadVideoForAudioTrack: (String?) -> String? = { null },
     onResolveLyricsQuery: suspend (AudioTrackItem) -> ExtractedTrackQuery = {
@@ -237,6 +243,8 @@ fun HomeScreen(
     onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit = { _, _ -> },
     onGenerateWhisperLyrics: (AudioTrackItem) -> Unit = {},
     onStopWhisperLyrics: (String) -> Unit = {},
+    onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
+    onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
     onRescanAudioLibrary: () -> Unit = {},
     onAudioTabSelectedChange: (Boolean) -> Unit = {},
     libraryPrefs: LibraryPrefsState = LibraryPrefsState(),
@@ -610,6 +618,7 @@ fun HomeScreen(
                     selectedLang = selectedLang,
                     selectedLocalVideoUri = selectedLocalVideoUri,
                     selectedLocalVideoName = selectedLocalVideoName,
+                    clipDraft = clipDraft,
                     jobState = jobState,
                     authState = authState,
                     settings = settings,
@@ -619,6 +628,7 @@ fun HomeScreen(
                     completedVideoCount = videoPacks.size,
                     onUrlChange = onUrlChange,
                     onSelectLang = onSelectLang,
+                    onClipDraftChange = onClipDraftChange,
                     onOpenAllLanguages = {
                         languagePickerTargetForPack = null
                         showLanguagePickerDialog = true
@@ -703,6 +713,7 @@ fun HomeScreen(
                     onRenamePlaylist = onRenamePlaylist,
                     onDeletePlaylist = onDeletePlaylist,
                     onAddTrackToPlaylist = onAddTrackToPlaylist,
+                    onAddTracksToPlaylist = onAddTracksToPlaylist,
                     onRemoveTrackFromPlaylist = onRemoveTrackFromPlaylist,
                     onResolveLyricsQuery = onResolveLyricsQuery,
                     onLoadTrackLyricsState = onLoadTrackLyricsState,
@@ -710,6 +721,8 @@ fun HomeScreen(
                     onSetActiveLyricsVariant = onSetActiveLyricsVariant,
                     onGenerateWhisperLyrics = onGenerateWhisperLyrics,
                     onStopWhisperLyrics = onStopWhisperLyrics,
+                    onDeleteTrackLyrics = onDeleteTrackLyrics,
+                    onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
                     onMoveToPodcasts = onMoveTrackToPodcasts,
                     onRemoveFromPodcasts = onRemoveTrackFromPodcasts,
                     onHideTrack = onHideAudioTrack,
@@ -784,6 +797,8 @@ fun HomeScreen(
                     onSetActiveLyricsVariant = onSetActiveLyricsVariant,
                     onGenerateWhisperLyrics = onGenerateWhisperLyrics,
                     onStopWhisperLyrics = onStopWhisperLyrics,
+                    onDeleteTrackLyrics = onDeleteTrackLyrics,
+                    onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
                 )
             }
         }
@@ -1067,6 +1082,7 @@ private fun GeneralTabContent(
     selectedLang: String,
     selectedLocalVideoUri: String?,
     selectedLocalVideoName: String?,
+    clipDraft: MediaClipDraftState = MediaClipDraftState(),
     jobState: JobProgressState,
     authState: AuthUiState,
     settings: AppSettings,
@@ -1076,6 +1092,7 @@ private fun GeneralTabContent(
     completedVideoCount: Int,
     onUrlChange: (String) -> Unit,
     onSelectLang: (String) -> Unit,
+    onClipDraftChange: ((MediaClipDraftState) -> MediaClipDraftState) -> Unit = {},
     onOpenAllLanguages: () -> Unit,
     onStartWatchNowJob: () -> Unit,
     onStartDownloadJob: () -> Unit,
@@ -1108,6 +1125,15 @@ private fun GeneralTabContent(
     var quickTipsExpanded by remember { mutableStateOf(true) }
     var fallbackDismissedKey by remember { mutableStateOf<String?>(null) }
     var previousCardDismissed by remember { mutableStateOf(false) }
+    var visibleQueuedCount by remember { mutableIntStateOf(QueuePaginationHelpers.PAGE_SIZE) }
+    LaunchedEffect(jobState.queuedJobs.size) {
+        if (jobState.queuedJobs.size <= QueuePaginationHelpers.PAGE_SIZE) {
+            visibleQueuedCount = QueuePaginationHelpers.PAGE_SIZE
+        }
+    }
+    val visibleQueuedJobs = remember(jobState.queuedJobs, visibleQueuedCount) {
+        QueuePaginationHelpers.sliceVisible(jobState.queuedJobs, visibleQueuedCount)
+    }
     val needsOverlayPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
         !runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
 
@@ -1781,7 +1807,7 @@ private fun GeneralTabContent(
                 }
             }
         }
-        jobState.queuedJobs.forEachIndexed { idx, item ->
+        visibleQueuedJobs.forEachIndexed { idx, item ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
                 border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
@@ -1847,6 +1873,24 @@ private fun GeneralTabContent(
                         )
                     }
                 }
+            }
+        }
+
+        val remainingQueuedCount = (jobState.queuedJobs.size - visibleQueuedJobs.size).coerceAtLeast(0)
+        if (remainingQueuedCount > 0) {
+            val stepCount = minOf(QueuePaginationHelpers.PAGE_SIZE, remainingQueuedCount)
+            OutlinedButton(
+                onClick = { visibleQueuedCount += QueuePaginationHelpers.PAGE_SIZE },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.6f)),
+            ) {
+                Text(
+                    text = "Show more (+$stepCount of $remainingQueuedCount remaining)",
+                    color = SubcolabColors.GpuCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         }
 
@@ -1976,6 +2020,12 @@ private fun GeneralTabContent(
                     }
                 }
 
+                val (_, clipError) = clipDraft.resolve()
+                ClipSectionSelector(
+                    draft = clipDraft,
+                    onDraftChange = onClipDraftChange,
+                )
+
                 if (isRunning) {
                     Text(
                         text = "Job active — tapping Download or Watch Now adds this link to Queued No. ${jobState.queuedJobs.size + 1}.",
@@ -1990,7 +2040,7 @@ private fun GeneralTabContent(
                 ) {
                     OutlinedButton(
                         onClick = onStartDownloadJob,
-                        enabled = urlInput.isNotBlank(),
+                        enabled = urlInput.isNotBlank() && clipError == null,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 56.dp),
@@ -2026,7 +2076,7 @@ private fun GeneralTabContent(
 
                     Button(
                         onClick = onStartWatchNowJob,
-                        enabled = urlInput.isNotBlank(),
+                        enabled = urlInput.isNotBlank() && clipError == null,
                         modifier = Modifier
                             .weight(1.1f)
                             .heightIn(min = 56.dp),
@@ -2065,7 +2115,7 @@ private fun GeneralTabContent(
                 ) {
                     OutlinedButton(
                         onClick = { onStartDirectVideoJob(settings.defaultVideoMaxHeight) },
-                        enabled = urlInput.isNotBlank(),
+                        enabled = urlInput.isNotBlank() && clipError == null,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 42.dp),
@@ -2093,7 +2143,7 @@ private fun GeneralTabContent(
 
                     OutlinedButton(
                         onClick = onStartDirectAudioJob,
-                        enabled = urlInput.isNotBlank(),
+                        enabled = urlInput.isNotBlank() && clipError == null,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 42.dp),

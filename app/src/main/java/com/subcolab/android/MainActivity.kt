@@ -190,6 +190,7 @@ class MainActivity : ComponentActivity() {
                         val selectedLang by viewModel.selectedLang.collectAsState()
                         val selectedLocalVideoUri by viewModel.selectedLocalVideoUri.collectAsState()
                         val selectedLocalVideoName by viewModel.selectedLocalVideoName.collectAsState()
+                        val clipDraft by viewModel.clipDraft.collectAsState()
                         val jobState by viewModel.jobState.collectAsState()
                         val playerJobState by viewModel.playerState.collectAsState()
                         val liveSrtRevision by viewModel.liveSrtRevision.collectAsState()
@@ -284,12 +285,14 @@ class MainActivity : ComponentActivity() {
                                     selectedLang = selectedLang,
                                     selectedLocalVideoUri = selectedLocalVideoUri,
                                     selectedLocalVideoName = selectedLocalVideoName,
+                                    clipDraft = clipDraft,
                                     jobState = jobState,
                                     authState = authState,
                                     settings = settings,
                                     lastCrashText = lastCrashText,
                                     onUrlChange = viewModel::setUrlInput,
                                     onSelectLang = viewModel::setSelectedLang,
+                                    onClipDraftChange = viewModel::updateClipDraft,
                                     onStartWatchNowJob = viewModel::startWatchNowJob,
                                     onStartDownloadJob = { viewModel.startDownloadJob() },
                                     onStartDirectVideoJob = viewModel::startDirectVideoJob,
@@ -376,6 +379,7 @@ class MainActivity : ComponentActivity() {
                                     onRenamePlaylist = viewModel::renamePlaylist,
                                     onDeletePlaylist = viewModel::deletePlaylist,
                                     onAddTrackToPlaylist = viewModel::addTrackToPlaylist,
+                                    onAddTracksToPlaylist = viewModel::addTracksToPlaylist,
                                     onRemoveTrackFromPlaylist = viewModel::removeTrackFromPlaylist,
                                     onDownloadVideoForAudioTrack = viewModel::downloadVideoForAudioTrack,
                                     onResolveLyricsQuery = viewModel::resolveLyricsQuery,
@@ -384,6 +388,8 @@ class MainActivity : ComponentActivity() {
                                     onSetActiveLyricsVariant = viewModel::setActiveLyricsVariant,
                                     onGenerateWhisperLyrics = viewModel::generateWhisperLyrics,
                                     onStopWhisperLyrics = viewModel::stopWhisperLyrics,
+                                    onDeleteTrackLyrics = viewModel::deleteTrackLyrics,
+                                    onAddTranslationAndTranslitToLyrics = viewModel::addTranslationAndTransliterationToLyrics,
                                     onRescanAudioLibrary = viewModel::rescanAudioLibrary,
                                     onAudioTabSelectedChange = { selected ->
                                         isAudioTabSelectedInHome = selected

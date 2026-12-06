@@ -390,6 +390,74 @@ class GeminiClient(
         }
     }
 
+    /**
+     * Translates + romanizes existing lyric lines (timed OR untimed) keyed strictly by line index,
+     * never touching timestamps. Batches in 45-line groups for long songs.
+     */
+    suspend fun translateAndTransliterateLinesTextOnly(
+        apiKey: String,
+        qualityMode: SubtitleQualityMode,
+        trackTitle: String,
+        lines: List<String>,
+        onStatus: (String) -> Unit = {},
+    ): Result<Map<Int, Pair<String, String>>> {
+        if (lines.isEmpty()) return Result.failure(IllegalArgumentException("No lyrics lines to translate"))
+        val combined = LinkedHashMap<Int, Pair<String, String>>(lines.size)
+        val batchSize = 45
+        var start = 0
+        while (start < lines.size) {
+            val end = minOf(lines.size, start + batchSize)
+            val linesBlock = (start until end).joinToString("\n") { idx ->
+                "$idx|${lines[idx].replace("\n", " ").trim()}"
+            }
+            val prompt = """
+                Translate and transliterate song lyrics for "$trackTitle".
+                Each input row is `idx|original_line`:
+                $linesBlock
+
+                Return JSON `lines` containing ONE entry for EVERY `idx` in this batch:
+                - `idx`: exact integer `idx` from the input
+                - `english`: accurate, natural English translation (if already English, return clean English)
+                - `transliteration`: phonetic Latin romanization of `original_line` (or "" if `original_line` already uses Latin script)
+            """.trimIndent()
+
+            val batchResult = executeCascade(
+                apiKey = apiKey,
+                qualityMode = qualityMode,
+                promptText = prompt,
+                audioBase64 = null,
+                audioMimeType = null,
+                responseSchema = buildLyricsLinesEnrichSchema(),
+                onStatus = { status -> onStatus("Gemini AI (lines ${start + 1}–$end): $status") },
+            ) { modelText ->
+                val parsed = parseLyricsLineEnrichments(modelText, json = json)
+                if (parsed.isEmpty()) throw IllegalStateException("Empty lyric enrichment output")
+                parsed
+            }
+            if (batchResult.isFailure) {
+                return Result.failure(batchResult.exceptionOrNull()!!)
+            }
+            combined.putAll(batchResult.getOrThrow())
+            start = end
+        }
+        return Result.success(combined)
+    }
+
+    private fun parseLyricsLineEnrichments(rawText: String, json: Json): Map<Int, Pair<String, String>> {
+        val cleaned = stripJsonFence(rawText)
+        val root = json.parseToJsonElement(cleaned).jsonObject
+        val arr = root["lines"]?.jsonArray ?: return emptyMap()
+        val out = LinkedHashMap<Int, Pair<String, String>>(arr.size)
+        for (el in arr) {
+            val obj = el.jsonObject
+            val idx = obj["idx"]?.jsonPrimitive?.intOrNull ?: continue
+            val en = obj["english"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val tr = obj["transliteration"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            out[idx] = en to tr
+        }
+        return out
+    }
+
     private suspend fun <T> executeCascade(
         apiKey: String,
         qualityMode: SubtitleQualityMode,
@@ -619,6 +687,34 @@ class GeminiClient(
             }
         }
         put("required", JsonArray(listOf(JsonPrimitive("cues"))))
+    }
+
+    private fun buildLyricsLinesEnrichSchema(): JsonObject = buildJsonObject {
+        put("type", "OBJECT")
+        putJsonObject("properties") {
+            putJsonObject("lines") {
+                put("type", "ARRAY")
+                putJsonObject("items") {
+                    put("type", "OBJECT")
+                    putJsonObject("properties") {
+                        putJsonObject("idx") { put("type", "INTEGER") }
+                        putJsonObject("english") { put("type", "STRING") }
+                        putJsonObject("transliteration") { put("type", "STRING") }
+                    }
+                    put(
+                        "required",
+                        JsonArray(
+                            listOf(
+                                JsonPrimitive("idx"),
+                                JsonPrimitive("english"),
+                                JsonPrimitive("transliteration"),
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
+        put("required", JsonArray(listOf(JsonPrimitive("lines"))))
     }
 
     private class GeminiHttpException(

@@ -3,6 +3,7 @@ package com.subcolab.android.media
 import android.content.Context
 import com.subcolab.android.model.AudioFormatOption
 import com.subcolab.android.model.AudioQualityPreference
+import com.subcolab.android.model.MediaClipSection
 import com.subcolab.android.model.SubtitleCue
 import com.subcolab.android.model.VideoChunkInfo
 import com.subcolab.android.util.AppLogger
@@ -1683,6 +1684,7 @@ class StreamExtractor {
         destDir: File,
         cookiesFile: File?,
         processId: String = "relay_audio",
+        clipSection: MediaClipSection? = null,
     ): File = withContext(Dispatchers.IO) {
         waitForAnyPendingUpdate()
         destDir.mkdirs()
@@ -1691,6 +1693,7 @@ class StreamExtractor {
         val isYt = isYouTubeUrl(url)
         val clients = if (isYt) FAST_CLIENTS else listOf("default")
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
+        val sectionArg = clipSection?.toYtDlpSectionArg()
         var lastError: Throwable? = null
 
         val selectors = listOf(
@@ -1724,6 +1727,7 @@ class StreamExtractor {
                     if (attempt.forceIpv4) addOption("--force-ipv4")
                     if (!isYt) addOption("--geo-bypass")
                     if (attempt.desktopUa) addOption("--user-agent", DESKTOP_USER_AGENT)
+                    if (sectionArg != null) addOption("--download-sections", sectionArg)
                     addOption("-f", attempt.fmt)
                     addOption("-o", outTemplate)
                     if (attempt.client != "default") {
@@ -1750,6 +1754,7 @@ class StreamExtractor {
         cookiesFile: File?,
         maxHeight: Int = 720,
         processId: String = "save_mp4",
+        clipSection: MediaClipSection? = null,
         onTransferProgress: ((YtDlpTransferProgress) -> Unit)? = null,
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): File = withContext(Dispatchers.IO) {
@@ -1758,6 +1763,7 @@ class StreamExtractor {
         val isYt = isYouTubeUrl(url)
         val clients = if (isYt) FAST_CLIENTS else listOf("default")
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
+        val sectionArg = clipSection?.toYtDlpSectionArg()
         var lastError: Throwable? = null
 
         val h = maxHeight.coerceIn(360, 1080)
@@ -1783,7 +1789,7 @@ class StreamExtractor {
 
         for (attempt in attempts) {
             if (outputMp4.exists()) outputMp4.delete()
-            AppLogger.i(TAG, "Starting MP4 download client=${attempt.client} maxH=$h ipv4=${attempt.forceIpv4} ua=${attempt.desktopUa}")
+            AppLogger.i(TAG, "Starting MP4 download client=${attempt.client} maxH=$h ipv4=${attempt.forceIpv4} ua=${attempt.desktopUa} section=${sectionArg ?: "full"}")
             val result = runCatching {
                 val req = YoutubeDLRequest(url).apply {
                     addOption("--no-playlist")
@@ -1799,6 +1805,7 @@ class StreamExtractor {
                     if (attempt.forceIpv4) addOption("--force-ipv4")
                     if (!isYt) addOption("--geo-bypass")
                     if (attempt.desktopUa) addOption("--user-agent", DESKTOP_USER_AGENT)
+                    if (sectionArg != null) addOption("--download-sections", sectionArg)
                     addOption("-f", attempt.fmt)
                     addOption("--merge-output-format", "mp4")
                     addOption("-o", outputMp4.absolutePath)
@@ -1973,6 +1980,7 @@ class StreamExtractor {
         qualityPreference: AudioQualityPreference = AudioQualityPreference.BEST_OPUS,
         preferredFormatId: String? = null,
         processId: String = "save_audio",
+        clipSection: MediaClipSection? = null,
         onTransferProgress: ((YtDlpTransferProgress) -> Unit)? = null,
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): File = withContext(Dispatchers.IO) {
@@ -1983,6 +1991,7 @@ class StreamExtractor {
         val isYt = isYouTubeUrl(url)
         val clients = if (isYt) FAST_CLIENTS else listOf("default")
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
+        val sectionArg = clipSection?.toYtDlpSectionArg()
         var lastError: Throwable? = null
 
         val autoSelector = selectorForAudioPreference(qualityPreference)
@@ -2006,7 +2015,7 @@ class StreamExtractor {
         for (attempt in attempts) {
             currentCoroutineContext().ensureActive()
             outputDir.listFiles()?.filter { it.name.startsWith("raw_audio_") }?.forEach { it.delete() }
-            AppLogger.i(TAG, "Downloading audio track client=${attempt.client} pref=${qualityPreference.name} fmt=${attempt.fmt.take(40)} ipv4=${attempt.forceIpv4}")
+            AppLogger.i(TAG, "Downloading audio track client=${attempt.client} pref=${qualityPreference.name} fmt=${attempt.fmt.take(40)} ipv4=${attempt.forceIpv4} section=${sectionArg ?: "full"}")
             val result = runCatching {
                 val outTemplate = File(outputDir, "raw_audio_track.%(ext)s").absolutePath
                 val req = YoutubeDLRequest(url).apply {
@@ -2023,6 +2032,7 @@ class StreamExtractor {
                     if (attempt.forceIpv4) addOption("--force-ipv4")
                     if (!isYt) addOption("--geo-bypass")
                     if (attempt.desktopUa) addOption("--user-agent", DESKTOP_USER_AGENT)
+                    if (sectionArg != null) addOption("--download-sections", sectionArg)
                     addOption("-f", attempt.fmt)
                     addOption("-o", outTemplate)
                     if (attempt.client != "default") {

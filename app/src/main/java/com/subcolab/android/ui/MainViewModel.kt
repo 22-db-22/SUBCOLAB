@@ -22,6 +22,8 @@ import com.subcolab.android.model.JobProgressState
 import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
+import com.subcolab.android.model.MediaClipDraftState
+import com.subcolab.android.model.MediaClipSection
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.ProcessingEngine
 import com.subcolab.android.model.SavedAudioFolder
@@ -126,12 +128,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedLocalVideoName = MutableStateFlow(coordinator.state.value.selectedLocalVideoName)
     val selectedLocalVideoName: StateFlow<String?> = _selectedLocalVideoName.asStateFlow()
 
+    private val _clipDraft = MutableStateFlow(MediaClipDraftState())
+    val clipDraft: StateFlow<MediaClipDraftState> = _clipDraft.asStateFlow()
+
+    fun updateClipDraft(transform: (MediaClipDraftState) -> MediaClipDraftState) {
+        _clipDraft.update(transform)
+    }
+
     fun setUrlInput(raw: String) {
         _urlInput.value = raw
     }
 
     fun setSelectedLang(langCodeOrName: String) {
         _selectedLang.value = langCodeOrName.ifBlank { "auto" }
+    }
+
+    private fun validatedClipSectionOrNull(): MediaClipSection? {
+        val (section, error) = _clipDraft.value.resolve()
+        return if (error == null) section else null
     }
 
     fun startTranslationJob(workflowMode: WorkflowMode = WorkflowMode.WATCH_NOW) {
@@ -152,6 +166,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 qualityMode = s.subtitleQualityMode,
             ),
             videoMaxHeight = s.defaultVideoMaxHeight,
+            clipSection = validatedClipSectionOrNull(),
         )
     }
 
@@ -175,6 +190,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 qualityMode = s.subtitleQualityMode,
             ),
             videoMaxHeight = maxHeight,
+            clipSection = validatedClipSectionOrNull(),
         )
     }
 
@@ -186,6 +202,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             fromExternalShare = false,
             reusePreviousCache = false,
             videoMaxHeight = maxHeight,
+            clipSection = validatedClipSectionOrNull(),
         )
     }
 
@@ -196,6 +213,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             workflowMode = WorkflowMode.DIRECT_AUDIO_ONLY,
             fromExternalShare = false,
             reusePreviousCache = false,
+            clipSection = validatedClipSectionOrNull(),
         )
     }
 
@@ -333,6 +351,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addTrackToPlaylist(playlistId: String, trackId: String) {
         coordinator.addTrackToPlaylist(playlistId, trackId)
+    }
+
+    fun addTracksToPlaylist(playlistId: String, trackIds: List<String>) {
+        coordinator.addTracksToPlaylist(playlistId, trackIds)
     }
 
     fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
@@ -531,6 +553,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             coordinator.cancelWhisperLyrics()
+        }
+    }
+
+    fun deleteTrackLyrics(track: AudioTrackItem) {
+        whisperJobs.remove(track.id)?.cancel()
+        viewModelScope.launch {
+            val cleared = LyricsResolver.deleteTrackLyrics(app, track)
+            _trackLyricsStates.update { map ->
+                map + (track.id to cleared)
+            }
+        }
+    }
+
+    fun addTranslationAndTransliterationToLyrics(track: AudioTrackItem) {
+        val curState = _trackLyricsStates.value[track.id] ?: return
+        if (curState.isEnrichingLyrics || curState.isGeneratingWhisper) return
+        val baseLines = curState.variantLines[LyricsVariant.ORIGINAL]?.takeIf { it.isNotEmpty() }
+            ?: curState.currentLines
+        if (baseLines.isEmpty()) return
+
+        viewModelScope.launch {
+            _trackLyricsStates.update { map ->
+                val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                map + (
+                    track.id to cur.copy(
+                        isEnrichingLyrics = true,
+                        enrichStatusText = "Translating & transliterating lyrics...",
+                        errorMessage = null,
+                    )
+                )
+            }
+            val res = coordinator.enrichExistingLyricsForTrack(
+                track = track,
+                originalLines = baseLines,
+                onProgress = { msg ->
+                    _trackLyricsStates.update { map ->
+                        val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                        map + (track.id to cur.copy(isEnrichingLyrics = true, enrichStatusText = msg))
+                    }
+                },
+            )
+            res.onSuccess { enrichedState ->
+                _trackLyricsStates.update { map ->
+                    map + (
+                        track.id to enrichedState.copy(
+                            isEnrichingLyrics = false,
+                            enrichStatusText = null,
+                            errorMessage = null,
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _trackLyricsStates.update { map ->
+                    val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                    map + (
+                        track.id to cur.copy(
+                            isEnrichingLyrics = false,
+                            enrichStatusText = null,
+                            errorMessage = err.message ?: "Failed to translate lyrics.",
+                        )
+                    )
+                }
+            }
         }
     }
 

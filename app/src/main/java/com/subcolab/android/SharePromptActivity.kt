@@ -26,7 +26,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
@@ -75,11 +77,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.subcolab.android.media.LocalAudioExtractor
 import com.subcolab.android.media.LocalMediaProbe
+import com.subcolab.android.model.MediaClipDraftState
+import com.subcolab.android.model.MediaClipSection
 import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.model.WhisperLanguages
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
+import com.subcolab.android.ui.components.ClipSectionSelector
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.ui.theme.SubcolabTheme
 import com.subcolab.android.util.UrlUnwrapper
@@ -219,7 +224,7 @@ class SharePromptActivity : ComponentActivity() {
                             defaultQualityMode = settings.subtitleQualityMode,
                             audioQualityLabel = settings.audioQualityPreference.label,
                             onCancel = { finish() },
-                            onStart = { selectedOptions, workflowMode, videoMaxHeight ->
+                            onStart = { selectedOptions, workflowMode, videoMaxHeight, clipSection ->
                                 val queuePos = app.coordinator.startUrlJob(
                                     rawUrl = cleanUrl,
                                     sourceLang = selectedOptions.sourceLang,
@@ -228,6 +233,7 @@ class SharePromptActivity : ComponentActivity() {
                                     reusePreviousCache = false,
                                     subtitleOptions = selectedOptions,
                                     videoMaxHeight = videoMaxHeight,
+                                    clipSection = clipSection,
                                 )
                                 when {
                                     queuePos > 0 -> queuedNoticePosition = queuePos
@@ -596,7 +602,7 @@ private fun ShareOverlayCard(
     defaultQualityMode: SubtitleQualityMode,
     audioQualityLabel: String,
     onCancel: () -> Unit,
-    onStart: (SubtitleRetranslateOptions, WorkflowMode, Int) -> Unit,
+    onStart: (SubtitleRetranslateOptions, WorkflowMode, Int, MediaClipSection?) -> Unit,
 ) {
     var selectedLang by remember { mutableStateOf(initialLang) }
     var modelId by remember { mutableStateOf(WhisperModels.normalize(defaultModelId)) }
@@ -604,6 +610,8 @@ private fun ShareOverlayCard(
     var cleanAudio by remember { mutableStateOf(defaultCleanAudio) }
     var vocalBoost by remember { mutableStateOf(defaultVocalBoost) }
     var highPrecisionBeam by remember { mutableStateOf(defaultHighPrecisionBeam) }
+    var clipDraft by remember { mutableStateOf(MediaClipDraftState()) }
+    val (resolvedClipSection, clipError) = clipDraft.resolve()
     var showLanguagePicker by remember { mutableStateOf(false) }
     var selectedVideoHeight by remember {
         mutableIntStateOf(defaultVideoMaxHeight.takeIf { it in listOf(480, 720, 1080) } ?: 720)
@@ -731,7 +739,10 @@ private fun ShareOverlayCard(
             ) { page ->
                 if (page == 0) {
                     Column(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 520.dp)
+                            .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
                         // Language Header + Single-Row Chips (Auto, Chinese, Korean, Jap)
@@ -913,6 +924,12 @@ private fun ShareOverlayCard(
                             onCheckedChange = { highPrecisionBeam = it },
                         )
 
+                        ClipSectionSelector(
+                            draft = clipDraft,
+                            onDraftChange = { transform -> clipDraft = transform(clipDraft) },
+                            compact = true,
+                        )
+
                         HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.45f))
 
                         // Download / Watch Now
@@ -921,7 +938,15 @@ private fun ShareOverlayCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             OutlinedButton(
-                                onClick = { onStart(buildOptions(), WorkflowMode.DOWNLOAD_AND_TRANSLATE, selectedVideoHeight) },
+                                onClick = {
+                                    onStart(
+                                        buildOptions(),
+                                        WorkflowMode.DOWNLOAD_AND_TRANSLATE,
+                                        selectedVideoHeight,
+                                        resolvedClipSection,
+                                    )
+                                },
+                                enabled = clipError == null,
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp),
@@ -955,7 +980,15 @@ private fun ShareOverlayCard(
                                 }
                             }
                             Button(
-                                onClick = { onStart(buildOptions(), WorkflowMode.WATCH_NOW, selectedVideoHeight) },
+                                onClick = {
+                                    onStart(
+                                        buildOptions(),
+                                        WorkflowMode.WATCH_NOW,
+                                        selectedVideoHeight,
+                                        resolvedClipSection,
+                                    )
+                                },
+                                enabled = clipError == null,
                                 modifier = Modifier
                                     .weight(1.05f)
                                     .heightIn(min = 48.dp),
@@ -994,7 +1027,10 @@ private fun ShareOverlayCard(
                 } else {
                     // Tab 2: Direct Video (with Audio) / Audio Only (Music Track) — strictly phone network, no Colab
                     Column(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 520.dp)
+                            .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Surface(
@@ -1051,11 +1087,23 @@ private fun ShareOverlayCard(
                             }
                         }
 
+                        ClipSectionSelector(
+                            draft = clipDraft,
+                            onDraftChange = { transform -> clipDraft = transform(clipDraft) },
+                            compact = true,
+                        )
+
                         // Download Video Only (With Audio Always)
                         Button(
                             onClick = {
-                                onStart(buildOptions(), WorkflowMode.DIRECT_VIDEO_ONLY, selectedVideoHeight)
+                                onStart(
+                                    buildOptions(),
+                                    WorkflowMode.DIRECT_VIDEO_ONLY,
+                                    selectedVideoHeight,
+                                    resolvedClipSection,
+                                )
                             },
+                            enabled = clipError == null,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(46.dp),
@@ -1082,8 +1130,14 @@ private fun ShareOverlayCard(
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Button(
                                 onClick = {
-                                    onStart(buildOptions(), WorkflowMode.DIRECT_AUDIO_ONLY, 720)
+                                    onStart(
+                                        buildOptions(),
+                                        WorkflowMode.DIRECT_AUDIO_ONLY,
+                                        720,
+                                        resolvedClipSection,
+                                    )
                                 },
+                                enabled = clipError == null,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp),

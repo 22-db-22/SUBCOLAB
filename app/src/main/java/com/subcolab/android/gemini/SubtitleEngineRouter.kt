@@ -320,6 +320,23 @@ class SubtitleEngineRouter(
         )
     }
 
+    suspend fun tryTranslateAndTransliterateExistingLines(
+        lines: List<String>,
+        trackTitle: String,
+        qualityMode: SubtitleQualityMode,
+        onStatus: (String) -> Unit = {},
+    ): Result<Map<Int, Pair<String, String>>> {
+        val apiKey = settingsRepo.getGeminiApiKey()
+            ?: return Result.failure(IllegalStateException("No Gemini API key configured"))
+        return geminiClient.translateAndTransliterateLinesTextOnly(
+            apiKey = apiKey,
+            qualityMode = qualityMode,
+            trackTitle = trackTitle,
+            lines = lines,
+            onStatus = onStatus,
+        )
+    }
+
     private fun estimateAudioDurationSec(file: File): Double {
         return runCatching {
             val retriever = android.media.MediaMetadataRetriever()

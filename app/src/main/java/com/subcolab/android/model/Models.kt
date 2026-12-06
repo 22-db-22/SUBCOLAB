@@ -358,6 +358,144 @@ data class SubtitleRetranslateOptions(
 )
 
 @Serializable
+data class MediaClipSection(
+    val startSec: Int? = null,
+    val endSec: Int? = null,
+) {
+    val hasBounds: Boolean
+        get() = startSec != null || endSec != null
+
+    val isValid: Boolean
+        get() {
+            val s = startSec
+            val e = endSec
+            if (s != null && s < 0) return false
+            if (e != null && e <= 0) return false
+            if (s != null && e != null && e <= s) return false
+            return true
+        }
+
+    fun toYtDlpSectionArg(): String? {
+        if (!hasBounds || !isValid) return null
+        val startPart = startSec?.let { formatHms(it) } ?: "00:00:00"
+        val endPart = endSec?.let { formatHms(it) } ?: "inf"
+        return "*$startPart-$endPart"
+    }
+
+    fun displaySummary(): String {
+        if (!hasBounds || !isValid) return ""
+        val s = startSec?.let { formatHms(it) } ?: "Start"
+        val e = endSec?.let { formatHms(it) } ?: "End"
+        return "$s – $e"
+    }
+
+    companion object {
+        fun formatHms(totalSeconds: Int): String {
+            val clamped = totalSeconds.coerceAtLeast(0)
+            val h = clamped / 3600
+            val m = (clamped % 3600) / 60
+            val s = clamped % 60
+            return java.lang.String.format(java.util.Locale.US, "%02d:%02d:%02d", h, m, s)
+        }
+
+        private fun parseGroupSeconds(
+            hrRaw: String,
+            minRaw: String,
+            secRaw: String,
+            label: String,
+        ): Pair<Int?, String?> {
+            val hStr = hrRaw.trim()
+            val mStr = minRaw.trim()
+            val sStr = secRaw.trim()
+            if (hStr.isEmpty() && mStr.isEmpty() && sStr.isEmpty()) {
+                return null to null
+            }
+            val h = if (hStr.isEmpty()) 0 else hStr.toIntOrNull()
+                ?: return null to "$label hours must be a number"
+            val m = if (mStr.isEmpty()) 0 else mStr.toIntOrNull()
+                ?: return null to "$label minutes must be a number"
+            val s = if (sStr.isEmpty()) 0 else sStr.toIntOrNull()
+                ?: return null to "$label seconds must be a number"
+            if (h < 0 || m < 0 || s < 0) {
+                return null to "$label time cannot be negative"
+            }
+            if (m >= 60 || s >= 60) {
+                return null to "$label Min and Sec must be 0–59"
+            }
+            return ((h * 3600) + (m * 60) + s) to null
+        }
+
+        fun validateDraft(
+            enabled: Boolean,
+            startH: String,
+            startM: String,
+            startS: String,
+            endH: String,
+            endM: String,
+            endS: String,
+        ): Pair<MediaClipSection?, String?> {
+            if (!enabled) return null to null
+            val (startSec, startErr) = parseGroupSeconds(startH, startM, startS, "Start")
+            if (startErr != null) return null to startErr
+            val (endSec, endErr) = parseGroupSeconds(endH, endM, endS, "End")
+            if (endErr != null) return null to endErr
+
+            if (startSec == null && endSec == null) {
+                return null to null
+            }
+            if (endSec != null && endSec <= 0) {
+                return null to "End time must be greater than 0"
+            }
+            if (startSec != null && endSec != null && endSec <= startSec) {
+                return null to "End time must be after Start time"
+            }
+            return MediaClipSection(startSec = startSec, endSec = endSec) to null
+        }
+    }
+}
+
+data class MediaClipDraftState(
+    val enabled: Boolean = false,
+    val startH: String = "",
+    val startM: String = "",
+    val startS: String = "",
+    val endH: String = "",
+    val endM: String = "",
+    val endS: String = "",
+) {
+    fun resolve(): Pair<MediaClipSection?, String?> = MediaClipSection.validateDraft(
+        enabled = enabled,
+        startH = startH,
+        startM = startM,
+        startS = startS,
+        endH = endH,
+        endM = endM,
+        endS = endS,
+    )
+}
+
+object QueuePaginationHelpers {
+    const val PAGE_SIZE = 20
+
+    fun sliceVisible(jobs: List<QueuedJobItem>, visibleLimit: Int): List<QueuedJobItem> {
+        if (jobs.isEmpty()) return emptyList()
+        return jobs.take(visibleLimit.coerceAtLeast(PAGE_SIZE))
+    }
+
+    fun mergeUniquePlaylistTracks(existingIds: List<String>, newTrackIds: List<String>): List<String> {
+        if (newTrackIds.isEmpty()) return existingIds
+        val seen = existingIds.toHashSet()
+        val additions = ArrayList<String>(newTrackIds.size)
+        for (id in newTrackIds) {
+            if (id.isNotBlank() && seen.add(id)) {
+                additions.add(id)
+            }
+        }
+        return if (additions.isEmpty()) existingIds else existingIds + additions
+    }
+}
+
+@Serializable
 data class QueuedJobItem(
     val queueId: String,
     val rawUrl: String,
@@ -373,6 +511,7 @@ data class QueuedJobItem(
     val playlistItemIndex: Int = 0,
     val playlistItemTotal: Int = 0,
     val enqueuedAtMs: Long = System.currentTimeMillis(),
+    val clipSection: MediaClipSection? = null,
 )
 
 data class ReadyQueuedOffer(
@@ -570,10 +709,12 @@ data class TrackLyricsState(
     val isLoading: Boolean = false,
     val isSearchingOnline: Boolean = false,
     val isGeneratingWhisper: Boolean = false,
+    val isEnrichingLyrics: Boolean = false,
     val notFoundOnline: Boolean = false,
     val sourceLabel: String? = null,
     val errorMessage: String? = null,
     val whisperStatusText: String? = null,
+    val enrichStatusText: String? = null,
     val activeVariant: LyricsVariant = LyricsVariant.ORIGINAL,
     val variantLines: Map<LyricsVariant, List<LyricsLine>> = emptyMap(),
 ) {
