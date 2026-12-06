@@ -4,13 +4,18 @@ import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.gemini.GeminiClient
 import com.subcolab.android.gemini.GeminiModelRegistry
 import com.subcolab.android.media.StreamExtractor
+import com.subcolab.android.model.AppSettings
 import com.subcolab.android.model.AudioBrowseMode
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.GeminiCooldownReason
 import com.subcolab.android.model.GeminiModelCooldown
 import com.subcolab.android.model.GeminiModelInfo
 import com.subcolab.android.model.GeminiModelTier
+import com.subcolab.android.model.SettingsCategoryId
+import com.subcolab.android.model.SettingsSearchCatalog
 import com.subcolab.android.model.SubtitleQualityMode
+import com.subcolab.android.model.ThemeMode
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -289,5 +294,67 @@ class PartAAndPartBUpgradeTest {
         assertEquals(listOf("s1"), musicOnly.map { it.id })
         assertEquals(listOf("p1"), podcastsOnly.map { it.id })
         assertTrue(AudioBrowseMode.entries.contains(AudioBrowseMode.PODCASTS))
+    }
+
+    @Test
+    fun `AppSettings preserves legacy defaults even when deserializing older JSON`() {
+        val defaults = AppSettings()
+        assertEquals("auto", defaults.defaultSourceLang)
+        assertTrue(defaults.autoOpenPlayerOnReady)
+        assertEquals(720, defaults.defaultVideoMaxHeight)
+        assertFalse(defaults.defaultVocalBoost)
+        assertFalse(defaults.defaultHighPrecisionBeam)
+        assertFalse(defaults.defaultIncludeOriginalSubs)
+        assertEquals(10, defaults.playerSeekStepSec)
+        assertTrue(defaults.floatingMusicBarEnabled)
+        assertTrue(defaults.podcastAutoResumeEnabled)
+        assertEquals(ThemeMode.SYSTEM, defaults.themeMode)
+
+        val legacyJson = """
+            {
+              "cleanAudio": true,
+              "subtitleFontSize": 50
+            }
+        """.trimIndent()
+        val parser = Json {
+            ignoreUnknownKeys = true
+            coerceInputValues = true
+        }
+        val decoded = parser.decodeFromString<AppSettings>(legacyJson)
+        assertTrue(decoded.cleanAudio)
+        assertEquals(50, decoded.subtitleFontSize)
+        assertEquals("auto", decoded.defaultSourceLang)
+        assertTrue(decoded.autoOpenPlayerOnReady)
+        assertEquals(720, decoded.defaultVideoMaxHeight)
+        assertEquals(10, decoded.playerSeekStepSec)
+        assertTrue(decoded.floatingMusicBarEnabled)
+        assertTrue(decoded.podcastAutoResumeEnabled)
+    }
+
+    @Test
+    fun `SettingsSearchCatalog filters categories and individual items accurately`() {
+        assertEquals(SettingsCategoryId.entries, SettingsSearchCatalog.visibleCategories(""))
+
+        val displayCats = SettingsSearchCatalog.visibleCategories("display")
+        assertTrue(SettingsCategoryId.DISPLAY_AND_SUBTITLES in displayCats)
+        val displayAllKeys = SettingsSearchCatalog.visibleItemKeysForCategory(SettingsCategoryId.DISPLAY_AND_SUBTITLES, "display")
+        assertTrue("app_theme" in displayAllKeys)
+        assertTrue("player_seek_step" in displayAllKeys)
+
+        val beamCats = SettingsSearchCatalog.visibleCategories("beam")
+        assertEquals(listOf(SettingsCategoryId.VIDEO_AND_TRANSLATION), beamCats)
+        assertEquals(
+            setOf("high_precision_beam"),
+            SettingsSearchCatalog.visibleItemKeysForCategory(SettingsCategoryId.VIDEO_AND_TRANSLATION, "beam"),
+        )
+
+        val opacityCats = SettingsSearchCatalog.visibleCategories("floating opacity")
+        assertEquals(listOf(SettingsCategoryId.DISPLAY_AND_SUBTITLES), opacityCats)
+        assertEquals(
+            setOf("floating_bar_opacity"),
+            SettingsSearchCatalog.visibleItemKeysForCategory(SettingsCategoryId.DISPLAY_AND_SUBTITLES, "floating opacity"),
+        )
+
+        assertTrue(SettingsSearchCatalog.visibleCategories("nonexistent_xyz_setting").isEmpty())
     }
 }

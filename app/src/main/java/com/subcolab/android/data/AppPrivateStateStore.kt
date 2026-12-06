@@ -276,6 +276,16 @@ class AppPrivateStateStore(private val context: Context) {
         }
     }
 
+    fun unhideAllAudioTracks(): Int {
+        var clearedCount = 0
+        updateLibraryPrefs { cur ->
+            if (cur.hiddenAudioKeys.isEmpty()) return@updateLibraryPrefs cur
+            clearedCount = cur.hiddenAudioKeys.size
+            cur.copy(hiddenAudioKeys = emptySet())
+        }
+        return clearedCount
+    }
+
     fun getPodcastResume(keys: Set<String>): PodcastResumeState? {
         val map = _libraryPrefs.value.podcastResume
         return keys.firstNotNullOfOrNull { map[it] }
@@ -322,6 +332,13 @@ class AppPrivateStateStore(private val context: Context) {
             if (id in cur.dismissedBannerIds) return@updateLibraryPrefs cur
             val bounded = (cur.dismissedBannerIds + id).toList().takeLast(60).toSet()
             cur.copy(dismissedBannerIds = bounded)
+        }
+    }
+
+    fun clearDismissedBanners() {
+        updateLibraryPrefs { cur ->
+            if (cur.dismissedBannerIds.isEmpty()) return@updateLibraryPrefs cur
+            cur.copy(dismissedBannerIds = emptySet())
         }
     }
 

@@ -672,7 +672,7 @@ fun HomeScreen(
                                 videoResolutionDialogPack = pack
                             }
                         } else if (!pack.isLocalVideo) {
-                            onRedownloadPackVideo(pack.effectiveId, 720)
+                            onRedownloadPackVideo(pack.effectiveId, settings.defaultVideoMaxHeight)
                         }
                     },
                     onClickSubtitles = { pack ->
@@ -793,6 +793,7 @@ fun HomeScreen(
     videoResolutionDialogPack?.let { targetPack ->
         VideoResolutionDialog(
             pack = targetPack,
+            defaultMaxHeight = settings.defaultVideoMaxHeight,
             isRunning = isRunning,
             onDismiss = { videoResolutionDialogPack = null },
             onStartDownload = { resHeight ->
@@ -819,6 +820,9 @@ fun HomeScreen(
         SubtitleOptionsDialog(
             pack = targetPack,
             defaultCleanAudio = settings.cleanAudio,
+            defaultVocalBoost = settings.defaultVocalBoost,
+            defaultIncludeOriginal = settings.defaultIncludeOriginalSubs,
+            defaultHighPrecisionBeam = settings.defaultHighPrecisionBeam,
             defaultModelId = settings.modelId,
             defaultQualityMode = settings.subtitleQualityMode,
             isRunning = isRunning,
@@ -1861,7 +1865,7 @@ private fun GeneralTabContent(
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Text(
-                    text = "Watch Now live-streams smoothly with adaptive audio-only subtitle chunks. Download saves a full <=720p MP4 quietly in the background.",
+                    text = "Watch Now live-streams smoothly with adaptive audio-only subtitle chunks. Download saves a full <=${settings.defaultVideoMaxHeight}p MP4 quietly in the background.",
                     fontSize = 12.sp,
                     color = SubcolabColors.TextSecondary,
                 )
@@ -2060,7 +2064,7 @@ private fun GeneralTabContent(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     OutlinedButton(
-                        onClick = { onStartDirectVideoJob(720) },
+                        onClick = { onStartDirectVideoJob(settings.defaultVideoMaxHeight) },
                         enabled = urlInput.isNotBlank(),
                         modifier = Modifier
                             .weight(1f)
@@ -3031,11 +3035,18 @@ private fun RenameDownloadedPackDialog(
 @Composable
 private fun VideoResolutionDialog(
     pack: SavedPack,
+    defaultMaxHeight: Int = 720,
     isRunning: Boolean,
     onDismiss: () -> Unit,
     onStartDownload: (maxHeight: Int) -> Unit,
 ) {
-    var selectedHeight by remember { mutableIntStateOf(pack.videoResolution.takeIf { it in listOf(360, 480, 720, 1080) } ?: 720) }
+    var selectedHeight by remember {
+        mutableIntStateOf(
+            pack.videoResolution.takeIf { it in listOf(360, 480, 720, 1080) }
+                ?: defaultMaxHeight.takeIf { it in listOf(480, 720, 1080) }
+                ?: 720,
+        )
+    }
     val options = listOf(
         360 to "360p (Compact & Fastest)",
         480 to "480p (Balanced Size)",
@@ -3114,6 +3125,9 @@ private fun VideoResolutionDialog(
 private fun SubtitleOptionsDialog(
     pack: SavedPack,
     defaultCleanAudio: Boolean,
+    defaultVocalBoost: Boolean = false,
+    defaultIncludeOriginal: Boolean = false,
+    defaultHighPrecisionBeam: Boolean = false,
     defaultModelId: String,
     defaultQualityMode: SubtitleQualityMode = SubtitleQualityMode.FAST,
     isRunning: Boolean,
@@ -3125,9 +3139,9 @@ private fun SubtitleOptionsDialog(
     var modelId by remember { mutableStateOf(WhisperModels.normalize(defaultModelId)) }
     var qualityMode by remember { mutableStateOf(defaultQualityMode) }
     var cleanAudio by remember { mutableStateOf(defaultCleanAudio) }
-    var vocalBoost by remember { mutableStateOf(false) }
-    var includeOriginal by remember { mutableStateOf(false) }
-    var highPrecisionBeam by remember { mutableStateOf(pack.hasSubtitles) }
+    var vocalBoost by remember { mutableStateOf(defaultVocalBoost) }
+    var includeOriginal by remember { mutableStateOf(defaultIncludeOriginal) }
+    var highPrecisionBeam by remember { mutableStateOf(pack.hasSubtitles || defaultHighPrecisionBeam) }
     var promptText by remember { mutableStateOf("") }
 
     Dialog(onDismissRequest = onDismiss) {

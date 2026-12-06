@@ -118,10 +118,12 @@ class SharePromptActivity : ComponentActivity() {
         }
 
         val app = application as SubcolabApp
-        val initialLang = app.coordinator.state.value.sourceLang.ifBlank { "auto" }
 
         setContent {
             val settings by app.settingsRepository.settings.collectAsState()
+            val initialLang = app.coordinator.state.value.sourceLang
+                .takeIf { it.isNotBlank() && it != "auto" }
+                ?: settings.defaultSourceLang.ifBlank { "auto" }
 
             SubcolabTheme(themeMode = settings.themeMode) {
                 if (sharedMediaUri != null) {
@@ -209,6 +211,10 @@ class SharePromptActivity : ComponentActivity() {
                         ShareOverlayCard(
                             initialLang = initialLang,
                             defaultCleanAudio = settings.cleanAudio,
+                            defaultVocalBoost = settings.defaultVocalBoost,
+                            defaultHighPrecisionBeam = settings.defaultHighPrecisionBeam,
+                            defaultIncludeOriginalSubs = settings.defaultIncludeOriginalSubs,
+                            defaultVideoMaxHeight = settings.defaultVideoMaxHeight,
                             defaultModelId = WhisperModels.normalize(settings.modelId),
                             defaultQualityMode = settings.subtitleQualityMode,
                             audioQualityLabel = settings.audioQualityPreference.label,
@@ -582,6 +588,10 @@ private val SHARE_QUICK_CHIPS = listOf(
 private fun ShareOverlayCard(
     initialLang: String,
     defaultCleanAudio: Boolean,
+    defaultVocalBoost: Boolean,
+    defaultHighPrecisionBeam: Boolean,
+    defaultIncludeOriginalSubs: Boolean,
+    defaultVideoMaxHeight: Int,
     defaultModelId: String,
     defaultQualityMode: SubtitleQualityMode,
     audioQualityLabel: String,
@@ -592,10 +602,12 @@ private fun ShareOverlayCard(
     var modelId by remember { mutableStateOf(WhisperModels.normalize(defaultModelId)) }
     var qualityMode by remember { mutableStateOf(defaultQualityMode) }
     var cleanAudio by remember { mutableStateOf(defaultCleanAudio) }
-    var vocalBoost by remember { mutableStateOf(false) }
-    var highPrecisionBeam by remember { mutableStateOf(false) }
+    var vocalBoost by remember { mutableStateOf(defaultVocalBoost) }
+    var highPrecisionBeam by remember { mutableStateOf(defaultHighPrecisionBeam) }
     var showLanguagePicker by remember { mutableStateOf(false) }
-    var selectedVideoHeight by remember { mutableIntStateOf(720) }
+    var selectedVideoHeight by remember {
+        mutableIntStateOf(defaultVideoMaxHeight.takeIf { it in listOf(480, 720, 1080) } ?: 720)
+    }
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
     val coroutineScope = rememberCoroutineScope()
@@ -604,7 +616,7 @@ private fun ShareOverlayCard(
         sourceLang = selectedLang.ifBlank { "auto" },
         cleanAudio = cleanAudio,
         vocalBoost = vocalBoost,
-        includeOriginal = false,
+        includeOriginal = defaultIncludeOriginalSubs,
         modelId = WhisperModels.normalize(modelId),
         beamSize = if (highPrecisionBeam) 8 else 5,
         qualityMode = qualityMode,
@@ -909,7 +921,7 @@ private fun ShareOverlayCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             OutlinedButton(
-                                onClick = { onStart(buildOptions(), WorkflowMode.DOWNLOAD_AND_TRANSLATE, 720) },
+                                onClick = { onStart(buildOptions(), WorkflowMode.DOWNLOAD_AND_TRANSLATE, selectedVideoHeight) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp),
@@ -943,7 +955,7 @@ private fun ShareOverlayCard(
                                 }
                             }
                             Button(
-                                onClick = { onStart(buildOptions(), WorkflowMode.WATCH_NOW, 720) },
+                                onClick = { onStart(buildOptions(), WorkflowMode.WATCH_NOW, selectedVideoHeight) },
                                 modifier = Modifier
                                     .weight(1.05f)
                                     .heightIn(min = 48.dp),

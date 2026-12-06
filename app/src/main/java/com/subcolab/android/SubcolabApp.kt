@@ -144,7 +144,7 @@ class SubcolabApp : Application() {
             privateStateStore = privateStateStore,
             subtitleEngineRouter = subtitleEngineRouter,
         )
-        musicController = MusicPlaybackController(this, privateStateStore)
+        musicController = MusicPlaybackController(this, privateStateStore, settingsRepository)
 
         // Sync library prefs (podcasts/hidden tracks) to active music queue & run weekly Gemini model check
         appScope.launch {

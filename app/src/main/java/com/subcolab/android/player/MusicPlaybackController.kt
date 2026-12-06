@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import com.subcolab.android.data.AppPrivateStateStore
+import com.subcolab.android.data.SettingsRepository
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsLine
@@ -38,6 +39,7 @@ import kotlin.random.Random
 class MusicPlaybackController(
     private val appContext: Context,
     private val privateStateStore: AppPrivateStateStore? = null,
+    private val settingsRepo: SettingsRepository? = null,
 ) {
 
     companion object {
@@ -615,6 +617,7 @@ class MusicPlaybackController(
     }
 
     private fun resolveInitialPodcastResumeMs(track: AudioTrackItem, preparedDurationMs: Long): Long {
+        if (settingsRepo?.settings?.value?.podcastAutoResumeEnabled == false) return 0L
         val store = privateStateStore ?: return 0L
         val keys = AppPrivateStateStore.buildTrackMatchKeys(track)
         val isPod = track.isPodcast || store.isTrackPodcast(keys)
@@ -633,6 +636,7 @@ class MusicPlaybackController(
     }
 
     private fun savePodcastResumeForTrack(track: AudioTrackItem?, positionMs: Long, durationMs: Long) {
+        if (settingsRepo?.settings?.value?.podcastAutoResumeEnabled == false) return
         val store = privateStateStore ?: return
         if (track == null) return
         val keys = AppPrivateStateStore.buildTrackMatchKeys(track)

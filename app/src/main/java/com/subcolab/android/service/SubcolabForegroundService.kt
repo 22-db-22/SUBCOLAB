@@ -293,21 +293,23 @@ class SubcolabForegroundService : Service() {
         // Closing with (X) keeps it dismissed in background (even across track changes or share sheets),
         // and returning to the Audio tab / re-initiating playback re-arms it for the next Home press.
         serviceScope.launch {
-            val musicAndOpacity = combine(
+            val musicAndFloatingPrefs = combine(
                 app.musicController.state,
-                app.settingsRepository.settings.map { it.floatingBarOpacity }.distinctUntilChanged(),
-            ) { musicState, opacity ->
-                musicState to opacity
+                app.settingsRepository.settings
+                    .map { it.floatingBarOpacity to it.floatingMusicBarEnabled }
+                    .distinctUntilChanged(),
+            ) { musicState, (opacity, barEnabled) ->
+                Triple(musicState, opacity, barEnabled)
             }
             combine(
                 SubcolabApp.isAppInForegroundFlow,
                 SubcolabApp.isMainActivityForegroundFlow,
                 SubcolabApp.isAudioTabSelectedFlow,
                 SubcolabApp.floatingBarRearmSeq,
-                musicAndOpacity,
-            ) { inFg, mainInFg, audioTabSelected, rearmSeq, (musicState, opacity) ->
-                OverlayUiTrigger(inFg, mainInFg, audioTabSelected, rearmSeq, musicState, opacity)
-            }.collect { (inFg, mainInFg, audioTabSelected, rearmSeq, musicState, opacity) ->
+                musicAndFloatingPrefs,
+            ) { inFg, mainInFg, audioTabSelected, rearmSeq, (musicState, opacity, barEnabled) ->
+                OverlayUiTrigger(inFg, mainInFg, audioTabSelected, rearmSeq, musicState, opacity, barEnabled)
+            }.collect { (inFg, mainInFg, audioTabSelected, rearmSeq, musicState, opacity, barEnabled) ->
                 floatingMusicOverlay.updateOpacity(opacity)
                 if (mainInFg && audioTabSelected) {
                     overlayDismissedForBg = false
@@ -320,7 +322,7 @@ class SubcolabForegroundService : Service() {
                     overlayDismissedForBg = false
                 }
 
-                if (inFg) {
+                if (inFg || !barEnabled) {
                     if (floatingMusicOverlay.isShowing) {
                         floatingMusicOverlay.dismiss()
                     }
@@ -344,6 +346,7 @@ class SubcolabForegroundService : Service() {
         val rearmSeq: Long,
         val musicState: MusicPlaybackState,
         val opacity: Float,
+        val floatingBarEnabled: Boolean,
     )
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

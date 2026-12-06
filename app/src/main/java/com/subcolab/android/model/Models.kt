@@ -848,4 +848,13 @@ data class AppSettings(
     val preferColabOver10Min: Boolean = false,
     val raceWhenColabWarm: Boolean = false,
     val hasGeminiApiKey: Boolean = false,
+    val defaultSourceLang: String = "auto",
+    val autoOpenPlayerOnReady: Boolean = true,
+    val defaultVideoMaxHeight: Int = 720,
+    val defaultVocalBoost: Boolean = false,
+    val defaultHighPrecisionBeam: Boolean = false,
+    val defaultIncludeOriginalSubs: Boolean = false,
+    val playerSeekStepSec: Int = 10,
+    val floatingMusicBarEnabled: Boolean = true,
+    val podcastAutoResumeEnabled: Boolean = true,
 )

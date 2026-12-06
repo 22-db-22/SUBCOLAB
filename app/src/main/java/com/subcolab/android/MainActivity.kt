@@ -238,6 +238,7 @@ class MainActivity : ComponentActivity() {
 
                         // Auto-open PlayerScreen once initial subtitles arrive in Watch Now (non-queued jobs only!)
                         LaunchedEffect(
+                            settings.autoOpenPlayerOnReady,
                             jobState.phase,
                             jobState.isPlayerReady,
                             jobState.isActiveJobQueued,
@@ -257,7 +258,8 @@ class MainActivity : ComponentActivity() {
                             val activeKey = "${jobState.activePackId ?: "done"}|${jobState.currentUrl}"
                             if (!jobState.isPlayerReady || !activePhaseOk) {
                                 autoOpenedJobKey = null
-                            } else if (activePhaseOk &&
+                            } else if (settings.autoOpenPlayerOnReady &&
+                                activePhaseOk &&
                                 !jobState.isActiveJobQueued &&
                                 jobState.mode == WorkflowMode.WATCH_NOW &&
                                 hasPlayableMedia &&
@@ -408,6 +410,7 @@ class MainActivity : ComponentActivity() {
                                     subtitleDelaySec = settings.subtitleDelaySec,
                                     subtitleBorderSize = settings.subtitleBorderSize,
                                     subtitleBoxEnabled = settings.subtitleBoxEnabled,
+                                    playerSeekStepSec = settings.playerSeekStepSec,
                                     isInPictureInPicture = isInPipMode,
                                     onEnterPip = { enterPipIfSupported() },
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
@@ -440,6 +443,7 @@ class MainActivity : ComponentActivity() {
                                     audioScanStatus = audioScanStatus,
                                     geminiRegistry = geminiRegistry,
                                     lastCrashText = lastCrashText,
+                                    hiddenAudioCount = libraryPrefs.hiddenAudioKeys.size,
                                     onSignInLoopback = { viewModel.signInWithLoopback(this@MainActivity) },
                                     onLaunchCopyPasteAuth = { viewModel.launchCopyPasteAuth(this@MainActivity) },
                                     onCompleteCopyPasteAuth = viewModel::completeCopyPasteAuth,
@@ -466,6 +470,9 @@ class MainActivity : ComponentActivity() {
                                     onAddAudioFolder = viewModel::addCustomAudioFolder,
                                     onRemoveAudioFolder = viewModel::removeCustomAudioFolder,
                                     onRescanAudioLibrary = viewModel::rescanAudioLibrary,
+                                    onUpdateSettings = viewModel::updateSettings,
+                                    onRestoreHiddenAudioTracks = { viewModel.restoreHiddenAudioTracks() },
+                                    onRestoreQuickTipsAndBanners = viewModel::restoreQuickTipsAndBanners,
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
                                     onCopyAllLogs = viewModel::buildFullLogReport,
                                     onBack = {

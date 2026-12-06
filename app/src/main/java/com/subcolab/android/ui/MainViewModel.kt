@@ -109,7 +109,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _urlInput = MutableStateFlow(initialUrl)
     val urlInput: StateFlow<String> = _urlInput.asStateFlow()
 
-    private val _selectedLang = MutableStateFlow(coordinator.state.value.sourceLang.ifBlank { "auto" })
+    private val _selectedLang = MutableStateFlow(
+        coordinator.state.value.sourceLang
+            .takeIf { it.isNotBlank() && it != "auto" }
+            ?: settingsRepo.settings.value.defaultSourceLang.ifBlank { "auto" },
+    )
     val selectedLang: StateFlow<String> = _selectedLang.asStateFlow()
 
     private val _selectedLocalVideoUri = MutableStateFlow(
@@ -141,15 +145,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             subtitleOptions = SubtitleRetranslateOptions(
                 sourceLang = _selectedLang.value,
                 cleanAudio = s.cleanAudio,
+                vocalBoost = s.defaultVocalBoost,
+                includeOriginal = s.defaultIncludeOriginalSubs,
                 modelId = WhisperModels.normalize(s.modelId),
+                beamSize = if (s.defaultHighPrecisionBeam) 8 else 5,
                 qualityMode = s.subtitleQualityMode,
             ),
+            videoMaxHeight = s.defaultVideoMaxHeight,
         )
     }
 
     fun startWatchNowJob() = startTranslationJob(WorkflowMode.WATCH_NOW)
 
-    fun startDownloadJob(maxHeight: Int = 720) {
+    fun startDownloadJob(maxHeight: Int = settingsRepo.settings.value.defaultVideoMaxHeight) {
         val s = settingsRepo.settings.value
         coordinator.startUrlJob(
             rawUrl = _urlInput.value,
@@ -160,14 +168,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             subtitleOptions = SubtitleRetranslateOptions(
                 sourceLang = _selectedLang.value,
                 cleanAudio = s.cleanAudio,
+                vocalBoost = s.defaultVocalBoost,
+                includeOriginal = s.defaultIncludeOriginalSubs,
                 modelId = WhisperModels.normalize(s.modelId),
+                beamSize = if (s.defaultHighPrecisionBeam) 8 else 5,
                 qualityMode = s.subtitleQualityMode,
             ),
             videoMaxHeight = maxHeight,
         )
     }
 
-    fun startDirectVideoJob(maxHeight: Int = 720) {
+    fun startDirectVideoJob(maxHeight: Int = settingsRepo.settings.value.defaultVideoMaxHeight) {
         coordinator.startUrlJob(
             rawUrl = _urlInput.value,
             sourceLang = _selectedLang.value,
@@ -207,7 +218,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun redownloadPackVideo(packId: String, maxHeight: Int = 720) {
+    fun redownloadPackVideo(packId: String, maxHeight: Int = settingsRepo.settings.value.defaultVideoMaxHeight) {
         coordinator.redownloadPackVideo(packId, maxHeight)
     }
 
@@ -329,7 +340,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun downloadVideoForAudioTrack(packId: String?): String? {
-        return coordinator.downloadVideoForAudioTrack(packId, maxHeight = 720)
+        return coordinator.downloadVideoForAudioTrack(
+            packId = packId,
+            maxHeight = settingsRepo.settings.value.defaultVideoMaxHeight,
+        )
     }
 
     fun moveTrackToPodcasts(track: AudioTrackItem) {
@@ -619,6 +633,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissQuickTips() {
         settingsRepo.update { it.copy(quickTipsDismissed = true) }
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val prevDefaultLang = settingsRepo.settings.value.defaultSourceLang
+        settingsRepo.update(transform)
+        val nextDefaultLang = settingsRepo.settings.value.defaultSourceLang
+        if (!nextDefaultLang.equals(prevDefaultLang, ignoreCase = true) && !coordinator.hasActiveJob()) {
+            if (_selectedLang.value.equals(prevDefaultLang, ignoreCase = true) || _selectedLang.value.isBlank()) {
+                _selectedLang.value = nextDefaultLang.ifBlank { "auto" }
+            }
+        }
+    }
+
+    fun restoreHiddenAudioTracks(): Int {
+        val cleared = app.privateStateStore.unhideAllAudioTracks()
+        if (cleared > 0) {
+            rescanAudioLibrary()
+        }
+        return cleared
+    }
+
+    fun restoreQuickTipsAndBanners() {
+        settingsRepo.update { it.copy(quickTipsDismissed = false) }
+        app.privateStateStore.clearDismissedBanners()
     }
 
     fun signInWithLoopback(activityContext: Context) {

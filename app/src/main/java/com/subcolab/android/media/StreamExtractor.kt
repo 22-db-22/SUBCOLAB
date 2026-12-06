@@ -1374,43 +1374,36 @@ class StreamExtractor {
         val emittedFiles = HashSet<String>()
         val chunks = ArrayList<VideoChunkInfo>()
 
-        suspend fun pollNewChunks() {
-            if (!segmentsCsv.exists()) return
-            val lines = runCatching { segmentsCsv.readLines() }.getOrDefault(emptyList())
-            for (line in lines) {
-                val parsed = parseSegmentsCsvLine(line) ?: continue
-                val (filename, startSec, endSec) = parsed
-                if (!emittedFiles.add(filename)) continue
-                val chunkFile = File(workDir, filename)
-                if (!chunkFile.exists() || chunkFile.length() <= 0L) {
-                    emittedFiles.remove(filename)
-                    continue
-                }
-                val chunkInfo = VideoChunkInfo(
-                    index = chunks.size,
-                    path = chunkFile.absolutePath,
-                    startSec = startSec,
-                    endSec = endSec,
-                )
-                chunks.add(chunkInfo)
-                val pct = if (streamInfo.durationSec > 0.0) {
-                    ((endSec / streamInfo.durationSec) * 100.0).toFloat().coerceIn(1f, 99f)
-                } else {
-                    (chunks.size * 10f).coerceIn(5f, 95f)
-                }
-                onProgress(pct, "Chunk ${chunkInfo.index + 1} ready (${endSec.toInt()}s)")
-                onChunkReady(chunkInfo)
-            }
-        }
-
         try {
             while (proc.isAlive) {
                 currentCoroutineContext().ensureActive()
-                pollNewChunks()
+                pollSegmentChunks(
+                    segmentsCsv = segmentsCsv,
+                    workDir = workDir,
+                    emittedFiles = emittedFiles,
+                    chunks = chunks,
+                    durationSec = streamInfo.durationSec,
+                    offsetSec = 0.0,
+                    labelPrefix = "Chunk",
+                    labelSuffix = "ready",
+                    onProgress = onProgress,
+                    onReady = onChunkReady,
+                )
                 delay(200L)
             }
             drainJob.join()
-            pollNewChunks()
+            pollSegmentChunks(
+                segmentsCsv = segmentsCsv,
+                workDir = workDir,
+                emittedFiles = emittedFiles,
+                chunks = chunks,
+                durationSec = streamInfo.durationSec,
+                offsetSec = 0.0,
+                labelPrefix = "Chunk",
+                labelSuffix = "ready",
+                onProgress = onProgress,
+                onReady = onChunkReady,
+            )
             val rc = proc.exitValue()
             if (rc != 0 || chunks.isEmpty()) {
                 val errTail = synchronized(outputTail) { outputTail.joinToString("\n") }
@@ -1524,45 +1517,36 @@ class StreamExtractor {
         val emittedFiles = HashSet<String>()
         val chunks = ArrayList<VideoChunkInfo>()
 
-        suspend fun pollNewAudioChunks() {
-            if (!segmentsCsv.exists()) return
-            val lines = runCatching { segmentsCsv.readLines() }.getOrDefault(emptyList())
-            for (line in lines) {
-                val parsed = parseSegmentsCsvLine(line) ?: continue
-                val (filename, relStartSec, relEndSec) = parsed
-                if (!emittedFiles.add(filename)) continue
-                val chunkFile = File(workDir, filename)
-                if (!chunkFile.exists() || chunkFile.length() <= 0L) {
-                    emittedFiles.remove(filename)
-                    continue
-                }
-                val absStartSec = relStartSec + safeOffsetSec
-                val absEndSec = relEndSec + safeOffsetSec
-                val chunkInfo = VideoChunkInfo(
-                    index = chunks.size,
-                    path = chunkFile.absolutePath,
-                    startSec = absStartSec,
-                    endSec = absEndSec,
-                )
-                chunks.add(chunkInfo)
-                val pct = if (streamInfo.durationSec > 0.0) {
-                    ((absEndSec / streamInfo.durationSec) * 100.0).toFloat().coerceIn(1f, 99f)
-                } else {
-                    (chunks.size * 10f).coerceIn(5f, 95f)
-                }
-                onProgress(pct, "Audio chunk ${chunkInfo.index + 1} (${absEndSec.toInt()}s) queued")
-                onAudioChunkReady(chunkInfo)
-            }
-        }
-
         try {
             while (proc.isAlive) {
                 currentCoroutineContext().ensureActive()
-                pollNewAudioChunks()
+                pollSegmentChunks(
+                    segmentsCsv = segmentsCsv,
+                    workDir = workDir,
+                    emittedFiles = emittedFiles,
+                    chunks = chunks,
+                    durationSec = streamInfo.durationSec,
+                    offsetSec = safeOffsetSec,
+                    labelPrefix = "Audio chunk",
+                    labelSuffix = "queued",
+                    onProgress = onProgress,
+                    onReady = onAudioChunkReady,
+                )
                 delay(180L)
             }
             drainJob.join()
-            pollNewAudioChunks()
+            pollSegmentChunks(
+                segmentsCsv = segmentsCsv,
+                workDir = workDir,
+                emittedFiles = emittedFiles,
+                chunks = chunks,
+                durationSec = streamInfo.durationSec,
+                offsetSec = safeOffsetSec,
+                labelPrefix = "Audio chunk",
+                labelSuffix = "queued",
+                onProgress = onProgress,
+                onReady = onAudioChunkReady,
+            )
             val rc = proc.exitValue()
             if (rc != 0 || chunks.isEmpty()) {
                 val errTail = synchronized(outputTail) { outputTail.joinToString("\n") }
@@ -1578,6 +1562,53 @@ class StreamExtractor {
             }
             drainJob.cancel()
             ownedProxy?.close()
+        }
+    }
+
+    private suspend fun pollSegmentChunks(
+        segmentsCsv: File,
+        workDir: File,
+        emittedFiles: MutableSet<String>,
+        chunks: MutableList<VideoChunkInfo>,
+        durationSec: Double,
+        offsetSec: Double,
+        labelPrefix: String,
+        labelSuffix: String,
+        onProgress: (Float, String) -> Unit,
+        onReady: suspend (VideoChunkInfo) -> Unit,
+    ) {
+        if (!segmentsCsv.exists()) return
+        val lines = runCatching { segmentsCsv.readLines() }.getOrDefault(emptyList())
+        for (line in lines) {
+            val parsed = parseSegmentsCsvLine(line) ?: continue
+            val (filename, relStartSec, relEndSec) = parsed
+            if (!emittedFiles.add(filename)) continue
+            val chunkFile = File(workDir, filename)
+            if (!chunkFile.exists() || chunkFile.length() <= 0L) {
+                emittedFiles.remove(filename)
+                continue
+            }
+            val absStartSec = relStartSec + offsetSec
+            val absEndSec = relEndSec + offsetSec
+            val chunkInfo = VideoChunkInfo(
+                index = chunks.size,
+                path = chunkFile.absolutePath,
+                startSec = absStartSec,
+                endSec = absEndSec,
+            )
+            chunks.add(chunkInfo)
+            val pct = if (durationSec > 0.0) {
+                ((absEndSec / durationSec) * 100.0).toFloat().coerceIn(1f, 99f)
+            } else {
+                (chunks.size * 10f).coerceIn(5f, 95f)
+            }
+            val msg = if (offsetSec == 0.0) {
+                "$labelPrefix ${chunkInfo.index + 1} $labelSuffix (${absEndSec.toInt()}s)"
+            } else {
+                "$labelPrefix ${chunkInfo.index + 1} (${absEndSec.toInt()}s) $labelSuffix"
+            }
+            onProgress(pct, msg)
+            onReady(chunkInfo)
         }
     }
 
