@@ -46,6 +46,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -138,6 +139,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
@@ -173,12 +175,13 @@ fun AudioPlayerTabContent(
     trackLyricsStates: Map<String, TrackLyricsState>,
     audioScanStatus: AudioScanStatus = AudioScanStatus(),
     isDownloadJobRunning: Boolean,
+    activeRunningPackId: String? = null,
     onPlayTrack: (AudioTrackItem, List<AudioTrackItem>) -> Unit,
     onPlayAllTracks: (List<AudioTrackItem>) -> Unit,
     onPlayNext: (AudioTrackItem) -> Unit,
     onAddToQueue: (AudioTrackItem) -> Unit,
     onDownloadVideoForPack: (String?) -> String?,
-    onRenamePack: (String) -> Unit,
+    onEditTrackMetadata: (track: AudioTrackItem, title: String, artist: String?, album: String?, year: String?, renameFile: Boolean) -> Boolean = { _, _, _, _, _, _ -> false },
     onDeletePack: (String) -> Unit,
     onCreatePlaylist: (String, List<String>) -> AudioPlaylist?,
     onRenamePlaylist: (String, String) -> Boolean,
@@ -217,6 +220,7 @@ fun AudioPlayerTabContent(
     var addTrackToPlaylistTarget by remember { mutableStateOf<AudioTrackItem?>(null) }
     var addSongsTargetPlaylist by remember { mutableStateOf<AudioPlaylist?>(null) }
     var lyricsDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
+    var metadataDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
 
     val musicTracks = remember(audioTracks) { audioTracks.filter { !it.isPodcast } }
     val podcastTracks = remember(audioTracks) { audioTracks.filter { it.isPodcast } }
@@ -723,6 +727,7 @@ fun AudioPlayerTabContent(
                                 isPlaying = isCurrent && musicState.isPlaying,
                                 isInsidePlaylist = selectedPlaylist != null,
                                 isDownloadJobRunning = isDownloadJobRunning,
+                                activeRunningPackId = activeRunningPackId,
                                 onClick = { onPlayTrack(track, displayedTracks) },
                                 onPlayNext = {
                                     onPlayNext(track)
@@ -769,7 +774,7 @@ fun AudioPlayerTabContent(
                                         Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
                                     }
                                 },
-                                onRename = { track.packId?.let { onRenamePack(it) } },
+                                onEditMetadata = { metadataDialogTrack = track },
                                 onDelete = { track.packId?.let { onDeletePack(it) } },
                             )
                         }
@@ -961,6 +966,23 @@ fun AudioPlayerTabContent(
                     ).show()
                 }
                 addSongsTargetPlaylist = null
+            },
+        )
+    }
+
+    // Full Audio Metadata Editor Dialog (Title, Artist/Singer, Album, Year + optional file rename)
+    metadataDialogTrack?.let { targetTrack ->
+        EditAudioMetadataDialog(
+            track = targetTrack,
+            onDismiss = { metadataDialogTrack = null },
+            onConfirmSave = { title, artist, album, year, renameFile ->
+                val ok = onEditTrackMetadata(targetTrack, title, artist, album, year, renameFile)
+                if (ok) {
+                    Toast.makeText(context, "Updated metadata for \"$title\"", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Title cannot be blank", Toast.LENGTH_SHORT).show()
+                }
+                if (ok) metadataDialogTrack = null
             },
         )
     }
@@ -1173,6 +1195,7 @@ private fun CompactAudioTrackRow(
     isPlaying: Boolean,
     isInsidePlaylist: Boolean,
     isDownloadJobRunning: Boolean,
+    activeRunningPackId: String? = null,
     onClick: () -> Unit,
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
@@ -1184,7 +1207,7 @@ private fun CompactAudioTrackRow(
     onHideTrack: () -> Unit,
     onDownloadVideo: () -> Unit,
     onCopyLink: () -> Unit,
-    onRename: () -> Unit,
+    onEditMetadata: () -> Unit,
     onDelete: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -1274,6 +1297,7 @@ private fun CompactAudioTrackRow(
                         track.artist?.takeIf { it.isNotBlank() }?.let { add(it) }
                         if (!track.isFromSubcolab && !track.folderLabel.isNullOrBlank()) add(track.folderLabel)
                         add(track.qualityLabel ?: track.ext.uppercase())
+                        track.year?.takeIf { it.isNotBlank() }?.let { add(it) }
                         if (track.durationMs > 0L) add(formatDurationMs(track.durationMs))
                         if (hasPodcastProgress) {
                             val remMs = (track.durationMs - track.resumePositionMs).coerceAtLeast(0L)
@@ -1397,20 +1421,25 @@ private fun CompactAudioTrackRow(
                                 },
                             )
                         }
+                        val canModifyTrack = AudioLibraryHelpers.canModifyPackDuringJob(
+                            isJobRunning = isDownloadJobRunning,
+                            activeRunningPackId = activeRunningPackId,
+                            targetPackId = track.packId,
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Edit Metadata") },
+                            leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                            enabled = canModifyTrack,
+                            onClick = {
+                                menuExpanded = false
+                                onEditMetadata()
+                            },
+                        )
                         if (track.packId != null) {
-                            DropdownMenuItem(
-                                text = { Text("Rename Track") },
-                                leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
-                                enabled = !isDownloadJobRunning,
-                                onClick = {
-                                    menuExpanded = false
-                                    onRename()
-                                },
-                            )
                             DropdownMenuItem(
                                 text = { Text("Delete Permanently", color = SubcolabColors.DangerRed) },
                                 leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed) },
-                                enabled = !isDownloadJobRunning,
+                                enabled = canModifyTrack,
                                 onClick = {
                                     menuExpanded = false
                                     onDelete()
@@ -2555,6 +2584,8 @@ private fun PlayerTrackHeroCard(
             Text(
                 text = buildList {
                     track.artist?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    track.album?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    track.year?.takeIf { it.isNotBlank() }?.let { add(it) }
                     add(track.qualityLabel ?: track.ext.uppercase())
                 }.joinToString(" • "),
                 color = SubcolabColors.TextSecondary,
@@ -3457,6 +3488,168 @@ private fun AddSongsToPlaylistDialog(
                             text = "Add Selected (${selectedTrackIds.size})",
                             fontWeight = FontWeight.Bold,
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditAudioMetadataDialog(
+    track: AudioTrackItem,
+    onDismiss: () -> Unit,
+    onConfirmSave: (
+        title: String,
+        artist: String?,
+        album: String?,
+        year: String?,
+        renameFile: Boolean,
+    ) -> Unit,
+) {
+    var titleInput by remember(track.id) { mutableStateOf(track.title) }
+    var artistInput by remember(track.id) { mutableStateOf(track.artist.orEmpty()) }
+    var albumInput by remember(track.id) { mutableStateOf(track.album.orEmpty()) }
+    var yearInput by remember(track.id) { mutableStateOf(track.year.orEmpty()) }
+    var renameSavedFile by remember(track.id) { mutableStateOf(track.packId != null) }
+
+    val titleChanged = titleInput.trim() != track.title.trim()
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = SubcolabColors.SurfaceDark,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = null, tint = SubcolabColors.GpuCyan)
+                    Text(
+                        text = "Edit Audio Metadata",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                }
+                Text(
+                    text = "Update song title, artist/singer, album, or release year. Changes appear across your library, Artists tab, player, and notification.",
+                    fontSize = 12.sp,
+                    color = SubcolabColors.TextSecondary,
+                )
+
+                val fieldColors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = SubcolabColors.GpuCyan,
+                    unfocusedBorderColor = SubcolabColors.BorderSubtle,
+                    focusedTextColor = SubcolabColors.TextPrimary,
+                    unfocusedTextColor = SubcolabColors.TextPrimary,
+                )
+
+                OutlinedTextField(
+                    value = titleInput,
+                    onValueChange = { titleInput = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Song Title", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = fieldColors,
+                )
+
+                OutlinedTextField(
+                    value = artistInput,
+                    onValueChange = { artistInput = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Artist / Singer", fontSize = 12.sp) },
+                    placeholder = { Text("e.g. IU, Ed Sheeran, Coldplay", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = fieldColors,
+                )
+
+                OutlinedTextField(
+                    value = albumInput,
+                    onValueChange = { albumInput = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Album", fontSize = 12.sp) },
+                    placeholder = { Text("Optional album name", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = fieldColors,
+                )
+
+                OutlinedTextField(
+                    value = yearInput,
+                    onValueChange = { raw ->
+                        val cleaned = raw.filter { it.isDigit() }.take(4)
+                        yearInput = cleaned
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Year", fontSize = 12.sp) },
+                    placeholder = { Text("e.g. 2024", fontSize = 12.sp) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = fieldColors,
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { renameSavedFile = !renameSavedFile }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Checkbox(
+                        checked = renameSavedFile,
+                        onCheckedChange = { renameSavedFile = it },
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = SubcolabColors.SagePrimary,
+                        ),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Also rename saved audio file",
+                            fontSize = 12.sp,
+                            color = SubcolabColors.TextPrimary,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = if (titleChanged) "Updates filename when title changes" else "Only renames file if title is changed",
+                            fontSize = 11.sp,
+                            color = SubcolabColors.TextSecondary,
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel", color = SubcolabColors.TextSecondary)
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            onConfirmSave(
+                                titleInput.trim(),
+                                artistInput.trim(),
+                                albumInput.trim(),
+                                yearInput.trim(),
+                                renameSavedFile && titleChanged,
+                            )
+                        },
+                        enabled = titleInput.trim().isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SubcolabColors.GpuCyan,
+                            contentColor = SubcolabColors.Obsidian,
+                        ),
+                    ) {
+                        Text("Save Metadata", fontWeight = FontWeight.Bold)
                     }
                 }
             }

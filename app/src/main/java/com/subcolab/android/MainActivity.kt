@@ -421,6 +421,7 @@ class MainActivity : ComponentActivity() {
                                     onMoveTrackToPodcasts = viewModel::moveTrackToPodcasts,
                                     onRemoveTrackFromPodcasts = viewModel::removeTrackFromPodcasts,
                                     onHideAudioTrack = viewModel::hideAudioTrack,
+                                    onEditAudioTrackMetadata = viewModel::editAudioTrackMetadata,
                                 )
                             }
 

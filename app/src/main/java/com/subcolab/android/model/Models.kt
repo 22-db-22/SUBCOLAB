@@ -324,11 +324,20 @@ data class PodcastResumeState(
 )
 
 @Serializable
+data class AudioMetadataOverride(
+    val title: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    val year: String? = null,
+)
+
+@Serializable
 data class LibraryPrefsState(
     val podcastKeys: Set<String> = emptySet(),
     val hiddenAudioKeys: Set<String> = emptySet(),
     val podcastResume: Map<String, PodcastResumeState> = emptyMap(),
     val dismissedBannerIds: Set<String> = emptySet(),
+    val metadataOverrides: Map<String, AudioMetadataOverride> = emptyMap(),
 )
 
 data class StructuredVideoCue(
@@ -641,6 +650,7 @@ data class AudioTrackItem(
     val title: String,
     val artist: String? = null,
     val album: String? = null,
+    val year: String? = null,
     val durationMs: Long = 0L,
     val uriString: String,
     val filePath: String? = null,
@@ -729,6 +739,54 @@ data class TrackLyricsState(
 }
 
 object AudioLibraryHelpers {
+    fun canModifyPackDuringJob(
+        isJobRunning: Boolean,
+        activeRunningPackId: String?,
+        targetPackId: String?,
+    ): Boolean {
+        if (!isJobRunning) return true
+        val active = activeRunningPackId?.takeIf { it.isNotBlank() } ?: return true
+        val target = targetPackId?.takeIf { it.isNotBlank() } ?: return true
+        return active != target
+    }
+
+    fun findMetadataOverride(
+        keys: Set<String>,
+        overrides: Map<String, AudioMetadataOverride>,
+    ): AudioMetadataOverride? {
+        if (keys.isEmpty() || overrides.isEmpty()) return null
+        return keys.firstOrNull { it.startsWith("pack:") }?.let { overrides[it] }
+            ?: keys.firstOrNull { it.startsWith("id:") }?.let { overrides[it] }
+            ?: keys.firstOrNull { it.startsWith("uri:") }?.let { overrides[it] }
+            ?: keys.firstNotNullOfOrNull { overrides[it] }
+    }
+
+    fun applyMetadataOverride(
+        track: AudioTrackItem,
+        override: AudioMetadataOverride?,
+    ): AudioTrackItem {
+        if (override == null) return track
+        val newTitle = override.title?.trim()?.takeIf { it.isNotBlank() } ?: track.title
+        val newArtist = when (val a = override.artist) {
+            null -> track.artist
+            else -> a.trim().takeIf { it.isNotBlank() }
+        }
+        val newAlbum = when (val al = override.album) {
+            null -> track.album
+            else -> al.trim().takeIf { it.isNotBlank() }
+        }
+        val newYear = when (val y = override.year) {
+            null -> track.year
+            else -> y.trim().takeIf { it.isNotBlank() }
+        }
+        return track.copy(
+            title = newTitle,
+            artist = newArtist,
+            album = newAlbum,
+            year = newYear,
+        )
+    }
+
     private val ARTIST_SPLIT_REGEX = Regex(
         """\s*(?:[,;•]|\s+&\s+|\s+/\s+|\s+(?:feat\.?|ft\.?|featuring|with|vs\.?)\s+)\s*""",
         RegexOption.IGNORE_CASE,

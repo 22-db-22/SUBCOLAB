@@ -6,6 +6,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import java.io.File
 
@@ -427,6 +428,100 @@ object MediaStoreSaver {
                     }
                     return SavedMediaResult(updatedDisplayPath, Uri.fromFile(newFile).toString())
                 }
+            }
+        }
+        return null
+    }
+
+    fun updateAudioMediaStoreMetadata(
+        context: Context,
+        uriString: String?,
+        displayPath: String?,
+        title: String?,
+        artist: String?,
+        album: String?,
+        year: String? = null,
+        newFileName: String? = null,
+    ): SavedMediaResult? {
+        val targetDisplayPath = if (!newFileName.isNullOrBlank()) {
+            displayPath?.takeIf { it.isNotBlank() }?.let { prev ->
+                val slash = prev.lastIndexOf('/')
+                if (slash >= 0) prev.substring(0, slash + 1) + newFileName else newFileName
+            } ?: newFileName
+        } else {
+            displayPath.orEmpty()
+        }
+
+        if (!uriString.isNullOrBlank()) {
+            val uri = runCatching { Uri.parse(uriString) }.getOrNull()
+            if (uri?.scheme == "content") {
+                var activeUri = uri
+                var activeUriStr = uriString
+                if (!newFileName.isNullOrBlank()) {
+                    if (runCatching { DocumentsContract.isDocumentUri(context, uri) }.getOrDefault(false)) {
+                        runCatching {
+                            DocumentsContract.renameDocument(context.contentResolver, uri, newFileName)?.let { renamedUri ->
+                                activeUri = renamedUri
+                                activeUriStr = renamedUri.toString()
+                            }
+                        }
+                    } else {
+                        runCatching {
+                            val renameValues = ContentValues().apply {
+                                put(MediaStore.MediaColumns.DISPLAY_NAME, newFileName)
+                            }
+                            context.contentResolver.update(activeUri, renameValues, null, null)
+                        }
+                    }
+                }
+                if (activeUriStr.contains("/audio/") || displayPath?.startsWith("Music/") == true) {
+                    runCatching {
+                        val metaValues = ContentValues().apply {
+                            title?.trim()?.takeIf { it.isNotBlank() }?.let {
+                                put(MediaStore.Audio.Media.TITLE, it)
+                            }
+                            if (artist != null) {
+                                put(MediaStore.Audio.Media.ARTIST, artist.trim())
+                            }
+                            if (album != null) {
+                                put(MediaStore.Audio.Media.ALBUM, album.trim())
+                            }
+                            year?.trim()?.toIntOrNull()?.let { yr ->
+                                put(MediaStore.Audio.Media.YEAR, yr)
+                            }
+                        }
+                        if (metaValues.size() > 0) {
+                            context.contentResolver.update(activeUri, metaValues, null, null)
+                        }
+                    }
+                }
+                return SavedMediaResult(targetDisplayPath, activeUriStr)
+            } else if (uri?.scheme == "file") {
+                val oldFile = uri.path?.let { File(it) }
+                if (oldFile != null && oldFile.exists()) {
+                    val targetFile = if (!newFileName.isNullOrBlank()) {
+                        val candidate = File(oldFile.parentFile, newFileName)
+                        if (oldFile == candidate || oldFile.renameTo(candidate)) candidate else oldFile
+                    } else {
+                        oldFile
+                    }
+                    MediaScannerConnection.scanFile(context, arrayOf(targetFile.absolutePath), null, null)
+                    return SavedMediaResult(targetDisplayPath, Uri.fromFile(targetFile).toString())
+                }
+            }
+        }
+
+        if (!displayPath.isNullOrBlank() && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val oldFile = resolveLegacyPublicFile(displayPath)
+            if (oldFile != null && oldFile.exists()) {
+                val targetFile = if (!newFileName.isNullOrBlank()) {
+                    val candidate = File(oldFile.parentFile, newFileName)
+                    if (oldFile == candidate || oldFile.renameTo(candidate)) candidate else oldFile
+                } else {
+                    oldFile
+                }
+                MediaScannerConnection.scanFile(context, arrayOf(targetFile.absolutePath), null, null)
+                return SavedMediaResult(targetDisplayPath, Uri.fromFile(targetFile).toString())
             }
         }
         return null

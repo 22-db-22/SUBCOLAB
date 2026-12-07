@@ -23,6 +23,7 @@ import com.subcolab.android.media.StreamExtractor
 import com.subcolab.android.media.SubtitleStrategy
 import com.subcolab.android.media.YtDlpTransferProgress
 import com.subcolab.android.model.AudioFormatOption
+import com.subcolab.android.model.AudioMetadataOverride
 import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.AudioTrackItem
@@ -1530,6 +1531,143 @@ class SubcolabCoordinator(
         return true
     }
 
+    fun editAudioTrackMetadata(
+        track: AudioTrackItem,
+        newTitleRaw: String,
+        newArtistRaw: String?,
+        newAlbumRaw: String?,
+        newYearRaw: String?,
+        renameFile: Boolean,
+    ): AudioTrackItem? {
+        val cleanTitle = newTitleRaw.trim().ifBlank { return null }
+        val cleanArtist = newArtistRaw?.trim().orEmpty()
+        val cleanAlbum = newAlbumRaw?.trim().orEmpty()
+        val cleanYear = newYearRaw?.trim().orEmpty()
+        val artistOrNull = cleanArtist.takeIf { it.isNotBlank() }
+        val albumOrNull = cleanAlbum.takeIf { it.isNotBlank() }
+        val yearOrNull = cleanYear.takeIf { it.isNotBlank() }
+
+        val packId = track.packId
+        val pack = packId?.let { id -> _state.value.savedPacks.firstOrNull { it.effectiveId == id } }
+        val cleanStem = MediaStoreSaver.sanitizeFileStem(cleanTitle)
+
+        var nextUriString = track.uriString
+        var nextDisplayPath = pack?.audioDisplayPath
+
+        if (pack != null) {
+            val ext = pack.audioExt?.takeIf { it.isNotBlank() }
+                ?: pack.audioDisplayPath?.substringAfterLast('.', "")?.takeIf { it.isNotBlank() }
+                ?: track.ext.ifBlank { "opus" }
+            val targetAudioFileName = if (renameFile && cleanStem.isNotBlank()) "$cleanStem.$ext" else null
+            val mediaUpdate = MediaStoreSaver.updateAudioMediaStoreMetadata(
+                context = appContext,
+                uriString = pack.audioUriString ?: track.uriString,
+                displayPath = pack.audioDisplayPath,
+                title = cleanTitle,
+                artist = cleanArtist,
+                album = cleanAlbum,
+                year = cleanYear,
+                newFileName = targetAudioFileName,
+            )
+            if (mediaUpdate != null) {
+                nextDisplayPath = mediaUpdate.displayPath.takeIf { it.isNotBlank() } ?: pack.audioDisplayPath
+                nextUriString = mediaUpdate.uriString?.takeIf { it.isNotBlank() }
+                    ?: pack.audioUriString
+                    ?: track.uriString
+            }
+
+            val nextSlug = if (renameFile && cleanStem.isNotBlank()) cleanStem.replace(' ', '_') else cleanTitle
+            val updatedPack = pack.copy(
+                titleSlug = nextSlug,
+                artist = artistOrNull,
+                album = albumOrNull,
+                uploadYear = yearOrNull,
+                audioDisplayPath = nextDisplayPath,
+                audioUriString = if (pack.audioUriString != null) nextUriString else pack.audioUriString,
+            )
+            synchronized(playerMirrorLock) {
+                _state.update { current ->
+                    current.copy(
+                        savedPacks = current.savedPacks.map { item ->
+                            if (item.effectiveId == packId) updatedPack else item
+                        },
+                        titleSlug = if (current.activePackId == packId) updatedPack.titleSlug else current.titleSlug,
+                        activeArtist = if (current.activePackId == packId && current.activeIsAudioOnly) artistOrNull else current.activeArtist,
+                    )
+                }
+                if (_playerState.value.activePackId == packId) {
+                    _playerState.update {
+                        it.copy(
+                            titleSlug = updatedPack.titleSlug,
+                            activeArtist = if (it.activeIsAudioOnly) artistOrNull else it.activeArtist,
+                        )
+                    }
+                }
+            }
+            persistSession()
+        } else {
+            val ext = track.ext.takeIf { it.isNotBlank() && it != "audio" }
+            val targetFileName = if (renameFile && cleanStem.isNotBlank() && ext != null) "$cleanStem.$ext" else null
+            val mediaUpdate = MediaStoreSaver.updateAudioMediaStoreMetadata(
+                context = appContext,
+                uriString = track.uriString,
+                displayPath = track.filePath,
+                title = cleanTitle,
+                artist = cleanArtist,
+                album = cleanAlbum,
+                year = cleanYear,
+                newFileName = targetFileName,
+            )
+            if (mediaUpdate?.uriString?.isNotBlank() == true) {
+                nextUriString = mediaUpdate.uriString
+            }
+        }
+
+        privateStateStore.setTrackMetadataOverride(
+            track = track,
+            override = AudioMetadataOverride(
+                title = cleanTitle,
+                artist = cleanArtist,
+                album = cleanAlbum,
+                year = cleanYear,
+            ),
+            updatedUriString = nextUriString,
+        )
+
+        val updatedTrack = track.copy(
+            title = cleanTitle,
+            artist = artistOrNull,
+            album = albumOrNull,
+            year = yearOrNull,
+            uriString = nextUriString,
+        )
+
+        if (track.ext.lowercase() in setOf("mp3", "m4a", "mp4", "aac", "flac", "opus", "ogg", "oga")) {
+            val coverFile = track.coverArtPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+            scope.launch {
+                runCatching {
+                    streamExtractor.updateEmbeddedAudioTags(
+                        context = appContext,
+                        uriString = nextUriString,
+                        filePath = track.filePath,
+                        ext = track.ext,
+                        title = cleanTitle,
+                        artist = artistOrNull,
+                        album = albumOrNull,
+                        year = yearOrNull,
+                        sourceUrl = track.sourceUrl,
+                        coverJpegFile = coverFile,
+                    )
+                }.onFailure { err ->
+                    AppLogger.w(TAG, "Background audio re-tag skipped for ${track.title}: ${err.message}")
+                }
+            }
+        }
+
+        AppLogger.i(TAG, "Updated audio metadata for '${track.title}' -> title='$cleanTitle', artist='$cleanArtist', album='$cleanAlbum', year='$cleanYear'")
+        return updatedTrack
+    }
+
     fun retranslatePackSubtitles(
         packId: String,
         options: SubtitleRetranslateOptions,
@@ -1944,11 +2082,7 @@ class SubcolabCoordinator(
         val prevModeUsesColab = _state.value.mode.usesColab || _state.value.isGpuWarm
         val cancelledToken = activeJobToken.incrementAndGet()
         cancelAllPlaylistExpansions()
-        streamExtractor.cancelProcess("resolve_stream")
-        streamExtractor.cancelProcess("relay_audio")
-        streamExtractor.cancelProcess("save_mp4")
-        streamExtractor.cancelProcess("save_audio")
-        streamExtractor.cancelProcess("inspect_formats")
+        streamExtractor.cancelAllActiveProcesses()
         activeJob?.cancel()
         activeJob = null
         closeLiveStreamProxy()
@@ -2030,11 +2164,7 @@ class SubcolabCoordinator(
         val prevModeUsesColab = _state.value.mode.usesColab || _state.value.isGpuWarm
         activeJobToken.incrementAndGet()
         cancelAllPlaylistExpansions()
-        streamExtractor.cancelProcess("resolve_stream")
-        streamExtractor.cancelProcess("relay_audio")
-        streamExtractor.cancelProcess("save_mp4")
-        streamExtractor.cancelProcess("save_audio")
-        streamExtractor.cancelProcess("inspect_formats")
+        streamExtractor.cancelAllActiveProcesses()
         activeJob?.cancel()
         activeJob = null
         closeLiveStreamProxy()
@@ -2117,11 +2247,7 @@ class SubcolabCoordinator(
     fun stopT4Gpu() {
         activeJobToken.incrementAndGet()
         cancelAllPlaylistExpansions()
-        streamExtractor.cancelProcess("resolve_stream")
-        streamExtractor.cancelProcess("relay_audio")
-        streamExtractor.cancelProcess("save_mp4")
-        streamExtractor.cancelProcess("save_audio")
-        streamExtractor.cancelProcess("inspect_formats")
+        streamExtractor.cancelAllActiveProcesses()
         activeJob?.cancel()
         activeJob = null
         closeLiveStreamProxy()

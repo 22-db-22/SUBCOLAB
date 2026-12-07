@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.PowerManager
 import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.data.SettingsRepository
+import com.subcolab.android.model.AudioLibraryHelpers
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsLine
@@ -376,6 +377,44 @@ class MusicPlaybackController(
         if (cur.isActiveSession) notifyService()
     }
 
+    fun updateEditedTrackMetadata(oldTrack: AudioTrackItem, updatedTrack: AudioTrackItem) {
+        fun matches(tr: AudioTrackItem): Boolean =
+            tr.id == oldTrack.id ||
+                (!oldTrack.packId.isNullOrBlank() && tr.packId == oldTrack.packId) ||
+                tr.uriString == oldTrack.uriString
+
+        val cur = _state.value
+        var changed = false
+        val updatedQueue = cur.queue.map { tr ->
+            if (matches(tr)) {
+                changed = true
+                tr.copy(
+                    title = updatedTrack.title,
+                    artist = updatedTrack.artist,
+                    album = updatedTrack.album,
+                    year = updatedTrack.year,
+                    uriString = updatedTrack.uriString,
+                )
+            } else tr
+        }
+        val updatedCurrent = cur.currentTrack?.let { ct ->
+            if (matches(ct)) {
+                changed = true
+                ct.copy(
+                    title = updatedTrack.title,
+                    artist = updatedTrack.artist,
+                    album = updatedTrack.album,
+                    year = updatedTrack.year,
+                    uriString = updatedTrack.uriString,
+                )
+            } else ct
+        }
+        if (changed) {
+            _state.update { it.copy(queue = updatedQueue, currentTrack = updatedCurrent) }
+            if (cur.isActiveSession) notifyService()
+        }
+    }
+
     fun clearNotice() {
         _state.update { it.copy(statusNotice = null) }
     }
@@ -389,7 +428,9 @@ class MusicPlaybackController(
                 null
             } else {
                 val isPod = keys.any { it in prefs.podcastKeys }
-                if (isPod != tr.isPodcast) tr.copy(isPodcast = isPod, matchKeys = keys) else tr
+                val metaOverride = AudioLibraryHelpers.findMetadataOverride(keys, prefs.metadataOverrides)
+                val withMeta = AudioLibraryHelpers.applyMetadataOverride(tr, metaOverride)
+                withMeta.copy(isPodcast = isPod, matchKeys = keys)
             }
         }
         val curTrack = cur.currentTrack
@@ -410,7 +451,9 @@ class MusicPlaybackController(
             updatedQueue.indexOfFirst { it.id == curTrack?.id },
         ) ?: curTrack?.let { tr ->
             val keys = AppPrivateStateStore.buildTrackMatchKeys(tr)
-            tr.copy(isPodcast = keys.any { it in prefs.podcastKeys }, matchKeys = keys)
+            val metaOverride = AudioLibraryHelpers.findMetadataOverride(keys, prefs.metadataOverrides)
+            AudioLibraryHelpers.applyMetadataOverride(tr, metaOverride)
+                .copy(isPodcast = keys.any { it in prefs.podcastKeys }, matchKeys = keys)
         }
         val newIdx = updatedCurrent?.let { uc -> updatedQueue.indexOfFirst { it.id == uc.id } }?.takeIf { it >= 0 }
             ?: cur.currentIndex.coerceIn(-1, updatedQueue.lastIndex)
@@ -420,6 +463,9 @@ class MusicPlaybackController(
                 currentIndex = newIdx,
                 currentTrack = updatedCurrent,
             )
+        }
+        if (cur.isActiveSession && updatedCurrent != curTrack) {
+            notifyService()
         }
     }
 

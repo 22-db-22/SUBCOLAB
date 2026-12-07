@@ -11,6 +11,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import com.subcolab.android.data.AppPrivateStateStore
+import com.subcolab.android.model.AudioLibraryHelpers
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.SavedAudioFolder
@@ -135,7 +136,9 @@ object AudioLibraryScanner {
                     maxOf(track.durationMs, resumeEntry.durationMs),
                 )
             } else 0L
-            track.copy(
+            val metaOverride = AudioLibraryHelpers.findMetadataOverride(keys, prefs.metadataOverrides)
+            val baseTrack = AudioLibraryHelpers.applyMetadataOverride(track, metaOverride)
+            baseTrack.copy(
                 isPodcast = isPod,
                 resumePositionMs = validResumeMs,
                 lastPlayedAtMs = resumeEntry?.updatedAtMs ?: 0L,
@@ -185,6 +188,7 @@ object AudioLibraryScanner {
                     title = pack.displayName,
                     artist = pack.artist,
                     album = pack.album,
+                    year = pack.uploadYear,
                     durationMs = durationMs,
                     uriString = playableUri,
                     filePath = pack.internalAudioPath,
@@ -347,6 +351,7 @@ object AudioLibraryScanner {
                         title = meta.title,
                         artist = meta.artist,
                         album = meta.album,
+                        year = meta.year,
                         durationMs = meta.durationMs,
                         uriString = uriStr,
                         filePath = file.absolutePath,
@@ -461,6 +466,7 @@ object AudioLibraryScanner {
                             title = meta.title,
                             artist = meta.artist ?: rawArtist,
                             album = meta.album ?: rawAlbum,
+                            year = meta.year,
                             durationMs = finalDuration,
                             uriString = uriStr,
                             filePath = null,
@@ -580,6 +586,7 @@ object AudioLibraryScanner {
                                 title = meta.title,
                                 artist = meta.artist,
                                 album = meta.album,
+                                year = meta.year,
                                 durationMs = meta.durationMs,
                                 uriString = docUriStr,
                                 filePath = null,
@@ -608,6 +615,7 @@ object AudioLibraryScanner {
         val title: String,
         val artist: String?,
         val album: String?,
+        val year: String?,
         val durationMs: Long,
         val coverPath: String?,
     )
@@ -636,6 +644,14 @@ object AudioLibraryScanner {
             }
             val album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
                 ?.trim()?.takeIf { it.isNotBlank() }
+            val year = listOf(
+                MediaMetadataRetriever.METADATA_KEY_YEAR,
+                MediaMetadataRetriever.METADATA_KEY_DATE,
+            ).firstNotNullOfOrNull { key ->
+                retriever.extractMetadata(key)?.trim()?.take(4)?.takeIf { yr ->
+                    yr.length == 4 && yr.all { it.isDigit() }
+                }
+            }
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
 
@@ -651,9 +667,9 @@ object AudioLibraryScanner {
                     }
                 }
             }
-            ExtractedMeta(title, artist, album, durationMs, coverPath)
+            ExtractedMeta(title, artist, album, year, durationMs, coverPath)
         } catch (_: Throwable) {
-            ExtractedMeta(fallbackTitle, null, null, 0L, null)
+            ExtractedMeta(fallbackTitle, null, null, null, 0L, null)
         } finally {
             runCatching { retriever.release() }
         }

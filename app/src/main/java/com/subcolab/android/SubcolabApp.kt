@@ -133,7 +133,7 @@ class SubcolabApp : Application() {
             geminiClient = geminiClient,
             colabClient = colabClient,
         )
-        streamExtractor = StreamExtractor()
+        streamExtractor = StreamExtractor(this)
         subtitleManager = SubtitleManager()
         coordinator = SubcolabCoordinator(
             appContext = this,

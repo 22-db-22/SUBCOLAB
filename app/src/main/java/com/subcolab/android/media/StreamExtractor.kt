@@ -10,12 +10,14 @@ import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.ThumbnailHelper
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import com.yausername.youtubedl_android.YoutubeDLResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -53,6 +55,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 data class SubtitleTrackCandidate(
     val lang: String,
@@ -111,7 +114,7 @@ data class YtDlpTransferProgress(
     val itemTotal: Int = 0,
 )
 
-class StreamExtractor {
+class StreamExtractor(private val appContext: Context? = null) {
 
     companion object {
         private const val TAG = "StreamExtractor"
@@ -205,6 +208,92 @@ class StreamExtractor {
                 itemIndex = itemIndex,
                 itemTotal = itemTotal,
             )
+        }
+
+        internal data class FfmpegProgressAccumulator(
+            val outTimeSec: Double = 0.0,
+            val totalSizeBytes: Long = 0L,
+            val speedMultiplier: Double = 0.0,
+        )
+
+        internal fun parseFfmpegOutTimeSec(key: String, rawValue: String): Double? {
+            val valStr = rawValue.trim()
+            if (valStr.isEmpty() || valStr.equals("N/A", ignoreCase = true)) return null
+            return when (key) {
+                "out_time_us" -> valStr.toLongOrNull()?.takeIf { it >= 0L }?.let { it / 1_000_000.0 }
+                "out_time" -> {
+                    val parts = valStr.split(':')
+                    if (parts.size != 3) null else {
+                        val h = parts[0].toLongOrNull() ?: return null
+                        val m = parts[1].toLongOrNull() ?: return null
+                        val s = parts[2].toDoubleOrNull() ?: return null
+                        (h * 3600.0 + m * 60.0 + s).coerceAtLeast(0.0)
+                    }
+                }
+                else -> null
+            }
+        }
+
+        internal fun parseFfmpegProgressLine(
+            line: String,
+            current: FfmpegProgressAccumulator,
+            targetDurationSec: Double,
+            elapsedWallMs: Long,
+        ): Pair<FfmpegProgressAccumulator, YtDlpTransferProgress?> {
+            val eqIdx = line.indexOf('=')
+            if (eqIdx <= 0) return current to null
+            val key = line.substring(0, eqIdx).trim()
+            val value = line.substring(eqIdx + 1).trim()
+            var next = current
+            when (key) {
+                "out_time_us", "out_time" -> {
+                    parseFfmpegOutTimeSec(key, value)?.let { sec ->
+                        next = next.copy(outTimeSec = maxOf(next.outTimeSec, sec))
+                    }
+                }
+                "total_size" -> {
+                    value.toLongOrNull()?.takeIf { it >= 0L }?.let { bytes ->
+                        next = next.copy(totalSizeBytes = bytes)
+                    }
+                }
+                "speed" -> {
+                    val mult = value.removeSuffix("x").removeSuffix("X").trim().toDoubleOrNull()
+                    if (mult != null && mult > 0.0) {
+                        next = next.copy(speedMultiplier = mult)
+                    }
+                }
+                "progress" -> {
+                    val isDone = value.equals("end", ignoreCase = true)
+                    val pct = when {
+                        isDone -> 100
+                        targetDurationSec > 0.0 -> ((next.outTimeSec / targetDurationSec) * 100.0).toInt().coerceIn(0, 99)
+                        else -> 0
+                    }
+                    val etaText = if (!isDone && targetDurationSec > 0.0 && next.speedMultiplier > 0.05) {
+                        val remMediaSec = (targetDurationSec - next.outTimeSec).coerceAtLeast(0.0)
+                        val etaSec = (remMediaSec / next.speedMultiplier).toLong()
+                        formatEtaSeconds(etaSec)
+                    } else null
+                    val speedText = when {
+                        next.totalSizeBytes > 0L && elapsedWallMs >= 500L -> {
+                            val bytesPerSec = next.totalSizeBytes * 1000.0 / elapsedWallMs.toDouble()
+                            if (bytesPerSec >= 1024.0 * 1024.0) {
+                                String.format(Locale.US, "%.2f MiB/s", bytesPerSec / (1024.0 * 1024.0))
+                            } else {
+                                String.format(Locale.US, "%.0f KiB/s", bytesPerSec / 1024.0)
+                            }
+                        }
+                        next.speedMultiplier > 0.0 -> String.format(Locale.US, "%.1fx", next.speedMultiplier)
+                        else -> null
+                    }
+                    return next to YtDlpTransferProgress(
+                        percent = pct,
+                        etaText = etaText,
+                        speedText = speedText,
+                    )
+                }
+            }
+            return next to null
         }
 
         internal fun parseSegmentsCsvLine(line: String): Triple<String, Double, Double>? {
@@ -737,7 +826,140 @@ class StreamExtractor {
     }
 
     private val json = Json { ignoreUnknownKeys = true }
-    private val activeNativeProcesses = ConcurrentHashMap<String, Process>()
+    private val processSeq = AtomicLong(0L)
+    private val activeYtdlpIdsByKey = ConcurrentHashMap<String, MutableSet<String>>()
+    private val activeNativeProcsByKey = ConcurrentHashMap<String, MutableSet<Process>>()
+
+    private fun registerNativeProcess(logicalKey: String, proc: Process) {
+        activeNativeProcsByKey.computeIfAbsent(logicalKey) { ConcurrentHashMap.newKeySet() }.add(proc)
+    }
+
+    private fun unregisterNativeProcess(logicalKey: String, proc: Process) {
+        activeNativeProcsByKey[logicalKey]?.remove(proc)
+    }
+
+    private suspend fun executeYtDlpCancellable(
+        req: YoutubeDLRequest,
+        logicalProcessId: String?,
+        onProgress: ((Float, Long, String) -> Unit)? = null,
+    ): YoutubeDLResponse {
+        currentCoroutineContext().ensureActive()
+        val key = logicalProcessId?.takeIf { it.isNotBlank() } ?: "ytdlp"
+        val actualId = "${key}_${processSeq.incrementAndGet()}"
+        val activeSet = activeYtdlpIdsByKey.computeIfAbsent(key) { ConcurrentHashMap.newKeySet() }
+        activeSet.add(actualId)
+        val job = currentCoroutineContext()[Job]
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { YoutubeDL.getInstance().destroyProcessById(actualId) }
+            }
+        }
+        try {
+            val response = if (onProgress != null) {
+                YoutubeDL.getInstance().execute(req, actualId) { progress, etaInSeconds, line ->
+                    onProgress(progress, etaInSeconds, line)
+                }
+            } else {
+                YoutubeDL.getInstance().execute(req, actualId, null)
+            }
+            currentCoroutineContext().ensureActive()
+            return response
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("yt-dlp process $actualId cancelled", t)
+            }
+            throw t
+        } finally {
+            cancelHandle?.dispose()
+            activeSet.remove(actualId)
+            if (!currentCoroutineContext().isActive) {
+                runCatching { YoutubeDL.getInstance().destroyProcessById(actualId) }
+            }
+        }
+    }
+
+    private data class ResolvedAudioClipInfo(
+        val url: String,
+        val ext: String,
+        val durationSec: Double,
+        val httpHeaders: Map<String, String>,
+    )
+
+    private suspend fun runTrackedFfmpegClip(
+        context: Context,
+        processId: String,
+        args: List<String>,
+        targetDurationSec: Double,
+        onTransferProgress: ((YtDlpTransferProgress) -> Unit)?,
+        onProgress: (Float, String) -> Unit,
+    ): Pair<Int, String> {
+        currentCoroutineContext().ensureActive()
+        val proc = startFfmpegProcess(context, args)
+        registerNativeProcess(processId, proc)
+        val job = currentCoroutineContext()[Job]
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { proc.destroyForcibly() }
+            }
+        }
+        val startMs = System.currentTimeMillis()
+        var acc = FfmpegProgressAccumulator()
+        val outputTail = ArrayList<String>(24)
+        try {
+            proc.inputStream.bufferedReader().useLines { lines ->
+                lines.forEach { raw ->
+                    if (!currentCoroutineContext().isActive) {
+                        runCatching { proc.destroyForcibly() }
+                        return@forEach
+                    }
+                    val trimmed = raw.trim()
+                    if (trimmed.isEmpty()) return@forEach
+                    val (nextAcc, tp) = parseFfmpegProgressLine(
+                        line = trimmed,
+                        current = acc,
+                        targetDurationSec = targetDurationSec,
+                        elapsedWallMs = System.currentTimeMillis() - startMs,
+                    )
+                    acc = nextAcc
+                    if (tp != null) {
+                        onProgress(tp.percent.toFloat(), trimmed)
+                        onTransferProgress?.invoke(tp)
+                    } else if (!trimmed.startsWith("frame=") &&
+                        !trimmed.startsWith("fps=") &&
+                        !trimmed.startsWith("stream_") &&
+                        !trimmed.startsWith("bitrate=") &&
+                        !trimmed.startsWith("total_size=") &&
+                        !trimmed.startsWith("out_time") &&
+                        !trimmed.startsWith("dup_frames=") &&
+                        !trimmed.startsWith("drop_frames=") &&
+                        !trimmed.startsWith("speed=")
+                    ) {
+                        synchronized(outputTail) {
+                            outputTail.add(trimmed)
+                            if (outputTail.size > 24) outputTail.removeAt(0)
+                        }
+                    }
+                }
+            }
+            val rc = proc.waitFor()
+            currentCoroutineContext().ensureActive()
+            val tailStr = synchronized(outputTail) { outputTail.joinToString("\n") }
+            return rc to tailStr
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("ffmpeg clip process cancelled", t)
+            }
+            throw t
+        } finally {
+            cancelHandle?.dispose()
+            unregisterNativeProcess(processId, proc)
+            if (proc.isAlive) {
+                runCatching { proc.destroyForcibly() }
+            }
+        }
+    }
 
     private val ipv4FirstDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
@@ -817,7 +1039,8 @@ class StreamExtractor {
         waitForAnyPendingUpdate()
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
         val isYt = isYouTubeUrl(url)
-        runCatching {
+        try {
+            currentCoroutineContext().ensureActive()
             val req = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
                 addOption("--no-warnings")
@@ -831,9 +1054,13 @@ class StreamExtractor {
                 }
                 if (cookiesArg != null) addOption("--cookies", cookiesArg)
             }
-            val out = YoutubeDL.getInstance().execute(req, null, null).out
+            val out = executeYtDlpCancellable(req, "fetch_title").out
             out.lineSequence().map { it.trim() }.firstOrNull { it.isNotBlank() }
-        }.getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private data class ResolveAttempt(
@@ -851,6 +1078,7 @@ class StreamExtractor {
         cookiesFile: File?,
         maxHeight: Int = 720,
         processId: String = "resolve_stream",
+        clientsOverride: List<String>? = null,
     ): ResolvedStreamInfo? = withContext(Dispatchers.IO) {
         waitForAnyPendingUpdate()
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
@@ -860,7 +1088,8 @@ class StreamExtractor {
             "bestvideo[height<=$h]+bestaudio/" +
             "best[height<=$h][vcodec!=none][acodec!=none]/18/best"
         val attempts = if (isYt) {
-            FAST_CLIENTS.map { ResolveAttempt(client = it, forceIpv4 = true, desktopUa = false, fmt = primaryFmt) }
+            (clientsOverride?.ifEmpty { null } ?: FAST_CLIENTS)
+                .map { ResolveAttempt(client = it, forceIpv4 = true, desktopUa = false, fmt = primaryFmt) }
         } else {
             listOf(
                 ResolveAttempt(client = "default", forceIpv4 = true, desktopUa = false, fmt = primaryFmt),
@@ -886,16 +1115,18 @@ class StreamExtractor {
                     }
                     if (cookiesArg != null) addOption("--cookies", cookiesArg)
                 }
-                val rawOut = YoutubeDL.getInstance().execute(req, processId, null).out
+                val rawOut = executeYtDlpCancellable(req, processId).out
                 val jsonLine = rawOut.lineSequence()
                     .map { it.trim() }
                     .lastOrNull { it.startsWith("{") && it.endsWith("}") }
                     ?: return@runCatching null
                 parseResolvedJson(jsonLine, attempt.client)
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 AppLogger.w(TAG, "resolveStreamInfo(${attempt.client}, ipv4=${attempt.forceIpv4}, ua=${attempt.desktopUa}) failed: ${err.message}")
             }.getOrNull()
 
+            currentCoroutineContext().ensureActive()
             if (resolved != null) {
                 if (fallbackResolved == null) fallbackResolved = resolved
                 val videoCode = probeStreamUrlCode(resolved.videoUrl, resolved.httpHeaders)
@@ -916,6 +1147,102 @@ class StreamExtractor {
             }
         }
         fallbackResolved
+    }
+
+    private suspend fun resolveAudioClipStream(
+        url: String,
+        cookiesFile: File?,
+        formatSelector: String,
+        processId: String,
+        clientsOverride: List<String>? = null,
+    ): ResolvedAudioClipInfo? = withContext(Dispatchers.IO) {
+        waitForAnyPendingUpdate()
+        val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
+        val isYt = isYouTubeUrl(url)
+        val attempts = if (isYt) {
+            (clientsOverride?.ifEmpty { null } ?: FAST_CLIENTS)
+                .map { ResolveAttempt(client = it, forceIpv4 = true, desktopUa = false, fmt = formatSelector) }
+        } else {
+            listOf(
+                ResolveAttempt(client = "default", forceIpv4 = true, desktopUa = false, fmt = formatSelector),
+                ResolveAttempt(client = "default", forceIpv4 = false, desktopUa = true, fmt = "bestaudio/best"),
+            )
+        }
+
+        var fallback: ResolvedAudioClipInfo? = null
+        for (attempt in attempts) {
+            currentCoroutineContext().ensureActive()
+            val resolved = runCatching {
+                val req = YoutubeDLRequest(url).apply {
+                    addOption("--no-playlist")
+                    addOption("--no-warnings")
+                    addOption("-J")
+                    addOption("--socket-timeout", "10")
+                    if (attempt.forceIpv4) addOption("--force-ipv4")
+                    if (!isYt) addOption("--geo-bypass")
+                    if (attempt.desktopUa) addOption("--user-agent", DESKTOP_USER_AGENT)
+                    addOption("-f", attempt.fmt)
+                    if (attempt.client != "default") {
+                        addOption("--extractor-args", "youtube:player_client=${attempt.client}")
+                    }
+                    if (cookiesArg != null) addOption("--cookies", cookiesArg)
+                }
+                val rawOut = executeYtDlpCancellable(req, processId).out
+                val jsonLine = rawOut.lineSequence()
+                    .map { it.trim() }
+                    .lastOrNull { it.startsWith("{") && it.endsWith("}") }
+                    ?: return@runCatching null
+                parseResolvedAudioClipJson(jsonLine)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                AppLogger.w(TAG, "resolveAudioClipStream(${attempt.client}) failed: ${err.message}")
+            }.getOrNull()
+
+            currentCoroutineContext().ensureActive()
+            if (resolved != null) {
+                if (fallback == null) fallback = resolved
+                val code = probeStreamUrlCode(resolved.url, resolved.httpHeaders)
+                if (code in 200..299 || code == 304) {
+                    AppLogger.i(TAG, "Resolved audio clip stream (client=${attempt.client}, ext=${resolved.ext}, dur=${resolved.durationSec.toInt()}s, http=$code)")
+                    return@withContext resolved
+                }
+                AppLogger.w(TAG, "Resolved audio clip URL from client=${attempt.client} returned HTTP $code; trying next client...")
+            }
+        }
+        fallback
+    }
+
+    private fun parseResolvedAudioClipJson(jsonText: String): ResolvedAudioClipInfo? {
+        val root = json.parseToJsonElement(jsonText).jsonObject
+        val durationSec = root["duration"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        val topHeaders = extractHeaders(root["http_headers"] as? JsonObject)
+
+        val reqFormats = root["requested_formats"]?.jsonArray?.mapNotNull { it as? JsonObject }
+        val chosenFmt = if (!reqFormats.isNullOrEmpty()) {
+            reqFormats.firstOrNull {
+                val a = it["acodec"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val v = it["vcodec"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                a.isNotBlank() && a != "none" && (v.isBlank() || v == "none")
+            } ?: reqFormats.firstOrNull {
+                val a = it["acodec"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                a.isNotBlank() && a != "none"
+            } ?: reqFormats.first()
+        } else {
+            root
+        }
+
+        val streamUrl = chosenFmt["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
+            ?: return null
+        val ext = chosenFmt["ext"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+            ?.takeIf { it.isNotBlank() } ?: "m4a"
+        val mergedHeaders = LinkedHashMap<String, String>(topHeaders)
+        mergedHeaders.putAll(extractHeaders(chosenFmt["http_headers"] as? JsonObject))
+        return ResolvedAudioClipInfo(
+            url = streamUrl,
+            ext = ext,
+            durationSec = durationSec,
+            httpHeaders = mergedHeaders,
+        )
     }
 
     fun isResolvedStreamReachable(streamInfo: ResolvedStreamInfo): Boolean {
@@ -1244,6 +1571,7 @@ class StreamExtractor {
                         }
                     } finally {
                         activeCalls.remove(call)
+                        runCatching { call.cancel() }
                     }
                 }
             }
@@ -1377,7 +1705,7 @@ class StreamExtractor {
 
         AppLogger.i(TAG, "Starting chunked ffmpeg download (${chunkDurationSec}s slices, fmt=$segFormat, proxyPort=${localProxy.port})")
         val proc = startFfmpegProcess(context, args)
-        activeNativeProcesses[processId] = proc
+        registerNativeProcess(processId, proc)
 
         val outputTail = ArrayList<String>(20)
         val drainJob = launch {
@@ -1438,7 +1766,7 @@ class StreamExtractor {
             AppLogger.i(TAG, "Chunked download complete: ${chunks.size} chunks")
             chunks
         } finally {
-            activeNativeProcesses.remove(processId, proc)
+            unregisterNativeProcess(processId, proc)
             if (proc.isAlive) {
                 proc.destroyForcibly()
             }
@@ -1520,7 +1848,7 @@ class StreamExtractor {
 
         AppLogger.i(TAG, "Starting adaptive audio-only chunk stream (${segSec}s slices, offset=${safeOffsetSec.toInt()}s, dur=${streamInfo.durationSec.toInt()}s, proxyPort=${proxy.port})")
         val proc = startFfmpegProcess(context, args)
-        activeNativeProcesses[processId] = proc
+        registerNativeProcess(processId, proc)
 
         val outputTail = ArrayList<String>(20)
         val drainJob = launch {
@@ -1581,7 +1909,7 @@ class StreamExtractor {
             AppLogger.i(TAG, "Audio-only chunk stream complete: ${chunks.size} chunks (${segSec}s adaptive)")
             chunks
         } finally {
-            activeNativeProcesses.remove(processId, proc)
+            unregisterNativeProcess(processId, proc)
             if (proc.isAlive) {
                 proc.destroyForcibly()
             }
@@ -1714,10 +2042,36 @@ class StreamExtractor {
         destDir.mkdirs()
         destDir.listFiles()?.filter { it.name.startsWith("subcolab_relay_") }?.forEach { it.delete() }
 
+        if (clipSection != null && clipSection.hasBounds && !clipSection.isValid) {
+            throw IllegalArgumentException("Invalid clip section range: ${clipSection.displaySummary()}")
+        }
+        val sectionArg = clipSection?.toYtDlpSectionArg()
+        val ctx = appContext
+        if (sectionArg != null && ctx != null) {
+            val clipped = runCatching {
+                downloadAudioClipViaProxy(
+                    context = ctx,
+                    url = url,
+                    destDir = destDir,
+                    baseFileName = "subcolab_relay_audio",
+                    cookiesFile = cookiesFile,
+                    formatSelector = "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/18/best",
+                    processId = processId,
+                    clipSection = clipSection!!,
+                    onTransferProgress = null,
+                    onProgress = { _, _ -> },
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                AppLogger.w(TAG, "Proxy relay clip failed (${err.message}); falling back to yt-dlp section download.")
+            }.getOrNull()
+            if (clipped != null) return@withContext clipped
+            currentCoroutineContext().ensureActive()
+        }
+
         val isYt = isYouTubeUrl(url)
         val clients = if (isYt) FAST_CLIENTS else listOf("default")
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
-        val sectionArg = clipSection?.toYtDlpSectionArg()
         var lastError: Throwable? = null
 
         val selectors = listOf(
@@ -1737,6 +2091,7 @@ class StreamExtractor {
         }
 
         for (attempt in attempts) {
+            currentCoroutineContext().ensureActive()
             val result = runCatching {
                 val outTemplate = File(destDir, "subcolab_relay_audio.%(ext)s").absolutePath
                 val req = YoutubeDLRequest(url).apply {
@@ -1759,17 +2114,315 @@ class StreamExtractor {
                     }
                     if (cookiesArg != null) addOption("--cookies", cookiesArg)
                 }
-                YoutubeDL.getInstance().execute(req, processId, null)
+                executeYtDlpCancellable(req, processId)
                 destDir.listFiles()?.firstOrNull {
                     it.name.startsWith("subcolab_relay_audio.") && it.length() > 0
                 } ?: throw IllegalStateException("Relayed audio file not found after yt-dlp finished.")
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 AppLogger.w(TAG, "Audio relay (${attempt.client}, sel=${attempt.fmt.take(18)}) failed: ${err.message}")
             }
             if (result.isSuccess) return@withContext result.getOrThrow()
+            currentCoroutineContext().ensureActive()
             lastError = result.exceptionOrNull()
         }
         throw lastError ?: IllegalStateException("Phone audio relay download failed.")
+    }
+
+    private suspend fun downloadMp4ClipViaProxy(
+        context: Context,
+        url: String,
+        outputMp4: File,
+        cookiesFile: File?,
+        maxHeight: Int,
+        processId: String,
+        clipSection: MediaClipSection,
+        onTransferProgress: ((YtDlpTransferProgress) -> Unit)?,
+        onProgress: (Float, String) -> Unit,
+    ): File {
+        val clientsToTry: List<List<String>?> = if (isYouTubeUrl(url)) {
+            listOf(listOf("mweb"), listOf("default"), listOf("android_vr"))
+        } else {
+            listOf(null)
+        }
+        var lastError: Throwable? = null
+        for (clientFilter in clientsToTry) {
+            currentCoroutineContext().ensureActive()
+            val resolved = runCatching {
+                resolveStreamInfo(
+                    url = url,
+                    cookiesFile = cookiesFile,
+                    maxHeight = maxHeight,
+                    processId = processId,
+                    clientsOverride = clientFilter,
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+            }.getOrNull() ?: continue
+            currentCoroutineContext().ensureActive()
+
+            val startSec = (clipSection.startSec ?: 0).coerceAtLeast(0)
+            val endSec = clipSection.endSec
+            if (resolved.durationSec >= 1.0 && startSec >= resolved.durationSec.toInt()) {
+                throw IllegalArgumentException(
+                    "Section start (${MediaClipSection.formatHms(startSec)}) is past video duration (${MediaClipSection.formatHms(resolved.durationSec.toInt())}).",
+                )
+            }
+
+            val effectiveEndSec = when {
+                endSec != null && resolved.durationSec > 0.0 -> minOf(endSec.toDouble(), resolved.durationSec)
+                endSec != null -> endSec.toDouble()
+                resolved.durationSec > 0.0 -> resolved.durationSec
+                else -> 0.0
+            }
+            val targetDurationSec = (effectiveEndSec - startSec.toDouble()).takeIf { it > 0.0 } ?: 0.0
+            val clipLenSec = endSec?.let { (it - startSec).coerceAtLeast(1) }
+
+            AppLogger.i(
+                TAG,
+                "Starting loopback-proxied MP4 section download (${clipSection.displaySummary()}, client=${resolved.clientUsed}, split=${resolved.audioUrl != null}, targetDur=${targetDurationSec.toInt()}s)",
+            )
+            onProgress(0f, "Starting section download...")
+            onTransferProgress?.invoke(YtDlpTransferProgress(percent = 0))
+
+            val attemptOutcome = runCatching {
+                LoopbackMediaProxy(resolved.httpHeaders).use { localProxy ->
+                    val localVideoUrl = localProxy.proxiedUrl(resolved.videoUrl)
+                    val localAudioUrl = resolved.audioUrl?.takeIf { it.isNotBlank() }?.let { localProxy.proxiedUrl(it) }
+
+                    fun buildClipArgs(forceAacAudio: Boolean): List<String> = buildList {
+                        add("-nostdin")
+                        add("-y")
+                        add("-hide_banner")
+                        add("-loglevel")
+                        add("warning")
+                        add("-stats_period")
+                        add("0.5")
+                        add("-progress")
+                        add("pipe:1")
+
+                        fun addInput(proxiedUrl: String) {
+                            add("-reconnect")
+                            add("1")
+                            add("-reconnect_streamed")
+                            add("1")
+                            add("-reconnect_delay_max")
+                            add("5")
+                            if (startSec > 0) {
+                                add("-ss")
+                                add(startSec.toString())
+                            }
+                            add("-i")
+                            add(proxiedUrl)
+                        }
+
+                        addInput(localVideoUrl)
+                        if (!localAudioUrl.isNullOrBlank()) {
+                            addInput(localAudioUrl)
+                            addAll(listOf("-map", "0:v:0", "-map", "1:a:0"))
+                        } else {
+                            addAll(listOf("-map", "0:v:0", "-map", "0:a:0?"))
+                        }
+
+                        if (clipLenSec != null) {
+                            add("-t")
+                            add(clipLenSec.toString())
+                        }
+                        addAll(listOf("-c:v", "copy"))
+                        if (forceAacAudio) {
+                            addAll(listOf("-c:a", "aac", "-b:a", "192k"))
+                        } else {
+                            addAll(listOf("-c:a", "copy"))
+                        }
+                        addAll(listOf("-avoid_negative_ts", "make_zero", "-movflags", "+faststart", outputMp4.absolutePath))
+                    }
+
+                    if (outputMp4.exists()) outputMp4.delete()
+                    var (rc, errTail) = runTrackedFfmpegClip(
+                        context = context,
+                        processId = processId,
+                        args = buildClipArgs(forceAacAudio = false),
+                        targetDurationSec = targetDurationSec,
+                        onTransferProgress = onTransferProgress,
+                        onProgress = onProgress,
+                    )
+                    if (rc != 0 || !outputMp4.exists() || outputMp4.length() == 0L) {
+                        currentCoroutineContext().ensureActive()
+                        AppLogger.w(TAG, "Proxy MP4 section stream-copy failed (client=${resolved.clientUsed}, rc=$rc): ${errTail.takeLast(220)}; retrying AAC...")
+                        if (outputMp4.exists()) outputMp4.delete()
+                        val retryRes = runTrackedFfmpegClip(
+                            context = context,
+                            processId = processId,
+                            args = buildClipArgs(forceAacAudio = true),
+                            targetDurationSec = targetDurationSec,
+                            onTransferProgress = onTransferProgress,
+                            onProgress = onProgress,
+                        )
+                        rc = retryRes.first
+                        errTail = retryRes.second
+                    }
+                    if (rc != 0 || !outputMp4.exists() || outputMp4.length() == 0L) {
+                        throw IllegalStateException("Section MP4 download failed (ffmpeg rc=$rc): ${errTail.takeLast(320)}")
+                    }
+                    outputMp4
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                AppLogger.w(TAG, "Proxied MP4 section attempt (client=${resolved.clientUsed}) failed: ${err.message}")
+            }
+            if (attemptOutcome.isSuccess) {
+                val outFile = attemptOutcome.getOrThrow()
+                AppLogger.i(TAG, "Proxied MP4 section download complete (${outFile.length() / (1024 * 1024)} MB, client=${resolved.clientUsed}, section=${clipSection.displaySummary()})")
+                return outFile
+            }
+            lastError = attemptOutcome.exceptionOrNull()
+        }
+        throw lastError ?: IllegalStateException("Could not download MP4 section via loopback proxy.")
+    }
+
+    private suspend fun downloadAudioClipViaProxy(
+        context: Context,
+        url: String,
+        destDir: File,
+        baseFileName: String,
+        cookiesFile: File?,
+        formatSelector: String,
+        processId: String,
+        clipSection: MediaClipSection,
+        onTransferProgress: ((YtDlpTransferProgress) -> Unit)?,
+        onProgress: (Float, String) -> Unit,
+    ): File {
+        val clientsToTry: List<List<String>?> = if (isYouTubeUrl(url)) {
+            listOf(listOf("mweb"), listOf("default"), listOf("android_vr"))
+        } else {
+            listOf(null)
+        }
+        var lastError: Throwable? = null
+        for (clientFilter in clientsToTry) {
+            currentCoroutineContext().ensureActive()
+            val resolved = runCatching {
+                resolveAudioClipStream(
+                    url = url,
+                    cookiesFile = cookiesFile,
+                    formatSelector = formatSelector,
+                    processId = processId,
+                    clientsOverride = clientFilter,
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+            }.getOrNull() ?: continue
+            currentCoroutineContext().ensureActive()
+
+            val startSec = (clipSection.startSec ?: 0).coerceAtLeast(0)
+            val endSec = clipSection.endSec
+            if (resolved.durationSec >= 1.0 && startSec >= resolved.durationSec.toInt()) {
+                throw IllegalArgumentException(
+                    "Section start (${MediaClipSection.formatHms(startSec)}) is past track duration (${MediaClipSection.formatHms(resolved.durationSec.toInt())}).",
+                )
+            }
+
+            val effectiveEndSec = when {
+                endSec != null && resolved.durationSec > 0.0 -> minOf(endSec.toDouble(), resolved.durationSec)
+                endSec != null -> endSec.toDouble()
+                resolved.durationSec > 0.0 -> resolved.durationSec
+                else -> 0.0
+            }
+            val targetDurationSec = (effectiveEndSec - startSec.toDouble()).takeIf { it > 0.0 } ?: 0.0
+            val clipLenSec = endSec?.let { (it - startSec).coerceAtLeast(1) }
+
+            val copyExt = when (resolved.ext.lowercase()) {
+                "webm", "opus", "ogg", "oga", "flac", "m4a", "mp3", "wav" -> resolved.ext.lowercase()
+                "mp4", "aac" -> "m4a"
+                else -> "m4a"
+            }
+            val copyTarget = File(destDir, "$baseFileName.$copyExt")
+            val aacFallbackTarget = File(destDir, "$baseFileName.m4a")
+
+            AppLogger.i(TAG, "Starting loopback-proxied audio section download (${clipSection.displaySummary()}, ext=$copyExt, targetDur=${targetDurationSec.toInt()}s)")
+            onProgress(0f, "Starting audio section download...")
+            onTransferProgress?.invoke(YtDlpTransferProgress(percent = 0))
+
+            val attemptOutcome = runCatching {
+                LoopbackMediaProxy(resolved.httpHeaders).use { localProxy ->
+                    val proxiedUrl = localProxy.proxiedUrl(resolved.url)
+
+                    fun buildAudioArgs(targetFile: File, transcodeAac: Boolean): List<String> = buildList {
+                        add("-nostdin")
+                        add("-y")
+                        add("-hide_banner")
+                        add("-loglevel")
+                        add("warning")
+                        add("-stats_period")
+                        add("0.5")
+                        add("-progress")
+                        add("pipe:1")
+                        add("-reconnect")
+                        add("1")
+                        add("-reconnect_streamed")
+                        add("1")
+                        add("-reconnect_delay_max")
+                        add("5")
+                        if (startSec > 0) {
+                            add("-ss")
+                            add(startSec.toString())
+                        }
+                        add("-i")
+                        add(proxiedUrl)
+                        if (clipLenSec != null) {
+                            add("-t")
+                            add(clipLenSec.toString())
+                        }
+                        addAll(listOf("-vn", "-sn", "-dn"))
+                        if (transcodeAac) {
+                            addAll(listOf("-c:a", "aac", "-b:a", "256k"))
+                        } else {
+                            addAll(listOf("-c:a", "copy"))
+                        }
+                        add(targetFile.absolutePath)
+                    }
+
+                    if (copyTarget.exists()) copyTarget.delete()
+                    val (rc, errTail) = runTrackedFfmpegClip(
+                        context = context,
+                        processId = processId,
+                        args = buildAudioArgs(copyTarget, transcodeAac = false),
+                        targetDurationSec = targetDurationSec,
+                        onTransferProgress = onTransferProgress,
+                        onProgress = onProgress,
+                    )
+                    if (rc == 0 && copyTarget.exists() && copyTarget.length() > 0L) {
+                        return@use copyTarget
+                    }
+
+                    currentCoroutineContext().ensureActive()
+                    AppLogger.w(TAG, "Proxy audio section stream-copy failed (rc=$rc): ${errTail.takeLast(220)}; retrying AAC encode...")
+                    if (copyTarget.exists()) copyTarget.delete()
+                    if (aacFallbackTarget.exists()) aacFallbackTarget.delete()
+                    val (rc2, errTail2) = runTrackedFfmpegClip(
+                        context = context,
+                        processId = processId,
+                        args = buildAudioArgs(aacFallbackTarget, transcodeAac = true),
+                        targetDurationSec = targetDurationSec,
+                        onTransferProgress = onTransferProgress,
+                        onProgress = onProgress,
+                    )
+                    if (rc2 != 0 || !aacFallbackTarget.exists() || aacFallbackTarget.length() == 0L) {
+                        throw IllegalStateException("Section audio download failed (ffmpeg rc=$rc2): ${errTail2.takeLast(320)}")
+                    }
+                    aacFallbackTarget
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                AppLogger.w(TAG, "Proxied audio section attempt failed: ${err.message}")
+            }
+            if (attemptOutcome.isSuccess) {
+                val outFile = attemptOutcome.getOrThrow()
+                AppLogger.i(TAG, "Proxied audio section complete: ${outFile.name} (${outFile.length() / 1024} KB)")
+                return outFile
+            }
+            lastError = attemptOutcome.exceptionOrNull()
+        }
+        throw lastError ?: IllegalStateException("Could not download audio section via loopback proxy.")
     }
 
     suspend fun downloadMp4ForSave(
@@ -1784,13 +2437,43 @@ class StreamExtractor {
     ): File = withContext(Dispatchers.IO) {
         waitForAnyPendingUpdate()
         outputMp4.parentFile?.mkdirs()
+
+        if (clipSection != null && clipSection.hasBounds && !clipSection.isValid) {
+            throw IllegalArgumentException("Invalid clip section range: ${clipSection.displaySummary()}")
+        }
+        val sectionArg = clipSection?.toYtDlpSectionArg()
+        val h = maxHeight.coerceIn(360, 1080)
+        val ctx = appContext
+        if (sectionArg != null && ctx != null) {
+            val proxyResult = try {
+                downloadMp4ClipViaProxy(
+                    context = ctx,
+                    url = url,
+                    outputMp4 = outputMp4,
+                    cookiesFile = cookiesFile,
+                    maxHeight = h,
+                    processId = processId,
+                    clipSection = clipSection!!,
+                    onTransferProgress = onTransferProgress,
+                    onProgress = onProgress,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (argErr: IllegalArgumentException) {
+                throw argErr
+            } catch (err: Throwable) {
+                AppLogger.w(TAG, "Proxied MP4 section download failed (${err.message}); falling back to yt-dlp section download.")
+                null
+            }
+            if (proxyResult != null) return@withContext proxyResult
+            currentCoroutineContext().ensureActive()
+        }
+
         val isYt = isYouTubeUrl(url)
         val clients = if (isYt) FAST_CLIENTS else listOf("default")
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
-        val sectionArg = clipSection?.toYtDlpSectionArg()
         var lastError: Throwable? = null
 
-        val h = maxHeight.coerceIn(360, 1080)
         // Prefer progressive/unified on default when DASH 403s, while attempting requested height first
         val formatFallbacks = listOf(
             "bestvideo[height<=$h][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=$h]+bestaudio/best[height<=$h][vcodec!=none][acodec!=none]",
@@ -1812,6 +2495,7 @@ class StreamExtractor {
         }
 
         for (attempt in attempts) {
+            currentCoroutineContext().ensureActive()
             if (outputMp4.exists()) outputMp4.delete()
             AppLogger.i(TAG, "Starting MP4 download client=${attempt.client} maxH=$h ipv4=${attempt.forceIpv4} ua=${attempt.desktopUa} section=${sectionArg ?: "full"}")
             val result = runCatching {
@@ -1838,7 +2522,7 @@ class StreamExtractor {
                     }
                     if (cookiesArg != null) addOption("--cookies", cookiesArg)
                 }
-                YoutubeDL.getInstance().execute(req, processId) { progress, etaInSeconds, line ->
+                executeYtDlpCancellable(req, processId) { progress, etaInSeconds, line ->
                     onProgress(progress, line)
                     onTransferProgress?.invoke(parseYtDlpTransferProgress(progress, etaInSeconds, line))
                 }
@@ -1847,6 +2531,7 @@ class StreamExtractor {
                 }
                 outputMp4
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 AppLogger.w(TAG, "MP4 download (${attempt.client}, ipv4=${attempt.forceIpv4}, ua=${attempt.desktopUa}) failed: ${err.message}")
             }
             if (result.isSuccess) {
@@ -1854,6 +2539,7 @@ class StreamExtractor {
                 AppLogger.i(TAG, "MP4 download complete (${file.length() / (1024 * 1024)} MB, client=${attempt.client}, ipv4=${attempt.forceIpv4})")
                 return@withContext file
             }
+            currentCoroutineContext().ensureActive()
             lastError = result.exceptionOrNull()
         }
         throw lastError ?: IllegalStateException("Failed to download <=${h}p MP4.")
@@ -1897,16 +2583,18 @@ class StreamExtractor {
                     }
                     if (cookiesArg != null) addOption("--cookies", cookiesArg)
                 }
-                val rawOut = YoutubeDL.getInstance().execute(req, processId, null).out
+                val rawOut = executeYtDlpCancellable(req, processId).out
                 val jsonLine = rawOut.lineSequence()
                     .map { it.trim() }
                     .lastOrNull { it.startsWith("{") && it.endsWith("}") }
                     ?: return@runCatching null
                 parseInspectedFormatsJson(jsonLine)
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 AppLogger.w(TAG, "inspectMediaFormats(${attempt.client}) failed: ${err.message}")
             }.getOrNull()
 
+            currentCoroutineContext().ensureActive()
             if (inspected != null) {
                 if (fallback == null) fallback = inspected
                 if (inspected.audioFormats.isNotEmpty()) {
@@ -1952,7 +2640,7 @@ class StreamExtractor {
                 }
                 if (cookiesArg != null) addOption("--cookies", cookiesArg)
             }
-            val rawOut = YoutubeDL.getInstance().execute(req, processId, null).out
+            val rawOut = executeYtDlpCancellable(req, processId).out
             currentCoroutineContext().ensureActive()
             parseFlatPlaylistWithTitle(rawOut, sourcePlaylistUrl = url, maxItems = cap)
         }.onFailure { err ->
@@ -2012,13 +2700,48 @@ class StreamExtractor {
         outputDir.mkdirs()
         outputDir.listFiles()?.filter { it.name.startsWith("raw_audio_") }?.forEach { it.delete() }
 
+        if (clipSection != null && clipSection.hasBounds && !clipSection.isValid) {
+            throw IllegalArgumentException("Invalid clip section range: ${clipSection.displaySummary()}")
+        }
+        val autoSelector = selectorForAudioPreference(qualityPreference)
+        val primaryFmt = if (!preferredFormatId.isNullOrBlank()) {
+            "${preferredFormatId.trim()}/$autoSelector"
+        } else {
+            autoSelector
+        }
+        val sectionArg = clipSection?.toYtDlpSectionArg()
+        val ctx = appContext
+        if (sectionArg != null && ctx != null) {
+            val proxyFile = try {
+                downloadAudioClipViaProxy(
+                    context = ctx,
+                    url = url,
+                    destDir = outputDir,
+                    baseFileName = "raw_audio_track",
+                    cookiesFile = cookiesFile,
+                    formatSelector = primaryFmt,
+                    processId = processId,
+                    clipSection = clipSection!!,
+                    onTransferProgress = onTransferProgress,
+                    onProgress = onProgress,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (argErr: IllegalArgumentException) {
+                throw argErr
+            } catch (err: Throwable) {
+                AppLogger.w(TAG, "Proxied audio section failed (${err.message}); falling back to yt-dlp section download.")
+                null
+            }
+            if (proxyFile != null) return@withContext proxyFile
+            currentCoroutineContext().ensureActive()
+        }
+
         val isYt = isYouTubeUrl(url)
         val clients = if (isYt) FAST_CLIENTS else listOf("default")
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
-        val sectionArg = clipSection?.toYtDlpSectionArg()
         var lastError: Throwable? = null
 
-        val autoSelector = selectorForAudioPreference(qualityPreference)
         val selectors = if (!preferredFormatId.isNullOrBlank()) {
             listOf(preferredFormatId.trim(), autoSelector)
         } else {
@@ -2064,7 +2787,7 @@ class StreamExtractor {
                     }
                     if (cookiesArg != null) addOption("--cookies", cookiesArg)
                 }
-                YoutubeDL.getInstance().execute(req, processId) { progress, etaInSeconds, line ->
+                executeYtDlpCancellable(req, processId) { progress, etaInSeconds, line ->
                     onProgress(progress, line)
                     onTransferProgress?.invoke(parseYtDlpTransferProgress(progress, etaInSeconds, line))
                 }
@@ -2080,6 +2803,7 @@ class StreamExtractor {
                 AppLogger.i(TAG, "Raw audio track downloaded: ${file.name} (${file.length() / 1024} KB)")
                 return@withContext file
             }
+            currentCoroutineContext().ensureActive()
             lastError = result.exceptionOrNull()
         }
         throw lastError ?: IllegalStateException("Failed to download audio track on phone network.")
@@ -2310,10 +3034,102 @@ class StreamExtractor {
         rawAudioFile
     }
 
+    suspend fun updateEmbeddedAudioTags(
+        context: Context,
+        uriString: String?,
+        filePath: String?,
+        ext: String,
+        title: String,
+        artist: String?,
+        album: String?,
+        year: String?,
+        sourceUrl: String?,
+        coverJpegFile: File?,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanExt = ext.lowercase().trim()
+        if (cleanExt !in setOf("mp3", "m4a", "mp4", "aac", "flac", "opus", "ogg", "oga")) {
+            return@withContext false
+        }
+        val workDir = File(context.cacheDir, "retag_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val srcFile = File(workDir, "input.$cleanExt")
+            val copied = runCatching {
+                val direct = filePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                if (direct != null) {
+                    direct.copyTo(srcFile, overwrite = true)
+                    true
+                } else {
+                    val uri = uriString?.takeIf { it.isNotBlank() }?.let { android.net.Uri.parse(it) } ?: return@runCatching false
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        srcFile.outputStream().use { out -> input.copyTo(out) }
+                    } ?: return@runCatching false
+                    srcFile.exists() && srcFile.length() > 0L
+                }
+            }.getOrDefault(false)
+            if (!copied) return@withContext false
+
+            val retagged = packageAudioWithCoverAndTags(
+                context = context,
+                rawAudioFile = srcFile,
+                coverJpegFile = coverJpegFile?.takeIf { it.exists() && it.length() > 0L },
+                outputDir = workDir,
+                baseFileName = "retagged",
+                title = title,
+                artist = artist,
+                album = album,
+                year = year,
+                sourceUrl = sourceUrl.orEmpty(),
+                preferMp3 = false,
+            )
+            if (retagged == srcFile || !retagged.exists() || retagged.length() == 0L) {
+                return@withContext false
+            }
+
+            var wrote = false
+            val directDest = filePath?.let { File(it) }
+            if (directDest != null && directDest.exists() && directDest.canWrite()) {
+                wrote = runCatching {
+                    retagged.copyTo(directDest, overwrite = true)
+                    true
+                }.getOrDefault(false)
+            }
+            if (!wrote && !uriString.isNullOrBlank()) {
+                val uri = runCatching { android.net.Uri.parse(uriString) }.getOrNull()
+                if (uri?.scheme == "content") {
+                    wrote = runCatching {
+                        context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                            retagged.inputStream().use { inp -> inp.copyTo(out) }
+                        } ?: return@runCatching false
+                        true
+                    }.getOrDefault(false)
+                }
+            }
+            wrote
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            AppLogger.w(TAG, "Embedded audio tag update skipped: ${err.message}")
+            false
+        } finally {
+            runCatching { workDir.deleteRecursively() }
+        }
+    }
+
     fun cancelProcess(processId: String) {
+        val idsToKill = activeYtdlpIdsByKey.remove(processId)?.toList().orEmpty()
+        idsToKill.forEach { actualId ->
+            runCatching { YoutubeDL.getInstance().destroyProcessById(actualId) }
+        }
         runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
-        activeNativeProcesses.remove(processId)?.let { proc ->
+
+        val procsToKill = activeNativeProcsByKey.remove(processId)?.toList().orEmpty()
+        procsToKill.forEach { proc ->
             runCatching { proc.destroyForcibly() }
         }
+    }
+
+    fun cancelAllActiveProcesses() {
+        val keys = (activeYtdlpIdsByKey.keys + activeNativeProcsByKey.keys).toSet()
+        keys.forEach { key -> cancelProcess(key) }
     }
 }

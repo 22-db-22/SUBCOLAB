@@ -287,6 +287,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return ok
     }
 
+    fun editAudioTrackMetadata(
+        track: AudioTrackItem,
+        title: String,
+        artist: String?,
+        album: String?,
+        year: String?,
+        renameFile: Boolean,
+    ): Boolean {
+        val updated = coordinator.editAudioTrackMetadata(
+            track = track,
+            newTitleRaw = title,
+            newArtistRaw = artist,
+            newAlbumRaw = album,
+            newYearRaw = year,
+            renameFile = renameFile,
+        ) ?: return false
+        musicController.updateEditedTrackMetadata(track, updated)
+        return true
+    }
+
     fun retranslatePackSubtitles(packId: String, options: SubtitleRetranslateOptions) {
         coordinator.retranslatePackSubtitles(packId, options)
     }

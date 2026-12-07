@@ -1,6 +1,8 @@
 package com.subcolab.android
 
 import com.subcolab.android.media.LyricsResolver
+import com.subcolab.android.model.AudioLibraryHelpers
+import com.subcolab.android.model.AudioMetadataOverride
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.MediaClipDraftState
@@ -177,5 +179,52 @@ class ImprovementsUnitTest {
 
         val clearedState = MusicPlaybackState()
         assertFalse(clearedState.isActiveSession)
+    }
+
+    @Test
+    fun `AudioLibraryHelpers canModifyPackDuringJob only blocks active downloading pack`() {
+        assertTrue(AudioLibraryHelpers.canModifyPackDuringJob(false, "pack_a", "pack_a"))
+        assertTrue(AudioLibraryHelpers.canModifyPackDuringJob(true, null, "pack_a"))
+        assertTrue(AudioLibraryHelpers.canModifyPackDuringJob(true, "pack_a", null))
+        assertTrue(AudioLibraryHelpers.canModifyPackDuringJob(true, "pack_a", "pack_b"))
+        assertFalse(AudioLibraryHelpers.canModifyPackDuringJob(true, "pack_a", "pack_a"))
+    }
+
+    @Test
+    fun `AudioLibraryHelpers resolves and applies AudioMetadataOverride with priority and clearing`() {
+        val track = AudioTrackItem(
+            id = "local:123",
+            title = "Original Song",
+            artist = "Old Singer",
+            album = "Old Album",
+            year = "2020",
+            uriString = "content://media/external/audio/media/42",
+            packId = "pack_42",
+        )
+        val overrides = mapOf(
+            "uri:content://media/external/audio/media/42" to AudioMetadataOverride(title = "Uri Title", artist = "Uri Artist"),
+            "id:local:123" to AudioMetadataOverride(title = "Id Title", artist = "Id Artist"),
+            "pack:pack_42" to AudioMetadataOverride(title = "Edited Song", artist = "New Singer", album = "", year = "2025"),
+        )
+        val keys = setOf("uri:content://media/external/audio/media/42", "id:local:123", "pack:pack_42")
+        val resolved = AudioLibraryHelpers.findMetadataOverride(keys, overrides)
+        assertNotNull(resolved)
+        assertEquals("Edited Song", resolved?.title)
+
+        val updated = AudioLibraryHelpers.applyMetadataOverride(track, resolved)
+        assertEquals("Edited Song", updated.title)
+        assertEquals("New Singer", updated.artist)
+        assertNull(updated.album)
+        assertEquals("2025", updated.year)
+
+        // Null fields leave existing metadata untouched; blank title keeps original title
+        val partial = AudioLibraryHelpers.applyMetadataOverride(
+            track,
+            AudioMetadataOverride(title = "   ", artist = null, album = "New Album", year = null),
+        )
+        assertEquals("Original Song", partial.title)
+        assertEquals("Old Singer", partial.artist)
+        assertEquals("New Album", partial.album)
+        assertEquals("2020", partial.year)
     }
 }

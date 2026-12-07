@@ -1,6 +1,7 @@
 package com.subcolab.android.data
 
 import android.content.Context
+import com.subcolab.android.model.AudioMetadataOverride
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.GeminiModelCooldown
 import com.subcolab.android.model.GeminiRegistryCache
@@ -284,6 +285,31 @@ class AppPrivateStateStore(private val context: Context) {
             cur.copy(hiddenAudioKeys = emptySet())
         }
         return clearedCount
+    }
+
+    fun setTrackMetadataOverride(
+        track: AudioTrackItem,
+        override: AudioMetadataOverride,
+        updatedUriString: String? = null,
+    ) {
+        val stableKeys = LinkedHashSet<String>()
+        track.packId?.trim()?.takeIf { it.isNotEmpty() }?.let { stableKeys.add("pack:$it") }
+        track.id.trim().takeIf { it.isNotEmpty() }?.let { stableKeys.add("id:$it") }
+        track.uriString.trim().takeIf { it.isNotEmpty() }?.let { stableKeys.add("uri:$it") }
+        updatedUriString?.trim()?.takeIf { it.isNotEmpty() && it != track.uriString }?.let { nextUri ->
+            stableKeys.add("uri:$nextUri")
+            if (track.packId.isNullOrBlank()) {
+                stableKeys.add("id:local:${nextUri.hashCode().toUInt().toString(16)}")
+            }
+        }
+        if (stableKeys.isEmpty()) return
+        updateLibraryPrefs { cur ->
+            val nextMap = cur.metadataOverrides.toMutableMap()
+            for (k in stableKeys) {
+                nextMap[k] = override
+            }
+            cur.copy(metadataOverrides = nextMap)
+        }
     }
 
     fun getPodcastResume(keys: Set<String>): PodcastResumeState? {

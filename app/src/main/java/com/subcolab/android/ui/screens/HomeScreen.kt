@@ -253,6 +253,7 @@ fun HomeScreen(
     onMoveTrackToPodcasts: (AudioTrackItem) -> Unit = {},
     onRemoveTrackFromPodcasts: (AudioTrackItem) -> Unit = {},
     onHideAudioTrack: (AudioTrackItem) -> Unit = {},
+    onEditAudioTrackMetadata: (track: AudioTrackItem, title: String, artist: String?, album: String?, year: String?, renameFile: Boolean) -> Boolean = { _, _, _, _, _, _ -> false },
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -700,14 +701,13 @@ fun HomeScreen(
                     trackLyricsStates = trackLyricsStates,
                     audioScanStatus = audioScanStatus,
                     isDownloadJobRunning = isRunning,
+                    activeRunningPackId = jobState.activePackId?.takeIf { isRunning },
                     onPlayTrack = onPlayAudioTrack,
                     onPlayAllTracks = onPlayAllAudioTracks,
                     onPlayNext = onPlayNextAudio,
                     onAddToQueue = onAddAudioToQueue,
                     onDownloadVideoForPack = onDownloadVideoForAudioTrack,
-                    onRenamePack = { packId ->
-                        jobState.savedPacks.firstOrNull { it.effectiveId == packId }?.let { renameDialogPack = it }
-                    },
+                    onEditTrackMetadata = onEditAudioTrackMetadata,
                     onDeletePack = onDeleteSavedPack,
                     onCreatePlaylist = onCreatePlaylist,
                     onRenamePlaylist = onRenamePlaylist,
