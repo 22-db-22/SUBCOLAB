@@ -4,14 +4,17 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Xml
+import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
+import com.subcolab.android.model.StructuredMusicCue
 import com.subcolab.android.model.SubtitleCue
 import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.SubtitleManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -56,7 +59,10 @@ object LyricsResolver {
         .build()
 
     fun cacheDir(context: Context): File =
-        File(context.filesDir, "lyrics_cache").apply { mkdirs() }
+        File(AppPrivateStateStore.privateRootDir(context), "lyrics_cache").apply {
+            mkdirs()
+            AppPrivateStateStore.ensureNomedia(this)
+        }
 
     fun trackCacheKey(track: AudioTrackItem): String {
         val raw = track.packId?.takeIf { it.isNotBlank() } ?: track.uriString.ifBlank { track.id }
@@ -80,6 +86,16 @@ object LyricsResolver {
         return File(parent, "$base.$ext")
     }
 
+    private fun trackDeletedMarkerFile(context: Context, track: AudioTrackItem): File =
+        File(cacheDir(context), "${trackCacheKey(track)}.deleted")
+
+    private fun clearDeletedMarker(context: Context, track: AudioTrackItem) {
+        val marker = trackDeletedMarkerFile(context, track)
+        if (marker.exists()) {
+            runCatching { marker.delete() }
+        }
+    }
+
     private fun readUtf8FileIfNonBlank(file: File?): String? {
         if (file == null || !file.exists() || file.length() == 0L) return null
         return runCatching {
@@ -91,36 +107,23 @@ object LyricsResolver {
     }
 
     private fun writeCacheTxt(context: Context, track: AudioTrackItem, suffix: String, content: String): File {
+        clearDeletedMarker(context, track)
         val clean = content.trim()
         val file = File(cacheDir(context), "${trackCacheKey(track)}$suffix.txt")
         file.writeText(clean, Charsets.UTF_8)
-        if (suffix.isEmpty()) {
-            sidecarFileWithExt(track, "txt")?.let { sidecar ->
-                runCatching {
-                    if (sidecar.parentFile?.canWrite() == true) {
-                        sidecar.writeText(clean, Charsets.UTF_8)
-                    }
-                }
-            }
-        }
         return file
     }
 
     private fun writeCacheLrc(context: Context, track: AudioTrackItem, lrcContent: String): File {
+        clearDeletedMarker(context, track)
         val clean = lrcContent.trim()
         val file = File(cacheDir(context), "${trackCacheKey(track)}.lrc")
         file.writeText(clean, Charsets.UTF_8)
-        sidecarFileWithExt(track, "lrc")?.let { sidecar ->
-            runCatching {
-                if (sidecar.parentFile?.canWrite() == true) {
-                    sidecar.writeText(clean, Charsets.UTF_8)
-                }
-            }
-        }
         return file
     }
 
     private fun writeCacheSrt(context: Context, track: AudioTrackItem, suffix: String, srtContent: String): File {
+        clearDeletedMarker(context, track)
         val clean = srtContent.trim()
         val file = File(cacheDir(context), "${trackCacheKey(track)}$suffix.srt")
         file.writeText(clean, Charsets.UTF_8)
@@ -156,6 +159,9 @@ object LyricsResolver {
     ): TrackLyricsState = withContext(Dispatchers.IO) {
         val key = trackCacheKey(track)
         val dir = cacheDir(context)
+        if (File(dir, "$key.deleted").exists()) {
+            return@withContext TrackLyricsState(trackId = track.id)
+        }
         val rawVariantMap = LinkedHashMap<LyricsVariant, List<LyricsLine>>()
 
         // 1. Check cached Whisper 3-variant timed .srt files first, falling back to plain .txt
@@ -385,6 +391,58 @@ object LyricsResolver {
         return withInterleavedIfMultiVariant(rawOut)
     }
 
+    fun saveStructuredMusicLyricsCues(
+        context: Context,
+        track: AudioTrackItem,
+        cues: List<StructuredMusicCue>,
+    ): Map<LyricsVariant, List<LyricsLine>> {
+        val origCues = ArrayList<SubtitleCue>(cues.size)
+        val enCues = ArrayList<SubtitleCue>(cues.size)
+        val translitCues = ArrayList<SubtitleCue>(cues.size)
+        for (cue in cues) {
+            val origTxt = cue.original.trim()
+            if (origTxt.isNotBlank()) {
+                origCues.add(
+                    SubtitleCue(
+                        index = origCues.size + 1,
+                        startMs = cue.startMs,
+                        endMs = cue.endMs,
+                        text = origTxt,
+                    ),
+                )
+            }
+            val enTxt = cue.english.trim()
+            if (enTxt.isNotBlank()) {
+                enCues.add(
+                    SubtitleCue(
+                        index = enCues.size + 1,
+                        startMs = cue.startMs,
+                        endMs = cue.endMs,
+                        text = enTxt,
+                    ),
+                )
+            }
+            val trTxt = cue.transliteration.trim()
+            if (trTxt.isNotBlank()) {
+                translitCues.add(
+                    SubtitleCue(
+                        index = translitCues.size + 1,
+                        startMs = cue.startMs,
+                        endMs = cue.endMs,
+                        text = trTxt,
+                    ),
+                )
+            }
+        }
+        return saveWhisperLyricsCues(
+            context = context,
+            track = track,
+            origCues = origCues,
+            enCues = enCues,
+            translitCues = translitCues,
+        )
+    }
+
     fun saveWhisperLyricsVariants(
         context: Context,
         track: AudioTrackItem,
@@ -415,6 +473,235 @@ object LyricsResolver {
             writeCacheTxt(context, track, "", defaultTxt)
         }
         return withInterleavedIfMultiVariant(rawOut)
+    }
+
+    suspend fun deleteTrackLyrics(
+        context: Context,
+        track: AudioTrackItem,
+    ): TrackLyricsState = withContext(Dispatchers.IO) {
+        val key = trackCacheKey(track)
+        val dir = cacheDir(context)
+        dir.listFiles()?.forEach { file ->
+            if (file.name.startsWith(key)) {
+                runCatching { file.delete() }
+            }
+        }
+        runCatching {
+            trackDeletedMarkerFile(context, track).writeText("1", Charsets.UTF_8)
+        }
+        TrackLyricsState(trackId = track.id)
+    }
+
+    /**
+     * Merges translated English + transliteration text into [originalLines] while strictly preserving
+     * every original line's [LyricsLine.startMs] and [LyricsLine.endMs] timestamps unchanged.
+     */
+    fun mergeTranslatedLinesPreservingTimestamps(
+        originalLines: List<LyricsLine>,
+        enrichedByIdx: Map<Int, Pair<String, String>>,
+    ): Triple<List<LyricsLine>, List<LyricsLine>, List<LyricsLine>> {
+        if (originalLines.isEmpty()) {
+            return Triple(emptyList(), emptyList(), emptyList())
+        }
+        val origOut = ArrayList<LyricsLine>(originalLines.size)
+        val enOut = ArrayList<LyricsLine>(originalLines.size)
+        val translitOut = ArrayList<LyricsLine>(originalLines.size)
+
+        originalLines.forEachIndexed { idx, line ->
+            val cleanOrig = line.text.trim()
+            val pair = enrichedByIdx[idx]
+            val enText = pair?.first?.trim().orEmpty().ifBlank { cleanOrig }
+            val trText = pair?.second?.trim().orEmpty()
+
+            origOut.add(LyricsLine(startMs = line.startMs, endMs = line.endMs, text = cleanOrig))
+            enOut.add(LyricsLine(startMs = line.startMs, endMs = line.endMs, text = enText))
+            if (trText.isNotBlank()) {
+                translitOut.add(LyricsLine(startMs = line.startMs, endMs = line.endMs, text = trText))
+            }
+        }
+        return Triple(origOut, enOut, translitOut)
+    }
+
+    fun saveLyricsVariantsPreservingTimestamps(
+        context: Context,
+        track: AudioTrackItem,
+        origLines: List<LyricsLine>,
+        enLines: List<LyricsLine>,
+        translitLines: List<LyricsLine>,
+    ): Map<LyricsVariant, List<LyricsLine>> {
+        clearDeletedMarker(context, track)
+        val key = trackCacheKey(track)
+        val dir = cacheDir(context)
+        val isTimed = origLines.any { it.startMs >= 0L }
+
+        fun toSafeSrtCues(lines: List<LyricsLine>): List<SubtitleCue> {
+            return lines.mapIndexedNotNull { idx, line ->
+                val txt = line.text.trim()
+                if (txt.isEmpty()) return@mapIndexedNotNull null
+                val start = maxOf(0L, line.startMs)
+                val end = maxOf(start + 200L, line.endMs)
+                SubtitleCue(index = idx + 1, startMs = start, endMs = end, text = txt)
+            }
+        }
+
+        if (isTimed) {
+            if (origLines.isNotEmpty()) {
+                writeCacheSrt(context, track, "_orig", SubtitleManager.buildSrtContentFromCues(toSafeSrtCues(origLines)))
+            }
+            if (enLines.isNotEmpty()) {
+                writeCacheSrt(context, track, "_en", SubtitleManager.buildSrtContentFromCues(toSafeSrtCues(enLines)))
+            }
+            if (translitLines.isNotEmpty()) {
+                writeCacheSrt(context, track, "_translit", SubtitleManager.buildSrtContentFromCues(toSafeSrtCues(translitLines)))
+            }
+        } else {
+            listOf("_orig.srt", "_en.srt", "_translit.srt").forEach { suffix ->
+                val stale = File(dir, "$key$suffix")
+                if (stale.exists()) runCatching { stale.delete() }
+            }
+        }
+
+        val rawOut = LinkedHashMap<LyricsVariant, List<LyricsLine>>()
+        if (origLines.isNotEmpty()) {
+            val plainOrig = origLines.joinToString("\n") { it.text.trim() }.trim()
+            if (plainOrig.isNotBlank()) writeCacheTxt(context, track, "_orig", plainOrig)
+            rawOut[LyricsVariant.ORIGINAL] = origLines
+        }
+        if (enLines.isNotEmpty()) {
+            val plainEn = enLines.joinToString("\n") { it.text.trim() }.trim()
+            if (plainEn.isNotBlank()) writeCacheTxt(context, track, "_en", plainEn)
+            rawOut[LyricsVariant.ENGLISH_TRANSLATION] = enLines
+        }
+        if (translitLines.isNotEmpty()) {
+            val plainTr = translitLines.joinToString("\n") { it.text.trim() }.trim()
+            if (plainTr.isNotBlank()) writeCacheTxt(context, track, "_translit", plainTr)
+            rawOut[LyricsVariant.ENGLISH_TRANSLITERATION] = translitLines
+        }
+
+        val defaultTxt = origLines.ifEmpty { enLines.ifEmpty { translitLines } }
+            .joinToString("\n") { it.text.trim() }
+            .trim()
+        if (defaultTxt.isNotBlank()) {
+            writeCacheTxt(context, track, "", defaultTxt)
+        }
+        return withInterleavedIfMultiVariant(rawOut)
+    }
+
+    suspend fun translateAndRomanizeViaGoogleGtx(
+        lines: List<LyricsLine>,
+        onProgress: ((String) -> Unit)? = null,
+    ): Map<Int, Pair<String, String>> = withContext(Dispatchers.IO) {
+        val result = LinkedHashMap<Int, Pair<String, String>>(lines.size)
+        val batchSize = 10
+        var offset = 0
+        while (offset < lines.size) {
+            ensureActive()
+            val end = minOf(lines.size, offset + batchSize)
+            onProgress?.invoke("Translating lines ${offset + 1}–$end of ${lines.size}...")
+            val slice = (offset until end).map { idx ->
+                idx to lines[idx].text.replace(Regex("\\s+"), " ").trim()
+            }
+            val joined = slice.joinToString("\n") { it.second }
+            val batchTranslated = if (joined.isNotBlank() && joined.length <= 1200) {
+                fetchGoogleGtxText(joined, "dt=t")?.lines()?.map { it.trim() }?.filter { it.isNotEmpty() }
+            } else null
+            val batchRomanized = if (joined.isNotBlank() && joined.length <= 1200 && StreamExtractor.hasNonEnglishScript(joined)) {
+                fetchGoogleGtxRomanization(joined)?.lines()?.map { it.trim() }?.filter { it.isNotEmpty() }
+            } else null
+
+            val canUseBatchedEn = batchTranslated != null && batchTranslated.size == slice.size
+            val canUseBatchedRm = batchRomanized != null && batchRomanized.size == slice.size
+
+            slice.forEachIndexed { localIdx, (origIdx, rawLine) ->
+                if (rawLine.isBlank()) {
+                    result[origIdx] = "" to ""
+                } else {
+                    val hasNonAscii = rawLine.any { it.code > 127 }
+                    val enText = if (!hasNonAscii) {
+                        rawLine
+                    } else if (canUseBatchedEn) {
+                        batchTranslated!![localIdx]
+                    } else {
+                        fetchGoogleGtxText(rawLine, "dt=t") ?: rawLine
+                    }
+                    val rmText = if (!StreamExtractor.hasNonEnglishScript(rawLine)) {
+                        ""
+                    } else if (canUseBatchedRm) {
+                        batchRomanized!![localIdx]
+                    } else {
+                        fetchGoogleGtxRomanization(rawLine).orEmpty()
+                    }
+                    result[origIdx] = enText to rmText
+                }
+            }
+            offset = end
+        }
+        result
+    }
+
+    private fun fetchGoogleGtxText(text: String, dtParam: String): String? {
+        return runCatching {
+            val q = URLEncoder.encode(text, "UTF-8")
+            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&$dtParam&q=$q"
+            val req = Request.Builder()
+                .url(url)
+                .get()
+                .header("User-Agent", "Mozilla/5.0")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                parseGoogleGtxTranslatedText(resp.body?.string().orEmpty())
+            }
+        }.getOrNull()
+    }
+
+    private fun fetchGoogleGtxRomanization(text: String): String? {
+        return runCatching {
+            val q = URLEncoder.encode(text, "UTF-8")
+            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=rm&q=$q"
+            val req = Request.Builder()
+                .url(url)
+                .get()
+                .header("User-Agent", "Mozilla/5.0")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                parseGoogleGtxRomanizedText(resp.body?.string().orEmpty())
+            }
+        }.getOrNull()
+    }
+
+    internal fun parseGoogleGtxTranslatedText(rawJson: String): String? {
+        if (rawJson.isBlank()) return null
+        return runCatching {
+            val root = json.parseToJsonElement(rawJson).jsonArray
+            val segments = root.getOrNull(0)?.jsonArray ?: return@runCatching null
+            val out = buildString {
+                for (segEl in segments) {
+                    val seg = segEl.jsonArray
+                    val chunk = seg.getOrNull(0)?.jsonPrimitive?.contentOrNull
+                    if (!chunk.isNullOrEmpty()) append(chunk)
+                }
+            }.trim()
+            out.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    internal fun parseGoogleGtxRomanizedText(rawJson: String): String? {
+        if (rawJson.isBlank()) return null
+        return runCatching {
+            val root = json.parseToJsonElement(rawJson).jsonArray
+            val segments = root.getOrNull(0)?.jsonArray ?: return@runCatching null
+            val parts = ArrayList<String>()
+            for (segEl in segments) {
+                val seg = segEl.jsonArray
+                val srcRm = seg.getOrNull(3)?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                val tgtRm = seg.getOrNull(2)?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                val picked = srcRm ?: tgtRm
+                if (!picked.isNullOrBlank()) parts.add(picked)
+            }
+            parts.joinToString("\n").trim().takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     fun resolveQueryMetadata(context: Context, track: AudioTrackItem): ExtractedTrackQuery {

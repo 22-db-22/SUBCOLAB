@@ -9,7 +9,11 @@ import android.os.Build
 import android.os.Bundle
 import com.subcolab.android.colab.ColabAuthManager
 import com.subcolab.android.colab.ColabClient
+import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.data.SettingsRepository
+import com.subcolab.android.gemini.GeminiClient
+import com.subcolab.android.gemini.GeminiModelRegistry
+import com.subcolab.android.gemini.SubtitleEngineRouter
 import com.subcolab.android.media.StreamExtractor
 import com.subcolab.android.player.MusicPlaybackController
 import com.subcolab.android.service.SubcolabCoordinator
@@ -66,9 +70,17 @@ class SubcolabApp : Application() {
 
     lateinit var settingsRepository: SettingsRepository
         private set
+    lateinit var privateStateStore: AppPrivateStateStore
+        private set
     lateinit var authManager: ColabAuthManager
         private set
     lateinit var colabClient: ColabClient
+        private set
+    lateinit var geminiModelRegistry: GeminiModelRegistry
+        private set
+    lateinit var geminiClient: GeminiClient
+        private set
+    lateinit var subtitleEngineRouter: SubtitleEngineRouter
         private set
     lateinit var streamExtractor: StreamExtractor
         private set
@@ -110,9 +122,18 @@ class SubcolabApp : Application() {
         createNotificationChannels()
 
         settingsRepository = SettingsRepository(this)
+        privateStateStore = AppPrivateStateStore(this)
         authManager = ColabAuthManager(this)
         colabClient = ColabClient(authManager)
-        streamExtractor = StreamExtractor()
+        geminiModelRegistry = GeminiModelRegistry(privateStateStore)
+        geminiClient = GeminiClient(this, geminiModelRegistry)
+        subtitleEngineRouter = SubtitleEngineRouter(
+            settingsRepo = settingsRepository,
+            geminiRegistry = geminiModelRegistry,
+            geminiClient = geminiClient,
+            colabClient = colabClient,
+        )
+        streamExtractor = StreamExtractor(this)
         subtitleManager = SubtitleManager()
         coordinator = SubcolabCoordinator(
             appContext = this,
@@ -120,8 +141,22 @@ class SubcolabApp : Application() {
             colabClient = colabClient,
             streamExtractor = streamExtractor,
             subtitleManager = subtitleManager,
+            privateStateStore = privateStateStore,
+            subtitleEngineRouter = subtitleEngineRouter,
         )
-        musicController = MusicPlaybackController(this)
+        musicController = MusicPlaybackController(this, privateStateStore, settingsRepository)
+
+        // Sync library prefs (podcasts/hidden tracks) to active music queue & run weekly Gemini model check
+        appScope.launch {
+            privateStateStore.libraryPrefs.collect { prefs ->
+                musicController.syncTrackLibraryPrefs(prefs)
+            }
+        }
+        appScope.launch {
+            settingsRepository.getGeminiApiKey()?.let { key ->
+                geminiModelRegistry.ensureFreshIfWeeklyDue(key)
+            }
+        }
 
         // Start SubcolabForegroundService lazily whenever music becomes active so background audio + controls work
         appScope.launch {

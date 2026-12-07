@@ -3,11 +3,11 @@
 # SUBCOLAB
 
 **Real-time English subtitles for international, social & offline videos on Android — without browser tabs or Termux**  
-Powered by Whisper `large-v3` on your own free Google Colab T4 GPU + built-in `libmpv` player & `yt-dlp`
+Powered by optional **Google AI Studio (Gemini API)** + **Whisper `large-v3`** on your own free Google Colab T4 GPU + built-in `libmpv` player & `yt-dlp`
 
 [![Download APK](https://img.shields.io/badge/Download-SUBCOLAB%20v2.0-E11D48?style=for-the-badge&logo=android&logoColor=white)](https://github.com/22-db-22/SUBCOLAB/releases)
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(arm64)-2563EB?style=for-the-badge)](https://github.com/22-db-22/SUBCOLAB/releases)
-[![Whisper](https://img.shields.io/badge/Whisper-large--v3%20(99%20langs)-E11D48?style=for-the-badge)](#supported-platforms--media)
+[![Gemini + Whisper](https://img.shields.io/badge/AI-Gemini%20API%20%2B%20Whisper%20v3-E11D48?style=for-the-badge)](#supported-platforms--media)
 [![yt-dlp](https://img.shields.io/badge/yt--dlp-1%2C500%2B%20Sites-2563EB?style=for-the-badge)](#supported-platforms--media)
 [![License](https://img.shields.io/badge/License-GPL--3.0-2563EB?style=for-the-badge)](LICENSE)
 
@@ -19,7 +19,7 @@ Powered by Whisper `large-v3` on your own free Google Colab T4 GPU + built-in `l
 
 Apps and regional video sites without built-in subtitle translation—like **Instagram**, **Reddit**, **Local Video Files**, **Dailymotion**, **Bilibili**, **TikTok**, **Vimeo**, **Twitch VODs**, **NicoNico**, and **1,500+ video sites** *(plus **YouTube** and **X** as optional fallbacks when built-in captions are unavailable)*—usually force you into desktop browsers or messy scripts.
 
-**SUBCOLAB v2.0** brings AI subtitle translation **and** direct phone-network Video / Music Track saving into one standalone Android APK: share a link from any app to either translate speech live via **Whisper `large-v3`** on your own **Google Colab T4 GPU**, or swipe to **Save Media** to download **Video (with Audio)** or **Audio-Only Music Tracks** *(according to your chosen quality preset in Settings, with embedded cover art + ID3/Vorbis tags)* strictly on your phone's network without ever waking Colab.
+**SUBCOLAB v2.0** brings **Gemini API + Colab Whisper `large-v3` subtitle translation** **and** **phone-network Video / Music Track saving** into one standalone Android APK: share a link or local media file from any app to translate speech live (using an optional **Google AI Studio API Key** for instant zero-GPU starts, automatic **Google Colab T4** fallback, or **Colab Whisper Only**), or swipe to **Save Media** to download **Video (with Audio)** or **Audio-Only Music Tracks** *(with embedded cover art + ID3/Vorbis tags)* strictly on your phone's network without ever waking Colab.
 
 ---
 
@@ -30,50 +30,51 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 | Priority / Source | Platforms & Media | How SUBCOLAB Helps |
 | :--- | :--- | :--- |
 | **Social & Community Apps** | **Instagram** (Reels & posts), **Reddit**, **TikTok**, **Facebook Watch** | Share directly via **Share → SUBCOLAB**; automatic phone/Colab relay handles strict app links cleanly |
-| **Offline & Local Media** | Device `.mp4`, `.mkv`, `.webm`, `.mov`, and audio files | Pick any local video on your phone to watch with subtitles and export `.srt` / `.ass` / `.vtt` packs |
-| **Regional & Long-Form Video** | **Dailymotion**, **Bilibili**, **Vimeo**, **Twitch** VODs, **NicoNico**, **VK Video**, **Kick**, **OK.ru**, **Rumble**, and 1,500+ extractors | Adaptive 15–60s chunking & seek-ahead jump for dramas, streams, documentaries, and foreign clips |
+| **Offline & Local Media** | Device `.mp4`, `.mkv`, `.webm`, `.mov`, and `.mp3`/`.opus`/`.flac`/`.m4a` files | Open/share local videos for translated `.srt`/`.ass`/`.vtt` subtitles, or import shared audio directly into your **Audio** library |
+| **Regional & Long-Form Video** | **Dailymotion**, **Bilibili**, **Vimeo**, **Twitch** VODs, **NicoNico**, **VK Video**, **Kick**, **OK.ru**, **Rumble**, and 1,500+ extractors | Adaptive `15s–60s` chunking or Gemini macro-chunking with seek-ahead support for dramas, streams, and foreign clips |
 | **Sites With Built-In Translation *(Optional Fallback)*** | **X (Twitter)**, **YouTube** (`watch`, `shorts`, `live`) | Handy fallback when creator captions or built-in auto-translate are disabled, missing, or inaccurate |
 
 > [!TIP]
-> **Redirect Unwrapping & On-Demand Colab T4 GPU:** SUBCOLAB automatically unwraps Google, Instagram, and Facebook redirect URLs (`google.com/goto?url=...`, `l.instagram.com`, etc.) and keeps your Colab T4 GPU completely idle until you explicitly launch AI subtitle translation or Whisper AI lyrics—so direct video/music downloads and local playback consume zero GPU quota.
+> **Redirect Unwrapping & Zero-Idle-GPU Policy:** SUBCOLAB automatically unwraps Google, Instagram, and Facebook redirect URLs (`google.com/goto?url=...`, `l.instagram.com`, etc.) and never boots your Colab T4 GPU for `Save Media` downloads, local playback, or Gemini API jobs unless an automatic Colab fallback is needed.
 
 ---
 
 ## What's New in `v2.0` (Compared to `v1.0`)
 
-- **Full Built-In Music Player Tab (`Audio`)**: `v1.0` focused purely on translated video streams and downloads; `v2.0` adds a complete music library & player with **All Songs / Folders / Playlists / Artists** browsing, always-on search, **Pull-to-Refresh** rescanning, **Play All**, custom playlists, and automatic playlist downloading for shared album/playlist URLs.
-- **2-Tab `Save Media` Mode (Zero Colab)**: Download phone-network MP4 videos (`480p`/`720p`/`1080p`) or **Audio-Only Music Tracks** (`Opus`/`MP3`/`FLAC` with embedded cover art + ID3/Vorbis tags) without ever booting a Colab GPU.
+- **Optional Google AI Studio (Gemini API) Engine + Weekly Auto-Discovery**: Add your own encrypted Gemini API key in **Settings** for instant subtitle and 3-line lyrics generation without booting a T4 GPU, featuring weekly `v1beta/models` auto-discovery, **`Fast` / `Quality`** tier modes, per-model cooldown cascading, automatic fallback to **Colab Whisper**, **Prefer Colab for Videos > 10 min**, and experimental **Race When Colab Warm**.
+- **Full Built-In Music & Podcast Player Tab (`Audio`)**: `v1.0` focused purely on translated video streams and downloads; `v2.0` adds a complete audio player with **All Songs / Folders / Playlists / Artists / Podcasts** browsing, always-on search, **Pull-to-Refresh** rescanning, **Play All**, custom playlists, smart podcast position resume, **Hide from SUBCOLAB**, and direct import when sharing audio files to SUBCOLAB.
+- **2-Tab `Save Media` Mode + Live Transfer Telemetry**: Download phone-network MP4 videos (`480p`/`720p`/`1080p`) or **Audio-Only Music Tracks** (`Opus`/`MP3`/`FLAC` with embedded cover art + ID3/Vorbis tags) with real-time **`%` progress, transfer speed, and ETA** — zero Colab quota used.
 - **Interactive Gesture Player & Smooth Transitions**: Swipe up on the mini-player bar to expand smoothly over the Audio tab, drag sideways on album art to preview/switch **Previous / Next** songs live, pull up to reveal **Up Next**, or pull down to minimize back to your library.
-- **Synced & 3-Line Interleaved Lyrics**: Fetches timed `.lrc` & plain lyrics from embedded tags or key-free sources (`LRCLIB`, `Lyrics.ovh`, `ChartLyrics`) with tap-to-seek auto-scroll—plus **Get Lyrics from Whisper AI** (with **Stop** cancel) displaying synced **All (3 Lines)** (**Original + English + Transliteration**).
-- **Unicode & Bilingual Titles + Smart Deduplication**: Preserves Korean/Hindi/Japanese scripts, formats non-English downloads as `English Title (Original Title)`, eliminates duplicate tracks across overlapping folders, and moves failed links into a dynamic **Canceled / Error** tab.
+- **Synced & 3-Line Interleaved Lyrics**: Fetches timed `.lrc` & plain lyrics from embedded tags or key-free sources (`LRCLIB`, `Lyrics.ovh`, `ChartLyrics`) with tap-to-seek auto-scroll—plus **Get Lyrics from Whisper AI** *(or Gemini AI, with live **Stop** cancel)* displaying stacked **All (3 Lines)** (**Original + English + Transliteration**).
+- **Unicode & Bilingual Titles, Swipe-to-Dismiss Banners & Private `.nomedia` Storage**: Preserves Korean/Hindi/Japanese scripts, formats non-English downloads as `English Title (Original Title)`, isolates app cache/shared audio inside `.subcolab_data` with `.nomedia` protection, remembers dismissed banners, and routes failed links into a dynamic **Canceled / Error** tab.
 
 ---
 
 ## Core Features (`v2.0`)
 
 - **Native Standalone Android App:** Built with Kotlin + Jetpack Compose + Material 3 (`arm64-v8a`, Android 8.0+)—zero browser tabs or Termux required, installing directly over `v1.0`.
-- **2-Tab Swipeable Share Overlay (`General` | `Save Media`):** Share from **Instagram, Reddit, Dailymotion, Bilibili, YouTube / YT Music, or your browser → SUBCOLAB** with a visible top tab bar and smooth horizontal swipe:
-  - **Tab 1 — General:** One-row quick language presets (**Auto**, **Chinese**, **Korean**, **Jap**) + searchable **All ~99** Whisper languages, **`large-v3` / `turbo`** toggle, **Clean Audio**, **Vocal Boost / Cut Music**, and **High-Precision Beam Search** → **Watch Now (With Translated Subs)** or **Download (Video + Translated Subs)**.
-  - **Tab 2 — Save Media (Phone Network Only — Zero Colab):** Pick `480p` / `720p` / `1080p` and tap **Download Video (MP4 + Audio)** or **Download Audio Only (Music Track)** without waking or routing through Google Colab.
+- **Flexible Dual-AI Subtitle Pipeline (`Gemini API` + `Colab Whisper`):**
+  - Choose **`Auto (Gemini API -> Colab Fallback)`**, **`Gemini API Only`**, or **`Colab Whisper Only`** in **Settings**, plus **`Fast` (Latency-First)** vs **`Quality` (Accuracy-First)** mode, optional **`Prefer Colab for Videos > 10 min`**, and **`Race When Colab Warm`**.
+  - When a Google AI Studio key is configured, SUBCOLAB auto-refreshes eligible `generateContent` Gemini models weekly via `v1beta/models`, compresses audio chunks cleanly to 16 kHz mono, cascades past rate-limited (`429`) or paid-only tiers, and hands off seamlessly to Colab Whisper on failure.
+- **2-Tab Swipeable Share Overlay (`General` | `Save Media`) + Local Audio/Video Share:**
+  - **Tab 1 — General:** Quick language presets (**Auto**, **Chinese**, **Korean**, **Jap**) + searchable **All ~99** languages, **`Fast` / `Quality`** mode, **`large-v3` / `turbo`** Whisper selector, **Clean Audio**, **Vocal Boost / Cut Music**, and **High-Precision Beam Search** → **Watch Now (With Translated Subs)** or **Download (Video + Translated Subs)**.
+  - **Tab 2 — Save Media (Phone Network Only — Zero Colab):** Pick `480p` / `720p` / `1080p` and tap **Download Video (MP4 + Audio)** or **Download Audio Only (Music Track)** with live `%`, speed, and ETA updates.
+  - **Shared Audio / Local Files:** Opening or sharing an audio file launches straight into SUBCOLAB's private `.subcolab_data/shared_media` library and starts playback immediately; local videos open subtitle generation directly.
 - **Clean Navigation Tabs (`General`, `Videos`, `Audio`, plus dynamic `Canceled / Error`):**
-  - **General Tab:** Paste or share any URL *(with quick Paste & `X` Clear buttons)*, pick local device media, monitor live translation/download progress, or tap **Cancel All** to stop the active job and clear the queue cleanly.
-  - **Videos Tab *(Completed Only)*:** Dedicated library for completed downloaded videos and translated subtitle packs with inline renaming, resolution switching, audio extraction, and subtitle regeneration—all played inside SUBCOLAB's `libmpv` player.
-  - **Audio Music Player Tab *(Completed Only)*:** Includes an always-visible search bar, **All Songs / Folders / Playlists / Artists** browsing *(splitting multi-artist tags like `feat.` / `&` cleanly)*, **Pull-to-Refresh** rescanning of `Music/SUBCOLAB/` plus any folders added under **Settings → Audio Library Folders**, and duplicate-free track indexing.
+  - **General Tab:** Paste or share any URL *(with quick Paste & `X` Clear buttons)*, pick local device media, swipe away status/completion banners persistently, monitor live progress, or tap **Cancel All** cleanly.
+  - **Videos Tab *(Completed Only)*:** Dedicated library for completed downloaded videos and translated subtitle packs with inline renaming, resolution switching, audio extraction, and subtitle regeneration—played inside SUBCOLAB's `libmpv` player.
+  - **Audio Music & Podcasts Tab:** Includes always-visible search, **All Songs / Folders / Playlists / Artists / Podcasts** filters, **Pull-to-Refresh** rescanning of `Music/SUBCOLAB/` + custom SAF folders, track hiding (**Hide from SUBCOLAB**), and duplicate-free indexing. Podcasts automatically stay separated from music/shuffle and remember playback position across restarts.
   - **Dynamic `Canceled / Error` Tab:** Appears automatically to the left of **General** only when canceled or failed links exist *(with status badge, **Copy Link**, and **Clear All**)*.
 - **Modern Gesture Player, Playlists & `Up Next` Queue:**
-  - Swipe up on the mini-player bar to expand the Now Playing overlay smoothly; drag sideways on the cover art to preview/switch **Previous / Next** songs; pull up for **Up Next** or pull down to minimize back to your library.
-  - Hold & drag queue rows smoothly to reorder **Up Next** or swipe sideways to remove; create, rename, and delete playlists; explicit shared playlist/album links download every entry and group tracks automatically *(ignoring YouTube `RD...` radio mixes)*.
-- **Synced Online Lyrics, 3-Line Whisper AI Lyrics & UTF-8 Caching:**
-  - Automatically loads embedded audio lyrics tags (`USLT` / Vorbis `LYRICS`), timed `.srt`/`.lrc` sidecars, or key-free public lyrics sources (`LRCLIB`, `Lyrics.ovh`, `ChartLyrics`) with full UTF-8 support (Korean Hangul, Hindi Devanagari, etc.) and local `.lrc`/`.txt` caching, auto-scrolling and tap-to-seek in sync with playback.
-  - When needed, tap **Get Lyrics from Whisper AI** *(with a live **Stop** button)* to generate timed **Original**, **English**, **Transliteration**, and stacked **All (3 Lines)** cues using your Colab T4 GPU.
+  - Swipe up on the mini-player bar to expand Now Playing smoothly; drag sideways on album art to preview/switch **Previous / Next** songs; pull up for **Up Next** or pull down to minimize back to your library.
+  - Reorder **Up Next** queue items cleanly or swipe sideways to remove; create, rename, and delete playlists; explicit shared playlist/album links download all entries automatically *(ignoring YouTube `RD...` radio mixes)*.
+- **Synced Online Lyrics, 3-Line AI Lyrics & UTF-8 `.nomedia` Caching:**
+  - Loads embedded lyrics tags (`USLT` / Vorbis `LYRICS`), `.srt`/`.lrc` sidecars, or key-free public lyrics sources (`LRCLIB`, `Lyrics.ovh`, `ChartLyrics`) with full UTF-8 support and local caching inside `.nomedia`-protected storage.
+  - Tap **Get Lyrics from Whisper AI** *(routes through Gemini 3-line lyrics when configured or Colab Vocal Boost Whisper, with live **Stop** button)* to generate timed **Original**, **English**, **Transliteration**, and stacked **All (3 Lines)** cues.
 - **Persistent Background Music + Media Notification + Floating Bar:**
-  - Keeps playing seamlessly across tabs and when backgrounded, with always-visible **Prev / Play-Pause / Next / Stop** `MediaStyle` lockscreen & notification controls.
-  - When backgrounded *(with overlay permission enabled)*, displays a **compact full-width horizontal floating music bar** featuring **Shuffle, Repeat (`Off` / `All` / `One`), Prev, Play/Pause, Next, interactive SeekBar slider, Close (`X`)**—plus a live **Floating Music Bar Opacity** slider in **Settings**.
-- **Global Audio Download Quality, Bilingual Naming & Isolated Player Brightness:**
-  - Choose your default music quality once in **Settings → Audio Download Quality** (**Best Opus (Default)**, **Best MP3**, or **Best Overall (Lossless/Opus)**)—automatically embeds album artwork + ID3/Vorbis tags and formats non-English titles cleanly as `English Title (Original Title)`.
-  - Duplicate-safe naming (`Title__1`, `Title__2`, ...) prevents overwrites, and gesture brightness changes inside the `libmpv` video player reset cleanly on exit.
-- **Two Translation Workflows & Multi-Video Queue:**
-  - **Watch Now (With Translated Subs)** streams via `127.0.0.1` loopback proxy with adaptive `15s–60s` Whisper chunks; **Download (Video + Translated Subs)** saves `<=720p` `.mp4` + `.srt`/`.ass`/`.vtt` to `Downloads/SUBCOLAB/`. Extra shared links queue sequentially and release WakeLocks/services cleanly when canceled or idle.
+  - Plays continuously across tabs and in the background with **Prev / Play-Pause / Next / Stop** lockscreen & notification controls, plus a compact floating background control bar (**Shuffle, Repeat, Prev, Play/Pause, Next, SeekBar, Close `X`**) with configurable opacity in **Settings**.
+- **Global Audio Quality, Bilingual Naming & Isolated Video Brightness:**
+  - Pick **Best Opus**, **Best MP3**, or **Best Overall (Lossless/Opus)** once in **Settings**; embeds cover art + metadata and formats non-English titles cleanly as `English Title (Original Title)` while preventing filename collisions (`Title__1`, `Title__2`, ...).
 
 ---
 
@@ -83,33 +84,36 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │  Android Phone (Single Standalone APK — Kotlin + Jetpack Compose)           │
 │                                                                             │
-│  1. Share / Paste URL (Instagram, Reddit, Local File, Dailymotion, Bilibili)│
+│  1. Share / Paste URL or Open Local Audio / Video                           │
 │       │                                                                     │
 │       ▼                                                                     │
-│  2. Embedded yt-dlp + Loopback HTTP Proxy (127.0.0.1) + Sequential Queue    │
-│       ├──► Video Stream / Cached Chunks / Local URI ──► Embedded libmpv     │
-│       ├──► Direct Video+Subs / Music/SUBCOLAB/      ──► Videos / Audio Tab │
-│       └──► Adaptive 15–60s Audio-Only Chunks (.aac)     ▲  (live            │
-│                 │                                       │   sub-reload)     │
-└─────────────────┼───────────────────────────────────────┼───────────────────┘
-                  │ HTTPS / WebSocket (IPv4-first + Auto-Recover)
-                  ▼                                       │
-┌─────────────────────────────────────────────────────────┼───────────────────┐
-│  Your Google Colab T4 GPU Session (Zero Developer Servers)                  │
-│                                                                             │
-│  3. Pre-warmed Whisper large-v3 / turbo ──► Live EN / Orig / Translit SRT   │
-└─────────────────────────────────────────────────────────────────────────────┘
+│  2. Embedded yt-dlp + Loopback Proxy (127.0.0.1) + Encrypted Local Vault    │
+│       ├──► Save Media / Music/SUBCOLAB/ / .subcolab_data ──► Videos / Audio │
+│       ├──► Live Stream / Local URI ────────────────────────► Embedded libmpv│
+│       ├──► Gemini Router (16 kHz compact audio) ───────────┐                │
+│       └──► Adaptive 15–60s Audio Chunks (Colab fallback) ──┼──► Live SRT/3L │
+└────────────────────────────────────────────────────────────┼────────────────┘
+                                                             │
+       ┌─────────────────────────────────────────────────────┴────────────────┐
+       ▼ (Optional: Encrypted API Key)                       ▼ (Google OAuth)
+┌──────────────────────────────────┐     ┌────────────────────────────────────┐
+│  Google AI Studio (Gemini API)   │     │  Your Google Colab T4 GPU Session  │
+│  • Weekly v1beta/models sync     │     │  • Whisper large-v3 / turbo        │
+│  • Zero GPU boot (<10m / Fast)   │     │  • Long videos (>10m) & Fallback   │
+└──────────────────────────────────┘     └────────────────────────────────────┘
 ```
 
 ---
 
 ## Download & Quick Start
 
-1. Download **`SUBCOLAB-v2.0-arm64-v8a.apk`** from **[GitHub Releases](https://github.com/22-db-22/SUBCOLAB/releases)** or **[GitHub Actions](https://github.com/22-db-22/SUBCOLAB/actions)** *(Android 8.0+, 64-bit `arm64-v8a` — installs directly over `v1.0`)* .
+1. Download **`SUBCOLAB-v2.0-arm64-v8a.apk`** from **[GitHub Releases](https://github.com/22-db-22/SUBCOLAB/releases)** or **[GitHub Actions](https://github.com/22-db-22/SUBCOLAB/actions)** *(Android 8.0+, 64-bit `arm64-v8a` — installs directly over `v1.0`)*.
 2. Tap the `.apk` to install *(allow **Install unknown apps** if prompted)*.
 3. Open **SUBCOLAB**, allow **Notifications** *(and optionally **Display over other apps** for the floating background music control bar and Watch Now auto-open over other apps)*.
-4. Optional for AI translation or Whisper lyrics: go to **Settings → Sign in with Google** to authorize your own Google Colab session *(not required for **Save Media**, **Videos**, **Audio**, or **Online Lyrics**)*. Optional for your own MP3/FLAC/Opus collection: add device folders under **Settings → Audio Library Folders** and pick your preferred **Audio Download Quality**.
-5. Share a video, music link, or playlist *(or pick a local file / paste a URL)*, choose **General** or swipe to **Save Media**, and manage your library in the **Videos** and **Audio** tabs.
+4. Choose your AI engine in **Settings** *(optional — not required for **Save Media**, **Videos**, **Audio**, or **Online Lyrics**)*:
+   - Paste an optional **Google AI Studio API Key** for instant, zero-GPU Gemini subtitles and 3-line lyrics, **and/or**
+   - Tap **Settings → Sign in with Google** to authorize your own **Google Colab T4 GPU** session for private Whisper `large-v3` processing, long videos, and automatic fallback.
+5. Share a video, music link, playlist, or audio file *(or pick a local file / paste a URL)*, choose **General** or swipe to **Save Media**, and manage your library in **Videos** and **Audio**.
 
 ---
 
@@ -129,18 +133,14 @@ Inside the cinema-black `libmpv` video player:
 
 ---
 
-## Privacy & Colab Limits
+## Privacy, Gemini API & Colab Limits
 
 > [!NOTE]
-> **Zero developer servers:** Your Google OAuth2 tokens stay encrypted on your device via Android `EncryptedSharedPreferences` and talk strictly to Google / your own Colab runtime.
+> **Zero developer servers:** Your Google AI Studio API key and Google OAuth2 tokens stay encrypted strictly on your device using Android Keystore-backed `EncryptedSharedPreferences` (`AES256-SIV` / `AES256-GCM`). Requests go directly from your phone to Google APIs or your own Colab runtime.
 
-- Runs on Google Colab's free T4 GPU tier, so standard Google Colab session duration and daily GPU quotas apply.
-- Keep the **T4 GPU warm** between videos for fast starts with `large-v3` already cached in VRAM.
-- For private or login-gated videos (e.g., private Instagram links, Vimeo showcases, NicoNico, Bilibili HD, or age-restricted links), import a Netscape `cookies.txt` file in **Settings**.
-
----
-
-Contributions, forks, and pull requests are welcome!
+- **Google AI Studio Free Tier vs Google Colab Privacy:** Requests sent through a free-tier Google AI Studio API key are governed by Google's Gemini API terms *(and may be used by Google to improve its products)*, whereas **Colab Whisper Only** processes audio inside your own private Colab session.
+- **Colab T4 GPU Quotas:** Colab sessions follow Google Colab's free T4 session duration and daily GPU quotas. Keeping **Prefer Colab for Videos > 10 min** enabled lets short clips run quickly on Gemini while offloading long videos to Colab Whisper.
+- **Private / Login-Gated Links:** Import a Netscape `cookies.txt` file in **Settings** when downloading or translating private or age-restricted links.
 
 ---
 

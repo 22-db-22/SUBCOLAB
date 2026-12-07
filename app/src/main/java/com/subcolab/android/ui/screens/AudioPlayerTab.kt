@@ -46,6 +46,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -67,6 +68,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Podcasts
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Search
@@ -76,10 +78,14 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -118,19 +124,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -163,17 +175,19 @@ fun AudioPlayerTabContent(
     trackLyricsStates: Map<String, TrackLyricsState>,
     audioScanStatus: AudioScanStatus = AudioScanStatus(),
     isDownloadJobRunning: Boolean,
+    activeRunningPackId: String? = null,
     onPlayTrack: (AudioTrackItem, List<AudioTrackItem>) -> Unit,
     onPlayAllTracks: (List<AudioTrackItem>) -> Unit,
     onPlayNext: (AudioTrackItem) -> Unit,
     onAddToQueue: (AudioTrackItem) -> Unit,
     onDownloadVideoForPack: (String?) -> String?,
-    onRenamePack: (String) -> Unit,
+    onEditTrackMetadata: (track: AudioTrackItem, title: String, artist: String?, album: String?, year: String?, renameFile: Boolean) -> Boolean = { _, _, _, _, _, _ -> false },
     onDeletePack: (String) -> Unit,
     onCreatePlaylist: (String, List<String>) -> AudioPlaylist?,
     onRenamePlaylist: (String, String) -> Boolean,
     onDeletePlaylist: (String) -> Unit,
     onAddTrackToPlaylist: (String, String) -> Unit,
+    onAddTracksToPlaylist: (String, List<String>) -> Unit = { _, _ -> },
     onRemoveTrackFromPlaylist: (String, String) -> Unit,
     onResolveLyricsQuery: suspend (AudioTrackItem) -> ExtractedTrackQuery,
     onLoadTrackLyricsState: (AudioTrackItem, Boolean) -> Unit,
@@ -181,6 +195,11 @@ fun AudioPlayerTabContent(
     onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit,
     onGenerateWhisperLyrics: (AudioTrackItem) -> Unit,
     onStopWhisperLyrics: (String) -> Unit = {},
+    onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
+    onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
+    onMoveToPodcasts: (AudioTrackItem) -> Unit = {},
+    onRemoveFromPodcasts: (AudioTrackItem) -> Unit = {},
+    onHideTrack: (AudioTrackItem) -> Unit = {},
     onToggleShuffleAndPlayAll: (List<AudioTrackItem>) -> Unit,
     onOpenNowPlayingSheet: (initialTab: Int) -> Unit,
     onOpenSettingsForFolders: () -> Unit,
@@ -199,13 +218,17 @@ fun AudioPlayerTabContent(
     var renameTargetPlaylist by remember { mutableStateOf<AudioPlaylist?>(null) }
     var playlistMenuTarget by remember { mutableStateOf<AudioPlaylist?>(null) }
     var addTrackToPlaylistTarget by remember { mutableStateOf<AudioTrackItem?>(null) }
+    var addSongsTargetPlaylist by remember { mutableStateOf<AudioPlaylist?>(null) }
     var lyricsDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
+    var metadataDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
 
-    val tracksById = remember(audioTracks) { audioTracks.associateBy { it.id } }
+    val musicTracks = remember(audioTracks) { audioTracks.filter { !it.isPodcast } }
+    val podcastTracks = remember(audioTracks) { audioTracks.filter { it.isPodcast } }
+    val tracksById = remember(musicTracks) { musicTracks.associateBy { it.id } }
 
-    val folderBuckets = remember(audioTracks) {
+    val folderBuckets = remember(musicTracks) {
         val grouped = LinkedHashMap<String, MutableList<AudioTrackItem>>()
-        for (track in audioTracks) {
+        for (track in musicTracks) {
             val folderName = track.folderLabel?.takeIf { it.isNotBlank() } ?: "Music/SUBCOLAB"
             grouped.getOrPut(folderName) { ArrayList() }.add(track)
         }
@@ -218,8 +241,8 @@ fun AudioPlayerTabContent(
             .map { it.key to it.value.toList() }
     }
 
-    val artistBuckets = remember(audioTracks) {
-        AudioLibraryHelpers.groupTracksByArtist(audioTracks)
+    val artistBuckets = remember(musicTracks) {
+        AudioLibraryHelpers.groupTracksByArtist(musicTracks)
     }
 
     val selectedPlaylist = playlists.firstOrNull { it.id == selectedPlaylistId }
@@ -247,31 +270,33 @@ fun AudioPlayerTabContent(
         AudioBrowseMode.FOLDERS -> selectedFolderKey
         AudioBrowseMode.PLAYLISTS -> selectedPlaylist?.name
         AudioBrowseMode.ARTISTS -> selectedArtistKey
+        AudioBrowseMode.PODCASTS -> null
     }
 
     val baseTrackList: List<AudioTrackItem> = when (browseMode) {
-        AudioBrowseMode.ALL_SONGS -> audioTracks
+        AudioBrowseMode.ALL_SONGS -> musicTracks
         AudioBrowseMode.FOLDERS -> {
             if (selectedFolderKey != null) {
                 folderBuckets.firstOrNull { it.first == selectedFolderKey }?.second.orEmpty()
             } else {
-                audioTracks
+                musicTracks
             }
         }
         AudioBrowseMode.PLAYLISTS -> {
             if (selectedPlaylist != null) {
                 selectedPlaylist.trackIds.mapNotNull { tracksById[it] }
             } else {
-                audioTracks
+                musicTracks
             }
         }
         AudioBrowseMode.ARTISTS -> {
             if (selectedArtistKey != null) {
                 artistBuckets.firstOrNull { it.first == selectedArtistKey }?.second.orEmpty()
             } else {
-                audioTracks
+                musicTracks
             }
         }
+        AudioBrowseMode.PODCASTS -> podcastTracks
     }
 
     val displayedTracks = remember(baseTrackList, q) {
@@ -305,6 +330,7 @@ fun AudioPlayerTabContent(
         AudioBrowseMode.FOLDERS -> selectedFolderKey == null
         AudioBrowseMode.PLAYLISTS -> selectedPlaylist == null
         AudioBrowseMode.ARTISTS -> selectedArtistKey == null
+        AudioBrowseMode.PODCASTS -> false
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -347,7 +373,7 @@ fun AudioPlayerTabContent(
             ),
         )
 
-        // Bar 2: Browse Mode Switcher (All Songs | Folders | Playlists | Artists)
+        // Bar 2: Browse Mode Switcher (All Songs | Folders | Playlists | Artists | Podcasts)
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
@@ -355,10 +381,11 @@ fun AudioPlayerTabContent(
         ) {
             items(AudioBrowseMode.entries, key = { it.name }) { mode ->
                 val count = when (mode) {
-                    AudioBrowseMode.ALL_SONGS -> audioTracks.size
+                    AudioBrowseMode.ALL_SONGS -> musicTracks.size
                     AudioBrowseMode.FOLDERS -> folderBuckets.size
                     AudioBrowseMode.PLAYLISTS -> playlists.size
                     AudioBrowseMode.ARTISTS -> artistBuckets.size
+                    AudioBrowseMode.PODCASTS -> podcastTracks.size
                 }
                 val isSelected = browseMode == mode
                 FilterChip(
@@ -517,6 +544,14 @@ fun AudioPlayerTabContent(
                             onDismissRequest = { playlistMenuTarget = null },
                         ) {
                             DropdownMenuItem(
+                                text = { Text("Add Songs") },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null) },
+                                onClick = {
+                                    playlistMenuTarget = null
+                                    addSongsTargetPlaylist = selectedPlaylist
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Play All") },
                                 leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null) },
                                 onClick = {
@@ -653,21 +688,28 @@ fun AudioPlayerTabContent(
 
                 displayedTracks.isEmpty() -> {
                     EmptyAudioPlaceholder(
-                        title = if (selectedPlaylist != null) {
-                            "No Tracks in Playlist"
-                        } else if (q.isNotBlank()) {
-                            "No Matching Tracks"
-                        } else {
-                            "No Audio Tracks Yet"
+                        title = when {
+                            browseMode == AudioBrowseMode.PODCASTS && q.isNotBlank() -> "No Matching Podcasts"
+                            browseMode == AudioBrowseMode.PODCASTS -> "No Podcasts Yet"
+                            selectedPlaylist != null -> "No Tracks in Playlist"
+                            q.isNotBlank() -> "No Matching Tracks"
+                            else -> "No Audio Tracks Yet"
                         },
-                        subtitle = if (selectedPlaylist != null) {
-                            "Use the 3-dot menu on any track in All Songs to add songs here."
-                        } else {
-                            "Share audio links -> Audio (Music), or pull down to rescan Music/SUBCOLAB & Settings folders."
+                        subtitle = when {
+                            browseMode == AudioBrowseMode.PODCASTS ->
+                                "Use the 3-dot menu on any track -> Move to Podcasts. Podcasts remember where you left off and stay separate from music, playlists, and shuffle."
+                            selectedPlaylist != null ->
+                                "Tap Add Songs below or open the 3-dot menu at the top right to pick songs for this playlist."
+                            else ->
+                                "Share audio links -> Audio (Music), or pull down to rescan Music/SUBCOLAB & Settings folders."
                         },
-                        showActionButtons = selectedPlaylist == null && q.isBlank(),
+                        showActionButtons = browseMode != AudioBrowseMode.PODCASTS && selectedPlaylist == null && q.isBlank(),
                         onOpenSettingsForFolders = onOpenSettingsForFolders,
                         onRescanAudio = onRescanAudio,
+                        extraActionLabel = if (selectedPlaylist != null && musicTracks.isNotEmpty()) "Add Songs" else null,
+                        onExtraAction = if (selectedPlaylist != null && musicTracks.isNotEmpty()) {
+                            { addSongsTargetPlaylist = selectedPlaylist }
+                        } else null,
                     )
                 }
 
@@ -685,6 +727,7 @@ fun AudioPlayerTabContent(
                                 isPlaying = isCurrent && musicState.isPlaying,
                                 isInsidePlaylist = selectedPlaylist != null,
                                 isDownloadJobRunning = isDownloadJobRunning,
+                                activeRunningPackId = activeRunningPackId,
                                 onClick = { onPlayTrack(track, displayedTracks) },
                                 onPlayNext = {
                                     onPlayNext(track)
@@ -705,6 +748,18 @@ fun AudioPlayerTabContent(
                                         lyricsDialogTrack = track
                                     }
                                 },
+                                onMoveToPodcasts = {
+                                    onMoveToPodcasts(track)
+                                    Toast.makeText(context, "Moved to Podcasts", Toast.LENGTH_SHORT).show()
+                                },
+                                onRemoveFromPodcasts = {
+                                    onRemoveFromPodcasts(track)
+                                    Toast.makeText(context, "Moved back to Music library", Toast.LENGTH_SHORT).show()
+                                },
+                                onHideTrack = {
+                                    onHideTrack(track)
+                                    Toast.makeText(context, "Hidden from SUBCOLAB audio library", Toast.LENGTH_SHORT).show()
+                                },
                                 onDownloadVideo = {
                                     val err = onDownloadVideoForPack(track.packId)
                                     if (err != null) {
@@ -719,7 +774,7 @@ fun AudioPlayerTabContent(
                                         Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
                                     }
                                 },
-                                onRename = { track.packId?.let { onRenamePack(it) } },
+                                onEditMetadata = { metadataDialogTrack = track },
                                 onDelete = { track.packId?.let { onDeletePack(it) } },
                             )
                         }
@@ -894,6 +949,44 @@ fun AudioPlayerTabContent(
         )
     }
 
+    // Multi-Select Add Songs to Playlist Dialog
+    addSongsTargetPlaylist?.let { targetPlaylist ->
+        val livePlaylist = playlists.firstOrNull { it.id == targetPlaylist.id } ?: targetPlaylist
+        AddSongsToPlaylistDialog(
+            playlist = livePlaylist,
+            allMusicTracks = musicTracks,
+            onDismiss = { addSongsTargetPlaylist = null },
+            onConfirmSelected = { selectedIds ->
+                if (selectedIds.isNotEmpty()) {
+                    onAddTracksToPlaylist(livePlaylist.id, selectedIds)
+                    Toast.makeText(
+                        context,
+                        "Added ${selectedIds.size} song${if (selectedIds.size == 1) "" else "s"} to ${livePlaylist.name}",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                addSongsTargetPlaylist = null
+            },
+        )
+    }
+
+    // Full Audio Metadata Editor Dialog (Title, Artist/Singer, Album, Year + optional file rename)
+    metadataDialogTrack?.let { targetTrack ->
+        EditAudioMetadataDialog(
+            track = targetTrack,
+            onDismiss = { metadataDialogTrack = null },
+            onConfirmSave = { title, artist, album, year, renameFile ->
+                val ok = onEditTrackMetadata(targetTrack, title, artist, album, year, renameFile)
+                if (ok) {
+                    Toast.makeText(context, "Updated metadata for \"$title\"", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Title cannot be blank", Toast.LENGTH_SHORT).show()
+                }
+                if (ok) metadataDialogTrack = null
+            },
+        )
+    }
+
     // Standalone Lyrics Viewer Dialog when inspecting lyrics for ANY track
     lyricsDialogTrack?.let { target ->
         val lyricsState = trackLyricsStates[target.id] ?: TrackLyricsState(trackId = target.id)
@@ -945,6 +1038,8 @@ fun AudioPlayerTabContent(
                         onSetActiveLyricsVariant = onSetActiveLyricsVariant,
                         onGenerateWhisperLyrics = onGenerateWhisperLyrics,
                         onStopWhisperLyrics = onStopWhisperLyrics,
+                        onDeleteTrackLyrics = onDeleteTrackLyrics,
+                        onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
                         onSeekTo = null,
                         modifier = Modifier.weight(1f),
                     )
@@ -1100,15 +1195,19 @@ private fun CompactAudioTrackRow(
     isPlaying: Boolean,
     isInsidePlaylist: Boolean,
     isDownloadJobRunning: Boolean,
+    activeRunningPackId: String? = null,
     onClick: () -> Unit,
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onRemoveFromPlaylist: () -> Unit,
     onViewLyrics: () -> Unit,
+    onMoveToPodcasts: () -> Unit,
+    onRemoveFromPodcasts: () -> Unit,
+    onHideTrack: () -> Unit,
     onDownloadVideo: () -> Unit,
     onCopyLink: () -> Unit,
-    onRename: () -> Unit,
+    onEditMetadata: () -> Unit,
     onDelete: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -1121,6 +1220,11 @@ private fun CompactAudioTrackRow(
         } else null
     }
 
+    val hasPodcastProgress = track.isPodcast && track.resumePositionMs > 0L && track.durationMs > 0L
+    val podcastFraction = if (hasPodcastProgress) {
+        (track.resumePositionMs.toFloat() / track.durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
     Surface(
         onClick = onClick,
         color = if (isCurrent) SubcolabColors.SagePrimary.copy(alpha = 0.14f) else SubcolabColors.SurfaceDark,
@@ -1131,177 +1235,229 @@ private fun CompactAudioTrackRow(
         ),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 8.dp, top = 7.dp, bottom = 7.dp, end = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            // Square 46dp Cover Art
-            Box(
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
                 modifier = Modifier
-                    .size(46.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(SubcolabColors.SurfaceElevated),
-                contentAlignment = Alignment.Center,
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, top = 7.dp, bottom = 7.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (artBitmap != null) {
-                    Image(
-                        bitmap = artBitmap!!,
-                        contentDescription = track.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
+                // Square 46dp Cover Art
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(SubcolabColors.SurfaceElevated),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (artBitmap != null) {
+                        Image(
+                            bitmap = artBitmap!!,
+                            contentDescription = track.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (track.isPodcast) Icons.Default.Podcasts else Icons.Default.MusicNote,
+                            contentDescription = null,
+                            tint = if (isCurrent) SubcolabColors.SagePrimary else SubcolabColors.TextSecondary,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                    if (isCurrent) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x66000000)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Title + Artist / Quality / Duration / Podcast Time Left
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = track.title,
+                        color = if (isCurrent) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary,
+                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                } else {
-                    Icon(
-                        imageVector = Icons.Default.MusicNote,
-                        contentDescription = null,
-                        tint = if (isCurrent) SubcolabColors.SagePrimary else SubcolabColors.TextSecondary,
-                        modifier = Modifier.size(22.dp),
+                    val metaParts = buildList {
+                        track.artist?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        if (!track.isFromSubcolab && !track.folderLabel.isNullOrBlank()) add(track.folderLabel)
+                        add(track.qualityLabel ?: track.ext.uppercase())
+                        track.year?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        if (track.durationMs > 0L) add(formatDurationMs(track.durationMs))
+                        if (hasPodcastProgress) {
+                            val remMs = (track.durationMs - track.resumePositionMs).coerceAtLeast(0L)
+                            val remMins = kotlin.math.ceil(remMs / 60_000.0).toInt().coerceAtLeast(1)
+                            add("${remMins}m left")
+                        }
+                        if (track.hasLyrics) add("Lyrics")
+                    }
+                    Text(
+                        text = metaParts.joinToString(" • "),
+                        color = SubcolabColors.TextSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (isCurrent) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0x66000000)),
-                        contentAlignment = Alignment.Center,
-                    ) {
+
+                // 3-Dot Overflow Action Menu
+                Box {
+                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(36.dp)) {
                         Icon(
-                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = null,
-                            tint = Color.White,
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "Track options",
+                            tint = SubcolabColors.TextSecondary,
                             modifier = Modifier.size(20.dp),
                         )
                     }
-                }
-            }
-
-            // Title + Artist / Quality / Duration
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = track.title,
-                    color = if (isCurrent) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary,
-                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val metaParts = buildList {
-                    track.artist?.takeIf { it.isNotBlank() }?.let { add(it) }
-                    if (!track.isFromSubcolab && !track.folderLabel.isNullOrBlank()) add(track.folderLabel)
-                    add(track.qualityLabel ?: track.ext.uppercase())
-                    if (track.durationMs > 0L) add(formatDurationMs(track.durationMs))
-                    if (track.hasLyrics) add("Lyrics")
-                }
-                Text(
-                    text = metaParts.joinToString(" • "),
-                    color = SubcolabColors.TextSecondary,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            // 3-Dot Overflow Action Menu
-            Box {
-                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "Track options",
-                        tint = SubcolabColors.TextSecondary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Play Next") },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onPlayNext()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Add to Up Next Queue") },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onAddToQueue()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Add to Playlist") },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onAddToPlaylist()
-                        },
-                    )
-                    if (isInsidePlaylist) {
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                    ) {
                         DropdownMenuItem(
-                            text = { Text("Remove from Playlist") },
-                            leadingIcon = { Icon(Icons.Default.Close, contentDescription = null) },
+                            text = { Text("Play Next") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },
                             onClick = {
                                 menuExpanded = false
-                                onRemoveFromPlaylist()
+                                onPlayNext()
                             },
                         )
-                    }
-                    DropdownMenuItem(
-                        text = { Text("View Lyrics") },
-                        leadingIcon = { Icon(Icons.Default.Subtitles, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onViewLyrics()
-                        },
-                    )
-                    if (track.packId != null) {
                         DropdownMenuItem(
-                            text = { Text("Download Video") },
-                            leadingIcon = { Icon(Icons.Default.Videocam, contentDescription = null) },
-                            enabled = !isDownloadJobRunning,
+                            text = { Text("Add to Up Next Queue") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
                             onClick = {
                                 menuExpanded = false
-                                onDownloadVideo()
+                                onAddToQueue()
                             },
                         )
-                    }
-                    if (!track.sourceUrl.isNullOrBlank()) {
+                        if (!track.isPodcast) {
+                            DropdownMenuItem(
+                                text = { Text("Add to Playlist") },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onAddToPlaylist()
+                                },
+                            )
+                        }
+                        if (isInsidePlaylist) {
+                            DropdownMenuItem(
+                                text = { Text("Remove from Playlist") },
+                                leadingIcon = { Icon(Icons.Default.Close, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRemoveFromPlaylist()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
-                            text = { Text("Copy Link") },
-                            leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
+                            text = { Text("View Lyrics") },
+                            leadingIcon = { Icon(Icons.Default.Subtitles, contentDescription = null) },
                             onClick = {
                                 menuExpanded = false
-                                onCopyLink()
+                                onViewLyrics()
                             },
                         )
-                    }
-                    if (track.packId != null) {
+                        if (track.isPodcast) {
+                            DropdownMenuItem(
+                                text = { Text("Remove from Podcasts") },
+                                leadingIcon = { Icon(Icons.Default.MusicNote, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRemoveFromPodcasts()
+                                },
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Move to Podcasts") },
+                                leadingIcon = { Icon(Icons.Default.Podcasts, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onMoveToPodcasts()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
-                            text = { Text("Rename Track") },
+                            text = { Text("Don't show this audio here") },
+                            leadingIcon = { Icon(Icons.Default.VisibilityOff, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onHideTrack()
+                            },
+                        )
+                        if (track.packId != null) {
+                            DropdownMenuItem(
+                                text = { Text("Download Video") },
+                                leadingIcon = { Icon(Icons.Default.Videocam, contentDescription = null) },
+                                enabled = !isDownloadJobRunning,
+                                onClick = {
+                                    menuExpanded = false
+                                    onDownloadVideo()
+                                },
+                            )
+                        }
+                        if (!track.sourceUrl.isNullOrBlank()) {
+                            DropdownMenuItem(
+                                text = { Text("Copy Link") },
+                                leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onCopyLink()
+                                },
+                            )
+                        }
+                        val canModifyTrack = AudioLibraryHelpers.canModifyPackDuringJob(
+                            isJobRunning = isDownloadJobRunning,
+                            activeRunningPackId = activeRunningPackId,
+                            targetPackId = track.packId,
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Edit Metadata") },
                             leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
-                            enabled = !isDownloadJobRunning,
+                            enabled = canModifyTrack,
                             onClick = {
                                 menuExpanded = false
-                                onRename()
+                                onEditMetadata()
                             },
                         )
-                        DropdownMenuItem(
-                            text = { Text("Delete Permanently", color = SubcolabColors.DangerRed) },
-                            leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed) },
-                            enabled = !isDownloadJobRunning,
-                            onClick = {
-                                menuExpanded = false
-                                onDelete()
-                            },
-                        )
+                        if (track.packId != null) {
+                            DropdownMenuItem(
+                                text = { Text("Delete Permanently", color = SubcolabColors.DangerRed) },
+                                leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed) },
+                                enabled = canModifyTrack,
+                                onClick = {
+                                    menuExpanded = false
+                                    onDelete()
+                                },
+                            )
+                        }
                     }
                 }
+            }
+            if (hasPodcastProgress) {
+                LinearProgressIndicator(
+                    progress = { podcastFraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.5.dp),
+                    color = SubcolabColors.GpuCyan,
+                    trackColor = SubcolabColors.BorderSubtle.copy(alpha = 0.35f),
+                )
             }
         }
     }
@@ -1472,6 +1628,8 @@ fun NowPlayingSheetDialog(
     onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit,
     onGenerateWhisperLyrics: (AudioTrackItem) -> Unit,
     onStopWhisperLyrics: (String) -> Unit = {},
+    onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
+    onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
 ) {
     val track = musicState.currentTrack
     if (track == null) {
@@ -1544,14 +1702,35 @@ fun NowPlayingSheetDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .pointerInput(Unit) {
+                    .pointerInput(activeTab) {
+                        var tab2HandlePull = 0f
                         detectVerticalDragGestures(
+                            onDragStart = { tab2HandlePull = 0f },
                             onVerticalDrag = { change, dragAmount ->
                                 change.consume()
-                                latestOnDragSheetDelta(dragAmount)
+                                if (activeTab == 2) {
+                                    tab2HandlePull = (tab2HandlePull + dragAmount).coerceAtLeast(0f)
+                                } else {
+                                    latestOnDragSheetDelta(dragAmount)
+                                }
                             },
-                            onDragEnd = { latestOnDragSheetEnd() },
-                            onDragCancel = { latestOnDragSheetEnd() },
+                            onDragEnd = {
+                                if (activeTab == 2) {
+                                    if (tab2HandlePull > 65f) {
+                                        activeTab = 0
+                                    }
+                                    tab2HandlePull = 0f
+                                } else {
+                                    latestOnDragSheetEnd()
+                                }
+                            },
+                            onDragCancel = {
+                                if (activeTab == 2) {
+                                    tab2HandlePull = 0f
+                                } else {
+                                    latestOnDragSheetEnd()
+                                }
+                            },
                         )
                     },
             ) {
@@ -2043,6 +2222,8 @@ fun NowPlayingSheetDialog(
                             onSetActiveLyricsVariant = onSetActiveLyricsVariant,
                             onGenerateWhisperLyrics = onGenerateWhisperLyrics,
                             onStopWhisperLyrics = onStopWhisperLyrics,
+                            onDeleteTrackLyrics = onDeleteTrackLyrics,
+                            onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
                             onSeekTo = onSeekTo,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -2054,6 +2235,51 @@ fun NowPlayingSheetDialog(
                         val latestOnMove by rememberUpdatedState(onMoveQueueItem)
                         var draggedIndex by remember { mutableStateOf<Int?>(null) }
                         var dragOffsetY by remember { mutableFloatStateOf(0f) }
+                        var tab2OverscrollPull by remember { mutableFloatStateOf(0f) }
+
+                        val tab2NestedScroll = remember(queueListState) {
+                            object : NestedScrollConnection {
+                                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                                    if (available.y < 0f && tab2OverscrollPull > 0f) {
+                                        tab2OverscrollPull = (tab2OverscrollPull + available.y).coerceAtLeast(0f)
+                                    }
+                                    return Offset.Zero
+                                }
+
+                                override fun onPostScroll(
+                                    consumed: Offset,
+                                    available: Offset,
+                                    source: NestedScrollSource,
+                                ): Offset {
+                                    val atTop = queueListState.firstVisibleItemIndex == 0 &&
+                                        queueListState.firstVisibleItemScrollOffset == 0
+                                    if (draggedIndex == null && atTop && available.y > 0f) {
+                                        tab2OverscrollPull += available.y
+                                        if (tab2OverscrollPull > 95f) {
+                                            tab2OverscrollPull = 0f
+                                            activeTab = 0
+                                        }
+                                        return Offset(0f, available.y)
+                                    }
+                                    if (consumed.y != 0f || available.y < 0f) {
+                                        tab2OverscrollPull = 0f
+                                    }
+                                    return Offset.Zero
+                                }
+
+                                override suspend fun onPreFling(available: Velocity): Velocity {
+                                    val atTop = queueListState.firstVisibleItemIndex == 0 &&
+                                        queueListState.firstVisibleItemScrollOffset == 0
+                                    if (draggedIndex == null && (tab2OverscrollPull > 45f || (atTop && available.y > 800f))) {
+                                        tab2OverscrollPull = 0f
+                                        activeTab = 0
+                                        return available
+                                    }
+                                    tab2OverscrollPull = 0f
+                                    return Velocity.Zero
+                                }
+                            }
+                        }
 
                         val seenCounts = HashMap<String, Int>()
                         val keyedQueue = musicState.queue.map { item ->
@@ -2062,7 +2288,12 @@ fun NowPlayingSheetDialog(
                             "${item.id}#$occ" to item
                         }
 
-                        Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .nestedScroll(tab2NestedScroll),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2353,6 +2584,8 @@ private fun PlayerTrackHeroCard(
             Text(
                 text = buildList {
                     track.artist?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    track.album?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    track.year?.takeIf { it.isNotBlank() }?.let { add(it) }
                     add(track.qualityLabel ?: track.ext.uppercase())
                 }.joinToString(" • "),
                 color = SubcolabColors.TextSecondary,
@@ -2386,6 +2619,8 @@ private fun LyricsPanelContent(
     onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit,
     onGenerateWhisperLyrics: (AudioTrackItem) -> Unit,
     onStopWhisperLyrics: (String) -> Unit,
+    onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
+    onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
     onSeekTo: ((Long) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
@@ -2395,6 +2630,7 @@ private fun LyricsPanelContent(
     var titleQuery by remember(track.id) { mutableStateOf(LyricsResolver.cleanQueryTitle(track.title)) }
     var artistQuery by remember(track.id) { mutableStateOf(track.artist?.trim().orEmpty()) }
     var showSearchEditor by remember(track.id) { mutableStateOf(false) }
+    var showDeleteConfirm by remember(track.id) { mutableStateOf(false) }
 
     LaunchedEffect(track.id) {
         onLoadTrackLyricsState(track, false)
@@ -2459,9 +2695,13 @@ private fun LyricsPanelContent(
                         onClick = { showSearchEditor = !showSearchEditor },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     ) {
-                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(14.dp), tint = SubcolabColors.GpuCyan)
+                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp), tint = SubcolabColors.GpuCyan)
                         Spacer(modifier = Modifier.width(3.dp))
-                        Text(if (showSearchEditor) "Hide" else "Search", fontSize = 11.sp, color = SubcolabColors.GpuCyan)
+                        Text(
+                            text = if (showSearchEditor) "Hide" else "Edit Lyrics",
+                            fontSize = 11.sp,
+                            color = SubcolabColors.GpuCyan,
+                        )
                     }
                     TextButton(
                         onClick = {
@@ -2514,19 +2754,117 @@ private fun LyricsPanelContent(
             }
         }
 
+        if (lyricsState.isEnrichingLyrics) {
+            Surface(
+                color = SubcolabColors.GpuCyanDark.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.55f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = SubcolabColors.GpuCyan,
+                        strokeWidth = 2.dp,
+                    )
+                    Text(
+                        text = lyricsState.enrichStatusText ?: "Adding English translation & transliteration...",
+                        color = SubcolabColors.GpuCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
         if (showSearchEditor && (effectiveLines.isNotEmpty() || interleavedGroups.isNotEmpty()) && !lyricsState.isGeneratingWhisper) {
-            LyricsSearchAndWhisperCard(
-                titleQuery = titleQuery,
-                artistQuery = artistQuery,
-                onTitleChange = { titleQuery = it },
-                onArtistChange = { artistQuery = it },
-                isSearchingOnline = lyricsState.isSearchingOnline,
-                notFoundOnline = lyricsState.notFoundOnline,
-                showWhisperOption = true,
-                errorMessage = lyricsState.errorMessage,
-                onSearchOnline = { onSearchLyricsOnline(track, titleQuery, artistQuery) },
-                onGenerateWhisper = { onGenerateWhisperLyrics(track) },
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    color = SubcolabColors.SurfaceElevated,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, SubcolabColors.BorderSubtle.copy(alpha = 0.65f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Button(
+                            onClick = { onAddTranslationAndTranslitToLyrics(track) },
+                            enabled = !lyricsState.isEnrichingLyrics && !lyricsState.isSearchingOnline && !lyricsState.isGeneratingWhisper,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SubcolabColors.SagePrimary,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Icon(Icons.Default.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Add Translation + Transliteration",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Preserves existing line timestamps untouched.",
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 10.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = { showDeleteConfirm = true },
+                                enabled = !lyricsState.isEnrichingLyrics && !lyricsState.isSearchingOnline,
+                                shape = RoundedCornerShape(9.dp),
+                                border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.75f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp),
+                            ) {
+                                Icon(
+                                    Icons.Default.DeleteForever,
+                                    contentDescription = null,
+                                    tint = SubcolabColors.DangerRed,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Delete Lyrics",
+                                    color = SubcolabColors.DangerRed,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                LyricsSearchAndWhisperCard(
+                    titleQuery = titleQuery,
+                    artistQuery = artistQuery,
+                    onTitleChange = { titleQuery = it },
+                    onArtistChange = { artistQuery = it },
+                    isSearchingOnline = lyricsState.isSearchingOnline,
+                    notFoundOnline = lyricsState.notFoundOnline,
+                    showWhisperOption = true,
+                    errorMessage = lyricsState.errorMessage,
+                    onSearchOnline = { onSearchLyricsOnline(track, titleQuery, artistQuery) },
+                    onGenerateWhisper = { onGenerateWhisperLyrics(track) },
+                )
+            }
         }
 
         when {
@@ -2566,7 +2904,7 @@ private fun LyricsPanelContent(
                     ) {
                         CircularProgressIndicator(color = SubcolabColors.SubtitleYellow, modifier = Modifier.size(34.dp))
                         Text(
-                            text = "Generating Lyrics with Whisper AI (Colab T4)",
+                            text = "Generating AI Lyrics",
                             color = SubcolabColors.SubtitleYellow,
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp,
@@ -2586,7 +2924,7 @@ private fun LyricsPanelContent(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Stop,
-                                contentDescription = "Stop Whisper AI",
+                                contentDescription = "Stop AI Lyrics",
                                 tint = SubcolabColors.DangerRed,
                                 modifier = Modifier.size(17.dp),
                             )
@@ -2757,9 +3095,9 @@ private fun LyricsPanelContent(
                             )
                             Text(
                                 text = if (lyricsState.notFoundOnline) {
-                                    "Edit the song title / artist below to retry online search, or generate Original + English + Transliteration lyrics using Whisper AI."
+                                    "Edit the song title / artist below to retry online search, or generate Original + English + Transliteration lyrics via Gemini API / Whisper AI."
                                 } else {
-                                    "Search key-free lyrics sources (LRCLIB, Lyrics.ovh, ChartLyrics) with UTF-8 support and cache locally as a .txt file."
+                                    "Search online lyrics sources (LRCLIB, Lyrics.ovh, ChartLyrics) or generate synced Original + English + Transliteration via Gemini API / Whisper AI."
                                 },
                                 color = SubcolabColors.TextSecondary,
                                 fontSize = 11.sp,
@@ -2775,7 +3113,7 @@ private fun LyricsPanelContent(
                         onArtistChange = { artistQuery = it },
                         isSearchingOnline = lyricsState.isSearchingOnline,
                         notFoundOnline = lyricsState.notFoundOnline,
-                        showWhisperOption = lyricsState.notFoundOnline,
+                        showWhisperOption = true,
                         errorMessage = lyricsState.errorMessage,
                         onSearchOnline = { onSearchLyricsOnline(track, titleQuery, artistQuery) },
                         onGenerateWhisper = { onGenerateWhisperLyrics(track) },
@@ -2783,6 +3121,42 @@ private fun LyricsPanelContent(
                 }
             }
         }
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            containerColor = SubcolabColors.SurfaceDark,
+            title = { Text("Delete Lyrics?") },
+            text = {
+                Text(
+                    text = "Remove saved lyrics for \"${track.title}\"? You can search online or regenerate with AI anytime.",
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 13.sp,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConfirm = false
+                        showSearchEditor = false
+                        onDeleteTrackLyrics(track)
+                        Toast.makeText(context, "Lyrics deleted", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SubcolabColors.DangerRed,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 
@@ -2881,14 +3255,14 @@ private fun LyricsSearchAndWhisperCard(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "Get Lyrics from Whisper AI",
+                        text = "Get Lyrics via AI (Gemini / Whisper)",
                         color = SubcolabColors.SubtitleYellow,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
                     )
                 }
                 Text(
-                    text = "Uses Colab T4 Whisper to transcribe Original, English Translation & Transliteration, saved locally as UTF-8 .txt.",
+                    text = "Uses your Gemini API key (if configured) or Colab T4 Whisper to transcribe Original, English Translation & Transliteration, saved locally as UTF-8.",
                     color = SubcolabColors.TextSecondary,
                     fontSize = 10.sp,
                     lineHeight = 14.sp,
@@ -2901,6 +3275,383 @@ private fun LyricsSearchAndWhisperCard(
                     color = SubcolabColors.DangerRed,
                     fontSize = 11.sp,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddSongsToPlaylistDialog(
+    playlist: AudioPlaylist,
+    allMusicTracks: List<AudioTrackItem>,
+    onDismiss: () -> Unit,
+    onConfirmSelected: (List<String>) -> Unit,
+) {
+    var filterQuery by remember { mutableStateOf("") }
+    var selectedTrackIds by remember(playlist.id) { mutableStateOf<Set<String>>(emptySet()) }
+    val existingIds = remember(playlist.trackIds) { playlist.trackIds.toSet() }
+
+    val filteredTracks = remember(allMusicTracks, filterQuery) {
+        val q = filterQuery.trim()
+        if (q.isBlank()) allMusicTracks
+        else allMusicTracks.filter {
+            it.title.contains(q, ignoreCase = true) ||
+                it.artist.orEmpty().contains(q, ignoreCase = true)
+        }
+    }
+
+    val selectableIds = remember(filteredTracks, existingIds) {
+        filteredTracks.map { it.id }.filter { it !in existingIds }
+    }
+    val allFilteredSelected = selectableIds.isNotEmpty() && selectableIds.all { it in selectedTrackIds }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            color = SubcolabColors.SurfaceDark,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .fillMaxHeight(0.84f),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Add Songs to ${playlist.name}",
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${selectedTrackIds.size} selected",
+                            fontSize = 12.sp,
+                            color = SubcolabColors.GpuCyan,
+                        )
+                    }
+                    if (selectableIds.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                selectedTrackIds = if (allFilteredSelected) {
+                                    selectedTrackIds - selectableIds.toSet()
+                                } else {
+                                    selectedTrackIds + selectableIds
+                                }
+                            },
+                        ) {
+                            Text(
+                                text = if (allFilteredSelected) "Clear" else "Select All",
+                                fontSize = 12.sp,
+                                color = SubcolabColors.GpuCyan,
+                            )
+                        }
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    }
+                }
+
+                OutlinedTextField(
+                    value = filterQuery,
+                    onValueChange = { filterQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("Search songs or artist...", fontSize = 12.sp) },
+                    singleLine = true,
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = SubcolabColors.GpuCyan,
+                        unfocusedBorderColor = SubcolabColors.BorderSubtle,
+                        focusedTextColor = SubcolabColors.TextPrimary,
+                        unfocusedTextColor = SubcolabColors.TextPrimary,
+                    ),
+                )
+
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(filteredTracks, key = { it.id }) { track ->
+                        val alreadyAdded = track.id in existingIds
+                        val isChecked = alreadyAdded || track.id in selectedTrackIds
+                        Surface(
+                            onClick = {
+                                if (!alreadyAdded) {
+                                    selectedTrackIds = if (track.id in selectedTrackIds) {
+                                        selectedTrackIds - track.id
+                                    } else {
+                                        selectedTrackIds + track.id
+                                    }
+                                }
+                            },
+                            color = when {
+                                alreadyAdded -> SubcolabColors.SurfaceElevated.copy(alpha = 0.45f)
+                                isChecked -> SubcolabColors.SagePrimary.copy(alpha = 0.16f)
+                                else -> SubcolabColors.SurfaceElevated
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isChecked && !alreadyAdded) SubcolabColors.SagePrimary.copy(alpha = 0.7f)
+                                else SubcolabColors.BorderSubtle.copy(alpha = 0.45f),
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    enabled = !alreadyAdded,
+                                    onCheckedChange = { checked ->
+                                        if (!alreadyAdded) {
+                                            selectedTrackIds = if (checked) {
+                                                selectedTrackIds + track.id
+                                            } else {
+                                                selectedTrackIds - track.id
+                                            }
+                                        }
+                                    },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = SubcolabColors.SagePrimary,
+                                    ),
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = track.title,
+                                        color = if (alreadyAdded) SubcolabColors.TextSecondary else SubcolabColors.TextPrimary,
+                                        fontWeight = if (isChecked && !alreadyAdded) FontWeight.Bold else FontWeight.Medium,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = listOfNotNull(
+                                            track.artist?.takeIf { it.isNotBlank() },
+                                            track.qualityLabel ?: track.ext.uppercase(),
+                                        ).joinToString(" • "),
+                                        color = SubcolabColors.TextSecondary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (alreadyAdded) {
+                                    Text(
+                                        text = "Added",
+                                        color = SubcolabColors.SagePrimary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(end = 6.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = { onConfirmSelected(selectedTrackIds.toList()) },
+                        enabled = selectedTrackIds.isNotEmpty(),
+                        modifier = Modifier.weight(1.4f),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SubcolabColors.SagePrimary,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Text(
+                            text = "Add Selected (${selectedTrackIds.size})",
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditAudioMetadataDialog(
+    track: AudioTrackItem,
+    onDismiss: () -> Unit,
+    onConfirmSave: (
+        title: String,
+        artist: String?,
+        album: String?,
+        year: String?,
+        renameFile: Boolean,
+    ) -> Unit,
+) {
+    var titleInput by remember(track.id) { mutableStateOf(track.title) }
+    var artistInput by remember(track.id) { mutableStateOf(track.artist.orEmpty()) }
+    var albumInput by remember(track.id) { mutableStateOf(track.album.orEmpty()) }
+    var yearInput by remember(track.id) { mutableStateOf(track.year.orEmpty()) }
+    var renameSavedFile by remember(track.id) { mutableStateOf(track.packId != null) }
+
+    val titleChanged = titleInput.trim() != track.title.trim()
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = SubcolabColors.SurfaceDark,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = null, tint = SubcolabColors.GpuCyan)
+                    Text(
+                        text = "Edit Audio Metadata",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                }
+                Text(
+                    text = "Update song title, artist/singer, album, or release year. Changes appear across your library, Artists tab, player, and notification.",
+                    fontSize = 12.sp,
+                    color = SubcolabColors.TextSecondary,
+                )
+
+                val fieldColors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = SubcolabColors.GpuCyan,
+                    unfocusedBorderColor = SubcolabColors.BorderSubtle,
+                    focusedTextColor = SubcolabColors.TextPrimary,
+                    unfocusedTextColor = SubcolabColors.TextPrimary,
+                )
+
+                OutlinedTextField(
+                    value = titleInput,
+                    onValueChange = { titleInput = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Song Title", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = fieldColors,
+                )
+
+                OutlinedTextField(
+                    value = artistInput,
+                    onValueChange = { artistInput = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Artist / Singer", fontSize = 12.sp) },
+                    placeholder = { Text("e.g. IU, Ed Sheeran, Coldplay", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = fieldColors,
+                )
+
+                OutlinedTextField(
+                    value = albumInput,
+                    onValueChange = { albumInput = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Album", fontSize = 12.sp) },
+                    placeholder = { Text("Optional album name", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = fieldColors,
+                )
+
+                OutlinedTextField(
+                    value = yearInput,
+                    onValueChange = { raw ->
+                        val cleaned = raw.filter { it.isDigit() }.take(4)
+                        yearInput = cleaned
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Year", fontSize = 12.sp) },
+                    placeholder = { Text("e.g. 2024", fontSize = 12.sp) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = fieldColors,
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { renameSavedFile = !renameSavedFile }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Checkbox(
+                        checked = renameSavedFile,
+                        onCheckedChange = { renameSavedFile = it },
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = SubcolabColors.SagePrimary,
+                        ),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Also rename saved audio file",
+                            fontSize = 12.sp,
+                            color = SubcolabColors.TextPrimary,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = if (titleChanged) "Updates filename when title changes" else "Only renames file if title is changed",
+                            fontSize = 11.sp,
+                            color = SubcolabColors.TextSecondary,
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel", color = SubcolabColors.TextSecondary)
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            onConfirmSave(
+                                titleInput.trim(),
+                                artistInput.trim(),
+                                albumInput.trim(),
+                                yearInput.trim(),
+                                renameSavedFile && titleChanged,
+                            )
+                        },
+                        enabled = titleInput.trim().isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SubcolabColors.GpuCyan,
+                            contentColor = SubcolabColors.Obsidian,
+                        ),
+                    ) {
+                        Text("Save Metadata", fontWeight = FontWeight.Bold)
+                    }
+                }
             }
         }
     }

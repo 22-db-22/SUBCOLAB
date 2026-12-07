@@ -119,6 +119,7 @@ fun PlayerScreen(
     subtitleDelaySec: Float = 0f,
     subtitleBorderSize: Int = 3,
     subtitleBoxEnabled: Boolean = false,
+    playerSeekStepSec: Int = 10,
     isInPictureInPicture: Boolean,
     onEnterPip: () -> Unit,
     onOpenDebugLogs: () -> Unit = {},
@@ -131,6 +132,8 @@ fun PlayerScreen(
     onCancelQueuedOffer: (String) -> Unit = {},
     onBack: () -> Unit,
 ) {
+    val seekStepSec = playerSeekStepSec.coerceIn(5, 30)
+    val seekStepDouble = seekStepSec.toDouble()
     val context = LocalContext.current
     val view = LocalView.current
     val activity = context as? Activity
@@ -407,19 +410,19 @@ fun PlayerScreen(
             }
         }
 
-        // Gesture capture layer (tap to toggle HUD, double-tap left/right +/-10s, vertical drag brightness/volume)
+        // Gesture capture layer (tap to toggle HUD, double-tap left/right +/- seek step, vertical drag brightness/volume)
         if (!isInPictureInPicture) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(Unit) {
+                    .pointerInput(seekStepDouble) {
                         detectTapGestures(
                             onTap = { controlsVisible = !controlsVisible },
                             onDoubleTap = { offset ->
                                 val target = if (offset.x < size.width / 2f) {
-                                    (playerState.positionSec - 10.0).coerceAtLeast(0.0)
+                                    (playerState.positionSec - seekStepDouble).coerceAtLeast(0.0)
                                 } else {
-                                    (playerState.positionSec + 10.0)
+                                    (playerState.positionSec + seekStepDouble)
                                 }
                                 controller.seekAbsolute(target)
                             },
@@ -910,13 +913,13 @@ fun PlayerScreen(
                 ) {
                     IconButton(
                         onClick = {
-                            controller.seekAbsolute((playerState.positionSec - 10.0).coerceAtLeast(0.0))
+                            controller.seekAbsolute((playerState.positionSec - seekStepDouble).coerceAtLeast(0.0))
                         },
                         modifier = Modifier
                             .size(52.dp)
                             .background(Color(0x66000000), CircleShape),
                     ) {
-                        Icon(Icons.Default.Replay10, contentDescription = "Back 10s", tint = Color.White)
+                        Icon(Icons.Default.Replay10, contentDescription = "Back ${seekStepSec}s", tint = Color.White)
                     }
 
                     IconButton(
@@ -934,12 +937,12 @@ fun PlayerScreen(
                     }
 
                     IconButton(
-                        onClick = { controller.seekAbsolute(playerState.positionSec + 10.0) },
+                        onClick = { controller.seekAbsolute(playerState.positionSec + seekStepDouble) },
                         modifier = Modifier
                             .size(52.dp)
                             .background(Color(0x66000000), CircleShape),
                     ) {
-                        Icon(Icons.Default.Forward10, contentDescription = "Forward 10s", tint = Color.White)
+                        Icon(Icons.Default.Forward10, contentDescription = "Forward ${seekStepSec}s", tint = Color.White)
                     }
                 }
 

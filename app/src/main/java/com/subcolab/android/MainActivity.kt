@@ -190,6 +190,7 @@ class MainActivity : ComponentActivity() {
                         val selectedLang by viewModel.selectedLang.collectAsState()
                         val selectedLocalVideoUri by viewModel.selectedLocalVideoUri.collectAsState()
                         val selectedLocalVideoName by viewModel.selectedLocalVideoName.collectAsState()
+                        val clipDraft by viewModel.clipDraft.collectAsState()
                         val jobState by viewModel.jobState.collectAsState()
                         val playerJobState by viewModel.playerState.collectAsState()
                         val liveSrtRevision by viewModel.liveSrtRevision.collectAsState()
@@ -198,6 +199,8 @@ class MainActivity : ComponentActivity() {
                         val audioTracks by viewModel.audioTracks.collectAsState()
                         val audioScanStatus by viewModel.audioScanStatus.collectAsState()
                         val trackLyricsStates by viewModel.trackLyricsStates.collectAsState()
+                        val libraryPrefs by viewModel.libraryPrefs.collectAsState()
+                        val geminiRegistry by viewModel.geminiRegistry.collectAsState()
                         val authState by viewModel.authState.collectAsState()
                         val lastCrashText by viewModel.lastCrashText.collectAsState()
                         val debugLogs by viewModel.debugLogs.collectAsState()
@@ -236,6 +239,7 @@ class MainActivity : ComponentActivity() {
 
                         // Auto-open PlayerScreen once initial subtitles arrive in Watch Now (non-queued jobs only!)
                         LaunchedEffect(
+                            settings.autoOpenPlayerOnReady,
                             jobState.phase,
                             jobState.isPlayerReady,
                             jobState.isActiveJobQueued,
@@ -255,7 +259,8 @@ class MainActivity : ComponentActivity() {
                             val activeKey = "${jobState.activePackId ?: "done"}|${jobState.currentUrl}"
                             if (!jobState.isPlayerReady || !activePhaseOk) {
                                 autoOpenedJobKey = null
-                            } else if (activePhaseOk &&
+                            } else if (settings.autoOpenPlayerOnReady &&
+                                activePhaseOk &&
                                 !jobState.isActiveJobQueued &&
                                 jobState.mode == WorkflowMode.WATCH_NOW &&
                                 hasPlayableMedia &&
@@ -280,19 +285,39 @@ class MainActivity : ComponentActivity() {
                                     selectedLang = selectedLang,
                                     selectedLocalVideoUri = selectedLocalVideoUri,
                                     selectedLocalVideoName = selectedLocalVideoName,
+                                    clipDraft = clipDraft,
                                     jobState = jobState,
                                     authState = authState,
                                     settings = settings,
                                     lastCrashText = lastCrashText,
                                     onUrlChange = viewModel::setUrlInput,
                                     onSelectLang = viewModel::setSelectedLang,
-                                    onStartWatchNowJob = viewModel::startWatchNowJob,
-                                    onStartDownloadJob = { viewModel.startDownloadJob() },
+                                    onClipDraftChange = viewModel::updateClipDraft,
+                                    onStartWatchNowJob = { cleanAudio, vocalBoost, highPrecisionBeam ->
+                                        viewModel.startWatchNowJob(
+                                            cleanAudio = cleanAudio,
+                                            vocalBoost = vocalBoost,
+                                            highPrecisionBeam = highPrecisionBeam,
+                                        )
+                                    },
+                                    onStartDownloadJob = { cleanAudio, vocalBoost, highPrecisionBeam ->
+                                        viewModel.startDownloadJob(
+                                            cleanAudio = cleanAudio,
+                                            vocalBoost = vocalBoost,
+                                            highPrecisionBeam = highPrecisionBeam,
+                                        )
+                                    },
                                     onStartDirectVideoJob = viewModel::startDirectVideoJob,
                                     onStartDirectAudioJob = viewModel::startDirectAudioJob,
                                     onPickLocalVideo = viewModel::selectLocalVideo,
                                     onClearLocalVideo = viewModel::clearSelectedLocalVideo,
-                                    onStartLocalVideoJob = viewModel::startLocalVideoJob,
+                                    onStartLocalVideoJob = { cleanAudio, vocalBoost, highPrecisionBeam ->
+                                        viewModel.startLocalVideoJob(
+                                            cleanAudio = cleanAudio,
+                                            vocalBoost = vocalBoost,
+                                            highPrecisionBeam = highPrecisionBeam,
+                                        )
+                                    },
                                     onRunPrevious = viewModel::runPrevious,
                                     onResumePrevious = viewModel::resumePreviousJob,
                                     onPrepareNewLink = viewModel::prepareNewLink,
@@ -372,6 +397,7 @@ class MainActivity : ComponentActivity() {
                                     onRenamePlaylist = viewModel::renamePlaylist,
                                     onDeletePlaylist = viewModel::deletePlaylist,
                                     onAddTrackToPlaylist = viewModel::addTrackToPlaylist,
+                                    onAddTracksToPlaylist = viewModel::addTracksToPlaylist,
                                     onRemoveTrackFromPlaylist = viewModel::removeTrackFromPlaylist,
                                     onDownloadVideoForAudioTrack = viewModel::downloadVideoForAudioTrack,
                                     onResolveLyricsQuery = viewModel::resolveLyricsQuery,
@@ -380,10 +406,22 @@ class MainActivity : ComponentActivity() {
                                     onSetActiveLyricsVariant = viewModel::setActiveLyricsVariant,
                                     onGenerateWhisperLyrics = viewModel::generateWhisperLyrics,
                                     onStopWhisperLyrics = viewModel::stopWhisperLyrics,
+                                    onDeleteTrackLyrics = viewModel::deleteTrackLyrics,
+                                    onAddTranslationAndTranslitToLyrics = viewModel::addTranslationAndTransliterationToLyrics,
                                     onRescanAudioLibrary = viewModel::rescanAudioLibrary,
                                     onAudioTabSelectedChange = { selected ->
                                         isAudioTabSelectedInHome = selected
                                     },
+                                    libraryPrefs = libraryPrefs,
+                                    onDismissBannerEvent = viewModel::dismissBannerEvent,
+                                    onImportLocalOrSharedAudioUri = { uri ->
+                                        SubcolabApp.rearmFloatingMusicBar()
+                                        viewModel.importLocalOrSharedAudioUri(uri)
+                                    },
+                                    onMoveTrackToPodcasts = viewModel::moveTrackToPodcasts,
+                                    onRemoveTrackFromPodcasts = viewModel::removeTrackFromPodcasts,
+                                    onHideAudioTrack = viewModel::hideAudioTrack,
+                                    onEditAudioTrackMetadata = viewModel::editAudioTrackMetadata,
                                 )
                             }
 
@@ -397,6 +435,7 @@ class MainActivity : ComponentActivity() {
                                     subtitleDelaySec = settings.subtitleDelaySec,
                                     subtitleBorderSize = settings.subtitleBorderSize,
                                     subtitleBoxEnabled = settings.subtitleBoxEnabled,
+                                    playerSeekStepSec = settings.playerSeekStepSec,
                                     isInPictureInPicture = isInPipMode,
                                     onEnterPip = { enterPipIfSupported() },
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
@@ -427,7 +466,9 @@ class MainActivity : ComponentActivity() {
                                     authState = authState,
                                     settings = settings,
                                     audioScanStatus = audioScanStatus,
+                                    geminiRegistry = geminiRegistry,
                                     lastCrashText = lastCrashText,
+                                    hiddenAudioCount = libraryPrefs.hiddenAudioKeys.size,
                                     onSignInLoopback = { viewModel.signInWithLoopback(this@MainActivity) },
                                     onLaunchCopyPasteAuth = { viewModel.launchCopyPasteAuth(this@MainActivity) },
                                     onCompleteCopyPasteAuth = viewModel::completeCopyPasteAuth,
@@ -444,9 +485,20 @@ class MainActivity : ComponentActivity() {
                                     onSetThemeMode = viewModel::setThemeMode,
                                     onSetAudioQualityPreference = viewModel::setAudioQualityPreference,
                                     onSetFloatingBarOpacity = viewModel::setFloatingBarOpacity,
+                                    onSaveGeminiApiKey = viewModel::saveGeminiApiKey,
+                                    onClearGeminiApiKey = viewModel::clearGeminiApiKey,
+                                    onRefreshGeminiModelsNow = viewModel::refreshGeminiModelsNow,
+                                    onSetProcessingEngine = viewModel::setProcessingEngine,
+                                    onSetSubtitleQualityMode = viewModel::setSubtitleQualityMode,
+                                    onSetPreferColabOver10Min = viewModel::setPreferColabOver10Min,
+                                    onSetPreferColabThresholdMin = viewModel::setPreferColabThresholdMin,
+                                    onSetRaceWhenColabWarm = viewModel::setRaceWhenColabWarm,
                                     onAddAudioFolder = viewModel::addCustomAudioFolder,
                                     onRemoveAudioFolder = viewModel::removeCustomAudioFolder,
                                     onRescanAudioLibrary = viewModel::rescanAudioLibrary,
+                                    onUpdateSettings = viewModel::updateSettings,
+                                    onRestoreHiddenAudioTracks = { viewModel.restoreHiddenAudioTracks() },
+                                    onRestoreQuickTipsAndBanners = viewModel::restoreQuickTipsAndBanners,
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
                                     onCopyAllLogs = viewModel::buildFullLogReport,
                                     onBack = {

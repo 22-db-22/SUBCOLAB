@@ -219,6 +219,18 @@ class SubtitleManager {
         return normalizedCue
     }
 
+    @Synchronized
+    fun addExternalEnCues(cues: List<SubtitleCue>): Int {
+        var added = 0
+        for (cue in cues) {
+            if (cue.text.isNotBlank()) {
+                insertDedupCue(cuesByStartMs, cue)
+                added++
+            }
+        }
+        return added
+    }
+
     private fun parseBlock(hintStartMs: Long, lines: List<String>, defaultIdx: Int): SubtitleCue? {
         if (lines.size < 3) return null
         val index = lines[0].trim().toIntOrNull() ?: defaultIdx

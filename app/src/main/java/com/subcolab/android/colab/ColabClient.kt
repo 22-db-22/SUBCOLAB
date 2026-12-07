@@ -45,6 +45,7 @@ import java.net.UnknownHostException
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -365,6 +366,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
             }
 
             for (candidate in orderedCandidates) {
+                currentCoroutineContext().ensureActive()
                 val session = ColabRuntimeSession(
                     endpoint = candidate.endpoint,
                     accelerator = candidate.accelerator,
@@ -374,6 +376,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                     isFreshlyAllocated = false,
                 )
                 val reachable = isProxyReachable(session, tries = 3)
+                currentCoroutineContext().ensureActive()
                 if (reachable) {
                     session.lastVerifiedAtMs = System.currentTimeMillis()
                     activeSession = session
@@ -1026,6 +1029,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         var retriedSameFreshSession = false
 
         for (attempt in 0..maxRetries) {
+            currentCoroutineContext().ensureActive()
             val session = if (attempt == 0 && initialSession != null) {
                 if (activeSession == null) activeSession = initialSession
                 initialSession
@@ -1033,9 +1037,13 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                 ensureWarmT4Runtime(onStatus)
             }
             try {
+                currentCoroutineContext().ensureActive()
                 onBeforeExecute?.invoke(session)
+                currentCoroutineContext().ensureActive()
                 executeOnRuntime(session, workerScript, envVars, onOutputLine)
                 return
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: ColabConnectionLostException) {
                 lastError = e
                 AppLogger.w(TAG, "Colab connection lost on attempt ${attempt + 1}", e)
@@ -1044,9 +1052,13 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                     onStatus("Fresh Colab T4 Jupyter runtime still warming up — waiting to reconnect...")
                     if (waitForRuntimeReady(session, timeoutMs = 25_000L)) {
                         try {
+                            currentCoroutineContext().ensureActive()
                             onBeforeExecute?.invoke(session)
+                            currentCoroutineContext().ensureActive()
                             executeOnRuntime(session, workerScript, envVars, onOutputLine)
                             return
+                        } catch (ce: CancellationException) {
+                            throw ce
                         } catch (secondErr: ColabConnectionLostException) {
                             lastError = secondErr
                             AppLogger.w(TAG, "Same-session retry after Jupyter warmup failed", secondErr)
@@ -1054,6 +1066,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                     }
                 }
                 if (attempt < maxRetries) {
+                    currentCoroutineContext().ensureActive()
                     onStatus("Colab runtime connection lost (${e.message}) — allocating fresh T4 (retry ${attempt + 1}/$maxRetries)...")
                     runCatching { unassignActiveRuntime() }
                     delay(1_500L)
@@ -1107,17 +1120,20 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         }.toString()
 
         val done = CompletableDeferred<Unit>()
+        val isCancelled = AtomicBoolean(false)
         val lineBuffer = StringBuilder()
 
         fun flushBuffer(forceRemaining: Boolean = false) {
+            if (isCancelled.get()) return
             while (true) {
+                if (isCancelled.get()) return
                 val nl = lineBuffer.indexOf("\n")
                 if (nl < 0) break
                 val line = lineBuffer.substring(0, nl)
                 lineBuffer.delete(0, nl + 1)
                 onOutputLine(line)
             }
-            if (forceRemaining && lineBuffer.isNotEmpty()) {
+            if (forceRemaining && !isCancelled.get() && lineBuffer.isNotEmpty()) {
                 onOutputLine(lineBuffer.toString())
                 lineBuffer.clear()
             }
@@ -1136,11 +1152,16 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                 private var executionError: String? = null
 
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (isCancelled.get() || done.isCompleted) {
+                        webSocket.cancel()
+                        return
+                    }
                     AppLogger.i(TAG, "Jupyter WebSocket opened (kernel=$kernelId)")
                     webSocket.send(executeMsg)
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (isCancelled.get() || done.isCompleted) return
                     runCatching {
                         val root = json.parseToJsonElement(text).jsonObject
                         val parentMsgId = root["parent_header"]?.jsonObject
@@ -1169,7 +1190,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                             }
                         }
 
-                        if (parentMsgId != msgId || content == null) return@runCatching
+                        if (parentMsgId != msgId || content == null || isCancelled.get()) return@runCatching
 
                         when (headerType) {
                             "stream" -> {
@@ -1202,7 +1223,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (done.isCompleted) {
+                    if (isCancelled.get() || done.isCompleted) {
                         AppLogger.d(TAG, "Jupyter WebSocket closed after completion (${t::class.simpleName})")
                         return
                     }
@@ -1217,7 +1238,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     AppLogger.i(TAG, "Jupyter WebSocket closed ($code $reason, sawIdle=$sawIdle)")
-                    if (!done.isCompleted) {
+                    if (!isCancelled.get() && !done.isCompleted) {
                         if (sawIdle) {
                             flushBuffer(forceRemaining = true)
                             done.complete(Unit)
@@ -1231,10 +1252,28 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
             },
         )
 
+        val jobCancelReg = currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                isCancelled.set(true)
+                runCatching { ws.cancel() }
+                done.cancel(cause as? CancellationException)
+            }
+        }
+
         try {
+            currentCoroutineContext().ensureActive()
             done.await()
+        } catch (ce: CancellationException) {
+            isCancelled.set(true)
+            runCatching { ws.cancel() }
+            throw ce
         } finally {
-            ws.close(1000, "done")
+            jobCancelReg?.dispose()
+            if (isCancelled.get()) {
+                runCatching { ws.cancel() }
+            } else {
+                runCatching { ws.close(1000, "done") }
+            }
         }
     }
 
@@ -1245,6 +1284,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         envVars: Map<String, String>,
         onOutputLine: (String) -> Unit,
     ) = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
         val base = tunnelBaseUrl.trimEnd('/')
         val payload = buildJsonObject {
             put("script", workerScript)
@@ -1261,12 +1301,13 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
             reqBuilder.header("Authorization", "Bearer $tunnelToken")
         }
 
-        wsHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        wsHttpClient.executeCancellable(reqBuilder.build()).use { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Custom tunnel /run failed (${resp.code}): ${resp.body?.string()}")
             }
             val source = resp.body?.source() ?: return@use
             while (!source.exhausted()) {
+                currentCoroutineContext().ensureActive()
                 val rawLine = source.readUtf8Line() ?: break
                 val line = if (rawLine.startsWith("data:")) rawLine.removePrefix("data:").trimStart() else rawLine
                 if (line.isNotEmpty()) onOutputLine(line)

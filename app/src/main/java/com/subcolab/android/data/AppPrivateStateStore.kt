@@ -1,0 +1,408 @@
+package com.subcolab.android.data
+
+import android.content.Context
+import com.subcolab.android.model.AudioMetadataOverride
+import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.GeminiModelCooldown
+import com.subcolab.android.model.GeminiRegistryCache
+import com.subcolab.android.model.LibraryPrefsState
+import com.subcolab.android.model.PodcastResumeState
+import com.subcolab.android.util.AppLogger
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+
+/**
+ * Persists internal app state strictly inside app-private storage (context.filesDir/.subcolab_data)
+ * with .nomedia protection so zero non-media files appear in Android File Managers or Recent Files.
+ */
+class AppPrivateStateStore(private val context: Context) {
+
+    companion object {
+        private const val TAG = "AppPrivateStateStore"
+        private const val PRIVATE_ROOT = ".subcolab_data"
+        private const val LIBRARY_PREFS_FILE = "library_prefs.json"
+        private const val GEMINI_REGISTRY_FILE = "gemini_registry.json"
+        const val PODCAST_RESUME_MIN_MS = 2_000L
+        const val PODCAST_RESUME_MIN_REMAINING_MS = 10_000L
+        const val PODCAST_COMPLETE_THRESHOLD = 0.98f
+
+        fun privateRootDir(context: Context): File =
+            File(context.filesDir, PRIVATE_ROOT).apply {
+                mkdirs()
+                ensureNomedia(this)
+            }
+
+        fun ensureNomedia(dir: File) {
+            if (!dir.exists()) dir.mkdirs()
+            val nomedia = File(dir, ".nomedia")
+            if (!nomedia.exists()) {
+                runCatching { nomedia.createNewFile() }
+            }
+        }
+
+        fun canonicalFileKey(pathOrName: String?, sizeBytes: Long): String? {
+            val baseName = pathOrName
+                ?.substringAfterLast('/')
+                ?.substringAfterLast('\\')
+                ?.trim()
+                ?.lowercase()
+                ?.takeIf { it.isNotBlank() }
+                ?: return null
+            return if (sizeBytes > 0L) "$baseName|$sizeBytes" else baseName
+        }
+
+        fun stemDurationKey(titleOrName: String?, durationMs: Long): String? {
+            val stem = titleOrName
+                ?.substringAfterLast('/')
+                ?.substringAfterLast('\\')
+                ?.substringBeforeLast('.')
+                ?.lowercase()
+                ?.replace(Regex("[^\\p{L}\\p{N}]+"), "")
+                ?.takeIf { it.length >= 2 }
+                ?: return null
+            if (durationMs <= 0L) return null
+            return "$stem|${durationMs / 1000L}"
+        }
+
+        fun buildTrackMatchKeys(
+            trackId: String,
+            uriString: String,
+            filePath: String? = null,
+            title: String? = null,
+            durationMs: Long = 0L,
+            packId: String? = null,
+            fileSizeBytes: Long = 0L,
+        ): Set<String> {
+            val out = LinkedHashSet<String>()
+            trackId.trim().takeIf { it.isNotEmpty() }?.let { out.add("id:$it") }
+            packId?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add("pack:$it") }
+            uriString.trim().takeIf { it.isNotEmpty() }?.let { out.add("uri:$it") }
+            val actualSize = if (fileSizeBytes > 0L) {
+                fileSizeBytes
+            } else {
+                filePath?.let { runCatching { File(it).length() }.getOrDefault(0L) } ?: 0L
+            }
+            canonicalFileKey(filePath ?: uriString, actualSize)?.let { out.add("canon:$it") }
+            stemDurationKey(title ?: filePath, durationMs)?.let { out.add("stemdur:$it") }
+            return out
+        }
+
+        fun buildTrackMatchKeys(track: AudioTrackItem): Set<String> {
+            return if (track.matchKeys.isNotEmpty()) {
+                track.matchKeys
+            } else {
+                buildTrackMatchKeys(
+                    trackId = track.id,
+                    uriString = track.uriString,
+                    filePath = track.filePath,
+                    title = track.title,
+                    durationMs = track.durationMs,
+                    packId = track.packId,
+                )
+            }
+        }
+
+        /**
+         * Returns the resume position if meaningful (>=2s played, >=10s left, <98% complete), else 0L.
+         */
+        fun resolveValidResumePositionMs(positionMs: Long, durationMs: Long): Long {
+            if (positionMs < PODCAST_RESUME_MIN_MS) return 0L
+            if (durationMs <= 0L) return positionMs
+            val remaining = durationMs - positionMs
+            val ratio = positionMs.toFloat() / durationMs.toFloat()
+            return if (remaining >= PODCAST_RESUME_MIN_REMAINING_MS && ratio < PODCAST_COMPLETE_THRESHOLD) {
+                positionMs
+            } else {
+                0L
+            }
+        }
+    }
+
+    private val lock = Any()
+    private val json = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+    }
+
+    val privateRootDir: File by lazy {
+        File(context.filesDir, PRIVATE_ROOT).apply {
+            mkdirs()
+            ensureNoMediaFile(this)
+        }
+    }
+
+    val lyricsCacheDir: File by lazy {
+        File(privateRootDir, "lyrics_cache").apply {
+            mkdirs()
+            ensureNoMediaFile(this)
+        }
+    }
+
+    val sharedMediaDir: File by lazy {
+        File(privateRootDir, "shared_media").apply {
+            mkdirs()
+            ensureNoMediaFile(this)
+        }
+    }
+
+    private val libraryPrefsFile: File
+        get() = File(privateRootDir, LIBRARY_PREFS_FILE)
+
+    private val geminiRegistryFile: File
+        get() = File(privateRootDir, GEMINI_REGISTRY_FILE)
+
+    private val _libraryPrefs = MutableStateFlow(loadLibraryPrefs())
+    val libraryPrefs: StateFlow<LibraryPrefsState> = _libraryPrefs.asStateFlow()
+
+    private val _geminiRegistry = MutableStateFlow(loadGeminiRegistry())
+    val geminiRegistry: StateFlow<GeminiRegistryCache> = _geminiRegistry.asStateFlow()
+
+    init {
+        ensurePrivateMediaIsolation()
+    }
+
+    fun ensurePrivateMediaIsolation() {
+        runCatching {
+            ensureNoMediaFile(privateRootDir)
+            ensureNoMediaFile(lyricsCacheDir)
+            ensureNoMediaFile(sharedMediaDir)
+            ensureNoMediaFile(File(context.filesDir, "thumbs"))
+            ensureNoMediaFile(File(context.filesDir, "packs"))
+            ensureNoMediaFile(context.cacheDir)
+            // Migrate legacy filesDir/lyrics_cache cleanly into .subcolab_data/lyrics_cache
+            val legacyCache = File(context.filesDir, "lyrics_cache")
+            if (legacyCache.exists() && legacyCache.isDirectory) {
+                legacyCache.listFiles()?.forEach { child ->
+                    if (child.isFile) {
+                        val dest = File(lyricsCacheDir, child.name)
+                        if (!dest.exists()) {
+                            runCatching { child.copyTo(dest, overwrite = false) }
+                        }
+                        runCatching { child.delete() }
+                    }
+                }
+                if (legacyCache.listFiles().isNullOrEmpty()) {
+                    runCatching { legacyCache.delete() }
+                }
+            }
+        }
+    }
+
+    private fun ensureNoMediaFile(dir: File) {
+        if (!dir.exists()) dir.mkdirs()
+        val nomedia = File(dir, ".nomedia")
+        if (!nomedia.exists()) {
+            runCatching { nomedia.createNewFile() }
+        }
+    }
+
+    private fun loadLibraryPrefs(): LibraryPrefsState {
+        return synchronized(lock) {
+            runCatching {
+                if (!libraryPrefsFile.exists()) return@runCatching LibraryPrefsState()
+                json.decodeFromString<LibraryPrefsState>(libraryPrefsFile.readText(Charsets.UTF_8))
+            }.onFailure { err ->
+                AppLogger.w(TAG, "Failed loading library prefs: ${err.message}")
+            }.getOrDefault(LibraryPrefsState())
+        }
+    }
+
+    private fun saveLibraryPrefs(state: LibraryPrefsState) {
+        _libraryPrefs.value = state
+        runCatching {
+            privateRootDir.mkdirs()
+            val tmp = File(privateRootDir, "$LIBRARY_PREFS_FILE.tmp")
+            tmp.writeText(json.encodeToString(state), Charsets.UTF_8)
+            if (!tmp.renameTo(libraryPrefsFile)) {
+                tmp.copyTo(libraryPrefsFile, overwrite = true)
+                tmp.delete()
+            }
+        }.onFailure { err ->
+            AppLogger.w(TAG, "Failed saving library prefs: ${err.message}")
+        }
+    }
+
+    private fun updateLibraryPrefs(transform: (LibraryPrefsState) -> LibraryPrefsState) {
+        synchronized(lock) {
+            val next = transform(_libraryPrefs.value)
+            saveLibraryPrefs(next)
+        }
+    }
+
+    fun isTrackPodcast(keys: Set<String>): Boolean {
+        val podKeys = _libraryPrefs.value.podcastKeys
+        return keys.any { it in podKeys }
+    }
+
+    fun isTrackHidden(keys: Set<String>): Boolean {
+        val hidKeys = _libraryPrefs.value.hiddenAudioKeys
+        return keys.any { it in hidKeys }
+    }
+
+    fun setTrackPodcast(track: AudioTrackItem, isPodcast: Boolean) {
+        val keys = buildTrackMatchKeys(track)
+        if (keys.isEmpty()) return
+        updateLibraryPrefs { cur ->
+            val nextPods = cur.podcastKeys.toMutableSet()
+            if (isPodcast) {
+                nextPods.addAll(keys)
+            } else {
+                nextPods.removeAll(keys)
+            }
+            cur.copy(podcastKeys = nextPods)
+        }
+    }
+
+    fun hideAudioTrack(track: AudioTrackItem) {
+        val keys = buildTrackMatchKeys(track)
+        if (keys.isEmpty()) return
+        updateLibraryPrefs { cur ->
+            val nextHidden = cur.hiddenAudioKeys.toMutableSet()
+            nextHidden.addAll(keys)
+            cur.copy(hiddenAudioKeys = nextHidden)
+        }
+    }
+
+    fun unhideAudioMatching(keys: Set<String>) {
+        if (keys.isEmpty()) return
+        updateLibraryPrefs { cur ->
+            if (cur.hiddenAudioKeys.none { it in keys }) return@updateLibraryPrefs cur
+            val nextHidden = cur.hiddenAudioKeys.toMutableSet()
+            nextHidden.removeAll(keys)
+            cur.copy(hiddenAudioKeys = nextHidden)
+        }
+    }
+
+    fun unhideAllAudioTracks(): Int {
+        var clearedCount = 0
+        updateLibraryPrefs { cur ->
+            if (cur.hiddenAudioKeys.isEmpty()) return@updateLibraryPrefs cur
+            clearedCount = cur.hiddenAudioKeys.size
+            cur.copy(hiddenAudioKeys = emptySet())
+        }
+        return clearedCount
+    }
+
+    fun setTrackMetadataOverride(
+        track: AudioTrackItem,
+        override: AudioMetadataOverride,
+        updatedUriString: String? = null,
+    ) {
+        val stableKeys = LinkedHashSet<String>()
+        track.packId?.trim()?.takeIf { it.isNotEmpty() }?.let { stableKeys.add("pack:$it") }
+        track.id.trim().takeIf { it.isNotEmpty() }?.let { stableKeys.add("id:$it") }
+        track.uriString.trim().takeIf { it.isNotEmpty() }?.let { stableKeys.add("uri:$it") }
+        updatedUriString?.trim()?.takeIf { it.isNotEmpty() && it != track.uriString }?.let { nextUri ->
+            stableKeys.add("uri:$nextUri")
+            if (track.packId.isNullOrBlank()) {
+                stableKeys.add("id:local:${nextUri.hashCode().toUInt().toString(16)}")
+            }
+        }
+        if (stableKeys.isEmpty()) return
+        updateLibraryPrefs { cur ->
+            val nextMap = cur.metadataOverrides.toMutableMap()
+            for (k in stableKeys) {
+                nextMap[k] = override
+            }
+            cur.copy(metadataOverrides = nextMap)
+        }
+    }
+
+    fun getPodcastResume(keys: Set<String>): PodcastResumeState? {
+        val map = _libraryPrefs.value.podcastResume
+        return keys.firstNotNullOfOrNull { map[it] }
+    }
+
+    fun savePodcastResume(keys: Set<String>, positionMs: Long, durationMs: Long) {
+        if (keys.isEmpty()) return
+        val validPos = resolveValidResumePositionMs(positionMs, durationMs)
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val nextMap = cur.podcastResume.toMutableMap()
+            if (validPos <= 0L) {
+                keys.forEach { nextMap.remove(it) }
+            } else {
+                val entry = PodcastResumeState(
+                    positionMs = validPos,
+                    durationMs = durationMs.coerceAtLeast(0L),
+                    updatedAtMs = now,
+                )
+                // Store under primary stable key (canon or pack or id) + track keys for fast lookup
+                val canonicalKey = keys.firstOrNull { it.startsWith("pack:") }
+                    ?: keys.firstOrNull { it.startsWith("canon:") }
+                    ?: keys.first()
+                // Clear aliases first to keep map bounded
+                keys.forEach { nextMap.remove(it) }
+                nextMap[canonicalKey] = entry
+                if (nextMap.size > 400) {
+                    val oldest = nextMap.entries.sortedBy { it.value.updatedAtMs }.take(nextMap.size - 350)
+                    oldest.forEach { nextMap.remove(it.key) }
+                }
+            }
+            cur.copy(podcastResume = nextMap)
+        }
+    }
+
+    fun isBannerDismissed(eventId: String?): Boolean {
+        val id = eventId?.trim().takeIf { !it.isNullOrEmpty() } ?: return false
+        return id in _libraryPrefs.value.dismissedBannerIds
+    }
+
+    fun dismissBannerEvent(eventId: String?) {
+        val id = eventId?.trim().takeIf { !it.isNullOrEmpty() } ?: return
+        updateLibraryPrefs { cur ->
+            if (id in cur.dismissedBannerIds) return@updateLibraryPrefs cur
+            val bounded = (cur.dismissedBannerIds + id).toList().takeLast(60).toSet()
+            cur.copy(dismissedBannerIds = bounded)
+        }
+    }
+
+    fun clearDismissedBanners() {
+        updateLibraryPrefs { cur ->
+            if (cur.dismissedBannerIds.isEmpty()) return@updateLibraryPrefs cur
+            cur.copy(dismissedBannerIds = emptySet())
+        }
+    }
+
+    private fun loadGeminiRegistry(): GeminiRegistryCache {
+        return synchronized(lock) {
+            runCatching {
+                if (!geminiRegistryFile.exists()) return@runCatching GeminiRegistryCache()
+                json.decodeFromString<GeminiRegistryCache>(geminiRegistryFile.readText(Charsets.UTF_8))
+            }.onFailure { err ->
+                AppLogger.w(TAG, "Failed loading Gemini registry: ${err.message}")
+            }.getOrDefault(GeminiRegistryCache())
+        }
+    }
+
+    fun updateGeminiRegistry(transform: (GeminiRegistryCache) -> GeminiRegistryCache) {
+        synchronized(lock) {
+            val next = transform(_geminiRegistry.value)
+            _geminiRegistry.value = next
+            runCatching {
+                privateRootDir.mkdirs()
+                val tmp = File(privateRootDir, "$GEMINI_REGISTRY_FILE.tmp")
+                tmp.writeText(json.encodeToString(next), Charsets.UTF_8)
+                if (!tmp.renameTo(geminiRegistryFile)) {
+                    tmp.copyTo(geminiRegistryFile, overwrite = true)
+                    tmp.delete()
+                }
+            }.onFailure { err ->
+                AppLogger.w(TAG, "Failed saving Gemini registry: ${err.message}")
+            }
+        }
+    }
+
+    fun updateModelCooldown(modelId: String, cooldown: GeminiModelCooldown?) {
+        updateGeminiRegistry { cur ->
+            val now = System.currentTimeMillis()
+            val cleaned = cur.cooldowns.filterValues { it.expiresAtMs > now }.toMutableMap()
+            if (cooldown == null) cleaned.remove(modelId) else cleaned[modelId] = cooldown
+            cur.copy(cooldowns = cleaned)
+        }
+    }
+}

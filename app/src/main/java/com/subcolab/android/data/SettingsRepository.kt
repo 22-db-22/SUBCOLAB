@@ -15,6 +15,7 @@ import java.io.File
 class SettingsRepository(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("subcolab_settings", Context.MODE_PRIVATE)
+    private val geminiApiKeyStore = GeminiApiKeyStore(context)
     private val json = Json {
         ignoreUnknownKeys = true
         coerceInputValues = true
@@ -26,28 +27,51 @@ class SettingsRepository(private val context: Context) {
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
+    private fun normalizeSettings(raw: AppSettings): AppSettings {
+        val validHeight = when (raw.defaultVideoMaxHeight) {
+            480, 720, 1080 -> raw.defaultVideoMaxHeight
+            else -> 720
+        }
+        val validSeekStep = raw.playerSeekStepSec.coerceIn(5, 30)
+        return raw.copy(
+            modelId = WhisperModels.normalize(raw.modelId),
+            hasCookiesFile = cookiesFile.exists() && cookiesFile.length() > 0L,
+            floatingBarOpacity = raw.floatingBarOpacity.coerceIn(0.25f, 1.0f),
+            hasGeminiApiKey = geminiApiKeyStore.hasApiKey(),
+            subtitleFontSize = raw.subtitleFontSize.coerceIn(28, 72),
+            subtitleDelaySec = raw.subtitleDelaySec.coerceIn(-15f, 15f),
+            subtitleBorderSize = raw.subtitleBorderSize.coerceIn(0, 6),
+            defaultSourceLang = raw.defaultSourceLang.ifBlank { "auto" },
+            defaultVideoMaxHeight = validHeight,
+            playerSeekStepSec = validSeekStep,
+        )
+    }
+
     private fun loadSettings(): AppSettings {
         val raw = prefs.getString("settings_json", null)
         val parsed = if (raw != null) {
             runCatching { json.decodeFromString<AppSettings>(raw) }.getOrNull()
         } else null
-        val base = parsed ?: AppSettings()
-        return base.copy(
-            modelId = WhisperModels.normalize(base.modelId),
-            hasCookiesFile = cookiesFile.exists() && cookiesFile.length() > 0L,
-            floatingBarOpacity = base.floatingBarOpacity.coerceIn(0.25f, 1.0f),
-        )
+        return normalizeSettings(parsed ?: AppSettings())
     }
 
     fun update(transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
-        val updated = next.copy(
-            modelId = WhisperModels.normalize(next.modelId),
-            hasCookiesFile = cookiesFile.exists() && cookiesFile.length() > 0L,
-            floatingBarOpacity = next.floatingBarOpacity.coerceIn(0.25f, 1.0f),
-        )
+        val updated = normalizeSettings(next)
         _settings.value = updated
         prefs.edit().putString("settings_json", json.encodeToString(updated)).apply()
+    }
+
+    fun getGeminiApiKey(): String? = geminiApiKeyStore.getApiKey()
+
+    fun saveGeminiApiKey(rawKey: String) {
+        geminiApiKeyStore.setApiKey(rawKey)
+        update { it }
+    }
+
+    fun clearGeminiApiKey() {
+        geminiApiKeyStore.clearApiKey()
+        update { it }
     }
 
     fun saveLastJobSession(session: PersistedJobSession) {

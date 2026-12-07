@@ -190,5 +190,44 @@ class StreamExtractorTest {
         assertEquals("https://www.youtube.com/watch?v=aaaa1111222", jsonlItems[0].url)
         assertEquals("https://www.youtube.com/watch?v=bbbb3333444", jsonlItems[1].url)
     }
+
+    @Test
+    fun `parseFfmpegOutTimeSec and parseFfmpegProgressLine compute percent speed and ETA safely`() {
+        assertNull(StreamExtractor.parseFfmpegOutTimeSec("out_time_us", "N/A"))
+        assertNull(StreamExtractor.parseFfmpegOutTimeSec("out_time", "N/A"))
+        assertEquals(15.5, StreamExtractor.parseFfmpegOutTimeSec("out_time_us", "15500000") ?: -1.0, 0.001)
+        assertEquals(3723.5, StreamExtractor.parseFfmpegOutTimeSec("out_time", "01:02:03.500") ?: -1.0, 0.001)
+
+        var acc = FfmpegProgressAccumulator()
+        val lines = listOf(
+            "out_time_us=15000000",
+            "total_size=5242880",
+            "speed=2.0x",
+            "progress=continue",
+        )
+        var emitted: YtDlpTransferProgress? = null
+        for (line in lines) {
+            val (nextAcc, prog) = StreamExtractor.parseFfmpegProgressLine(
+                line = line,
+                current = acc,
+                targetDurationSec = 60.0,
+                elapsedWallMs = 2000L,
+            )
+            acc = nextAcc
+            if (prog != null) emitted = prog
+        }
+        assertNotNull(emitted)
+        assertEquals(25, emitted?.percent)
+        assertEquals("00:22", emitted?.etaText)
+        assertTrue(emitted?.speedText?.contains("MiB/s") == true)
+
+        val (_, doneProg) = StreamExtractor.parseFfmpegProgressLine(
+            line = "progress=end",
+            current = acc,
+            targetDurationSec = 60.0,
+            elapsedWallMs = 4000L,
+        )
+        assertEquals(100, doneProg?.percent)
+    }
 }
 

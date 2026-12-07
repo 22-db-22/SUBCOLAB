@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -134,21 +135,27 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.subcolab.android.colab.AuthUiState
 import com.subcolab.android.media.ExtractedTrackQuery
+import com.subcolab.android.media.LocalAudioExtractor
 import com.subcolab.android.model.AppSettings
 import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
+import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsVariant
+import com.subcolab.android.model.MediaClipDraftState
 import com.subcolab.android.model.MusicPlaybackState
+import com.subcolab.android.model.QueuePaginationHelpers
 import com.subcolab.android.model.SavePackStatus
 import com.subcolab.android.model.SavedPack
+import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.model.WhisperLanguages
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
+import com.subcolab.android.ui.components.ClipSectionSelector
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.UrlUnwrapper
@@ -163,19 +170,21 @@ fun HomeScreen(
     selectedLang: String,
     selectedLocalVideoUri: String?,
     selectedLocalVideoName: String?,
+    clipDraft: MediaClipDraftState = MediaClipDraftState(),
     jobState: JobProgressState,
     authState: AuthUiState,
     settings: AppSettings,
     lastCrashText: String? = null,
     onUrlChange: (String) -> Unit,
     onSelectLang: (String) -> Unit,
-    onStartWatchNowJob: () -> Unit,
-    onStartDownloadJob: () -> Unit,
+    onClipDraftChange: ((MediaClipDraftState) -> MediaClipDraftState) -> Unit = {},
+    onStartWatchNowJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
+    onStartDownloadJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onStartDirectVideoJob: (maxHeight: Int) -> Unit = {},
     onStartDirectAudioJob: () -> Unit = {},
     onPickLocalVideo: (Uri) -> Unit,
     onClearLocalVideo: () -> Unit,
-    onStartLocalVideoJob: () -> Unit,
+    onStartLocalVideoJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onRunPrevious: () -> Unit,
     onResumePrevious: () -> Unit = {},
     onPrepareNewLink: () -> Unit,
@@ -223,6 +232,7 @@ fun HomeScreen(
     onRenamePlaylist: (String, String) -> Boolean = { _, _ -> false },
     onDeletePlaylist: (String) -> Unit = {},
     onAddTrackToPlaylist: (String, String) -> Unit = { _, _ -> },
+    onAddTracksToPlaylist: (String, List<String>) -> Unit = { _, _ -> },
     onRemoveTrackFromPlaylist: (String, String) -> Unit = { _, _ -> },
     onDownloadVideoForAudioTrack: (String?) -> String? = { null },
     onResolveLyricsQuery: suspend (AudioTrackItem) -> ExtractedTrackQuery = {
@@ -233,8 +243,17 @@ fun HomeScreen(
     onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit = { _, _ -> },
     onGenerateWhisperLyrics: (AudioTrackItem) -> Unit = {},
     onStopWhisperLyrics: (String) -> Unit = {},
+    onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
+    onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
     onRescanAudioLibrary: () -> Unit = {},
     onAudioTabSelectedChange: (Boolean) -> Unit = {},
+    libraryPrefs: LibraryPrefsState = LibraryPrefsState(),
+    onDismissBannerEvent: (String?) -> Unit = {},
+    onImportLocalOrSharedAudioUri: suspend (Uri) -> AudioTrackItem? = { null },
+    onMoveTrackToPodcasts: (AudioTrackItem) -> Unit = {},
+    onRemoveTrackFromPodcasts: (AudioTrackItem) -> Unit = {},
+    onHideAudioTrack: (AudioTrackItem) -> Unit = {},
+    onEditAudioTrackMetadata: (track: AudioTrackItem, title: String, artist: String?, album: String?, year: String?, renameFile: Boolean) -> Boolean = { _, _, _, _, _, _ -> false },
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -315,7 +334,23 @@ fun HomeScreen(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION,
                 )
             }
-            onPickLocalVideo(uri)
+            coroutineScope.launch {
+                val probe = withContext(Dispatchers.IO) {
+                    LocalAudioExtractor.inspectLocalMediaUri(context, uri)
+                }
+                if (!probe.hasVideo && probe.hasAudio) {
+                    val imported = onImportLocalOrSharedAudioUri(uri)
+                    if (imported != null) {
+                        onPlayAudioTrack(imported, listOf(imported))
+                        Toast.makeText(context, "Added to Audio: ${imported.title}", Toast.LENGTH_SHORT).show()
+                        pagerState.animateScrollToPage(audioTabIdx)
+                    } else {
+                        Toast.makeText(context, "Could not open selected audio file", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    onPickLocalVideo(uri)
+                }
+            }
         }
     }
 
@@ -584,14 +619,17 @@ fun HomeScreen(
                     selectedLang = selectedLang,
                     selectedLocalVideoUri = selectedLocalVideoUri,
                     selectedLocalVideoName = selectedLocalVideoName,
+                    clipDraft = clipDraft,
                     jobState = jobState,
                     authState = authState,
                     settings = settings,
+                    libraryPrefs = libraryPrefs,
                     lastCrashText = lastCrashText,
                     isRunning = isRunning,
                     completedVideoCount = videoPacks.size,
                     onUrlChange = onUrlChange,
                     onSelectLang = onSelectLang,
+                    onClipDraftChange = onClipDraftChange,
                     onOpenAllLanguages = {
                         languagePickerTargetForPack = null
                         showLanguagePickerDialog = true
@@ -600,7 +638,7 @@ fun HomeScreen(
                     onStartDownloadJob = onStartDownloadJob,
                     onStartDirectVideoJob = onStartDirectVideoJob,
                     onStartDirectAudioJob = onStartDirectAudioJob,
-                    onPickLocalVideo = { localVideoPicker.launch(arrayOf("video/*")) },
+                    onPickLocalVideo = { localVideoPicker.launch(arrayOf("video/*", "audio/*")) },
                     onClearLocalVideo = onClearLocalVideo,
                     onStartLocalVideoJob = onStartLocalVideoJob,
                     onRunPrevious = onRunPrevious,
@@ -622,6 +660,7 @@ fun HomeScreen(
                     },
                     onDismissLastCrash = onDismissLastCrash,
                     onDismissQuickTips = onDismissQuickTips,
+                    onDismissBannerEvent = onDismissBannerEvent,
                     onRemoveQueuedJob = onRemoveQueuedJob,
                     onSwitchToQueuedOffer = onSwitchToQueuedOffer,
                     onCancelQueuedOffer = onCancelQueuedOffer,
@@ -644,7 +683,7 @@ fun HomeScreen(
                                 videoResolutionDialogPack = pack
                             }
                         } else if (!pack.isLocalVideo) {
-                            onRedownloadPackVideo(pack.effectiveId, 720)
+                            onRedownloadPackVideo(pack.effectiveId, settings.defaultVideoMaxHeight)
                         }
                     },
                     onClickSubtitles = { pack ->
@@ -662,19 +701,19 @@ fun HomeScreen(
                     trackLyricsStates = trackLyricsStates,
                     audioScanStatus = audioScanStatus,
                     isDownloadJobRunning = isRunning,
+                    activeRunningPackId = jobState.activePackId?.takeIf { isRunning },
                     onPlayTrack = onPlayAudioTrack,
                     onPlayAllTracks = onPlayAllAudioTracks,
                     onPlayNext = onPlayNextAudio,
                     onAddToQueue = onAddAudioToQueue,
                     onDownloadVideoForPack = onDownloadVideoForAudioTrack,
-                    onRenamePack = { packId ->
-                        jobState.savedPacks.firstOrNull { it.effectiveId == packId }?.let { renameDialogPack = it }
-                    },
+                    onEditTrackMetadata = onEditAudioTrackMetadata,
                     onDeletePack = onDeleteSavedPack,
                     onCreatePlaylist = onCreatePlaylist,
                     onRenamePlaylist = onRenamePlaylist,
                     onDeletePlaylist = onDeletePlaylist,
                     onAddTrackToPlaylist = onAddTrackToPlaylist,
+                    onAddTracksToPlaylist = onAddTracksToPlaylist,
                     onRemoveTrackFromPlaylist = onRemoveTrackFromPlaylist,
                     onResolveLyricsQuery = onResolveLyricsQuery,
                     onLoadTrackLyricsState = onLoadTrackLyricsState,
@@ -682,6 +721,11 @@ fun HomeScreen(
                     onSetActiveLyricsVariant = onSetActiveLyricsVariant,
                     onGenerateWhisperLyrics = onGenerateWhisperLyrics,
                     onStopWhisperLyrics = onStopWhisperLyrics,
+                    onDeleteTrackLyrics = onDeleteTrackLyrics,
+                    onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
+                    onMoveToPodcasts = onMoveTrackToPodcasts,
+                    onRemoveFromPodcasts = onRemoveTrackFromPodcasts,
+                    onHideTrack = onHideAudioTrack,
                     onToggleShuffleAndPlayAll = { tracks ->
                         if (!musicState.isShuffle) onToggleMusicShuffle()
                         onPlayAudioTrack(tracks.random(), tracks)
@@ -753,6 +797,8 @@ fun HomeScreen(
                     onSetActiveLyricsVariant = onSetActiveLyricsVariant,
                     onGenerateWhisperLyrics = onGenerateWhisperLyrics,
                     onStopWhisperLyrics = onStopWhisperLyrics,
+                    onDeleteTrackLyrics = onDeleteTrackLyrics,
+                    onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
                 )
             }
         }
@@ -762,6 +808,7 @@ fun HomeScreen(
     videoResolutionDialogPack?.let { targetPack ->
         VideoResolutionDialog(
             pack = targetPack,
+            defaultMaxHeight = settings.defaultVideoMaxHeight,
             isRunning = isRunning,
             onDismiss = { videoResolutionDialogPack = null },
             onStartDownload = { resHeight ->
@@ -788,7 +835,11 @@ fun HomeScreen(
         SubtitleOptionsDialog(
             pack = targetPack,
             defaultCleanAudio = settings.cleanAudio,
+            defaultVocalBoost = settings.defaultVocalBoost,
+            defaultIncludeOriginal = settings.defaultIncludeOriginalSubs,
+            defaultHighPrecisionBeam = settings.defaultHighPrecisionBeam,
             defaultModelId = settings.modelId,
+            defaultQualityMode = settings.subtitleQualityMode,
             isRunning = isRunning,
             onDismiss = { subtitleOptionsDialogPack = null },
             onPickAllLanguages = { setter ->
@@ -1031,22 +1082,25 @@ private fun GeneralTabContent(
     selectedLang: String,
     selectedLocalVideoUri: String?,
     selectedLocalVideoName: String?,
+    clipDraft: MediaClipDraftState = MediaClipDraftState(),
     jobState: JobProgressState,
     authState: AuthUiState,
     settings: AppSettings,
+    libraryPrefs: LibraryPrefsState,
     lastCrashText: String?,
     isRunning: Boolean,
     completedVideoCount: Int,
     onUrlChange: (String) -> Unit,
     onSelectLang: (String) -> Unit,
+    onClipDraftChange: ((MediaClipDraftState) -> MediaClipDraftState) -> Unit = {},
     onOpenAllLanguages: () -> Unit,
-    onStartWatchNowJob: () -> Unit,
-    onStartDownloadJob: () -> Unit,
+    onStartWatchNowJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
+    onStartDownloadJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onStartDirectVideoJob: (maxHeight: Int) -> Unit,
     onStartDirectAudioJob: () -> Unit,
     onPickLocalVideo: () -> Unit,
     onClearLocalVideo: () -> Unit,
-    onStartLocalVideoJob: () -> Unit,
+    onStartLocalVideoJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onRunPrevious: () -> Unit,
     onResumePrevious: () -> Unit,
     onPrepareNewLink: () -> Unit,
@@ -1060,6 +1114,7 @@ private fun GeneralTabContent(
     onPasteClipboard: () -> Unit,
     onDismissLastCrash: () -> Unit,
     onDismissQuickTips: () -> Unit,
+    onDismissBannerEvent: (String?) -> Unit,
     onRemoveQueuedJob: (queueId: String) -> Unit,
     onSwitchToQueuedOffer: (queueId: String) -> Unit,
     onCancelQueuedOffer: (queueId: String) -> Unit,
@@ -1068,14 +1123,39 @@ private fun GeneralTabContent(
     val context = LocalContext.current
     var overlayBannerDismissed by remember { mutableStateOf(false) }
     var quickTipsExpanded by remember { mutableStateOf(true) }
-    var jobResultDismissed by remember { mutableStateOf(false) }
+    var fallbackDismissedKey by remember { mutableStateOf<String?>(null) }
     var previousCardDismissed by remember { mutableStateOf(false) }
+    var visibleQueuedCount by remember { mutableIntStateOf(QueuePaginationHelpers.PAGE_SIZE) }
+    var linkCleanAudio by remember(settings.cleanAudio) { mutableStateOf(settings.cleanAudio) }
+    var linkVocalBoost by remember(settings.defaultVocalBoost) { mutableStateOf(settings.defaultVocalBoost) }
+    var linkHighPrecisionBeam by remember(settings.defaultHighPrecisionBeam) { mutableStateOf(settings.defaultHighPrecisionBeam) }
+    var localCleanAudio by remember(settings.cleanAudio) { mutableStateOf(settings.cleanAudio) }
+    var localVocalBoost by remember(settings.defaultVocalBoost) { mutableStateOf(settings.defaultVocalBoost) }
+    var localHighPrecisionBeam by remember(settings.defaultHighPrecisionBeam) { mutableStateOf(settings.defaultHighPrecisionBeam) }
+    LaunchedEffect(jobState.queuedJobs.size) {
+        if (jobState.queuedJobs.size <= QueuePaginationHelpers.PAGE_SIZE) {
+            visibleQueuedCount = QueuePaginationHelpers.PAGE_SIZE
+        }
+    }
+    val visibleQueuedJobs = remember(jobState.queuedJobs, visibleQueuedCount) {
+        QueuePaginationHelpers.sliceVisible(jobState.queuedJobs, visibleQueuedCount)
+    }
     val needsOverlayPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
         !runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
 
-    // Automatically re-show job result banner when a new job starts or finishes
-    LaunchedEffect(jobState.phase, jobState.activePackId, jobState.titleSlug, jobState.cueCount) {
-        jobResultDismissed = false
+    val currentBannerKey = jobState.bannerEventId?.takeIf { it.isNotBlank() }
+        ?: "${jobState.phase}|${jobState.activePackId.orEmpty()}|${jobState.titleSlug}|${jobState.cueCount}"
+    val isBannerDismissed = if (!jobState.bannerEventId.isNullOrBlank()) {
+        jobState.bannerEventId in libraryPrefs.dismissedBannerIds
+    } else {
+        fallbackDismissedKey == currentBannerKey
+    }
+    val dismissCurrentJobBanner: () -> Unit = {
+        if (!jobState.bannerEventId.isNullOrBlank()) {
+            onDismissBannerEvent(jobState.bannerEventId)
+        } else {
+            fallbackDismissedKey = currentBannerKey
+        }
     }
 
     // Automatically re-show Previous Pack / Warm Session card when a new previous job is recorded or GPU warms up
@@ -1421,7 +1501,7 @@ private fun GeneralTabContent(
         }
 
         // Active / Latest Job Progress Card (placed FIRST above Paste Video Link so shared/live jobs are immediately visible)
-        if (jobState.phase != JobPhase.IDLE && (isRunning || !jobResultDismissed)) {
+        if (jobState.phase != JobPhase.IDLE && (isRunning || !isBannerDismissed)) {
             val jobStatusCardContent: @Composable () -> Unit = {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
@@ -1483,30 +1563,66 @@ private fun GeneralTabContent(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                            if (!isRunning) {
+                                IconButton(
+                                    onClick = dismissCurrentJobBanner,
+                                    modifier = Modifier.size(28.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Dismiss banner",
+                                        tint = SubcolabColors.TextSecondary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
                         }
 
-                        if (jobState.mode == WorkflowMode.DOWNLOAD_AND_TRANSLATE &&
-                            (isRunning || jobState.savePackStatus == SavePackStatus.SAVING)
-                        ) {
+                        val hasTransferProgress = jobState.downloadPercent >= 0 ||
+                            !jobState.downloadSpeedText.isNullOrBlank() ||
+                            !jobState.downloadEtaText.isNullOrBlank() ||
+                            jobState.playlistItemTotal > 0 ||
+                            (jobState.mode == WorkflowMode.DOWNLOAD_AND_TRANSLATE && jobState.savePackStatus == SavePackStatus.SAVING)
+                        if (isRunning && hasTransferProgress) {
+                            val pct = when {
+                                jobState.downloadPercent >= 0 -> jobState.downloadPercent.coerceIn(0, 100)
+                                else -> jobState.saveProgressPercent.coerceIn(0, 100)
+                            }
+                            val itemBadge = if (jobState.playlistItemTotal > 0 && jobState.playlistItemIndex > 0) {
+                                "Item ${jobState.playlistItemIndex} of ${jobState.playlistItemTotal} • "
+                            } else ""
+                            val telemetrySuffix = listOfNotNull(
+                                jobState.downloadSpeedText?.takeIf { it.isNotBlank() },
+                                jobState.downloadEtaText?.takeIf { it.isNotBlank() }?.let { "ETA $it" },
+                            ).joinToString(" • ")
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = jobState.saveStatusText ?: "Video download",
+                                        text = itemBadge + (jobState.saveStatusText ?: "Downloading media"),
                                         fontSize = 11.sp,
                                         color = SubcolabColors.TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
                                     )
+                                    Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = "${jobState.saveProgressPercent}%",
+                                        text = buildString {
+                                            append("$pct%")
+                                            if (telemetrySuffix.isNotEmpty()) append(" • $telemetrySuffix")
+                                        },
                                         fontSize = 11.sp,
                                         color = SubcolabColors.SubtitleYellow,
                                         fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
                                     )
                                 }
                                 LinearProgressIndicator(
-                                    progress = { (jobState.saveProgressPercent.coerceIn(0, 100) / 100f) },
+                                    progress = { pct / 100f },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(4.dp)),
@@ -1662,7 +1778,7 @@ private fun GeneralTabContent(
             if (isRunning) {
                 jobStatusCardContent()
             } else {
-                SwipeDismissibleBanner(onDismiss = { jobResultDismissed = true }) {
+                SwipeDismissibleBanner(onDismiss = dismissCurrentJobBanner) {
                     jobStatusCardContent()
                 }
             }
@@ -1697,7 +1813,7 @@ private fun GeneralTabContent(
                 }
             }
         }
-        jobState.queuedJobs.forEachIndexed { idx, item ->
+        visibleQueuedJobs.forEachIndexed { idx, item ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
                 border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
@@ -1766,6 +1882,24 @@ private fun GeneralTabContent(
             }
         }
 
+        val remainingQueuedCount = (jobState.queuedJobs.size - visibleQueuedJobs.size).coerceAtLeast(0)
+        if (remainingQueuedCount > 0) {
+            val stepCount = minOf(QueuePaginationHelpers.PAGE_SIZE, remainingQueuedCount)
+            OutlinedButton(
+                onClick = { visibleQueuedCount += QueuePaginationHelpers.PAGE_SIZE },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.6f)),
+            ) {
+                Text(
+                    text = "Show more (+$stepCount of $remainingQueuedCount remaining)",
+                    color = SubcolabColors.GpuCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
         // Card 1: Paste Video Link (with integrated Spoken Language selector)
         Card(
             colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
@@ -1781,7 +1915,7 @@ private fun GeneralTabContent(
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Text(
-                    text = "Watch Now live-streams smoothly with adaptive audio-only subtitle chunks. Download saves a full <=720p MP4 quietly in the background.",
+                    text = "Watch Now live-streams smoothly with adaptive audio-only subtitle chunks. Download saves a full <=${settings.defaultVideoMaxHeight}p MP4 quietly in the background.",
                     fontSize = 12.sp,
                     color = SubcolabColors.TextSecondary,
                 )
@@ -1892,6 +2026,21 @@ private fun GeneralTabContent(
                     }
                 }
 
+                HomeAudioPreFiltersSection(
+                    cleanAudio = linkCleanAudio,
+                    onCleanAudioChange = { linkCleanAudio = it },
+                    vocalBoost = linkVocalBoost,
+                    onVocalBoostChange = { linkVocalBoost = it },
+                    highPrecisionBeam = linkHighPrecisionBeam,
+                    onHighPrecisionBeamChange = { linkHighPrecisionBeam = it },
+                )
+
+                val (_, clipError) = clipDraft.resolve()
+                ClipSectionSelector(
+                    draft = clipDraft,
+                    onDraftChange = onClipDraftChange,
+                )
+
                 if (isRunning) {
                     Text(
                         text = "Job active — tapping Download or Watch Now adds this link to Queued No. ${jobState.queuedJobs.size + 1}.",
@@ -1905,8 +2054,10 @@ private fun GeneralTabContent(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     OutlinedButton(
-                        onClick = onStartDownloadJob,
-                        enabled = urlInput.isNotBlank(),
+                        onClick = {
+                            onStartDownloadJob(linkCleanAudio, linkVocalBoost, linkHighPrecisionBeam)
+                        },
+                        enabled = urlInput.isNotBlank() && clipError == null,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 56.dp),
@@ -1941,8 +2092,10 @@ private fun GeneralTabContent(
                     }
 
                     Button(
-                        onClick = onStartWatchNowJob,
-                        enabled = urlInput.isNotBlank(),
+                        onClick = {
+                            onStartWatchNowJob(linkCleanAudio, linkVocalBoost, linkHighPrecisionBeam)
+                        },
+                        enabled = urlInput.isNotBlank() && clipError == null,
                         modifier = Modifier
                             .weight(1.1f)
                             .heightIn(min = 56.dp),
@@ -1980,8 +2133,8 @@ private fun GeneralTabContent(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     OutlinedButton(
-                        onClick = { onStartDirectVideoJob(720) },
-                        enabled = urlInput.isNotBlank(),
+                        onClick = { onStartDirectVideoJob(settings.defaultVideoMaxHeight) },
+                        enabled = urlInput.isNotBlank() && clipError == null,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 42.dp),
@@ -2009,7 +2162,7 @@ private fun GeneralTabContent(
 
                     OutlinedButton(
                         onClick = onStartDirectAudioJob,
-                        enabled = urlInput.isNotBlank(),
+                        enabled = urlInput.isNotBlank() && clipError == null,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 42.dp),
@@ -2038,7 +2191,7 @@ private fun GeneralTabContent(
             }
         }
 
-        // Card 2: Already Saved Video on Device / Drive
+        // Card 2: Saved Media on Device / Drive (Videos -> Subtitles, Audio -> Audio Tab)
         Card(
             colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
             border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
@@ -2049,11 +2202,11 @@ private fun GeneralTabContent(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "2. Saved Video on Device / Drive",
+                    text = "2. Saved Media on Device / Drive",
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Text(
-                    text = "Already saved a video? Pick it to generate English subtitles using the spoken language selected above and watch offline in SUBCOLAB.",
+                    text = "Pick a saved video to generate English subtitles, or pick an audio file to unhide & play it directly in the Audio tab.",
                     fontSize = 12.sp,
                     color = SubcolabColors.TextSecondary,
                 )
@@ -2087,6 +2240,15 @@ private fun GeneralTabContent(
                     }
                 }
 
+                HomeAudioPreFiltersSection(
+                    cleanAudio = localCleanAudio,
+                    onCleanAudioChange = { localCleanAudio = it },
+                    vocalBoost = localVocalBoost,
+                    onVocalBoostChange = { localVocalBoost = it },
+                    highPrecisionBeam = localHighPrecisionBeam,
+                    onHighPrecisionBeamChange = { localHighPrecisionBeam = it },
+                )
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -2109,7 +2271,7 @@ private fun GeneralTabContent(
                         )
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = if (selectedLocalVideoUri == null) "Choose Video" else "Change",
+                            text = if (selectedLocalVideoUri == null) "Choose Media" else "Change",
                             color = SubcolabColors.GpuCyan,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -2118,7 +2280,9 @@ private fun GeneralTabContent(
                     }
 
                     Button(
-                        onClick = onStartLocalVideoJob,
+                        onClick = {
+                            onStartLocalVideoJob(localCleanAudio, localVocalBoost, localHighPrecisionBeam)
+                        },
                         enabled = selectedLocalVideoUri != null && !isRunning,
                         modifier = Modifier
                             .weight(1.25f)
@@ -2951,11 +3115,18 @@ private fun RenameDownloadedPackDialog(
 @Composable
 private fun VideoResolutionDialog(
     pack: SavedPack,
+    defaultMaxHeight: Int = 720,
     isRunning: Boolean,
     onDismiss: () -> Unit,
     onStartDownload: (maxHeight: Int) -> Unit,
 ) {
-    var selectedHeight by remember { mutableIntStateOf(pack.videoResolution.takeIf { it in listOf(360, 480, 720, 1080) } ?: 720) }
+    var selectedHeight by remember {
+        mutableIntStateOf(
+            pack.videoResolution.takeIf { it in listOf(360, 480, 720, 1080) }
+                ?: defaultMaxHeight.takeIf { it in listOf(480, 720, 1080) }
+                ?: 720,
+        )
+    }
     val options = listOf(
         360 to "360p (Compact & Fastest)",
         480 to "480p (Balanced Size)",
@@ -3034,7 +3205,11 @@ private fun VideoResolutionDialog(
 private fun SubtitleOptionsDialog(
     pack: SavedPack,
     defaultCleanAudio: Boolean,
+    defaultVocalBoost: Boolean = false,
+    defaultIncludeOriginal: Boolean = false,
+    defaultHighPrecisionBeam: Boolean = false,
     defaultModelId: String,
+    defaultQualityMode: SubtitleQualityMode = SubtitleQualityMode.FAST,
     isRunning: Boolean,
     onDismiss: () -> Unit,
     onPickAllLanguages: (setter: (String) -> Unit) -> Unit,
@@ -3042,10 +3217,11 @@ private fun SubtitleOptionsDialog(
 ) {
     var lang by remember { mutableStateOf(pack.sourceLang.ifBlank { "auto" }) }
     var modelId by remember { mutableStateOf(WhisperModels.normalize(defaultModelId)) }
+    var qualityMode by remember { mutableStateOf(defaultQualityMode) }
     var cleanAudio by remember { mutableStateOf(defaultCleanAudio) }
-    var vocalBoost by remember { mutableStateOf(false) }
-    var includeOriginal by remember { mutableStateOf(false) }
-    var highPrecisionBeam by remember { mutableStateOf(pack.hasSubtitles) }
+    var vocalBoost by remember { mutableStateOf(defaultVocalBoost) }
+    var includeOriginal by remember { mutableStateOf(defaultIncludeOriginal) }
+    var highPrecisionBeam by remember { mutableStateOf(pack.hasSubtitles || defaultHighPrecisionBeam) }
     var promptText by remember { mutableStateOf("") }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -3112,6 +3288,17 @@ private fun SubtitleOptionsDialog(
                     }
                 }
 
+                Text("Gemini Quality Priority", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SubtitleQualityMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = qualityMode == mode,
+                            onClick = { qualityMode = mode },
+                            label = { Text(mode.label, fontSize = 11.sp) },
+                        )
+                    }
+                }
+
                 // Audio / Accuracy Toggles
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -3119,8 +3306,8 @@ private fun SubtitleOptionsDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Clean Audio", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
-                        Text("Noise reduction + loudness boost", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
+                        Text("Clean Audio (Only works in Whisper)", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
+                        Text("Noise reduction + loudness boost on Colab Whisper", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
                     }
                     Switch(
                         checked = cleanAudio,
@@ -3136,7 +3323,7 @@ private fun SubtitleOptionsDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Vocal Boost / Cut Music", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
-                        Text("Isolates voice frequencies in songs or BGM", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
+                        Text("Isolates voice frequencies over BGM (runs on-device for Gemini)", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
                     }
                     Switch(
                         checked = vocalBoost,
@@ -3151,8 +3338,8 @@ private fun SubtitleOptionsDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("High-Precision Beam Search", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
-                        Text("Beam width 8 + higher patience for accuracy", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
+                        Text("High-Precision Beam Search (Only works in Whisper)", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
+                        Text("Beam width 8 + higher patience on Colab Whisper", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
                     }
                     Switch(
                         checked = highPrecisionBeam,
@@ -3205,6 +3392,7 @@ private fun SubtitleOptionsDialog(
                                     modelId = modelId,
                                     beamSize = if (highPrecisionBeam) 8 else 5,
                                     initialPrompt = promptText.trim(),
+                                    qualityMode = qualityMode,
                                 ),
                             )
                         },
@@ -3219,5 +3407,93 @@ private fun SubtitleOptionsDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun HomeAudioPreFiltersSection(
+    cleanAudio: Boolean,
+    onCleanAudioChange: (Boolean) -> Unit,
+    vocalBoost: Boolean,
+    onVocalBoostChange: (Boolean) -> Unit,
+    highPrecisionBeam: Boolean,
+    onHighPrecisionBeamChange: (Boolean) -> Unit,
+) {
+    Surface(
+        color = SubcolabColors.SurfaceElevated,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, SubcolabColors.BorderSubtle.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            HomePreFilterToggleRow(
+                title = "Clean Audio (Only works in Whisper)",
+                subtitle = "Noise reduction + loudness boost for Colab Whisper",
+                checked = cleanAudio,
+                activeColor = SubcolabColors.GpuCyan,
+                onCheckedChange = onCleanAudioChange,
+            )
+            HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.35f))
+            HomePreFilterToggleRow(
+                title = "Vocal Boost / Cut Music",
+                subtitle = "Isolates voice over BGM (runs on-device for Gemini)",
+                checked = vocalBoost,
+                activeColor = SubcolabColors.GpuCyan,
+                onCheckedChange = onVocalBoostChange,
+            )
+            HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.35f))
+            HomePreFilterToggleRow(
+                title = "High-Precision Beam Search (Only works in Whisper)",
+                subtitle = "Beam width 8 + higher patience on Colab Whisper",
+                checked = highPrecisionBeam,
+                activeColor = SubcolabColors.SubtitleYellow,
+                onCheckedChange = onHighPrecisionBeamChange,
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomePreFilterToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    activeColor: Color,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp),
+        ) {
+            Text(
+                text = title,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = SubcolabColors.TextPrimary,
+            )
+            Text(
+                text = subtitle,
+                fontSize = 10.sp,
+                color = SubcolabColors.TextSecondary,
+                lineHeight = 13.sp,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(checkedTrackColor = activeColor),
+        )
     }
 }

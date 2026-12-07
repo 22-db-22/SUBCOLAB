@@ -168,7 +168,7 @@ object WhisperLanguages {
 }
 
 data class SubtitleCue(
-    val index: Int,
+    val index: Int = 0,
     val startMs: Long,
     val endMs: Long,
     val text: String,
@@ -245,6 +245,116 @@ object WhisperModels {
 }
 
 @Serializable
+enum class ProcessingEngine(
+    val label: String,
+    val description: String,
+) {
+    AUTO_GEMINI_THEN_COLAB(
+        label = "Auto: Gemini -> Colab (Default)",
+        description = "Uses your Gemini API key first with instant Colab Whisper fallback on quota/errors",
+    ),
+    GEMINI_ONLY(
+        label = "Gemini API Only",
+        description = "Uses Google AI Studio Gemini API exclusively without waking Colab T4",
+    ),
+    COLAB_ONLY(
+        label = "Colab Whisper Only",
+        description = "Runs privately on your own Google Colab T4 Whisper runtime",
+    ),
+}
+
+@Serializable
+enum class SubtitleQualityMode(
+    val label: String,
+    val description: String,
+) {
+    FAST(
+        label = "Fast (Default)",
+        description = "Prioritizes Flash-Lite -> Flash -> Normal for speedy low-latency results",
+    ),
+    QUALITY(
+        label = "Quality",
+        description = "Prioritizes Normal -> Flash -> Flash-Lite for maximum translation & nuance",
+    ),
+}
+
+@Serializable
+enum class GeminiModelTier(val label: String) {
+    FLASH_LITE("Flash-Lite"),
+    FLASH("Flash"),
+    NORMAL("Pro / Normal"),
+}
+
+@Serializable
+enum class GeminiCooldownReason {
+    RATE_LIMITED,
+    PAID_OR_UNAVAILABLE,
+}
+
+@Serializable
+data class GeminiModelInfo(
+    val id: String,
+    val displayName: String = "",
+    val tier: GeminiModelTier = GeminiModelTier.FLASH,
+    val outputTokenLimit: Int = 8192,
+    val isPreviewOrExp: Boolean = false,
+    val majorVersion: Int = 0,
+    val minorVersion: Int = 0,
+)
+
+@Serializable
+data class GeminiModelCooldown(
+    val reason: GeminiCooldownReason,
+    val expiresAtMs: Long,
+    val detail: String? = null,
+)
+
+@Serializable
+data class GeminiRegistryCache(
+    val models: List<GeminiModelInfo> = emptyList(),
+    val lastSyncMs: Long = 0L,
+    val cooldowns: Map<String, GeminiModelCooldown> = emptyMap(),
+)
+
+@Serializable
+data class PodcastResumeState(
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+)
+
+@Serializable
+data class AudioMetadataOverride(
+    val title: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    val year: String? = null,
+)
+
+@Serializable
+data class LibraryPrefsState(
+    val podcastKeys: Set<String> = emptySet(),
+    val hiddenAudioKeys: Set<String> = emptySet(),
+    val podcastResume: Map<String, PodcastResumeState> = emptyMap(),
+    val dismissedBannerIds: Set<String> = emptySet(),
+    val metadataOverrides: Map<String, AudioMetadataOverride> = emptyMap(),
+)
+
+data class StructuredVideoCue(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+)
+
+data class StructuredMusicCue(
+    val startMs: Long,
+    val endMs: Long,
+    val original: String,
+    val english: String,
+    val transliteration: String,
+)
+
+@Serializable
 data class SubtitleRetranslateOptions(
     val sourceLang: String = "auto",
     val cleanAudio: Boolean = false,
@@ -253,7 +363,146 @@ data class SubtitleRetranslateOptions(
     val modelId: String = WhisperModels.DEFAULT_MODEL_ID,
     val beamSize: Int = 5,
     val initialPrompt: String = "",
+    val qualityMode: SubtitleQualityMode = SubtitleQualityMode.FAST,
 )
+
+@Serializable
+data class MediaClipSection(
+    val startSec: Int? = null,
+    val endSec: Int? = null,
+) {
+    val hasBounds: Boolean
+        get() = startSec != null || endSec != null
+
+    val isValid: Boolean
+        get() {
+            val s = startSec
+            val e = endSec
+            if (s != null && s < 0) return false
+            if (e != null && e <= 0) return false
+            if (s != null && e != null && e <= s) return false
+            return true
+        }
+
+    fun toYtDlpSectionArg(): String? {
+        if (!hasBounds || !isValid) return null
+        val startPart = startSec?.let { formatHms(it) } ?: "00:00:00"
+        val endPart = endSec?.let { formatHms(it) } ?: "inf"
+        return "*$startPart-$endPart"
+    }
+
+    fun displaySummary(): String {
+        if (!hasBounds || !isValid) return ""
+        val s = startSec?.let { formatHms(it) } ?: "Start"
+        val e = endSec?.let { formatHms(it) } ?: "End"
+        return "$s – $e"
+    }
+
+    companion object {
+        fun formatHms(totalSeconds: Int): String {
+            val clamped = totalSeconds.coerceAtLeast(0)
+            val h = clamped / 3600
+            val m = (clamped % 3600) / 60
+            val s = clamped % 60
+            return java.lang.String.format(java.util.Locale.US, "%02d:%02d:%02d", h, m, s)
+        }
+
+        private fun parseGroupSeconds(
+            hrRaw: String,
+            minRaw: String,
+            secRaw: String,
+            label: String,
+        ): Pair<Int?, String?> {
+            val hStr = hrRaw.trim()
+            val mStr = minRaw.trim()
+            val sStr = secRaw.trim()
+            if (hStr.isEmpty() && mStr.isEmpty() && sStr.isEmpty()) {
+                return null to null
+            }
+            val h = if (hStr.isEmpty()) 0 else hStr.toIntOrNull()
+                ?: return null to "$label hours must be a number"
+            val m = if (mStr.isEmpty()) 0 else mStr.toIntOrNull()
+                ?: return null to "$label minutes must be a number"
+            val s = if (sStr.isEmpty()) 0 else sStr.toIntOrNull()
+                ?: return null to "$label seconds must be a number"
+            if (h < 0 || m < 0 || s < 0) {
+                return null to "$label time cannot be negative"
+            }
+            if (m >= 60 || s >= 60) {
+                return null to "$label Min and Sec must be 0–59"
+            }
+            return ((h * 3600) + (m * 60) + s) to null
+        }
+
+        fun validateDraft(
+            enabled: Boolean,
+            startH: String,
+            startM: String,
+            startS: String,
+            endH: String,
+            endM: String,
+            endS: String,
+        ): Pair<MediaClipSection?, String?> {
+            if (!enabled) return null to null
+            val (startSec, startErr) = parseGroupSeconds(startH, startM, startS, "Start")
+            if (startErr != null) return null to startErr
+            val (endSec, endErr) = parseGroupSeconds(endH, endM, endS, "End")
+            if (endErr != null) return null to endErr
+
+            if (startSec == null && endSec == null) {
+                return null to null
+            }
+            if (endSec != null && endSec <= 0) {
+                return null to "End time must be greater than 0"
+            }
+            if (startSec != null && endSec != null && endSec <= startSec) {
+                return null to "End time must be after Start time"
+            }
+            return MediaClipSection(startSec = startSec, endSec = endSec) to null
+        }
+    }
+}
+
+data class MediaClipDraftState(
+    val enabled: Boolean = false,
+    val startH: String = "",
+    val startM: String = "",
+    val startS: String = "",
+    val endH: String = "",
+    val endM: String = "",
+    val endS: String = "",
+) {
+    fun resolve(): Pair<MediaClipSection?, String?> = MediaClipSection.validateDraft(
+        enabled = enabled,
+        startH = startH,
+        startM = startM,
+        startS = startS,
+        endH = endH,
+        endM = endM,
+        endS = endS,
+    )
+}
+
+object QueuePaginationHelpers {
+    const val PAGE_SIZE = 20
+
+    fun sliceVisible(jobs: List<QueuedJobItem>, visibleLimit: Int): List<QueuedJobItem> {
+        if (jobs.isEmpty()) return emptyList()
+        return jobs.take(visibleLimit.coerceAtLeast(PAGE_SIZE))
+    }
+
+    fun mergeUniquePlaylistTracks(existingIds: List<String>, newTrackIds: List<String>): List<String> {
+        if (newTrackIds.isEmpty()) return existingIds
+        val seen = existingIds.toHashSet()
+        val additions = ArrayList<String>(newTrackIds.size)
+        for (id in newTrackIds) {
+            if (id.isNotBlank() && seen.add(id)) {
+                additions.add(id)
+            }
+        }
+        return if (additions.isEmpty()) existingIds else existingIds + additions
+    }
+}
 
 @Serializable
 data class QueuedJobItem(
@@ -268,7 +517,10 @@ data class QueuedJobItem(
     val subtitleOptions: SubtitleRetranslateOptions = SubtitleRetranslateOptions(),
     val playlistGroupName: String? = null,
     val playlistSourceUrl: String? = null,
+    val playlistItemIndex: Int = 0,
+    val playlistItemTotal: Int = 0,
     val enqueuedAtMs: Long = System.currentTimeMillis(),
+    val clipSection: MediaClipSection? = null,
 )
 
 data class ReadyQueuedOffer(
@@ -398,6 +650,7 @@ data class AudioTrackItem(
     val title: String,
     val artist: String? = null,
     val album: String? = null,
+    val year: String? = null,
     val durationMs: Long = 0L,
     val uriString: String,
     val filePath: String? = null,
@@ -411,6 +664,10 @@ data class AudioTrackItem(
     val folderLabel: String? = null,
     val playlistGroupName: String? = null,
     val createdAtMs: Long = 0L,
+    val isPodcast: Boolean = false,
+    val resumePositionMs: Long = 0L,
+    val lastPlayedAtMs: Long = 0L,
+    val matchKeys: Set<String> = emptySet(),
 ) {
     val hasLyrics: Boolean
         get() = !lyricsPath.isNullOrBlank()
@@ -427,6 +684,7 @@ enum class AudioBrowseMode(val label: String) {
     FOLDERS("Folders"),
     PLAYLISTS("Playlists"),
     ARTISTS("Artists"),
+    PODCASTS("Podcasts"),
 }
 
 enum class RepeatMode {
@@ -461,10 +719,12 @@ data class TrackLyricsState(
     val isLoading: Boolean = false,
     val isSearchingOnline: Boolean = false,
     val isGeneratingWhisper: Boolean = false,
+    val isEnrichingLyrics: Boolean = false,
     val notFoundOnline: Boolean = false,
     val sourceLabel: String? = null,
     val errorMessage: String? = null,
     val whisperStatusText: String? = null,
+    val enrichStatusText: String? = null,
     val activeVariant: LyricsVariant = LyricsVariant.ORIGINAL,
     val variantLines: Map<LyricsVariant, List<LyricsLine>> = emptyMap(),
 ) {
@@ -479,6 +739,54 @@ data class TrackLyricsState(
 }
 
 object AudioLibraryHelpers {
+    fun canModifyPackDuringJob(
+        isJobRunning: Boolean,
+        activeRunningPackId: String?,
+        targetPackId: String?,
+    ): Boolean {
+        if (!isJobRunning) return true
+        val active = activeRunningPackId?.takeIf { it.isNotBlank() } ?: return true
+        val target = targetPackId?.takeIf { it.isNotBlank() } ?: return true
+        return active != target
+    }
+
+    fun findMetadataOverride(
+        keys: Set<String>,
+        overrides: Map<String, AudioMetadataOverride>,
+    ): AudioMetadataOverride? {
+        if (keys.isEmpty() || overrides.isEmpty()) return null
+        return keys.firstOrNull { it.startsWith("pack:") }?.let { overrides[it] }
+            ?: keys.firstOrNull { it.startsWith("id:") }?.let { overrides[it] }
+            ?: keys.firstOrNull { it.startsWith("uri:") }?.let { overrides[it] }
+            ?: keys.firstNotNullOfOrNull { overrides[it] }
+    }
+
+    fun applyMetadataOverride(
+        track: AudioTrackItem,
+        override: AudioMetadataOverride?,
+    ): AudioTrackItem {
+        if (override == null) return track
+        val newTitle = override.title?.trim()?.takeIf { it.isNotBlank() } ?: track.title
+        val newArtist = when (val a = override.artist) {
+            null -> track.artist
+            else -> a.trim().takeIf { it.isNotBlank() }
+        }
+        val newAlbum = when (val al = override.album) {
+            null -> track.album
+            else -> al.trim().takeIf { it.isNotBlank() }
+        }
+        val newYear = when (val y = override.year) {
+            null -> track.year
+            else -> y.trim().takeIf { it.isNotBlank() }
+        }
+        return track.copy(
+            title = newTitle,
+            artist = newArtist,
+            album = newAlbum,
+            year = newYear,
+        )
+    }
+
     private val ARTIST_SPLIT_REGEX = Regex(
         """\s*(?:[,;•]|\s+&\s+|\s+/\s+|\s+(?:feat\.?|ft\.?|featuring|with|vs\.?)\s+)\s*""",
         RegexOption.IGNORE_CASE,
@@ -598,6 +906,7 @@ data class MusicPlaybackState(
     val isPlaying: Boolean = false,
     val isPaused: Boolean = false,
     val isPrepared: Boolean = false,
+    val isPreparing: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
@@ -607,7 +916,7 @@ data class MusicPlaybackState(
     val statusNotice: String? = null,
 ) {
     val isActiveSession: Boolean
-        get() = currentTrack != null && (isPlaying || isPaused || isPrepared)
+        get() = currentTrack != null && (isPlaying || isPaused || isPrepared || isPreparing)
 }
 
 @Serializable
@@ -692,6 +1001,12 @@ data class JobProgressState(
     val activeCoverArtPath: String? = null,
     val activeArtist: String? = null,
     val activeIsAudioOnly: Boolean = false,
+    val downloadPercent: Int = -1,
+    val downloadSpeedText: String? = null,
+    val downloadEtaText: String? = null,
+    val playlistItemIndex: Int = 0,
+    val playlistItemTotal: Int = 0,
+    val bannerEventId: String? = null,
 ) {
     val resumableFromSec: Double
         get() = maxOf(
@@ -728,4 +1043,22 @@ data class AppSettings(
     val customAudioFolders: List<SavedAudioFolder> = emptyList(),
     val audioQualityPreference: AudioQualityPreference = AudioQualityPreference.BEST_OPUS,
     val floatingBarOpacity: Float = 0.92f,
-)
+    val processingEngine: ProcessingEngine = ProcessingEngine.AUTO_GEMINI_THEN_COLAB,
+    val subtitleQualityMode: SubtitleQualityMode = SubtitleQualityMode.FAST,
+    val preferColabOver10Min: Boolean = false,
+    val preferColabThresholdMin: Int = 10,
+    val raceWhenColabWarm: Boolean = false,
+    val hasGeminiApiKey: Boolean = false,
+    val defaultSourceLang: String = "auto",
+    val autoOpenPlayerOnReady: Boolean = true,
+    val defaultVideoMaxHeight: Int = 720,
+    val defaultVocalBoost: Boolean = false,
+    val defaultHighPrecisionBeam: Boolean = false,
+    val defaultIncludeOriginalSubs: Boolean = false,
+    val playerSeekStepSec: Int = 10,
+    val floatingMusicBarEnabled: Boolean = true,
+    val podcastAutoResumeEnabled: Boolean = true,
+) {
+    val resolvedPreferColabThresholdMin: Int
+        get() = preferColabThresholdMin.coerceIn(1, 1440)
+}
