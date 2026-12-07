@@ -178,13 +178,13 @@ fun HomeScreen(
     onUrlChange: (String) -> Unit,
     onSelectLang: (String) -> Unit,
     onClipDraftChange: ((MediaClipDraftState) -> MediaClipDraftState) -> Unit = {},
-    onStartWatchNowJob: () -> Unit,
-    onStartDownloadJob: () -> Unit,
+    onStartWatchNowJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
+    onStartDownloadJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onStartDirectVideoJob: (maxHeight: Int) -> Unit = {},
     onStartDirectAudioJob: () -> Unit = {},
     onPickLocalVideo: (Uri) -> Unit,
     onClearLocalVideo: () -> Unit,
-    onStartLocalVideoJob: () -> Unit,
+    onStartLocalVideoJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onRunPrevious: () -> Unit,
     onResumePrevious: () -> Unit = {},
     onPrepareNewLink: () -> Unit,
@@ -1094,13 +1094,13 @@ private fun GeneralTabContent(
     onSelectLang: (String) -> Unit,
     onClipDraftChange: ((MediaClipDraftState) -> MediaClipDraftState) -> Unit = {},
     onOpenAllLanguages: () -> Unit,
-    onStartWatchNowJob: () -> Unit,
-    onStartDownloadJob: () -> Unit,
+    onStartWatchNowJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
+    onStartDownloadJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onStartDirectVideoJob: (maxHeight: Int) -> Unit,
     onStartDirectAudioJob: () -> Unit,
     onPickLocalVideo: () -> Unit,
     onClearLocalVideo: () -> Unit,
-    onStartLocalVideoJob: () -> Unit,
+    onStartLocalVideoJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onRunPrevious: () -> Unit,
     onResumePrevious: () -> Unit,
     onPrepareNewLink: () -> Unit,
@@ -1126,6 +1126,12 @@ private fun GeneralTabContent(
     var fallbackDismissedKey by remember { mutableStateOf<String?>(null) }
     var previousCardDismissed by remember { mutableStateOf(false) }
     var visibleQueuedCount by remember { mutableIntStateOf(QueuePaginationHelpers.PAGE_SIZE) }
+    var linkCleanAudio by remember(settings.cleanAudio) { mutableStateOf(settings.cleanAudio) }
+    var linkVocalBoost by remember(settings.defaultVocalBoost) { mutableStateOf(settings.defaultVocalBoost) }
+    var linkHighPrecisionBeam by remember(settings.defaultHighPrecisionBeam) { mutableStateOf(settings.defaultHighPrecisionBeam) }
+    var localCleanAudio by remember(settings.cleanAudio) { mutableStateOf(settings.cleanAudio) }
+    var localVocalBoost by remember(settings.defaultVocalBoost) { mutableStateOf(settings.defaultVocalBoost) }
+    var localHighPrecisionBeam by remember(settings.defaultHighPrecisionBeam) { mutableStateOf(settings.defaultHighPrecisionBeam) }
     LaunchedEffect(jobState.queuedJobs.size) {
         if (jobState.queuedJobs.size <= QueuePaginationHelpers.PAGE_SIZE) {
             visibleQueuedCount = QueuePaginationHelpers.PAGE_SIZE
@@ -2020,6 +2026,15 @@ private fun GeneralTabContent(
                     }
                 }
 
+                HomeAudioPreFiltersSection(
+                    cleanAudio = linkCleanAudio,
+                    onCleanAudioChange = { linkCleanAudio = it },
+                    vocalBoost = linkVocalBoost,
+                    onVocalBoostChange = { linkVocalBoost = it },
+                    highPrecisionBeam = linkHighPrecisionBeam,
+                    onHighPrecisionBeamChange = { linkHighPrecisionBeam = it },
+                )
+
                 val (_, clipError) = clipDraft.resolve()
                 ClipSectionSelector(
                     draft = clipDraft,
@@ -2039,7 +2054,9 @@ private fun GeneralTabContent(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     OutlinedButton(
-                        onClick = onStartDownloadJob,
+                        onClick = {
+                            onStartDownloadJob(linkCleanAudio, linkVocalBoost, linkHighPrecisionBeam)
+                        },
                         enabled = urlInput.isNotBlank() && clipError == null,
                         modifier = Modifier
                             .weight(1f)
@@ -2075,7 +2092,9 @@ private fun GeneralTabContent(
                     }
 
                     Button(
-                        onClick = onStartWatchNowJob,
+                        onClick = {
+                            onStartWatchNowJob(linkCleanAudio, linkVocalBoost, linkHighPrecisionBeam)
+                        },
                         enabled = urlInput.isNotBlank() && clipError == null,
                         modifier = Modifier
                             .weight(1.1f)
@@ -2221,6 +2240,15 @@ private fun GeneralTabContent(
                     }
                 }
 
+                HomeAudioPreFiltersSection(
+                    cleanAudio = localCleanAudio,
+                    onCleanAudioChange = { localCleanAudio = it },
+                    vocalBoost = localVocalBoost,
+                    onVocalBoostChange = { localVocalBoost = it },
+                    highPrecisionBeam = localHighPrecisionBeam,
+                    onHighPrecisionBeamChange = { localHighPrecisionBeam = it },
+                )
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -2252,7 +2280,9 @@ private fun GeneralTabContent(
                     }
 
                     Button(
-                        onClick = onStartLocalVideoJob,
+                        onClick = {
+                            onStartLocalVideoJob(localCleanAudio, localVocalBoost, localHighPrecisionBeam)
+                        },
                         enabled = selectedLocalVideoUri != null && !isRunning,
                         modifier = Modifier
                             .weight(1.25f)
@@ -3276,8 +3306,8 @@ private fun SubtitleOptionsDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Clean Audio", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
-                        Text("Noise reduction + loudness boost", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
+                        Text("Clean Audio (Only works in Whisper)", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
+                        Text("Noise reduction + loudness boost on Colab Whisper", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
                     }
                     Switch(
                         checked = cleanAudio,
@@ -3293,7 +3323,7 @@ private fun SubtitleOptionsDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Vocal Boost / Cut Music", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
-                        Text("Isolates voice frequencies in songs or BGM", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
+                        Text("Isolates voice frequencies over BGM (runs on-device for Gemini)", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
                     }
                     Switch(
                         checked = vocalBoost,
@@ -3308,8 +3338,8 @@ private fun SubtitleOptionsDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("High-Precision Beam Search", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
-                        Text("Beam width 8 + higher patience for accuracy", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
+                        Text("High-Precision Beam Search (Only works in Whisper)", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
+                        Text("Beam width 8 + higher patience on Colab Whisper", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
                     }
                     Switch(
                         checked = highPrecisionBeam,
@@ -3377,5 +3407,93 @@ private fun SubtitleOptionsDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun HomeAudioPreFiltersSection(
+    cleanAudio: Boolean,
+    onCleanAudioChange: (Boolean) -> Unit,
+    vocalBoost: Boolean,
+    onVocalBoostChange: (Boolean) -> Unit,
+    highPrecisionBeam: Boolean,
+    onHighPrecisionBeamChange: (Boolean) -> Unit,
+) {
+    Surface(
+        color = SubcolabColors.SurfaceElevated,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, SubcolabColors.BorderSubtle.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            HomePreFilterToggleRow(
+                title = "Clean Audio (Only works in Whisper)",
+                subtitle = "Noise reduction + loudness boost for Colab Whisper",
+                checked = cleanAudio,
+                activeColor = SubcolabColors.GpuCyan,
+                onCheckedChange = onCleanAudioChange,
+            )
+            HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.35f))
+            HomePreFilterToggleRow(
+                title = "Vocal Boost / Cut Music",
+                subtitle = "Isolates voice over BGM (runs on-device for Gemini)",
+                checked = vocalBoost,
+                activeColor = SubcolabColors.GpuCyan,
+                onCheckedChange = onVocalBoostChange,
+            )
+            HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.35f))
+            HomePreFilterToggleRow(
+                title = "High-Precision Beam Search (Only works in Whisper)",
+                subtitle = "Beam width 8 + higher patience on Colab Whisper",
+                checked = highPrecisionBeam,
+                activeColor = SubcolabColors.SubtitleYellow,
+                onCheckedChange = onHighPrecisionBeamChange,
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomePreFilterToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    activeColor: Color,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp),
+        ) {
+            Text(
+                text = title,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = SubcolabColors.TextPrimary,
+            )
+            Text(
+                text = subtitle,
+                fontSize = 10.sp,
+                color = SubcolabColors.TextSecondary,
+                lineHeight = 13.sp,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(checkedTrackColor = activeColor),
+        )
     }
 }

@@ -468,6 +468,7 @@ class MusicPlaybackController(
             it.copy(
                 currentTrack = track,
                 isPrepared = false,
+                isPreparing = true,
                 isPlaying = false,
                 isPaused = false,
                 positionMs = 0L,
@@ -502,6 +503,7 @@ class MusicPlaybackController(
             _state.update {
                 it.copy(
                     isPrepared = true,
+                    isPreparing = false,
                     isPlaying = true,
                     isPaused = false,
                     durationMs = durMs,
@@ -526,6 +528,7 @@ class MusicPlaybackController(
                     isPlaying = false,
                     isPaused = false,
                     isPrepared = false,
+                    isPreparing = false,
                     statusNotice = "Cannot play track (${track.title})",
                 )
             }
@@ -563,6 +566,7 @@ class MusicPlaybackController(
                     it.copy(
                         isPlaying = false,
                         isPaused = false,
+                        isPreparing = false,
                         statusNotice = "Audio file missing or unreadable",
                     )
                 }

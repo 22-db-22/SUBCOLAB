@@ -53,7 +53,7 @@ object SettingsSearchCatalog {
         SettingsSearchItem("gemini_api_key", SettingsCategoryId.API_AND_ENGINE, "Google AI Studio Gemini API Key", "api key gemini studio encrypted privacy token"),
         SettingsSearchItem("processing_engine", SettingsCategoryId.API_AND_ENGINE, "Processing Engine", "processing engine auto gemini colab fallback router"),
         SettingsSearchItem("quality_mode", SettingsCategoryId.API_AND_ENGINE, "Subtitle & Lyrics Quality Mode", "subtitle lyrics quality mode fast balanced flash lite pro"),
-        SettingsSearchItem("prefer_colab_10min", SettingsCategoryId.API_AND_ENGINE, "Prefer Colab for Videos > 10 min", "prefer colab 10 minutes long video duration"),
+        SettingsSearchItem("prefer_colab_10min", SettingsCategoryId.API_AND_ENGINE, "Prefer Colab for Long Videos (Custom Minutes)", "prefer colab 10 minutes threshold custom duration long video"),
         SettingsSearchItem("race_colab_warm", SettingsCategoryId.API_AND_ENGINE, "Race When Colab Warm", "race warm experimental parallel t4 gpu"),
         SettingsSearchItem("gemini_catalog", SettingsCategoryId.API_AND_ENGINE, "Gemini Weekly Model Catalog", "gemini model catalog weekly auto sync refresh cooldown"),
         SettingsSearchItem("whisper_model", SettingsCategoryId.API_AND_ENGINE, "faster-whisper Model (T4 GPU)", "whisper model large-v3 large v3 medium small t4 gpu"),
@@ -73,9 +73,9 @@ object SettingsSearchCatalog {
 
         // Video & Translation
         SettingsSearchItem("default_video_res", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Default Video Resolution", "video resolution quality 480p 720p 1080p hd mp4 download"),
-        SettingsSearchItem("clean_audio", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Clean Noisy Audio", "clean noisy audio afftdn loudnorm denoise"),
+        SettingsSearchItem("clean_audio", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Clean Noisy Audio (Only works in Whisper)", "clean noisy audio afftdn loudnorm denoise whisper"),
         SettingsSearchItem("vocal_boost", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Default Vocal Boost / Cut Music", "vocal boost cut music speech isolate song default"),
-        SettingsSearchItem("high_precision_beam", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Default High-Precision Beam Search", "high precision beam search 8 accuracy default"),
+        SettingsSearchItem("high_precision_beam", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Default High-Precision Beam Search (Only works in Whisper)", "high precision beam search 8 accuracy default whisper"),
         SettingsSearchItem("include_orig_subs", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Always Include Original-Language Subtitles", "original language subtitles dual track default"),
         SettingsSearchItem("youtube_cookies", SettingsCategoryId.VIDEO_AND_TRANSLATION, "YouTube cookies.txt", "youtube cookies.txt import remove age restricted"),
 

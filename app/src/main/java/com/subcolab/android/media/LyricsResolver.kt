@@ -14,6 +14,7 @@ import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.SubtitleManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -594,6 +595,7 @@ object LyricsResolver {
         val batchSize = 10
         var offset = 0
         while (offset < lines.size) {
+            ensureActive()
             val end = minOf(lines.size, offset + batchSize)
             onProgress?.invoke("Translating lines ${offset + 1}–$end of ${lines.size}...")
             val slice = (offset until end).map { idx ->

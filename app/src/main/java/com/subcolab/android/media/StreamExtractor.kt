@@ -12,6 +12,7 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -710,6 +711,29 @@ class StreamExtractor {
             }
             return pb.start()
         }
+
+        internal suspend fun runFfmpegCancellable(context: Context, args: List<String>): Int =
+            withContext(Dispatchers.IO) {
+                currentCoroutineContext().ensureActive()
+                val proc = startFfmpegProcess(context, args)
+                val job = currentCoroutineContext()[Job]
+                val cancelHandle = job?.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        runCatching { proc.destroyForcibly() }
+                    }
+                }
+                try {
+                    proc.inputStream.bufferedReader().readText()
+                    val code = proc.waitFor()
+                    currentCoroutineContext().ensureActive()
+                    code
+                } finally {
+                    cancelHandle?.dispose()
+                    if (proc.isAlive) {
+                        runCatching { proc.destroyForcibly() }
+                    }
+                }
+            }
     }
 
     private val json = Json { ignoreUnknownKeys = true }

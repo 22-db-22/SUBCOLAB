@@ -1,12 +1,15 @@
 package com.subcolab.android
 
 import com.subcolab.android.media.LyricsResolver
+import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.MediaClipDraftState
 import com.subcolab.android.model.MediaClipSection
+import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.QueuePaginationHelpers
 import com.subcolab.android.model.QueuedJobItem
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -151,5 +154,28 @@ class ImprovementsUnitTest {
             [[[null,null,null,"annyeonghaseyo"],[null,null,null,"oneuldo"]],null,"ko"]
         """.trimIndent()
         assertEquals("annyeonghaseyo\noneuldo", LyricsResolver.parseGoogleGtxRomanizedText(romanizedJson))
+    }
+
+    @Test
+    fun `MusicPlaybackState keeps isActiveSession true while preparing next or previous track`() {
+        val emptyState = MusicPlaybackState()
+        assertFalse(emptyState.isActiveSession)
+
+        val track = AudioTrackItem(
+            id = "track_next",
+            title = "Next Song",
+            uriString = "file:///music/next.mp3",
+        )
+        val preparingState = MusicPlaybackState(
+            currentTrack = track,
+            isPlaying = false,
+            isPaused = false,
+            isPrepared = false,
+            isPreparing = true,
+        )
+        assertTrue(preparingState.isActiveSession)
+
+        val clearedState = MusicPlaybackState()
+        assertFalse(clearedState.isActiveSession)
     }
 }

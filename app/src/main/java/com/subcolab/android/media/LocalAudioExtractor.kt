@@ -11,6 +11,9 @@ import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.util.AppLogger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -184,15 +187,16 @@ object LocalAudioExtractor {
     /**
      * Extracts ultra-compact 16 kHz mono 24 kbps AAC audio from a single video chunk (~105 KB per 35s chunk).
      */
-    fun extractChunkAudio(
+    suspend fun extractChunkAudio(
         context: Context,
         chunkFile: File,
         destAudioFile: File,
     ): File? {
+        currentCoroutineContext().ensureActive()
         destAudioFile.parentFile?.mkdirs()
         if (destAudioFile.exists()) destAudioFile.delete()
-        val ok = runCatching {
-            val proc = StreamExtractor.startFfmpegProcess(
+        val ok = try {
+            val code = StreamExtractor.runFfmpegCancellable(
                 context,
                 listOf(
                     "-nostdin", "-y",
@@ -204,10 +208,15 @@ object LocalAudioExtractor {
                     destAudioFile.absolutePath,
                 ),
             )
-            proc.inputStream.bufferedReader().readText()
-            proc.waitFor() == 0 && destAudioFile.exists() && destAudioFile.length() > 0L
-        }.getOrDefault(false)
+            code == 0 && destAudioFile.exists() && destAudioFile.length() > 0L
+        } catch (ce: CancellationException) {
+            destAudioFile.delete()
+            throw ce
+        } catch (_: Throwable) {
+            false
+        }
         if (ok) return destAudioFile
+        currentCoroutineContext().ensureActive()
         return runCatching {
             tryFastMuxFromFile(
                 chunkFile,
@@ -221,11 +230,12 @@ object LocalAudioExtractor {
      * Fast path for local File (e.g. already-downloaded MP4 or progressive relay video).
      * Compresses to 16 kHz mono 24 kbps AAC when >1.5 MB so Colab uploads take seconds instead of ~45s.
      */
-    fun extractAudioFromFile(
+    suspend fun extractAudioFromFile(
         context: Context,
         inputFile: File,
         workDir: File,
     ): File {
+        currentCoroutineContext().ensureActive()
         workDir.mkdirs()
 
         val uniqueBase = "subcolab_extracted_${UUID.randomUUID().toString().take(8)}"
@@ -240,9 +250,10 @@ object LocalAudioExtractor {
             fastMuxed?.delete()
         }
 
+        currentCoroutineContext().ensureActive()
         val ffmpegOut = File(workDir, "$uniqueBase.m4a")
-        val ok = runCatching {
-            val proc = StreamExtractor.startFfmpegProcess(
+        val ok = try {
+            val code = StreamExtractor.runFfmpegCancellable(
                 context,
                 listOf(
                     "-nostdin", "-y",
@@ -255,14 +266,19 @@ object LocalAudioExtractor {
                     ffmpegOut.absolutePath,
                 ),
             )
-            proc.inputStream.bufferedReader().readText()
-            proc.waitFor() == 0 && ffmpegOut.exists() && ffmpegOut.length() > 0L
-        }.getOrDefault(false)
+            code == 0 && ffmpegOut.exists() && ffmpegOut.length() > 0L
+        } catch (ce: CancellationException) {
+            ffmpegOut.delete()
+            throw ce
+        } catch (_: Throwable) {
+            false
+        }
         if (ok) {
             AppLogger.i(TAG, "Extracted speech-optimized mono AAC via libffmpeg.so (${ffmpegOut.length() / 1024} KB)")
             return ffmpegOut
         }
         ffmpegOut.delete()
+        currentCoroutineContext().ensureActive()
 
         val fallbackMux = runCatching { tryFastMuxFromFile(inputFile, workDir, baseName = uniqueBase) }.getOrNull()
         if (fallbackMux != null && fallbackMux.exists() && fallbackMux.length() > 0L) {
@@ -272,12 +288,13 @@ object LocalAudioExtractor {
         return inputFile
     }
 
-    fun extractAudioForColab(
+    suspend fun extractAudioForColab(
         context: Context,
         uri: Uri,
         workDir: File,
         onStatus: (String) -> Unit = {},
     ): ExtractedLocalAudio {
+        currentCoroutineContext().ensureActive()
         workDir.mkdirs()
         workDir.listFiles()?.filter { it.name.startsWith("subcolab_local_") }?.forEach { it.delete() }
 
@@ -285,11 +302,14 @@ object LocalAudioExtractor {
         val slug = buildTitleSlug(displayName)
         onStatus("Inspecting audio track in $displayName...")
 
-        val fastMuxed = runCatching {
+        val fastMuxed = try {
             tryFastMuxFromUri(context, uri, workDir)
-        }.onFailure { err ->
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
             AppLogger.w(TAG, "Fast MediaMuxer audio copy failed (will try ffmpeg fallback)", err)
-        }.getOrNull()
+            null
+        }
 
         if (fastMuxed != null && fastMuxed.exists() && fastMuxed.length() > 0L) {
             if (fastMuxed.length() <= MAX_FAST_MUX_BYTES) {
@@ -297,10 +317,11 @@ object LocalAudioExtractor {
                 return ExtractedLocalAudio(fastMuxed, displayName, slug)
             }
             // Compress the fast-muxed audio track directly (avoids copying multi-hundred-MB video)
+            currentCoroutineContext().ensureActive()
             onStatus("Compressing audio (${fastMuxed.length() / 1024} KB -> ~16kbps mono)...")
             val compressed = File(workDir, "subcolab_local_audio_compact.m4a")
-            val ok = runCatching {
-                val proc = StreamExtractor.startFfmpegProcess(
+            val ok = try {
+                val code = StreamExtractor.runFfmpegCancellable(
                     context,
                     listOf(
                         "-nostdin", "-y",
@@ -313,9 +334,14 @@ object LocalAudioExtractor {
                         compressed.absolutePath,
                     ),
                 )
-                proc.inputStream.bufferedReader().readText()
-                proc.waitFor() == 0 && compressed.exists() && compressed.length() > 0L
-            }.getOrDefault(false)
+                code == 0 && compressed.exists() && compressed.length() > 0L
+            } catch (ce: CancellationException) {
+                compressed.delete()
+                fastMuxed.delete()
+                throw ce
+            } catch (_: Throwable) {
+                false
+            }
             if (ok) {
                 fastMuxed.delete()
                 AppLogger.i(TAG, "Compressed local audio via libffmpeg.so (${compressed.length() / 1024} KB)")
@@ -327,6 +353,7 @@ object LocalAudioExtractor {
             fastMuxed.delete()
         }
 
+        currentCoroutineContext().ensureActive()
         onStatus("Compressing audio track for fast upload...")
         val tempVideo = File(workDir, "subcolab_local_src.bin")
         val ffmpegOut = File(workDir, "subcolab_local_audio.m4a")
@@ -337,8 +364,9 @@ object LocalAudioExtractor {
                 }
             } ?: throw IllegalStateException("Cannot read selected video file.")
 
-            val ffmpegOk = runCatching {
-                val proc = StreamExtractor.startFfmpegProcess(
+            currentCoroutineContext().ensureActive()
+            val ffmpegOk = try {
+                val code = StreamExtractor.runFfmpegCancellable(
                     context,
                     listOf(
                         "-nostdin", "-y",
@@ -351,15 +379,20 @@ object LocalAudioExtractor {
                         ffmpegOut.absolutePath,
                     ),
                 )
-                proc.inputStream.bufferedReader().readText()
-                proc.waitFor() == 0 && ffmpegOut.exists() && ffmpegOut.length() > 0L
-            }.getOrDefault(false)
+                code == 0 && ffmpegOut.exists() && ffmpegOut.length() > 0L
+            } catch (ce: CancellationException) {
+                ffmpegOut.delete()
+                throw ce
+            } catch (_: Throwable) {
+                false
+            }
             if (ffmpegOk) {
                 tempVideo.delete()
                 AppLogger.i(TAG, "Extracted compressed mono AAC via libffmpeg.so (${ffmpegOut.length() / 1024} KB)")
                 return ExtractedLocalAudio(ffmpegOut, displayName, slug)
             }
 
+            currentCoroutineContext().ensureActive()
             val secondMux = runCatching { tryFastMuxFromUri(context, uri, workDir) }.getOrNull()
             if (secondMux != null && secondMux.exists() && secondMux.length() > 0L) {
                 tempVideo.delete()

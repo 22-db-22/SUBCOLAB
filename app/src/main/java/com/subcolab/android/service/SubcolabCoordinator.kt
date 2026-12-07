@@ -68,6 +68,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -1360,6 +1361,7 @@ class SubcolabCoordinator(
         videoUriString: String,
         sourceLang: String,
         qualityMode: SubtitleQualityMode = settingsRepo.settings.value.subtitleQualityMode,
+        subtitleOptions: SubtitleRetranslateOptions? = null,
     ) {
         val uri = runCatching { Uri.parse(videoUriString) }.getOrNull()
         if (uri == null || videoUriString.isBlank()) {
@@ -1392,6 +1394,7 @@ class SubcolabCoordinator(
                 videoUriString = videoUriString,
                 sourceLang = sourceLang.ifBlank { "auto" },
                 qualityMode = qualityMode,
+                subtitleOptions = subtitleOptions,
             )
         }
     }
@@ -4293,6 +4296,7 @@ class SubcolabCoordinator(
         videoUriString: String,
         sourceLang: String,
         qualityMode: SubtitleQualityMode = SubtitleQualityMode.FAST,
+        subtitleOptions: SubtitleRetranslateOptions? = null,
     ) {
         assertJobCurrent(jobToken)
         subtitleManager.reset()
@@ -4382,6 +4386,22 @@ class SubcolabCoordinator(
                 )
             }
 
+            val resolvedLocalOptions = (subtitleOptions ?: SubtitleRetranslateOptions(
+                sourceLang = sourceLang,
+                cleanAudio = settings.cleanAudio,
+                vocalBoost = settings.defaultVocalBoost,
+                includeOriginal = settings.defaultIncludeOriginalSubs,
+                modelId = settings.modelId.ifBlank { "large-v3" },
+                beamSize = if (settings.defaultHighPrecisionBeam) 8 else 5,
+                initialPrompt = "",
+                qualityMode = qualityMode,
+            )).copy(
+                sourceLang = sourceLang,
+                modelId = subtitleOptions?.modelId?.ifBlank { settings.modelId.ifBlank { "large-v3" } }
+                    ?: settings.modelId.ifBlank { "large-v3" },
+                qualityMode = qualityMode,
+            )
+
             runUnifiedSubtitleTranslation(
                 jobToken = jobToken,
                 cleanUrl = "",
@@ -4391,16 +4411,7 @@ class SubcolabCoordinator(
                 prewarmedRuntimeDeferred = null,
                 allowPhoneRelayFallback = false,
                 skipColabYouTube = false,
-                options = SubtitleRetranslateOptions(
-                    sourceLang = sourceLang,
-                    cleanAudio = settings.cleanAudio,
-                    vocalBoost = settings.defaultVocalBoost,
-                    includeOriginal = settings.defaultIncludeOriginalSubs,
-                    modelId = settings.modelId.ifBlank { "large-v3" },
-                    beamSize = if (settings.defaultHighPrecisionBeam) 8 else 5,
-                    initialPrompt = "",
-                    qualityMode = qualityMode,
-                ),
+                options = resolvedLocalOptions,
                 silentBackground = false,
                 durationSecHint = probeDurationSec,
             )
@@ -5623,6 +5634,7 @@ class SubcolabCoordinator(
                             sourceLang = sourceLang,
                             durationSec = durationSecHint,
                             qualityMode = options.qualityMode,
+                            vocalBoost = options.vocalBoost,
                             videoTitleHint = videoTitleHint,
                             resumeFromSec = resumeFromSec,
                             onPartialCues = { },
@@ -5741,6 +5753,7 @@ class SubcolabCoordinator(
                 sourceLang = sourceLang,
                 durationSec = durationSecHint,
                 qualityMode = options.qualityMode,
+                vocalBoost = options.vocalBoost,
                 videoTitleHint = videoTitleHint,
                 resumeFromSec = resumeFromSec,
                 onPartialCues = { partial ->
@@ -6257,8 +6270,12 @@ class SubcolabCoordinator(
         var extractedAudio: File? = null
         var runtimeSession: ColabRuntimeSession? = null
         val remoteAudioPath = "/content/subcolab_lyrics_${UUID.randomUUID().toString().take(8)}.m4a"
+        val safeProgress: (String) -> Unit = { msg ->
+            if (isActive) onProgress(msg)
+        }
         try {
-            onProgress("Preparing audio track...")
+            ensureActive()
+            safeProgress("Preparing audio track...")
             val inputFile: File = if (!track.filePath.isNullOrBlank() && File(track.filePath).exists()) {
                 File(track.filePath)
             } else {
@@ -6272,18 +6289,21 @@ class SubcolabCoordinator(
                 tmp
             }
 
+            ensureActive()
             extractedAudio = LocalAudioExtractor.extractAudioFromFile(appContext, inputFile, workDir)
+            ensureActive()
 
             if (useGemini) {
-                onProgress("Gemini AI: Generating synced 3-line lyrics...")
+                safeProgress("Gemini AI: Generating synced 3-line lyrics...")
                 val gemLyricsResult = subtitleEngineRouter!!.tryGenerateMusicLyricsWithGemini(
                     audioFile = extractedAudio,
                     workDir = workDir,
                     trackTitle = track.title,
                     artistHint = track.artist,
                     qualityMode = settings.subtitleQualityMode,
-                    onStatus = onProgress,
+                    onStatus = safeProgress,
                 )
+                ensureActive()
                 if (gemLyricsResult.isSuccess) {
                     val structuredCues = gemLyricsResult.getOrThrow()
                     val variantMap = LyricsResolver.saveStructuredMusicLyricsCues(
@@ -6309,6 +6329,7 @@ class SubcolabCoordinator(
                     }
                 }
                 val gemErr = gemLyricsResult.exceptionOrNull()
+                if (gemErr is CancellationException) throw gemErr
                 if (settings.processingEngine == ProcessingEngine.GEMINI_ONLY) {
                     return@withContext Result.failure(
                         gemErr ?: IllegalStateException("Gemini AI returned empty music lyrics."),
@@ -6320,17 +6341,20 @@ class SubcolabCoordinator(
                     )
                 }
                 AppLogger.w(TAG, "Gemini music lyrics failed (${gemErr?.message}); falling back to Colab Whisper Vocal Boost")
-                onProgress("Gemini unavailable — falling back to Colab Vocal Boost...")
+                safeProgress("Gemini unavailable — falling back to Colab Vocal Boost...")
             }
 
-            onProgress("Warming Colab T4 GPU...")
-            val runtime = colabClient.ensureWarmT4Runtime { msg -> onProgress(msg) }
+            ensureActive()
+            safeProgress("Warming Colab T4 GPU...")
+            val runtime = colabClient.ensureWarmT4Runtime { msg -> safeProgress(msg) }
+            ensureActive()
             runtimeSession = runtime
             onPrewarmedSession(runtime)
 
             val kb = extractedAudio.length() / 1024
-            onProgress("Uploading track audio ($kb KB) to T4 GPU...")
+            safeProgress("Uploading track audio ($kb KB) to T4 GPU...")
             colabClient.uploadFile(runtime, extractedAudio, remoteAudioPath)
+            ensureActive()
 
             val workerScript = loadAssetText("colab_worker.py")
             val envVars = linkedMapOf(
@@ -6356,17 +6380,19 @@ class SubcolabCoordinator(
                 workerScript = workerScript,
                 envVars = envVars,
                 initialSession = runtime,
-                onStatus = { msg -> onProgress(msg) },
+                onStatus = { msg -> safeProgress(msg) },
                 onOutputLine = { rawLine ->
+                    if (!isActive) return@executeWorkerWithAutoRecover
                     when (val ev = localSubMgr.processLine(rawLine)) {
-                        is WorkerEvent.Status -> onProgress(ev.message)
-                        is WorkerEvent.OrigCueArrived -> onProgress("Transcribing lyrics (${ev.totalCount} lines)...")
-                        is WorkerEvent.CueArrived -> onProgress("Translating lyrics (${ev.totalCount} lines)...")
-                        is WorkerEvent.TranslitCueArrived -> onProgress("Generating transliteration (${ev.totalCount} lines)...")
+                        is WorkerEvent.Status -> safeProgress(ev.message)
+                        is WorkerEvent.OrigCueArrived -> safeProgress("Transcribing lyrics (${ev.totalCount} lines)...")
+                        is WorkerEvent.CueArrived -> safeProgress("Translating lyrics (${ev.totalCount} lines)...")
+                        is WorkerEvent.TranslitCueArrived -> safeProgress("Generating transliteration (${ev.totalCount} lines)...")
                         else -> Unit
                     }
                 },
             )
+            ensureActive()
 
             val origCues = localSubMgr.getSortedOrigCues()
             val enCues = localSubMgr.getSortedCues()
@@ -6378,17 +6404,19 @@ class SubcolabCoordinator(
                     settings.processingEngine != ProcessingEngine.COLAB_ONLY &&
                     !apiKey.isNullOrBlank()
                 ) {
-                    onProgress("Refining romanization & English with Gemini AI...")
+                    safeProgress("Refining romanization & English with Gemini AI...")
                     subtitleEngineRouter.tryEnrichWhisperMusicCuesTextOnly(
                         origCues = origCues,
                         fallbackEnCues = enCues,
                         trackTitle = track.title,
                         qualityMode = settings.subtitleQualityMode,
                     ).getOrNull()?.takeIf { it.isNotEmpty() }?.let { enriched ->
+                        ensureActive()
                         LyricsResolver.saveStructuredMusicLyricsCues(appContext, track, enriched)
                     }
                 } else null
 
+            ensureActive()
             val variantMap = enrichedVariantMap ?: LyricsResolver.saveWhisperLyricsCues(
                 context = appContext,
                 track = track,
@@ -6426,7 +6454,9 @@ class SubcolabCoordinator(
             Result.failure(t)
         } finally {
             runtimeSession?.let { s ->
-                runCatching { colabClient.deleteRemoteFile(s, remoteAudioPath) }
+                scope.launch(Dispatchers.IO) {
+                    runCatching { colabClient.deleteRemoteFile(s, remoteAudioPath) }
+                }
             }
             runCatching { tempInputCopy?.delete() }
             runCatching { extractedAudio?.delete() }
@@ -6442,77 +6472,92 @@ class SubcolabCoordinator(
         if (originalLines.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("No lyrics lines available to translate."))
         }
-        val settings = settingsRepo.settings.value
-        val apiKey = settingsRepo.getGeminiApiKey()
-        val canUseGemini = subtitleEngineRouter != null &&
-            settings.processingEngine != ProcessingEngine.COLAB_ONLY &&
-            !apiKey.isNullOrBlank()
+        val safeProgress: (String) -> Unit = { msg ->
+            if (isActive) onProgress(msg)
+        }
+        try {
+            ensureActive()
+            val settings = settingsRepo.settings.value
+            val apiKey = settingsRepo.getGeminiApiKey()
+            val canUseGemini = subtitleEngineRouter != null &&
+                settings.processingEngine != ProcessingEngine.COLAB_ONLY &&
+                !apiKey.isNullOrBlank()
 
-        var usedGemini = false
-        var enrichedByIdx: Map<Int, Pair<String, String>>? = null
+            var usedGemini = false
+            var enrichedByIdx: Map<Int, Pair<String, String>>? = null
 
-        if (canUseGemini) {
-            onProgress("Translating & transliterating with Gemini AI...")
-            val gemResult = subtitleEngineRouter!!.tryTranslateAndTransliterateExistingLines(
-                lines = originalLines.map { it.text },
-                trackTitle = track.title,
-                qualityMode = settings.subtitleQualityMode,
-                onStatus = onProgress,
-            )
-            if (gemResult.isSuccess) {
-                enrichedByIdx = gemResult.getOrNull()
-                usedGemini = true
-            } else {
-                val err = gemResult.exceptionOrNull()
-                if (settings.processingEngine == ProcessingEngine.GEMINI_ONLY) {
-                    return@withContext Result.failure(
-                        err ?: IllegalStateException("Gemini translation failed."),
-                    )
+            if (canUseGemini) {
+                safeProgress("Translating & transliterating with Gemini AI...")
+                val gemResult = subtitleEngineRouter!!.tryTranslateAndTransliterateExistingLines(
+                    lines = originalLines.map { it.text },
+                    trackTitle = track.title,
+                    qualityMode = settings.subtitleQualityMode,
+                    onStatus = safeProgress,
+                )
+                ensureActive()
+                if (gemResult.isSuccess) {
+                    enrichedByIdx = gemResult.getOrNull()
+                    usedGemini = true
+                } else {
+                    val err = gemResult.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    if (settings.processingEngine == ProcessingEngine.GEMINI_ONLY) {
+                        return@withContext Result.failure(
+                            err ?: IllegalStateException("Gemini translation failed."),
+                        )
+                    }
+                    AppLogger.w(TAG, "Gemini line enrichment failed (${err?.message}); falling back to quick Google Translate + Romanization")
                 }
-                AppLogger.w(TAG, "Gemini line enrichment failed (${err?.message}); falling back to quick Google Translate + Romanization")
             }
-        }
 
-        if (enrichedByIdx.isNullOrEmpty()) {
-            onProgress("Translating & romanizing lyrics...")
-            enrichedByIdx = LyricsResolver.translateAndRomanizeViaGoogleGtx(
-                lines = originalLines,
-                onProgress = onProgress,
+            ensureActive()
+            if (enrichedByIdx.isNullOrEmpty()) {
+                safeProgress("Translating & romanizing lyrics...")
+                enrichedByIdx = LyricsResolver.translateAndRomanizeViaGoogleGtx(
+                    lines = originalLines,
+                    onProgress = safeProgress,
+                )
+            }
+            ensureActive()
+
+            val (origOut, enOut, trOut) = LyricsResolver.mergeTranslatedLinesPreservingTimestamps(
+                originalLines = originalLines,
+                enrichedByIdx = enrichedByIdx,
             )
+            val variantMap = LyricsResolver.saveLyricsVariantsPreservingTimestamps(
+                context = appContext,
+                track = track,
+                origLines = origOut,
+                enLines = enOut,
+                translitLines = trOut,
+            )
+            if (variantMap.isEmpty()) {
+                return@withContext Result.failure(IllegalStateException("Could not save translated lyrics."))
+            }
+            val defaultVar = when {
+                variantMap.containsKey(LyricsVariant.ALL_INTERLEAVED) -> LyricsVariant.ALL_INTERLEAVED
+                variantMap.containsKey(LyricsVariant.ENGLISH_TRANSLATION) -> LyricsVariant.ENGLISH_TRANSLATION
+                else -> variantMap.keys.first()
+            }
+            val isTimed = origOut.any { it.startMs >= 0L }
+            val label = buildString {
+                if (isTimed) append("Synced ")
+                append(if (usedGemini) "Translated + Transliterated (Gemini)" else "Translated + Transliterated")
+            }
+            Result.success(
+                TrackLyricsState(
+                    trackId = track.id,
+                    sourceLabel = label,
+                    activeVariant = defaultVar,
+                    variantLines = variantMap,
+                ),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppLogger.e(TAG, "enrichExistingLyricsForTrack failed", t)
+            Result.failure(t)
         }
-
-        val (origOut, enOut, trOut) = LyricsResolver.mergeTranslatedLinesPreservingTimestamps(
-            originalLines = originalLines,
-            enrichedByIdx = enrichedByIdx,
-        )
-        val variantMap = LyricsResolver.saveLyricsVariantsPreservingTimestamps(
-            context = appContext,
-            track = track,
-            origLines = origOut,
-            enLines = enOut,
-            translitLines = trOut,
-        )
-        if (variantMap.isEmpty()) {
-            return@withContext Result.failure(IllegalStateException("Could not save translated lyrics."))
-        }
-        val defaultVar = when {
-            variantMap.containsKey(LyricsVariant.ALL_INTERLEAVED) -> LyricsVariant.ALL_INTERLEAVED
-            variantMap.containsKey(LyricsVariant.ENGLISH_TRANSLATION) -> LyricsVariant.ENGLISH_TRANSLATION
-            else -> variantMap.keys.first()
-        }
-        val isTimed = origOut.any { it.startMs >= 0L }
-        val label = buildString {
-            if (isTimed) append("Synced ")
-            append(if (usedGemini) "Translated + Transliterated (Gemini)" else "Translated + Transliterated")
-        }
-        Result.success(
-            TrackLyricsState(
-                trackId = track.id,
-                sourceLabel = label,
-                activeVariant = defaultVar,
-                variantLines = variantMap,
-            ),
-        )
     }
 
     suspend fun cancelWhisperLyrics() {

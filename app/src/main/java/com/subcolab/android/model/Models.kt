@@ -848,6 +848,7 @@ data class MusicPlaybackState(
     val isPlaying: Boolean = false,
     val isPaused: Boolean = false,
     val isPrepared: Boolean = false,
+    val isPreparing: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
@@ -857,7 +858,7 @@ data class MusicPlaybackState(
     val statusNotice: String? = null,
 ) {
     val isActiveSession: Boolean
-        get() = currentTrack != null && (isPlaying || isPaused || isPrepared)
+        get() = currentTrack != null && (isPlaying || isPaused || isPrepared || isPreparing)
 }
 
 @Serializable
@@ -987,6 +988,7 @@ data class AppSettings(
     val processingEngine: ProcessingEngine = ProcessingEngine.AUTO_GEMINI_THEN_COLAB,
     val subtitleQualityMode: SubtitleQualityMode = SubtitleQualityMode.FAST,
     val preferColabOver10Min: Boolean = false,
+    val preferColabThresholdMin: Int = 10,
     val raceWhenColabWarm: Boolean = false,
     val hasGeminiApiKey: Boolean = false,
     val defaultSourceLang: String = "auto",
@@ -998,4 +1000,7 @@ data class AppSettings(
     val playerSeekStepSec: Int = 10,
     val floatingMusicBarEnabled: Boolean = true,
     val podcastAutoResumeEnabled: Boolean = true,
-)
+) {
+    val resolvedPreferColabThresholdMin: Int
+        get() = preferColabThresholdMin.coerceIn(1, 1440)
+}

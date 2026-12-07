@@ -293,13 +293,31 @@ class MainActivity : ComponentActivity() {
                                     onUrlChange = viewModel::setUrlInput,
                                     onSelectLang = viewModel::setSelectedLang,
                                     onClipDraftChange = viewModel::updateClipDraft,
-                                    onStartWatchNowJob = viewModel::startWatchNowJob,
-                                    onStartDownloadJob = { viewModel.startDownloadJob() },
+                                    onStartWatchNowJob = { cleanAudio, vocalBoost, highPrecisionBeam ->
+                                        viewModel.startWatchNowJob(
+                                            cleanAudio = cleanAudio,
+                                            vocalBoost = vocalBoost,
+                                            highPrecisionBeam = highPrecisionBeam,
+                                        )
+                                    },
+                                    onStartDownloadJob = { cleanAudio, vocalBoost, highPrecisionBeam ->
+                                        viewModel.startDownloadJob(
+                                            cleanAudio = cleanAudio,
+                                            vocalBoost = vocalBoost,
+                                            highPrecisionBeam = highPrecisionBeam,
+                                        )
+                                    },
                                     onStartDirectVideoJob = viewModel::startDirectVideoJob,
                                     onStartDirectAudioJob = viewModel::startDirectAudioJob,
                                     onPickLocalVideo = viewModel::selectLocalVideo,
                                     onClearLocalVideo = viewModel::clearSelectedLocalVideo,
-                                    onStartLocalVideoJob = viewModel::startLocalVideoJob,
+                                    onStartLocalVideoJob = { cleanAudio, vocalBoost, highPrecisionBeam ->
+                                        viewModel.startLocalVideoJob(
+                                            cleanAudio = cleanAudio,
+                                            vocalBoost = vocalBoost,
+                                            highPrecisionBeam = highPrecisionBeam,
+                                        )
+                                    },
                                     onRunPrevious = viewModel::runPrevious,
                                     onResumePrevious = viewModel::resumePreviousJob,
                                     onPrepareNewLink = viewModel::prepareNewLink,
@@ -472,6 +490,7 @@ class MainActivity : ComponentActivity() {
                                     onSetProcessingEngine = viewModel::setProcessingEngine,
                                     onSetSubtitleQualityMode = viewModel::setSubtitleQualityMode,
                                     onSetPreferColabOver10Min = viewModel::setPreferColabOver10Min,
+                                    onSetPreferColabThresholdMin = viewModel::setPreferColabThresholdMin,
                                     onSetRaceWhenColabWarm = viewModel::setRaceWhenColabWarm,
                                     onAddAudioFolder = viewModel::addCustomAudioFolder,
                                     onRemoveAudioFolder = viewModel::removeCustomAudioFolder,

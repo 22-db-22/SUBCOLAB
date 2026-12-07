@@ -11,7 +11,11 @@ import com.subcolab.android.model.StructuredVideoCue
 import com.subcolab.android.model.SubtitleCue
 import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.util.AppLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -28,13 +32,19 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class GeminiCascadeExhaustedException(
     message: String,
@@ -169,9 +179,30 @@ class GeminiClient(
     private val json = Json { ignoreUnknownKeys = true }
     private val baseOkHttp = OkHttpClient.Builder().build()
 
+    private suspend fun OkHttpClient.executeCancellable(request: Request): Response {
+        return suspendCancellableCoroutine { cont ->
+            val call = newCall(request)
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        runCatching { response.close() }
+                    }
+                }
+            })
+        }
+    }
+
     /**
      * Compresses full audio or slices a chunk [startSec, startSec + durationSec] to 16 kHz mono MP3 (or AAC)
      * kept cleanly under [MAX_INLINE_AUDIO_BYTES] so base64 upload stays fast and within API limits.
+     * Optionally applies a local vocal-focus filter on-device without starting Colab.
      */
     suspend fun prepareCompactAudioForGemini(
         inputMediaFile: File,
@@ -179,7 +210,9 @@ class GeminiClient(
         tag: String,
         startSec: Double = 0.0,
         durationSec: Double = 0.0,
+        vocalBoost: Boolean = false,
     ): Pair<File, String> = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
         outDir.mkdirs()
         val timeArgs = buildList {
             if (startSec > 0.1) {
@@ -191,54 +224,87 @@ class GeminiClient(
                 add(String.format(Locale.US, "%.2f", durationSec))
             }
         }
+        val filterAttempts: List<List<String>> = if (vocalBoost) {
+            listOf(
+                listOf("-af", "highpass=f=120,lowpass=f=7500,afftdn=nf=-22,dynaudnorm=f=150:g=15"),
+                emptyList(),
+            )
+        } else {
+            listOf(emptyList())
+        }
 
         // Prefer compact 16 kHz mono MP3 (24 kbps -> ~180 KB/min), fallback to AAC .m4a
         val mp3Out = File(outDir, "${tag}.mp3")
-        if (mp3Out.exists()) mp3Out.delete()
-        val mp3Ok = runCatching {
-            val cmd = buildList {
-                addAll(listOf("-nostdin", "-y", "-err_detect", "ignore_err"))
-                addAll(timeArgs)
-                addAll(
-                    listOf(
-                        "-i", inputMediaFile.absolutePath,
-                        "-vn", "-sn", "-dn",
-                        "-ac", "1", "-ar", "16000",
-                        "-c:a", "libmp3lame", "-b:a", "24k",
-                        mp3Out.absolutePath,
-                    ),
-                )
+        for (afArgs in filterAttempts) {
+            currentCoroutineContext().ensureActive()
+            if (mp3Out.exists()) mp3Out.delete()
+            val mp3Ok = try {
+                val cmd = buildList {
+                    addAll(listOf("-nostdin", "-y", "-err_detect", "ignore_err"))
+                    addAll(timeArgs)
+                    addAll(
+                        listOf(
+                            "-i", inputMediaFile.absolutePath,
+                            "-vn", "-sn", "-dn",
+                        ),
+                    )
+                    addAll(afArgs)
+                    addAll(
+                        listOf(
+                            "-ac", "1", "-ar", "16000",
+                            "-c:a", "libmp3lame", "-b:a", "24k",
+                            mp3Out.absolutePath,
+                        ),
+                    )
+                }
+                val code = StreamExtractor.runFfmpegCancellable(context, cmd)
+                code == 0 && mp3Out.exists() && mp3Out.length() in 1L..MAX_INLINE_AUDIO_BYTES
+            } catch (ce: CancellationException) {
+                mp3Out.delete()
+                throw ce
+            } catch (_: Throwable) {
+                false
             }
-            val proc = StreamExtractor.startFfmpegProcess(context, cmd)
-            proc.inputStream.bufferedReader().readText()
-            proc.waitFor() == 0 && mp3Out.exists() && mp3Out.length() in 1L..MAX_INLINE_AUDIO_BYTES
-        }.getOrDefault(false)
-        if (mp3Ok) return@withContext mp3Out to "audio/mp3"
-        mp3Out.delete()
+            if (mp3Ok) return@withContext mp3Out to "audio/mp3"
+            mp3Out.delete()
+        }
 
         val aacOut = File(outDir, "${tag}.m4a")
-        if (aacOut.exists()) aacOut.delete()
-        val aacOk = runCatching {
-            val cmd = buildList {
-                addAll(listOf("-nostdin", "-y", "-err_detect", "ignore_err"))
-                addAll(timeArgs)
-                addAll(
-                    listOf(
-                        "-i", inputMediaFile.absolutePath,
-                        "-vn", "-sn", "-dn",
-                        "-ac", "1", "-ar", "16000",
-                        "-c:a", "aac", "-b:a", "24k",
-                        aacOut.absolutePath,
-                    ),
-                )
+        for (afArgs in filterAttempts) {
+            currentCoroutineContext().ensureActive()
+            if (aacOut.exists()) aacOut.delete()
+            val aacOk = try {
+                val cmd = buildList {
+                    addAll(listOf("-nostdin", "-y", "-err_detect", "ignore_err"))
+                    addAll(timeArgs)
+                    addAll(
+                        listOf(
+                            "-i", inputMediaFile.absolutePath,
+                            "-vn", "-sn", "-dn",
+                        ),
+                    )
+                    addAll(afArgs)
+                    addAll(
+                        listOf(
+                            "-ac", "1", "-ar", "16000",
+                            "-c:a", "aac", "-b:a", "24k",
+                            aacOut.absolutePath,
+                        ),
+                    )
+                }
+                val code = StreamExtractor.runFfmpegCancellable(context, cmd)
+                code == 0 && aacOut.exists() && aacOut.length() in 1L..MAX_INLINE_AUDIO_BYTES
+            } catch (ce: CancellationException) {
+                aacOut.delete()
+                throw ce
+            } catch (_: Throwable) {
+                false
             }
-            val proc = StreamExtractor.startFfmpegProcess(context, cmd)
-            proc.inputStream.bufferedReader().readText()
-            proc.waitFor() == 0 && aacOut.exists() && aacOut.length() in 1L..MAX_INLINE_AUDIO_BYTES
-        }.getOrDefault(false)
-        if (aacOk) return@withContext aacOut to "audio/mp4"
-        aacOut.delete()
+            if (aacOk) return@withContext aacOut to "audio/mp4"
+            aacOut.delete()
+        }
 
+        currentCoroutineContext().ensureActive()
         if (startSec <= 0.1 && durationSec <= 0.0 && inputMediaFile.exists() && inputMediaFile.length() in 1L..MAX_INLINE_AUDIO_BYTES) {
             val mime = when (inputMediaFile.extension.lowercase()) {
                 "mp3" -> "audio/mp3"
@@ -262,9 +328,12 @@ class GeminiClient(
         continuityContextCues: List<StructuredVideoCue>,
         offsetMs: Long,
         videoTitleHint: String? = null,
+        vocalBoost: Boolean = false,
         onStatus: (String) -> Unit = {},
     ): Result<List<StructuredVideoCue>> {
+        currentCoroutineContext().ensureActive()
         registry.ensureFreshIfWeeklyDue(apiKey)
+        currentCoroutineContext().ensureActive()
         val audioB64 = withContext(Dispatchers.IO) {
             Base64.encodeToString(audioFile.readBytes(), Base64.NO_WRAP)
         }
@@ -280,6 +349,9 @@ class GeminiClient(
             "\nRead-only continuity context from immediately before this audio slice (DO NOT include these earlier lines in your output):\n$tail\n"
         } else ""
         val titleNote = videoTitleHint?.takeIf { it.isNotBlank() }?.let { "\nTitle context: $it\n" }.orEmpty()
+        val vocalNote = if (vocalBoost) {
+            "\n- Background music or sound effects may be loud; prioritize isolating foreground spoken dialogue/vocals."
+        } else ""
 
         val prompt = """
             Listen to the attached audio track and produce accurate, natural English translated subtitles ONLY.
@@ -287,7 +359,7 @@ class GeminiClient(
             Rules:
             - Output ONLY English translated text in each cue's "text" field (no original script, no romanization/transliteration).
             - Use millisecond timestamps relative to THIS audio clip (0 = start of this audio clip).
-            - Ensure start_ms >= 0, end_ms > start_ms, concise 1-2 line readable subtitle cues aligned closely with speech.
+            - Ensure start_ms >= 0, end_ms > start_ms, concise 1-2 line readable subtitle cues aligned closely with speech.$vocalNote
             - If no speech occurs, return {"cues":[]}.
         """.trimIndent()
 
@@ -406,6 +478,7 @@ class GeminiClient(
         val batchSize = 45
         var start = 0
         while (start < lines.size) {
+            currentCoroutineContext().ensureActive()
             val end = minOf(lines.size, start + batchSize)
             val linesBlock = (start until end).joinToString("\n") { idx ->
                 "$idx|${lines[idx].replace("\n", " ").trim()}"
@@ -434,6 +507,7 @@ class GeminiClient(
                 if (parsed.isEmpty()) throw IllegalStateException("Empty lyric enrichment output")
                 parsed
             }
+            currentCoroutineContext().ensureActive()
             if (batchResult.isFailure) {
                 return Result.failure(batchResult.exceptionOrNull()!!)
             }
@@ -468,6 +542,7 @@ class GeminiClient(
         onStatus: (String) -> Unit,
         parser: (String) -> T,
     ): Result<T> = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
         val candidates = registry.getOrderedCandidates(qualityMode)
         if (candidates.isEmpty()) {
             return@withContext Result.failure(GeminiCascadeExhaustedException("All Gemini models are on cooldown."))
@@ -476,6 +551,7 @@ class GeminiClient(
         var saw404 = false
 
         for (model in candidates) {
+            currentCoroutineContext().ensureActive()
             onStatus("Gemini AI (${model.id})...")
             val attempt = callSingleModelWithThinkingRetry(
                 apiKey = apiKey,
@@ -486,9 +562,16 @@ class GeminiClient(
                 audioMimeType = audioMimeType,
                 responseSchema = responseSchema,
             )
+            currentCoroutineContext().ensureActive()
             if (attempt.isSuccess) {
                 val rawText = attempt.getOrThrow()
-                val parsed = runCatching { parser(rawText) }
+                val parsed = try {
+                    Result.success(parser(rawText))
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
                 if (parsed.isSuccess) {
                     return@withContext parsed
                 }
@@ -498,6 +581,7 @@ class GeminiClient(
             }
 
             val err = attempt.exceptionOrNull()
+            if (err is CancellationException) throw err
             lastErr = err
             if (err is GeminiHttpException) {
                 if (err.code == 404) {
@@ -508,8 +592,14 @@ class GeminiClient(
             AppLogger.w(TAG, "Gemini model ${model.id} failed (${err?.message}); cascading to next tier...")
         }
 
+        currentCoroutineContext().ensureActive()
         if (saw404) {
-            runCatching { registry.refreshCatalog(apiKey, force = true) }
+            try {
+                registry.refreshCatalog(apiKey, force = true)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            }
         }
         Result.failure(
             GeminiCascadeExhaustedException(
@@ -519,7 +609,7 @@ class GeminiClient(
         )
     }
 
-    private fun callSingleModelWithThinkingRetry(
+    private suspend fun callSingleModelWithThinkingRetry(
         apiKey: String,
         model: GeminiModelInfo,
         qualityMode: SubtitleQualityMode,
@@ -528,6 +618,7 @@ class GeminiClient(
         audioMimeType: String?,
         responseSchema: JsonObject,
     ): Result<String> {
+        currentCoroutineContext().ensureActive()
         val useThinking = model.majorVersion >= 4
         val first = performGenerateContentHttp(
             apiKey = apiKey,
@@ -541,12 +632,14 @@ class GeminiClient(
         )
         if (first.isFailure && useThinking) {
             val err = first.exceptionOrNull()
+            if (err is CancellationException) throw err
             if (err is GeminiHttpException && err.code == 400 && (
                     err.body.contains("thinkingConfig", ignoreCase = true) ||
                         err.body.contains("thinkingLevel", ignoreCase = true) ||
                         err.body.contains("Unknown name", ignoreCase = true)
                     )
             ) {
+                currentCoroutineContext().ensureActive()
                 AppLogger.w(TAG, "Retrying ${model.id} once without thinkingConfig after HTTP 400")
                 return performGenerateContentHttp(
                     apiKey = apiKey,
@@ -563,7 +656,7 @@ class GeminiClient(
         return first
     }
 
-    private fun performGenerateContentHttp(
+    private suspend fun performGenerateContentHttp(
         apiKey: String,
         model: GeminiModelInfo,
         qualityMode: SubtitleQualityMode,
@@ -573,7 +666,8 @@ class GeminiClient(
         audioMimeType: String?,
         responseSchema: JsonObject,
     ): Result<String> {
-        return runCatching {
+        return try {
+            currentCoroutineContext().ensureActive()
             val (connectMs, callMs) = timeoutsFor(model.tier, qualityMode)
             val client = baseOkHttp.newBuilder()
                 .connectTimeout(connectMs, TimeUnit.MILLISECONDS)
@@ -621,7 +715,8 @@ class GeminiClient(
                 .header("Accept", "application/json")
                 .build()
 
-            client.newCall(req).execute().use { resp ->
+            client.executeCancellable(req).use { resp ->
+                currentCoroutineContext().ensureActive()
                 val rawBody = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     throw GeminiHttpException(resp.code, rawBody, resp.header("retry-after"))
@@ -633,8 +728,12 @@ class GeminiClient(
                 if (text.isBlank()) {
                     throw IllegalStateException("Gemini returned empty text (${finishOrBlock ?: "blank"})")
                 }
-                text
+                Result.success(text)
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 

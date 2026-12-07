@@ -3,6 +3,7 @@ package com.subcolab.android
 import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.gemini.GeminiClient
 import com.subcolab.android.gemini.GeminiModelRegistry
+import com.subcolab.android.gemini.SubtitleEngineRouter
 import com.subcolab.android.media.StreamExtractor
 import com.subcolab.android.model.AppSettings
 import com.subcolab.android.model.AudioBrowseMode
@@ -11,6 +12,7 @@ import com.subcolab.android.model.GeminiCooldownReason
 import com.subcolab.android.model.GeminiModelCooldown
 import com.subcolab.android.model.GeminiModelInfo
 import com.subcolab.android.model.GeminiModelTier
+import com.subcolab.android.model.ProcessingEngine
 import com.subcolab.android.model.SettingsCategoryId
 import com.subcolab.android.model.SettingsSearchCatalog
 import com.subcolab.android.model.SubtitleQualityMode
@@ -309,6 +311,10 @@ class PartAAndPartBUpgradeTest {
         assertTrue(defaults.floatingMusicBarEnabled)
         assertTrue(defaults.podcastAutoResumeEnabled)
         assertEquals(ThemeMode.SYSTEM, defaults.themeMode)
+        assertEquals(10, defaults.preferColabThresholdMin)
+        assertEquals(10, defaults.resolvedPreferColabThresholdMin)
+        assertEquals(1, AppSettings(preferColabThresholdMin = 0).resolvedPreferColabThresholdMin)
+        assertEquals(1440, AppSettings(preferColabThresholdMin = 3000).resolvedPreferColabThresholdMin)
 
         val legacyJson = """
             {
@@ -327,8 +333,27 @@ class PartAAndPartBUpgradeTest {
         assertTrue(decoded.autoOpenPlayerOnReady)
         assertEquals(720, decoded.defaultVideoMaxHeight)
         assertEquals(10, decoded.playerSeekStepSec)
+        assertEquals(10, decoded.preferColabThresholdMin)
         assertTrue(decoded.floatingMusicBarEnabled)
         assertTrue(decoded.podcastAutoResumeEnabled)
+    }
+
+    @Test
+    fun `SubtitleEngineRouter honors customizable preferColabThresholdMin`() {
+        val shortThreshold = AppSettings(
+            processingEngine = ProcessingEngine.AUTO_GEMINI_THEN_COLAB,
+            preferColabOver10Min = true,
+            preferColabThresholdMin = 3,
+        )
+        assertTrue(SubtitleEngineRouter.shouldUseGeminiForSettings(shortThreshold, "AIzaTestKey", durationSec = 120.0))
+        assertFalse(SubtitleEngineRouter.shouldUseGeminiForSettings(shortThreshold, "AIzaTestKey", durationSec = 240.0))
+
+        val longThreshold = shortThreshold.copy(preferColabThresholdMin = 25)
+        assertTrue(SubtitleEngineRouter.shouldUseGeminiForSettings(longThreshold, "AIzaTestKey", durationSec = 900.0))
+        assertFalse(SubtitleEngineRouter.shouldUseGeminiForSettings(longThreshold, "AIzaTestKey", durationSec = 1600.0))
+
+        val geminiOnly = shortThreshold.copy(processingEngine = ProcessingEngine.GEMINI_ONLY)
+        assertTrue(SubtitleEngineRouter.shouldUseGeminiForSettings(geminiOnly, "AIzaTestKey", durationSec = 3600.0))
     }
 
     @Test

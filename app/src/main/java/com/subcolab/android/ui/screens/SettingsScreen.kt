@@ -32,6 +32,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -98,6 +99,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -155,6 +157,7 @@ fun SettingsScreen(
     onSetProcessingEngine: (ProcessingEngine) -> Unit = {},
     onSetSubtitleQualityMode: (SubtitleQualityMode) -> Unit = {},
     onSetPreferColabOver10Min: (Boolean) -> Unit = {},
+    onSetPreferColabThresholdMin: (Int) -> Unit = {},
     onSetRaceWhenColabWarm: (Boolean) -> Unit = {},
     onAddAudioFolder: (Uri) -> Unit = {},
     onRemoveAudioFolder: (String) -> Unit = {},
@@ -431,6 +434,7 @@ fun SettingsScreen(
                                         onSetProcessingEngine = onSetProcessingEngine,
                                         onSetSubtitleQualityMode = onSetSubtitleQualityMode,
                                         onSetPreferColabOver10Min = onSetPreferColabOver10Min,
+                                        onSetPreferColabThresholdMin = onSetPreferColabThresholdMin,
                                         onSetRaceWhenColabWarm = onSetRaceWhenColabWarm,
                                         onRefreshModelsNow = {
                                             isRefreshingModels = true
@@ -851,6 +855,7 @@ private fun ApiAndEngineSectionContent(
     onSetProcessingEngine: (ProcessingEngine) -> Unit,
     onSetSubtitleQualityMode: (SubtitleQualityMode) -> Unit,
     onSetPreferColabOver10Min: (Boolean) -> Unit,
+    onSetPreferColabThresholdMin: (Int) -> Unit,
     onSetRaceWhenColabWarm: (Boolean) -> Unit,
     onRefreshModelsNow: () -> Unit,
     onSetModelId: (String) -> Unit,
@@ -1051,13 +1056,60 @@ private fun ApiAndEngineSectionContent(
     }
 
     if ("prefer_colab_10min" in visibleKeys) {
-        SettingsToggleRow(
-            title = "Prefer Colab for Videos > 10 min",
-            subtitle = "Default OFF. Routes videos over 10 minutes directly to Colab Whisper instead of chunked Gemini calls.",
-            checked = settings.preferColabOver10Min,
-            activeTrackColor = SubcolabColors.GpuCyan,
-            onCheckedChange = onSetPreferColabOver10Min,
-        )
+        val currentThresholdMin = settings.resolvedPreferColabThresholdMin
+        var thresholdInput by remember(currentThresholdMin) {
+            mutableStateOf(currentThresholdMin.toString())
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SettingsToggleRow(
+                title = "Prefer Colab for Videos > $currentThresholdMin min",
+                subtitle = "Default OFF. Routes videos longer than $currentThresholdMin minutes directly to Colab Whisper instead of chunked Gemini calls.",
+                checked = settings.preferColabOver10Min,
+                activeTrackColor = SubcolabColors.GpuCyan,
+                onCheckedChange = onSetPreferColabOver10Min,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = thresholdInput,
+                    onValueChange = { raw ->
+                        val digitsOnly = raw.filter { it.isDigit() }.take(4)
+                        thresholdInput = digitsOnly
+                        val parsed = digitsOnly.toIntOrNull()
+                        if (parsed != null && parsed >= 1) {
+                            onSetPreferColabThresholdMin(parsed.coerceIn(1, 1440))
+                        }
+                    },
+                    label = { Text("Minutes", fontSize = 11.sp) },
+                    placeholder = { Text("10", fontSize = 12.sp) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.width(108.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = SubcolabColors.GpuCyan,
+                        unfocusedBorderColor = SubcolabColors.BorderSubtle,
+                        focusedTextColor = SubcolabColors.TextPrimary,
+                        unfocusedTextColor = SubcolabColors.TextPrimary,
+                    ),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Colab Duration Threshold (min)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = SubcolabColors.TextPrimary,
+                    )
+                    Text(
+                        text = "Default 10 min (1–1440 min). Active when toggle above is ON.",
+                        fontSize = 11.sp,
+                        color = SubcolabColors.TextSecondary,
+                    )
+                }
+            }
+        }
     }
 
     if ("race_colab_warm" in visibleKeys) {
@@ -1634,8 +1686,8 @@ private fun VideoAndTranslationSectionContent(
 
     if ("clean_audio" in visibleKeys) {
         SettingsToggleRow(
-            title = "Clean Noisy Audio (afftdn + loudnorm)",
-            subtitle = "Default OFF for fast ~15-25s start. Turn ON for noisy mic recordings.",
+            title = "Clean Noisy Audio (Only works in Whisper)",
+            subtitle = "Default OFF for fast ~15-25s start. Runs afftdn + loudnorm on Colab Whisper for noisy mic recordings.",
             checked = settings.cleanAudio,
             activeTrackColor = SubcolabColors.SagePrimary,
             onCheckedChange = onSetCleanAudio,
@@ -1645,7 +1697,7 @@ private fun VideoAndTranslationSectionContent(
     if ("vocal_boost" in visibleKeys) {
         SettingsToggleRow(
             title = "Default Vocal Boost / Cut Music",
-            subtitle = "Default OFF. Isolates spoken dialogue & vocals on videos with heavy background music.",
+            subtitle = "Default OFF. Isolates spoken dialogue & vocals over BGM (works in Colab & on-device Gemini).",
             checked = settings.defaultVocalBoost,
             activeTrackColor = SubcolabColors.GpuCyan,
             onCheckedChange = { enabled -> onUpdateSettings { it.copy(defaultVocalBoost = enabled) } },
@@ -1654,7 +1706,7 @@ private fun VideoAndTranslationSectionContent(
 
     if ("high_precision_beam" in visibleKeys) {
         SettingsToggleRow(
-            title = "Default High-Precision Beam Search",
+            title = "Default High-Precision Beam Search (Only works in Whisper)",
             subtitle = "Default OFF (Beam 5). Enables Colab Whisper Beam Width 8 for higher transcription accuracy.",
             checked = settings.defaultHighPrecisionBeam,
             activeTrackColor = SubcolabColors.SubtitleYellow,

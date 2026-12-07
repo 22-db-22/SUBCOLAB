@@ -179,13 +179,19 @@ class SharePromptActivity : ComponentActivity() {
                             LocalVideoShareCard(
                                 displayName = readyProbe.displayName,
                                 initialLang = initialLang,
+                                defaultCleanAudio = settings.cleanAudio,
+                                defaultVocalBoost = settings.defaultVocalBoost,
+                                defaultHighPrecisionBeam = settings.defaultHighPrecisionBeam,
+                                defaultIncludeOriginalSubs = settings.defaultIncludeOriginalSubs,
+                                defaultModelId = settings.modelId,
                                 defaultQualityMode = settings.subtitleQualityMode,
                                 onCancel = { finish() },
-                                onStart = { lang, qualityMode ->
+                                onStart = { lang, qualityMode, subtitleOptions ->
                                     app.coordinator.startLocalVideoJob(
                                         videoUriString = sharedMediaUri.toString(),
                                         sourceLang = lang,
                                         qualityMode = qualityMode,
+                                        subtitleOptions = subtitleOptions,
                                     )
                                     finish()
                                 },
@@ -321,12 +327,20 @@ private fun LocalMediaProbingCard(
 private fun LocalVideoShareCard(
     displayName: String,
     initialLang: String,
+    defaultCleanAudio: Boolean,
+    defaultVocalBoost: Boolean,
+    defaultHighPrecisionBeam: Boolean,
+    defaultIncludeOriginalSubs: Boolean,
+    defaultModelId: String,
     defaultQualityMode: SubtitleQualityMode,
     onCancel: () -> Unit,
-    onStart: (String, SubtitleQualityMode) -> Unit,
+    onStart: (String, SubtitleQualityMode, SubtitleRetranslateOptions) -> Unit,
 ) {
     var selectedLang by remember { mutableStateOf(initialLang) }
     var qualityMode by remember { mutableStateOf(defaultQualityMode) }
+    var cleanAudio by remember { mutableStateOf(defaultCleanAudio) }
+    var vocalBoost by remember { mutableStateOf(defaultVocalBoost) }
+    var highPrecisionBeam by remember { mutableStateOf(defaultHighPrecisionBeam) }
     var showLanguagePicker by remember { mutableStateOf(false) }
 
     Surface(
@@ -458,8 +472,47 @@ private fun LocalVideoShareCard(
                 }
             }
 
+            ShareOptionSwitchRow(
+                title = "Clean Audio (Only works in Whisper)",
+                subtitle = "Noise reduction + loudness boost for Colab Whisper",
+                checked = cleanAudio,
+                activeTrackColor = SubcolabColors.GpuCyan,
+                onCheckedChange = { cleanAudio = it },
+            )
+
+            ShareOptionSwitchRow(
+                title = "Vocal Boost / Cut Music",
+                subtitle = "Isolates voice frequencies over BGM (runs on-device for Gemini)",
+                checked = vocalBoost,
+                activeTrackColor = SubcolabColors.GpuCyan,
+                onCheckedChange = { vocalBoost = it },
+            )
+
+            ShareOptionSwitchRow(
+                title = "High-Precision Beam Search (Only works in Whisper)",
+                subtitle = "Beam width 8 + higher accuracy for Colab Whisper",
+                checked = highPrecisionBeam,
+                activeTrackColor = SubcolabColors.SubtitleYellow,
+                onCheckedChange = { highPrecisionBeam = it },
+            )
+
             Button(
-                onClick = { onStart(selectedLang.ifBlank { "auto" }, qualityMode) },
+                onClick = {
+                    val lang = selectedLang.ifBlank { "auto" }
+                    onStart(
+                        lang,
+                        qualityMode,
+                        SubtitleRetranslateOptions(
+                            sourceLang = lang,
+                            cleanAudio = cleanAudio,
+                            vocalBoost = vocalBoost,
+                            includeOriginal = defaultIncludeOriginalSubs,
+                            modelId = WhisperModels.normalize(defaultModelId),
+                            beamSize = if (highPrecisionBeam) 8 else 5,
+                            qualityMode = qualityMode,
+                        ),
+                    )
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(46.dp),
@@ -901,8 +954,8 @@ private fun ShareOverlayCard(
                         }
 
                         ShareOptionSwitchRow(
-                            title = "Clean Audio",
-                            subtitle = "Noise reduction + loudness boost",
+                            title = "Clean Audio (Only works in Whisper)",
+                            subtitle = "Noise reduction + loudness boost for Colab Whisper",
                             checked = cleanAudio,
                             activeTrackColor = SubcolabColors.GpuCyan,
                             onCheckedChange = { cleanAudio = it },
@@ -910,15 +963,15 @@ private fun ShareOverlayCard(
 
                         ShareOptionSwitchRow(
                             title = "Vocal Boost / Cut Music",
-                            subtitle = "Isolates voice frequencies in songs/BGM",
+                            subtitle = "Isolates voice frequencies over BGM (runs on-device for Gemini)",
                             checked = vocalBoost,
                             activeTrackColor = SubcolabColors.GpuCyan,
                             onCheckedChange = { vocalBoost = it },
                         )
 
                         ShareOptionSwitchRow(
-                            title = "High-Precision Beam Search",
-                            subtitle = "Beam width 8 + higher accuracy",
+                            title = "High-Precision Beam Search (Only works in Whisper)",
+                            subtitle = "Beam width 8 + higher accuracy for Colab Whisper",
                             checked = highPrecisionBeam,
                             activeTrackColor = SubcolabColors.SubtitleYellow,
                             onCheckedChange = { highPrecisionBeam = it },

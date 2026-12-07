@@ -2873,7 +2873,7 @@ private fun LyricsPanelContent(
                     ) {
                         CircularProgressIndicator(color = SubcolabColors.SubtitleYellow, modifier = Modifier.size(34.dp))
                         Text(
-                            text = "Generating Lyrics with Whisper AI (Colab T4)",
+                            text = "Generating AI Lyrics",
                             color = SubcolabColors.SubtitleYellow,
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp,
@@ -2893,7 +2893,7 @@ private fun LyricsPanelContent(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Stop,
-                                contentDescription = "Stop Whisper AI",
+                                contentDescription = "Stop AI Lyrics",
                                 tint = SubcolabColors.DangerRed,
                                 modifier = Modifier.size(17.dp),
                             )

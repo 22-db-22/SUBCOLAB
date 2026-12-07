@@ -8,17 +8,27 @@ import com.subcolab.android.model.GeminiModelTier
 import com.subcolab.android.model.GeminiRegistryCache
 import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.util.AppLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Weekly auto-updating Gemini model registry via Google AI Studio v1beta/models endpoint.
@@ -223,6 +233,26 @@ class GeminiModelRegistry(
 
     private val isRefreshing = AtomicBoolean(false)
 
+    private suspend fun OkHttpClient.executeCancellable(request: Request): Response {
+        return suspendCancellableCoroutine { cont ->
+            val call = newCall(request)
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        runCatching { response.close() }
+                    }
+                }
+            })
+        }
+    }
+
     val cacheFlow = stateStore.geminiRegistry
 
     suspend fun ensureFreshIfWeeklyDue(apiKey: String) {
@@ -254,6 +284,7 @@ class GeminiModelRegistry(
             var pageToken: String? = null
             var pages = 0
             do {
+                currentCoroutineContext().ensureActive()
                 val url = buildString {
                     append(MODELS_URL)
                     append("?pageSize=200")
@@ -267,7 +298,7 @@ class GeminiModelRegistry(
                     .header("x-goog-api-key", trimmedKey)
                     .header("Accept", "application/json")
                     .build()
-                val bodyStr = httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = httpClient.executeCancellable(req).use { resp ->
                     val txt = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         throw IllegalStateException("Gemini models list HTTP ${resp.code}: ${txt.take(240)}")
@@ -280,6 +311,7 @@ class GeminiModelRegistry(
                 pages++
             } while (!pageToken.isNullOrBlank() && pages < 5)
 
+            currentCoroutineContext().ensureActive()
             val sorted = sortModelsCatalog(allModels)
             var updated = stateStore.geminiRegistry.value
             stateStore.updateGeminiRegistry { prev ->
@@ -293,6 +325,8 @@ class GeminiModelRegistry(
             }
             AppLogger.i(TAG, "Synced ${sorted.size} Gemini models from v1beta/models")
             Result.success(updated)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             AppLogger.w(TAG, "Gemini model registry sync failed: ${t.message}")
             Result.failure(t)

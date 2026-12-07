@@ -13,6 +13,8 @@ import com.subcolab.android.util.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -39,7 +41,6 @@ class SubtitleEngineRouter(
     companion object {
         private const val TAG = "SubtitleEngineRouter"
         const val SINGLE_CALL_MAX_SEC = 300.0        // <= 5 min -> single Gemini call
-        const val LONG_VIDEO_COLAB_SEC = 600.0       // > 10 min -> optional Colab direct route
         const val MACRO_CHUNK_SEC = 150.0            // 2.5 min per Gemini macro-chunk
 
         fun shouldUseGeminiForSettings(
@@ -49,7 +50,8 @@ class SubtitleEngineRouter(
         ): Boolean {
             if (settings.processingEngine == ProcessingEngine.COLAB_ONLY) return false
             if (apiKey.isNullOrBlank()) return false
-            if (settings.preferColabOver10Min && durationSec > LONG_VIDEO_COLAB_SEC &&
+            val thresholdSec = settings.resolvedPreferColabThresholdMin * 60.0
+            if (settings.preferColabOver10Min && durationSec > thresholdSec &&
                 settings.processingEngine != ProcessingEngine.GEMINI_ONLY
             ) {
                 return false
@@ -81,9 +83,11 @@ class SubtitleEngineRouter(
         qualityMode: SubtitleQualityMode,
         videoTitleHint: String?,
         resumeFromSec: Double = 0.0,
+        vocalBoost: Boolean = false,
         onPartialCues: suspend (List<SubtitleCue>) -> Unit,
         onStatus: (String) -> Unit,
     ): VideoEngineOutcome {
+        currentCoroutineContext().ensureActive()
         val settings = settingsRepo.settings.value
         val apiKey = settingsRepo.getGeminiApiKey()
 
@@ -96,13 +100,15 @@ class SubtitleEngineRouter(
             }
             return VideoEngineOutcome.FallbackToColab(emptyList(), resumeFromSec, "No Gemini API key configured")
         }
-        if (settings.preferColabOver10Min && durationSec > LONG_VIDEO_COLAB_SEC &&
+        val thresholdMin = settings.resolvedPreferColabThresholdMin
+        val thresholdSec = thresholdMin * 60.0
+        if (settings.preferColabOver10Min && durationSec > thresholdSec &&
             settings.processingEngine != ProcessingEngine.GEMINI_ONLY
         ) {
             return VideoEngineOutcome.FallbackToColab(
                 emptyList(),
                 resumeFromSec,
-                "Video exceeds 10 min and 'Prefer Colab for Videos > 10 min' is enabled",
+                "Video exceeds $thresholdMin min and 'Prefer Colab for Videos > $thresholdMin min' is enabled",
             )
         }
 
@@ -118,8 +124,10 @@ class SubtitleEngineRouter(
                 tag = tag,
                 startSec = resumeFromSec,
                 durationSec = 0.0,
+                vocalBoost = vocalBoost,
             )
             try {
+                currentCoroutineContext().ensureActive()
                 val res = geminiClient.transcribeVideoChunkEnglishOnly(
                     apiKey = apiKey,
                     audioFile = compactFile,
@@ -129,6 +137,7 @@ class SubtitleEngineRouter(
                     continuityContextCues = emptyList(),
                     offsetMs = (resumeFromSec * 1000.0).toLong(),
                     videoTitleHint = videoTitleHint,
+                    vocalBoost = vocalBoost,
                     onStatus = onStatus,
                 )
                 if (res.isSuccess) {
@@ -139,6 +148,7 @@ class SubtitleEngineRouter(
                     return VideoEngineOutcome.CompletedByGemini(mapped)
                 }
                 val err = res.exceptionOrNull()!!
+                if (err is CancellationException) throw err
                 if (settings.processingEngine == ProcessingEngine.GEMINI_ONLY) throw err
                 return VideoEngineOutcome.FallbackToColab(emptyList(), resumeFromSec, err.message ?: "Gemini failed")
             } finally {
@@ -153,6 +163,7 @@ class SubtitleEngineRouter(
         var chunkIdx = 0
 
         while (cursorSec < totalEndSec - 1.0) {
+            currentCoroutineContext().ensureActive()
             val chunkLen = minOf(MACRO_CHUNK_SEC, totalEndSec - cursorSec)
             chunkIdx++
             onStatus("Gemini API: Translating segment $chunkIdx (${cursorSec.toInt()}s-${(cursorSec + chunkLen).toInt()}s)...")
@@ -163,8 +174,10 @@ class SubtitleEngineRouter(
                 tag = tag,
                 startSec = cursorSec,
                 durationSec = chunkLen,
+                vocalBoost = vocalBoost,
             )
             val res = try {
+                currentCoroutineContext().ensureActive()
                 geminiClient.transcribeVideoChunkEnglishOnly(
                     apiKey = apiKey,
                     audioFile = compactFile,
@@ -174,6 +187,7 @@ class SubtitleEngineRouter(
                     continuityContextCues = tailStructured,
                     offsetMs = (cursorSec * 1000.0).toLong(),
                     videoTitleHint = videoTitleHint,
+                    vocalBoost = vocalBoost,
                     onStatus = onStatus,
                 )
             } finally {
