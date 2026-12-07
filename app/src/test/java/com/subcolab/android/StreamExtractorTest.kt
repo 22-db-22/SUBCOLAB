@@ -198,7 +198,7 @@ class StreamExtractorTest {
         assertEquals(15.5, StreamExtractor.parseFfmpegOutTimeSec("out_time_us", "15500000") ?: -1.0, 0.001)
         assertEquals(3723.5, StreamExtractor.parseFfmpegOutTimeSec("out_time", "01:02:03.500") ?: -1.0, 0.001)
 
-        var acc = StreamExtractor.FfmpegProgressAccumulator()
+        var acc = FfmpegProgressAccumulator()
         val lines = listOf(
             "out_time_us=15000000",
             "total_size=5242880",

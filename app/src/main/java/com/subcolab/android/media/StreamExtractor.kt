@@ -114,6 +114,12 @@ data class YtDlpTransferProgress(
     val itemTotal: Int = 0,
 )
 
+internal data class FfmpegProgressAccumulator(
+    val outTimeSec: Double = 0.0,
+    val totalSizeBytes: Long = 0L,
+    val speedMultiplier: Double = 0.0,
+)
+
 class StreamExtractor(private val appContext: Context? = null) {
 
     companion object {
@@ -209,12 +215,6 @@ class StreamExtractor(private val appContext: Context? = null) {
                 itemTotal = itemTotal,
             )
         }
-
-        internal data class FfmpegProgressAccumulator(
-            val outTimeSec: Double = 0.0,
-            val totalSizeBytes: Long = 0L,
-            val speedMultiplier: Double = 0.0,
-        )
 
         internal fun parseFfmpegOutTimeSec(key: String, rawValue: String): Double? {
             val valStr = rawValue.trim()
