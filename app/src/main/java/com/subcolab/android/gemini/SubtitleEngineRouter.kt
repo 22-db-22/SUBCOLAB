@@ -452,7 +452,7 @@ class SubtitleEngineRouter(
             apiKey = apiKey,
             qualityMode = qualityMode,
             cues = cues,
-            sourceLangHint = sourceLangHint,
+            sourceLangHint = sourceLangHint.orEmpty(),
             onStatus = onStatus,
         )
     }

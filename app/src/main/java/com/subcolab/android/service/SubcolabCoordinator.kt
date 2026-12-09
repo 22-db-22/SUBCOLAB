@@ -578,9 +578,12 @@ class SubcolabCoordinator(
                 val saved = MediaStoreSaver.saveAudioFile(
                     context = appContext,
                     sourceFile = tempAudio,
-                    fileName = "$stem.$ext",
+                    targetFileName = "$stem.$ext",
                     mimeType = mime,
                     subfolder = "",
+                    title = pack.displayName,
+                    artist = pack.artist,
+                    album = pack.album,
                     overwriteExisting = false,
                 )
                 val fallbackInternal = if (saved?.uriString == null) {
@@ -1983,9 +1986,9 @@ class SubcolabCoordinator(
                 mp4UriString = restored.restoredVideoUri,
                 mp4DisplayPath = restored.restoredVideoDisplayPath,
                 enSrtUriString = restored.restoredEnSrtUri,
-                srtDisplayPath = restored.restoredEnSrtDisplay,
+                srtDisplayPath = restored.restoredEnSrtDisplayPath,
                 origSrtUriString = restored.restoredOrigSrtUri,
-                origSrtDisplayPath = restored.restoredOrigSrtDisplay,
+                origSrtDisplayPath = restored.restoredOrigSrtDisplayPath,
             )
             upsertSavedPack(updatedPack)
             persistSession()
