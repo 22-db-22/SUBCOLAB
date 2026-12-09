@@ -22,6 +22,7 @@ import com.subcolab.android.media.ResolvedStreamInfo
 import com.subcolab.android.media.StreamExtractor
 import com.subcolab.android.media.SubtitleStrategy
 import com.subcolab.android.media.YtDlpTransferProgress
+import com.subcolab.android.model.AiModelCatalog
 import com.subcolab.android.model.AudioFormatOption
 import com.subcolab.android.model.AudioMetadataOverride
 import com.subcolab.android.model.AudioPlaylist
@@ -51,9 +52,13 @@ import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.SavedMediaResult
 import com.subcolab.android.util.SubtitleManager
+import com.subcolab.android.util.TempCacheSweeper
 import com.subcolab.android.util.ThumbnailHelper
 import com.subcolab.android.util.UrlUnwrapper
 import com.subcolab.android.util.WorkerEvent
+import com.subcolab.android.vault.HiddenVaultManager
+import com.subcolab.android.vault.VaultHideOutcome
+import com.subcolab.android.vault.VaultPinStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -100,12 +105,20 @@ class SubcolabCoordinator(
     val subtitleManager: SubtitleManager,
     private val privateStateStore: AppPrivateStateStore = AppPrivateStateStore(appContext),
     private val subtitleEngineRouter: SubtitleEngineRouter? = null,
+    val hiddenVaultManager: HiddenVaultManager = HiddenVaultManager(appContext, VaultPinStore(appContext)),
 ) {
     companion object {
         private const val TAG = "SubcolabCoord"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recipeJson = kotlinx.serialization.json.Json {
+        encodeDefaults = true
+        ignoreUnknownKeys = true
+    }
+
+    val isVaultUnlockedFlow: StateFlow<Boolean>
+        get() = hiddenVaultManager.isVaultUnlocked
 
     private val _state = MutableStateFlow(JobProgressState())
     val state: StateFlow<JobProgressState> = _state.asStateFlow()
@@ -207,6 +220,38 @@ class SubcolabCoordinator(
     }
 
     private fun newBannerEventId(): String = UUID.randomUUID().toString()
+
+    private fun buildWorkerModelEnvVars(options: SubtitleRetranslateOptions): Map<String, String> {
+        val customs = privateStateStore.customModels.value
+        val settings = settingsRepo.settings.value
+        val asrId = options.effectiveTranscribeModelId(customs)
+        val effTransId = AiModelCatalog.resolveEffectiveTranslateModelId(asrId, options.translateModelId, customs)
+        val strictNoGtx = SubtitleEngineRouter.isStrictUncensoredLocalBlockingGemini(
+            settings = settings,
+            asrModelId = asrId,
+            translateModelId = effTransId,
+            customModels = customs,
+        )
+        val env = linkedMapOf(
+            "SUBCOLAB_MODEL_ID" to AiModelCatalog.toWorkerFasterWhisperArg(asrId),
+            "SUBCOLAB_ASR_MODEL_ID" to asrId,
+            "SUBCOLAB_TRANSLATE_MODEL_ID" to effTransId,
+            "SUBCOLAB_ALLOW_GTX_FALLBACK" to if (strictNoGtx) "False" else "True",
+        )
+        AiModelCatalog.findRecipe(asrId, customs)?.let { recipe ->
+            env["SUBCOLAB_ASR_RECIPE_JSON"] = recipeJson.encodeToString(
+                com.subcolab.android.model.ColabModelRecipe.serializer(),
+                recipe,
+            )
+        }
+        AiModelCatalog.findRecipe(effTransId, customs)?.let { recipe ->
+            env["SUBCOLAB_TRANSLATE_RECIPE_JSON"] = recipeJson.encodeToString(
+                com.subcolab.android.model.ColabModelRecipe.serializer(),
+                recipe,
+            )
+        }
+        return env
+    }
 
     private fun applyTransferProgress(
         jobToken: Long,
@@ -388,6 +433,179 @@ class SubcolabCoordinator(
         }.onFailure { err ->
             AppLogger.w(TAG, "importSharedOrLocalAudioTrack failed: ${err.message}", err)
         }.getOrNull()
+    }
+
+    /**
+     * Imports a local or externally opened video directly into SUBCOLAB's Videos tab library
+     * without forcing translation or subtitle generation.
+     */
+    fun importLocalVideoToLibrary(uri: Uri): SavedPack? {
+        return runCatching {
+            val persistOk = runCatching {
+                appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                true
+            }.getOrDefault(false)
+
+            val uriStr = uri.toString()
+            val authority = uri.authority?.lowercase().orEmpty()
+            val isMediaStore = authority == "media"
+            val looksTransient = authority.contains("drive") ||
+                authority.contains("messenger") ||
+                authority.contains("facebook") ||
+                authority.contains("whatsapp") ||
+                authority.contains("telegram") ||
+                authority.contains("mms") ||
+                (!persistOk && !isMediaStore && uri.scheme.equals("content", ignoreCase = true))
+
+            var stagedFile: File? = null
+            if (looksTransient || !isVideoSourcePlayable(uriStr)) {
+                stagedFile = runCatching {
+                    LocalAudioExtractor.stageUriToPrivateMediaFile(
+                        context = appContext,
+                        uri = uri,
+                        destDir = privateStateStore.sharedMediaDir,
+                    )
+                }.getOrNull()
+            }
+
+            val probeUri = stagedFile?.let { Uri.fromFile(it) } ?: uri
+            val probe = LocalAudioExtractor.inspectLocalMediaUri(appContext, probeUri)
+            val slug = LocalAudioExtractor.buildTitleSlug(probe.displayName)
+
+            val canonicalKey = stagedFile?.absolutePath ?: uriStr
+            val digestHex = MessageDigest.getInstance("SHA-256")
+                .digest(canonicalKey.toByteArray(Charsets.UTF_8))
+                .take(5)
+                .joinToString("") { "%02x".format(it) }
+            val packId = "loc_$digestHex"
+
+            val existing = _state.value.savedPacks.firstOrNull {
+                !it.isHiddenInVault && (
+                    it.effectiveId == packId ||
+                        (it.isLocalVideo && (it.sourceUrl == uriStr || it.mp4UriString == uriStr ||
+                            (stagedFile != null && it.internalVideoPath == stagedFile.absolutePath)))
+                    )
+            }
+            val finalPackId = existing?.effectiveId ?: packId
+            val resolvedUri = if (stagedFile != null && !persistOk) {
+                Uri.fromFile(stagedFile).toString()
+            } else {
+                uriStr
+            }
+
+            val thumbPath = ThumbnailHelper.resolveOrCreateThumbnail(
+                context = appContext,
+                packId = finalPackId,
+                storedPath = existing?.thumbnailPath,
+                thumbnailUrl = null,
+                sourceUrl = resolvedUri,
+                mp4UriString = resolvedUri.takeIf { it.startsWith("content://") },
+                internalVideoPath = stagedFile?.absolutePath ?: existing?.internalVideoPath,
+            )
+
+            val pack = (existing ?: SavedPack(
+                id = finalPackId,
+                titleSlug = slug,
+                folderName = MediaStoreSaver.buildShortFolderName(slug),
+                sourceUrl = resolvedUri,
+                sourceLang = settingsRepo.settings.value.defaultSourceLang.ifBlank { "auto" },
+                isLocalVideo = true,
+                createdAtMs = System.currentTimeMillis(),
+            )).copy(
+                titleSlug = existing?.titleSlug?.takeIf { it.isNotBlank() } ?: slug,
+                isLocalVideo = true,
+                mp4UriString = resolvedUri.takeIf { it.startsWith("content://") } ?: existing?.mp4UriString,
+                internalVideoPath = stagedFile?.absolutePath ?: existing?.internalVideoPath,
+                mp4DisplayPath = existing?.mp4DisplayPath ?: probe.displayName,
+                originalPublicUri = uriStr,
+                originalDisplayName = probe.displayName,
+                originalMimeType = probe.mimeType,
+                durationMs = if (probe.durationMs > 0L) probe.durationMs else (existing?.durationMs ?: 0L),
+                thumbnailPath = thumbPath ?: existing?.thumbnailPath,
+                isCancelled = false,
+                isError = false,
+                errorSummary = null,
+                createdAtMs = System.currentTimeMillis(),
+            )
+            upsertSavedPack(pack)
+            persistSession()
+            AppLogger.i(TAG, "Imported local video directly into Videos tab: ${pack.displayName} (id=${pack.effectiveId})")
+            pack
+        }.onFailure { err ->
+            AppLogger.w(TAG, "importLocalVideoToLibrary failed: ${err.message}", err)
+        }.getOrNull()
+    }
+
+    suspend fun extractAudioFromVideoPack(packId: String): Result<SavedPack> = withContext(Dispatchers.IO) {
+        val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId }
+            ?: return@withContext Result.failure(IllegalArgumentException("Video pack not found."))
+        if (pack.isHiddenInVault && !hiddenVaultManager.isVaultUnlocked.value) {
+            return@withContext Result.failure(IllegalStateException("Unlock Hidden Video Vault first."))
+        }
+        val cacheDir = File(appContext.cacheDir, "extract_audio_$packId").apply { mkdirs() }
+        var tempAudio: File? = null
+        try {
+            val extracted = when {
+                pack.isHiddenInVault && !pack.vaultVideoPath.isNullOrBlank() && File(pack.vaultVideoPath).exists() -> {
+                    LocalAudioExtractor.extractAudioFromFile(appContext, File(pack.vaultVideoPath), cacheDir)
+                }
+                !pack.mp4UriString.isNullOrBlank() && isVideoSourcePlayable(pack.mp4UriString) -> {
+                    LocalAudioExtractor.extractAudioForColab(appContext, Uri.parse(pack.mp4UriString), cacheDir).audioFile
+                }
+                !pack.internalVideoPath.isNullOrBlank() && File(pack.internalVideoPath).exists() -> {
+                    LocalAudioExtractor.extractAudioFromFile(appContext, File(pack.internalVideoPath), cacheDir)
+                }
+                pack.isLocalVideo && isVideoSourcePlayable(pack.sourceUrl) -> {
+                    LocalAudioExtractor.extractAudioForColab(appContext, Uri.parse(pack.sourceUrl), cacheDir).audioFile
+                }
+                else -> throw IllegalStateException("Local video file could not be read.")
+            }
+            tempAudio = LocalAudioExtractor.assertAudioOnlyFileForColab(extracted)
+            val ext = tempAudio.extension.lowercase().ifBlank { "m4a" }
+            val stem = MediaStoreSaver.sanitizeFileStem(pack.displayName)
+
+            val updatedPack = if (pack.isHiddenInVault) {
+                val destInternal = File(packDir(packId), "$stem.$ext")
+                tempAudio.copyTo(destInternal, overwrite = true)
+                pack.copy(
+                    internalAudioPath = destInternal.absolutePath,
+                    audioDisplayPath = destInternal.name,
+                    audioExt = ext,
+                    audioQualityLabel = "Extracted ${ext.uppercase()}",
+                )
+            } else {
+                val mime = if (ext == "webm" || ext == "opus") "audio/ogg" else "audio/mp4"
+                val saved = MediaStoreSaver.saveAudioFile(
+                    context = appContext,
+                    sourceFile = tempAudio,
+                    fileName = "$stem.$ext",
+                    mimeType = mime,
+                    subfolder = "",
+                    overwriteExisting = false,
+                )
+                val fallbackInternal = if (saved?.uriString == null) {
+                    File(packDir(packId), "$stem.$ext").also { tempAudio.copyTo(it, overwrite = true) }.absolutePath
+                } else null
+                pack.copy(
+                    audioUriString = saved?.uriString ?: pack.audioUriString,
+                    audioDisplayPath = saved?.displayPath ?: "$stem.$ext",
+                    internalAudioPath = fallbackInternal ?: pack.internalAudioPath,
+                    audioExt = ext,
+                    audioQualityLabel = "Extracted ${ext.uppercase()}",
+                )
+            }
+            upsertSavedPack(updatedPack)
+            persistSession()
+            Result.success(updatedPack)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppLogger.w(TAG, "extractAudioFromVideoPack failed: ${t.message}", t)
+            Result.failure(t)
+        } finally {
+            runCatching { tempAudio?.delete() }
+            runCatching { cacheDir.deleteRecursively() }
+        }
     }
 
     private fun replaceLiveStreamProxy(newProxy: StreamExtractor.LoopbackMediaProxy?) {
@@ -834,20 +1052,34 @@ class SubcolabCoordinator(
         val clampedHeight = videoMaxHeight.coerceIn(360, 1080)
 
         val settings = settingsRepo.settings.value
+        val customs = privateStateStore.customModels.value
         val normalizedLang = sourceLang.ifBlank { "auto" }
+        val defaultAsr = settings.transcribeModelId.ifBlank {
+            AiModelCatalog.normalizeAsrModelId(settings.modelId, customs)
+        }
+        val defaultTrans = AiModelCatalog.normalizeTranslateModelId(settings.translateModelId, customs)
         val resolvedOptions = (subtitleOptions ?: SubtitleRetranslateOptions(
             sourceLang = normalizedLang,
             cleanAudio = settings.cleanAudio,
-            vocalBoost = false,
-            includeOriginal = false,
+            vocalBoost = settings.defaultVocalBoost,
+            includeOriginal = settings.defaultIncludeOriginalSubs,
             modelId = WhisperModels.normalize(settings.modelId),
-            beamSize = 5,
+            beamSize = if (settings.defaultHighPrecisionBeam) 8 else 5,
             qualityMode = settings.subtitleQualityMode,
-        )).let {
-            it.copy(
+            transcribeModelId = defaultAsr,
+            translateModelId = defaultTrans,
+        )).let { opts ->
+            val asr = opts.effectiveTranscribeModelId(customs)
+            val trans = AiModelCatalog.normalizeTranslateModelId(
+                opts.translateModelId.ifBlank { defaultTrans },
+                customs,
+            )
+            opts.copy(
                 sourceLang = normalizedLang,
-                modelId = WhisperModels.normalize(it.modelId),
-                beamSize = it.beamSize.coerceIn(1, 10),
+                modelId = WhisperModels.normalize(AiModelCatalog.toWorkerFasterWhisperArg(asr)),
+                transcribeModelId = asr,
+                translateModelId = trans,
+                beamSize = opts.beamSize.coerceIn(1, 10),
             )
         }
 
@@ -1454,47 +1686,51 @@ class SubcolabCoordinator(
         if (cleanStem.isBlank()) return false
         val newSlug = cleanStem.replace(' ', '_')
 
-        val renamedMp4 = if (!pack.mp4UriString.isNullOrBlank() || !pack.mp4DisplayPath.isNullOrBlank()) {
-            MediaStoreSaver.renameSavedEntry(
-                context = appContext,
-                uriString = pack.mp4UriString,
-                displayPath = pack.mp4DisplayPath,
-                newFileName = "$cleanStem.mp4",
-            )
+        val renamedMp4 = if (!pack.isHiddenInVault && (!pack.mp4UriString.isNullOrBlank() || !pack.mp4DisplayPath.isNullOrBlank())) {
+            runCatching {
+                MediaStoreSaver.renameSavedEntry(
+                    context = appContext,
+                    uriString = pack.mp4UriString,
+                    displayPath = pack.mp4DisplayPath,
+                    newFileName = "$cleanStem.mp4",
+                )
+            }.getOrNull()
         } else null
 
         val renamedAudio = if (!pack.audioUriString.isNullOrBlank() || !pack.audioDisplayPath.isNullOrBlank()) {
             val ext = pack.audioExt?.takeIf { it.isNotBlank() }
                 ?: pack.audioDisplayPath?.substringAfterLast('.', "")?.takeIf { it.isNotBlank() }
                 ?: "opus"
-            MediaStoreSaver.renameSavedEntry(
-                context = appContext,
-                uriString = pack.audioUriString,
-                displayPath = pack.audioDisplayPath,
-                newFileName = "$cleanStem.$ext",
-                newTitle = cleanStem,
-            )
+            runCatching {
+                MediaStoreSaver.renameSavedEntry(
+                    context = appContext,
+                    uriString = pack.audioUriString,
+                    displayPath = pack.audioDisplayPath,
+                    newFileName = "$cleanStem.$ext",
+                    newTitle = cleanStem,
+                )
+            }.getOrNull()
         } else null
 
         val renamedEnSrt = if (!pack.enSrtUriString.isNullOrBlank() || !pack.srtDisplayPath.isNullOrBlank()) {
-            MediaStoreSaver.renameSavedEntry(appContext, pack.enSrtUriString, pack.srtDisplayPath, "$cleanStem.en.srt")
+            runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.enSrtUriString, pack.srtDisplayPath, "$cleanStem.en.srt") }.getOrNull()
         } else null
         val renamedEnAss = if (!pack.enAssUriString.isNullOrBlank()) {
-            MediaStoreSaver.renameSavedEntry(appContext, pack.enAssUriString, null, "$cleanStem.en.ass")
+            runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.enAssUriString, null, "$cleanStem.en.ass") }.getOrNull()
         } else null
         val renamedEnVtt = if (!pack.enVttUriString.isNullOrBlank()) {
-            MediaStoreSaver.renameSavedEntry(appContext, pack.enVttUriString, null, "$cleanStem.en.vtt")
+            runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.enVttUriString, null, "$cleanStem.en.vtt") }.getOrNull()
         } else null
 
         val origCode = pack.detectedLang?.lowercase()?.takeIf { it.isNotBlank() && it != "auto" && it != "en" } ?: "orig"
         val renamedOrigSrt = if (!pack.origSrtUriString.isNullOrBlank() || !pack.origSrtDisplayPath.isNullOrBlank()) {
-            MediaStoreSaver.renameSavedEntry(appContext, pack.origSrtUriString, pack.origSrtDisplayPath, "$cleanStem.$origCode.srt")
+            runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.origSrtUriString, pack.origSrtDisplayPath, "$cleanStem.$origCode.srt") }.getOrNull()
         } else null
         val renamedOrigAss = if (!pack.origAssUriString.isNullOrBlank()) {
-            MediaStoreSaver.renameSavedEntry(appContext, pack.origAssUriString, null, "$cleanStem.$origCode.ass")
+            runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.origAssUriString, null, "$cleanStem.$origCode.ass") }.getOrNull()
         } else null
         val renamedOrigVtt = if (!pack.origVttUriString.isNullOrBlank()) {
-            MediaStoreSaver.renameSavedEntry(appContext, pack.origVttUriString, null, "$cleanStem.$origCode.vtt")
+            runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.origVttUriString, null, "$cleanStem.$origCode.vtt") }.getOrNull()
         } else null
 
         val updatedPack = pack.copy(
@@ -1673,10 +1909,11 @@ class SubcolabCoordinator(
         options: SubtitleRetranslateOptions,
     ) {
         val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: return
+        if (pack.isHiddenInVault && !hiddenVaultManager.isVaultUnlocked.value) return
 
         AppLogger.i(
             TAG,
-            "Starting background subtitle job: pack=${pack.effectiveFolder} lang=${options.sourceLang} model=${options.modelId} clean=${options.cleanAudio} vocal=${options.vocalBoost} beam=${options.beamSize}",
+            "Starting background subtitle job: pack=${pack.effectiveFolder} lang=${options.sourceLang} asr=${options.effectiveTranscribeModelId(privateStateStore.customModels.value)} trans=${options.translateModelId} clean=${options.cleanAudio} vocal=${options.vocalBoost} beam=${options.beamSize}",
         )
         startForegroundServiceSafe()
 
@@ -1687,13 +1924,93 @@ class SubcolabCoordinator(
         }
     }
 
+    suspend fun hideVideoPackToVault(packId: String): Result<VaultHideOutcome> = withContext(Dispatchers.IO) {
+        val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId }
+            ?: return@withContext Result.failure(IllegalArgumentException("Video pack not found."))
+        return@withContext runCatching {
+            val outcome = hiddenVaultManager.movePackToVault(pack)
+            val hiddenPack = pack.copy(
+                isHiddenInVault = true,
+                vaultId = outcome.vaultId,
+                vaultVideoPath = outcome.vaultVideoPath,
+                vaultSubtitlePaths = outcome.vaultSubtitlePaths,
+                originalPublicUri = outcome.originalPublicUri,
+                originalDisplayName = outcome.originalDisplayName,
+                originalMimeType = outcome.originalMimeType,
+                sourceUrl = if (pack.isLocalVideo) outcome.vaultVideoPath else pack.sourceUrl,
+                mp4DisplayPath = null,
+                mp4UriString = null,
+                internalVideoPath = null,
+                srtDisplayPath = null,
+                enSrtUriString = null,
+                enAssUriString = null,
+                enVttUriString = null,
+                origSrtDisplayPath = null,
+                origSrtUriString = null,
+                origAssUriString = null,
+                origVttUriString = null,
+                isCancelled = false,
+                isError = false,
+            )
+            upsertSavedPack(hiddenPack)
+            mutateState { cur ->
+                val activeWasHidden = cur.activePackId == packId ||
+                    (cur.playableVideoSource != null && cur.playableVideoSource == pack.mp4UriString)
+                if (activeWasHidden && !hiddenVaultManager.isVaultUnlocked.value) {
+                    cur.copy(playableVideoSource = null, isPlayerReady = false, activePackId = null)
+                } else cur
+            }
+            persistSession()
+            AppLogger.i(TAG, "Moved video pack ${pack.effectiveFolder} to encrypted Hidden Vault (${outcome.vaultId})")
+            outcome
+        }
+    }
+
+    suspend fun unhideVideoPackFromVault(packId: String): Result<SavedPack> = withContext(Dispatchers.IO) {
+        val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId }
+            ?: return@withContext Result.failure(IllegalArgumentException("Hidden video pack not found."))
+        if (!hiddenVaultManager.isVaultUnlocked.value) {
+            return@withContext Result.failure(IllegalStateException("Unlock Hidden Video Vault before restoring."))
+        }
+        return@withContext runCatching {
+            val restored = hiddenVaultManager.restorePackFromVault(pack)
+            val updatedPack = pack.copy(
+                isHiddenInVault = false,
+                vaultId = null,
+                vaultVideoPath = null,
+                vaultSubtitlePaths = emptyMap(),
+                sourceUrl = if (pack.isLocalVideo) (restored.restoredVideoUri ?: pack.sourceUrl) else pack.sourceUrl,
+                mp4UriString = restored.restoredVideoUri,
+                mp4DisplayPath = restored.restoredVideoDisplayPath,
+                enSrtUriString = restored.restoredEnSrtUri,
+                srtDisplayPath = restored.restoredEnSrtDisplay,
+                origSrtUriString = restored.restoredOrigSrtUri,
+                origSrtDisplayPath = restored.restoredOrigSrtDisplay,
+            )
+            upsertSavedPack(updatedPack)
+            persistSession()
+            AppLogger.i(TAG, "Restored video pack ${pack.effectiveFolder} from Hidden Vault")
+            updatedPack
+        }
+    }
+
     fun openSavedPackInPlayer(packId: String): Boolean {
         val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: return false
-        val videoSrc = pack.mp4UriString?.takeIf { isVideoSourcePlayable(it) }
+        if (pack.isHiddenInVault && !hiddenVaultManager.isVaultUnlocked.value) {
+            AppLogger.w(TAG, "Blocked opening locked hidden vault pack $packId")
+            return false
+        }
+        val vaultVideo = if (pack.isHiddenInVault) {
+            pack.vaultVideoPath?.takeIf { File(it).let { f -> f.exists() && f.length() > 0L } }
+        } else null
+        val videoSrc = vaultVideo
+            ?: pack.mp4UriString?.takeIf { isVideoSourcePlayable(it) }
             ?: pack.internalVideoPath?.takeIf { File(it).let { f -> f.exists() && f.length() > 0L } }
             ?: if (pack.isLocalVideo) pack.sourceUrl.takeIf { isVideoSourcePlayable(it) } else null
-        val audioSrc = pack.audioUriString?.takeIf { isVideoSourcePlayable(it) }
-            ?: pack.internalAudioPath?.takeIf { File(it).let { f -> f.exists() && f.length() > 0L } }
+        val audioSrc = if (pack.isHiddenInVault) null else {
+            pack.audioUriString?.takeIf { isVideoSourcePlayable(it) }
+                ?: pack.internalAudioPath?.takeIf { File(it).let { f -> f.exists() && f.length() > 0L } }
+        }
 
         val mediaSrc = videoSrc ?: audioSrc
         if (mediaSrc == null) {
@@ -1709,8 +2026,10 @@ class SubcolabCoordinator(
         }
 
         val isAudioOnly = videoSrc == null && audioSrc != null
-        val enFile = pack.internalEnSrtPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
-        val origFile = pack.internalOrigSrtPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+        val enFile = (pack.vaultSubtitlePaths["en"]?.takeIf { pack.isHiddenInVault } ?: pack.internalEnSrtPath)
+            ?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+        val origFile = (pack.vaultSubtitlePaths["orig"]?.takeIf { pack.isHiddenInVault } ?: pack.internalOrigSrtPath)
+            ?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
         val coverPath = if (isAudioOnly) {
             ThumbnailHelper.thumbPathIfExists(appContext, pack.effectiveId, pack.thumbnailPath)
         } else null
@@ -1826,6 +2145,7 @@ class SubcolabCoordinator(
 
             pack.internalVideoPath?.let { runCatching { File(it).delete() } }
             pack.internalAudioPath?.let { runCatching { File(it).delete() } }
+            hiddenVaultManager.deleteVaultStorage(pack.vaultId, pack.vaultVideoPath)
             ThumbnailHelper.deleteThumbnail(appContext, packId, pack.thumbnailPath)
             runCatching { packDir(packId).deleteRecursively() }
         }
@@ -2641,6 +2961,7 @@ class SubcolabCoordinator(
         jobToken: Long,
         resolvedStream: ResolvedStreamInfo,
         sourceLang: String,
+        blockGtxTranslation: Boolean = false,
     ): Boolean {
         val strategy = StreamExtractor.selectSubtitleStrategy(resolvedStream.manualSubtitles, sourceLang)
         when (strategy) {
@@ -2679,6 +3000,10 @@ class SubcolabCoordinator(
                 return true
             }
             is SubtitleStrategy.TranslateManualSubtitles -> {
+                if (blockGtxTranslation) {
+                    appendLog("Strict Uncensored Local mode: skipping Google GTX translation for manual captions.")
+                    return false
+                }
                 val track = strategy.track
                 val srcCode = strategy.sourceLang
                 mutateState {
@@ -2776,6 +3101,7 @@ class SubcolabCoordinator(
                 shouldSendEof = allChunksQueued
             }
             for (item in snapshot) {
+                LocalAudioExtractor.assertAudioOnlyFileForColab(item.audioFile)
                 colabClient.uploadFile(session, item.audioFile, "$remoteQueueDir/${item.audioFile.name}")
                 colabClient.uploadText(session, item.readyJson, "$remoteQueueDir/${item.readyName}")
             }
@@ -2796,6 +3122,7 @@ class SubcolabCoordinator(
             }
             if (sessionToUpload != null) {
                 runCatching {
+                    LocalAudioExtractor.assertAudioOnlyFileForColab(item.audioFile)
                     colabClient.uploadFile(sessionToUpload, item.audioFile, "$remoteQueueDir/${item.audioFile.name}")
                     colabClient.uploadText(sessionToUpload, item.readyJson, "$remoteQueueDir/${item.readyName}")
                 }.onFailure { upErr ->
@@ -2932,6 +3259,7 @@ class SubcolabCoordinator(
         maxHeight: Int,
         holders: Mp4SaveHolders,
         allowLiveAndSmartSubs: Boolean = true,
+        blockGtxTranslation: Boolean = false,
     ): Triple<ResolvedStreamInfo?, String?, Boolean> {
         val resolvedStream = if (isWatchNow && cachedPlayableSource == null && allowLiveAndSmartSubs) {
             streamExtractor.resolveStreamInfo(
@@ -2988,7 +3316,7 @@ class SubcolabCoordinator(
         }
 
         val smartSubtitlesApplied = if (allowLiveAndSmartSubs && !canReuseSubtitles && !isResuming && resolvedStream != null && resolvedStream.manualSubtitles.isNotEmpty()) {
-            runCatching { trySmartManualSubtitles(jobToken, resolvedStream, sourceLang) }
+            runCatching { trySmartManualSubtitles(jobToken, resolvedStream, sourceLang, blockGtxTranslation = blockGtxTranslation) }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
                     AppLogger.w(TAG, "Smart subtitle check failed (${err.message}); falling back to Whisper GPU.")
@@ -3042,23 +3370,27 @@ class SubcolabCoordinator(
         }
         if (fetchedAudio.isSuccess) {
             val compactAudio = fetchedAudio.getOrThrow()
-            runUnifiedSubtitleTranslation(
-                jobToken = jobToken,
-                cleanUrl = cleanUrl,
-                sourceLang = sourceLang,
-                videoTitleHint = resolvedTitleHint ?: _state.value.titleSlug,
-                initialLocalAudioFile = compactAudio,
-                prewarmedRuntimeDeferred = prewarmedRuntimeDeferred,
-                allowPhoneRelayFallback = true,
-                skipColabYouTube = isYouTube,
-                options = subtitleOptions.copy(
+            try {
+                runUnifiedSubtitleTranslation(
+                    jobToken = jobToken,
+                    cleanUrl = cleanUrl,
                     sourceLang = sourceLang,
-                    modelId = WhisperModels.normalize(subtitleOptions.modelId),
-                ),
-                silentBackground = false,
-                resumeFromSec = effectiveResumeSec,
-                durationSecHint = estDurationSec,
-            )
+                    videoTitleHint = resolvedTitleHint ?: _state.value.titleSlug,
+                    initialLocalAudioFile = compactAudio,
+                    prewarmedRuntimeDeferred = prewarmedRuntimeDeferred,
+                    allowPhoneRelayFallback = true,
+                    skipColabYouTube = isYouTube,
+                    options = subtitleOptions.copy(
+                        sourceLang = sourceLang,
+                        modelId = WhisperModels.normalize(subtitleOptions.modelId),
+                    ),
+                    silentBackground = false,
+                    resumeFromSec = effectiveResumeSec,
+                    durationSecHint = estDurationSec,
+                )
+            } finally {
+                runCatching { compactAudio.delete() }
+            }
             return localLiveVideoUrl
         }
         val err = fetchedAudio.exceptionOrNull()!!
@@ -3127,7 +3459,9 @@ class SubcolabCoordinator(
             "SUBCOLAB_JOB_ID" to packId,
             "SUBCOLAB_TOTAL_DURATION_SEC" to resolvedStream.durationSec.toInt().toString(),
             "SUBCOLAB_RESUME_SEC" to String.format(Locale.US, "%.2f", effectiveResumeSec),
-        )
+        ).apply {
+            putAll(buildWorkerModelEnvVars(subtitleOptions))
+        }
         resolvedTitleHint?.takeIf { it.isNotBlank() }?.let {
             chunkStreamEnv["SUBCOLAB_VIDEO_TITLE"] = it
         }
@@ -3322,7 +3656,9 @@ class SubcolabCoordinator(
             "SUBCOLAB_CHUNK_SEC" to "45",
             "SUBCOLAB_JOB_ID" to packId,
             "SUBCOLAB_RESUME_SEC" to String.format(Locale.US, "%.2f", effectiveResumeSec),
-        )
+        ).apply {
+            putAll(buildWorkerModelEnvVars(subtitleOptions))
+        }
         resolvedTitleHint?.takeIf { it.isNotBlank() }?.let {
             colabStreamEnv["SUBCOLAB_VIDEO_TITLE"] = it
         }
@@ -3641,8 +3977,9 @@ class SubcolabCoordinator(
         }
 
         if (!skipWhisperSubtitles) {
+            var preparedLocalAudio: File? = null
             try {
-                val preparedLocalAudio: File? = if (needPhoneRelayAudio) {
+                preparedLocalAudio = if (needPhoneRelayAudio) {
                     mutateState {
                         it.copy(
                             translationProgressText = if (useGeminiForJob) {
@@ -3682,6 +4019,8 @@ class SubcolabCoordinator(
                 streamExtractor.cancelProcess("save_mp4")
                 streamExtractor.cancelProcess("relay_audio")
                 throw t
+            } finally {
+                runCatching { preparedLocalAudio?.delete() }
             }
         }
 
@@ -4039,11 +4378,17 @@ class SubcolabCoordinator(
             resumeFromSec = effectiveResumeSec,
         )
 
+        val customs = privateStateStore.customModels.value
         val mightUseGeminiUpfront = subtitleEngineRouter != null &&
             !canReuseSubtitles &&
             !settings.useCustomTunnel &&
-            settings.processingEngine != ProcessingEngine.COLAB_ONLY &&
-            !settingsRepo.getGeminiApiKey().isNullOrBlank()
+            SubtitleEngineRouter.shouldUseGeminiForSettings(
+                settings = settings,
+                apiKey = settingsRepo.getGeminiApiKey(),
+                durationSec = 0.0,
+                customModels = customs,
+                optionsOverride = subtitleOptions,
+            )
 
         assertJobCurrent(jobToken)
         mutateState {
@@ -4195,7 +4540,8 @@ class SubcolabCoordinator(
             clipSection = clipSection,
         )
 
-        val localTempMp4 = File(appContext.cacheDir, "subcolab_pack_${prep.packId}.mp4")
+        val mp4WorkDir = File(appContext.cacheDir, "dl_mp4_${prep.packId}").apply { mkdirs() }
+        val localTempMp4 = File(mp4WorkDir, "subcolab_pack_${prep.packId}.mp4")
         val audioWorkDir = File(appContext.cacheDir, "relay_${prep.packId}").apply { mkdirs() }
         val chunksDir = File(appContext.cacheDir, "chunks_${prep.packId}")
         val holders = Mp4SaveHolders(resolvedThumbUrl = prep.existingPack?.thumbnailUrl)
@@ -4203,6 +4549,22 @@ class SubcolabCoordinator(
         var subtitlesFinishedOk = prep.canReuseSubtitles
 
         try {
+            val customs = privateStateStore.customModels.value
+            val selectedAsrId = subtitleOptions.effectiveTranscribeModelId(customs)
+            val selectedEffTransId = AiModelCatalog.resolveEffectiveTranslateModelId(
+                asrModelId = selectedAsrId,
+                requestedTranslateModelId = subtitleOptions.translateModelId,
+                customModels = customs,
+            )
+            val blockGtxTranslation = SubtitleEngineRouter.isStrictUncensoredLocalBlockingGemini(
+                settings = settings,
+                asrModelId = selectedAsrId,
+                translateModelId = selectedEffTransId,
+                customModels = customs,
+            )
+            val supportsStreamingChunks = AiModelCatalog.isFasterWhisperAdapter(selectedAsrId, customs) &&
+                selectedEffTransId == AiModelCatalog.BUILT_IN_TRANSLATE_ID
+
             var prewarmedRuntimeDeferred: Deferred<Result<ColabRuntimeSession>>? =
                 if (!prep.canReuseSubtitles && !settings.useCustomTunnel && !prep.useGeminiForJob) {
                     launchPrewarmRuntimeDeferred(jobToken, scope)
@@ -4221,6 +4583,7 @@ class SubcolabCoordinator(
                 maxHeight = clampedHeight,
                 holders = holders,
                 allowLiveAndSmartSubs = !isClipped,
+                blockGtxTranslation = blockGtxTranslation,
             )
             val skipWhisperSubtitles = prep.canReuseSubtitles || smartSubtitlesApplied
             val estDurationSec = resolvedStream?.durationSec?.takeIf { it > 0.0 } ?: prep.estDurationSec
@@ -4228,7 +4591,13 @@ class SubcolabCoordinator(
             val useGeminiForJob = subtitleEngineRouter != null &&
                 !skipWhisperSubtitles &&
                 !settings.useCustomTunnel &&
-                SubtitleEngineRouter.shouldUseGeminiForSettings(settings, apiKeyNow, estDurationSec)
+                SubtitleEngineRouter.shouldUseGeminiForSettings(
+                    settings = settings,
+                    apiKey = apiKeyNow,
+                    durationSec = estDurationSec,
+                    customModels = customs,
+                    optionsOverride = subtitleOptions,
+                )
 
             if (!useGeminiForJob && prewarmedRuntimeDeferred == null && !skipWhisperSubtitles && !settings.useCustomTunnel) {
                 prewarmedRuntimeDeferred = launchPrewarmRuntimeDeferred(jobToken, scope)
@@ -4267,7 +4636,8 @@ class SubcolabCoordinator(
                     !skipWhisperSubtitles &&
                     !settings.useCustomTunnel &&
                     prep.cachedPlayableSource == null &&
-                    resolvedStream != null
+                    resolvedStream != null &&
+                    supportsStreamingChunks
 
                 when {
                     !isClipped && smartSubtitlesApplied && isWatchNow && resolvedStream != null && prep.cachedPlayableSource == null -> {
@@ -4306,11 +4676,11 @@ class SubcolabCoordinator(
                             subtitlesFinishedOk = true
                             finalVideoSource = outcome.finalVideoSource
                         } else {
-                            tryColabChunkStream = outcome.tryColabChunkStream
-                            chunkStreamingFallbackNeeded = outcome.needsStandardFallback
+                            tryColabChunkStream = outcome.tryColabChunkStream && supportsStreamingChunks
+                            chunkStreamingFallbackNeeded = outcome.needsStandardFallback || !tryColabChunkStream
                         }
                     }
-                    !isClipped && isWatchNow && !skipWhisperSubtitles && !settings.useCustomTunnel && prep.cachedPlayableSource == null && !isYouTube -> {
+                    !isClipped && isWatchNow && !skipWhisperSubtitles && !settings.useCustomTunnel && prep.cachedPlayableSource == null && !isYouTube && supportsStreamingChunks -> {
                         tryColabChunkStream = true
                     }
                     !smartSubtitlesApplied -> {
@@ -4386,9 +4756,8 @@ class SubcolabCoordinator(
                 queueId = queueId,
             )
         } catch (ce: CancellationException) {
-            if (!chunksDirScheduledForDeferredDelete && chunksDir.exists()) {
-                scheduleChunksDirCleanup(chunksDir)
-            }
+            chunksDirScheduledForDeferredDelete = true
+            runCatching { chunksDir.deleteRecursively() }
             throw ce
         } catch (t: Throwable) {
             if (subtitlesFinishedOk) {
@@ -4404,7 +4773,8 @@ class SubcolabCoordinator(
             }
             handlePipelineFailure(jobToken, t, fromExternalShare)
         } finally {
-            runCatching { localTempMp4.delete() }
+            runCatching { TempCacheSweeper.cleanupPartialDownloadSiblings(localTempMp4, deleteTargetToo = true) }
+            runCatching { mp4WorkDir.deleteRecursively() }
             runCatching { audioWorkDir.deleteRecursively() }
             if (!chunksDirScheduledForDeferredDelete && chunksDir.exists()) {
                 scheduleChunksDirCleanup(chunksDir)
@@ -4489,10 +4859,10 @@ class SubcolabCoordinator(
         persistSession(wasCompletedOverride = false)
         updateNotification("SUBCOLAB — Local Video", "Extracting audio from $initialName...", ongoing = true)
 
+        val localDir = File(appContext.cacheDir, "local_audio_$packId").apply { mkdirs() }
         var extractedAudioFile: File? = null
         try {
             val probeDurationSec = LocalAudioExtractor.inspectLocalMediaUri(appContext, uri).durationMs / 1000.0
-            val localDir = File(appContext.cacheDir, "local_audio")
             val extracted = LocalAudioExtractor.extractAudioForColab(
                 context = appContext,
                 uri = uri,
@@ -4512,21 +4882,31 @@ class SubcolabCoordinator(
                 )
             }
 
+            val customs = privateStateStore.customModels.value
+            val defaultAsr = settings.transcribeModelId.ifBlank { AiModelCatalog.normalizeAsrModelId(settings.modelId, customs) }
+            val defaultTrans = AiModelCatalog.normalizeTranslateModelId(settings.translateModelId, customs)
             val resolvedLocalOptions = (subtitleOptions ?: SubtitleRetranslateOptions(
                 sourceLang = sourceLang,
                 cleanAudio = settings.cleanAudio,
                 vocalBoost = settings.defaultVocalBoost,
                 includeOriginal = settings.defaultIncludeOriginalSubs,
-                modelId = settings.modelId.ifBlank { "large-v3" },
+                modelId = WhisperModels.normalize(settings.modelId),
                 beamSize = if (settings.defaultHighPrecisionBeam) 8 else 5,
                 initialPrompt = "",
                 qualityMode = qualityMode,
-            )).copy(
-                sourceLang = sourceLang,
-                modelId = subtitleOptions?.modelId?.ifBlank { settings.modelId.ifBlank { "large-v3" } }
-                    ?: settings.modelId.ifBlank { "large-v3" },
-                qualityMode = qualityMode,
-            )
+                transcribeModelId = defaultAsr,
+                translateModelId = defaultTrans,
+            )).let { opts ->
+                val asr = opts.effectiveTranscribeModelId(customs)
+                val trans = AiModelCatalog.normalizeTranslateModelId(opts.translateModelId.ifBlank { defaultTrans }, customs)
+                opts.copy(
+                    sourceLang = sourceLang,
+                    modelId = WhisperModels.normalize(AiModelCatalog.toWorkerFasterWhisperArg(asr)),
+                    transcribeModelId = asr,
+                    translateModelId = trans,
+                    qualityMode = qualityMode,
+                )
+            }
 
             runUnifiedSubtitleTranslation(
                 jobToken = jobToken,
@@ -4636,6 +5016,7 @@ class SubcolabCoordinator(
             handlePipelineFailure(jobToken, t, fromExternalShare = false)
         } finally {
             runCatching { extractedAudioFile?.delete() }
+            runCatching { localDir.deleteRecursively() }
             if (isJobCurrent(jobToken)) {
                 activeJob = null
                 startNextQueuedJobIfAny(jobToken, null)
@@ -4650,7 +5031,8 @@ class SubcolabCoordinator(
     ) {
         val packId = pack.effectiveId
         val folder = pack.effectiveFolder
-        val tempMp4 = File(appContext.cacheDir, "subcolab_pack_${packId}_redl.mp4")
+        val mp4WorkDir = File(appContext.cacheDir, "redl_mp4_$packId").apply { mkdirs() }
+        val tempMp4 = File(mp4WorkDir, "subcolab_pack_${packId}_redl.mp4")
 
         mutateState {
             it.copy(
@@ -4763,7 +5145,8 @@ class SubcolabCoordinator(
         } catch (t: Throwable) {
             handlePipelineFailure(jobToken, t, fromExternalShare = false)
         } finally {
-            runCatching { tempMp4.delete() }
+            runCatching { TempCacheSweeper.cleanupPartialDownloadSiblings(tempMp4, deleteTargetToo = true) }
+            runCatching { mp4WorkDir.deleteRecursively() }
             if (isJobCurrent(jobToken)) {
                 activeJob = null
                 startNextQueuedJobIfAny(jobToken, null)
@@ -5556,10 +5939,13 @@ class SubcolabCoordinator(
         var tempAudioFile: File? = null
 
         try {
-            // Prefer extracting audio directly from the already-downloaded video on phone!
+            // Prefer extracting audio directly from the already-downloaded or vaulted video on phone!
             val playableLocalUri = pack.mp4UriString?.takeIf { isVideoSourcePlayable(it) }
-                ?: if (pack.isLocalVideo) pack.sourceUrl.takeIf { isVideoSourcePlayable(it) } else null
+                ?: if (pack.isLocalVideo && !pack.isHiddenInVault) pack.sourceUrl.takeIf { isVideoSourcePlayable(it) } else null
             val internalFile = pack.internalVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+            val vaultFile = if (pack.isHiddenInVault && hiddenVaultManager.isVaultUnlocked.value) {
+                pack.vaultVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+            } else null
 
             if (playableLocalUri != null) {
                 val extracted = LocalAudioExtractor.extractAudioForColab(
@@ -5575,6 +5961,8 @@ class SubcolabCoordinator(
                 tempAudioFile = extracted.audioFile
             } else if (internalFile != null) {
                 tempAudioFile = LocalAudioExtractor.extractAudioFromFile(appContext, internalFile, localDir)
+            } else if (vaultFile != null) {
+                tempAudioFile = LocalAudioExtractor.extractAudioFromFile(appContext, vaultFile, localDir)
             } else if (!pack.isLocalVideo && UrlUnwrapper.isValidVideoUrl(pack.sourceUrl)) {
                 val isYt = streamExtractor.isYouTubeUrl(pack.sourceUrl)
                 val settingsNow = settingsRepo.settings.value
@@ -5584,6 +5972,8 @@ class SubcolabCoordinator(
                         settingsNow,
                         settingsRepo.getGeminiApiKey(),
                         (pack.durationMs / 1000.0).coerceAtLeast(0.0),
+                        customModels = privateStateStore.customModels.value,
+                        optionsOverride = options,
                     )
                 if (isYt || wantsGeminiHere) {
                     mutateState {
@@ -5711,12 +6101,19 @@ class SubcolabCoordinator(
     ) {
         val router = subtitleEngineRouter
         val settings = settingsRepo.settings.value
+        val customs = privateStateStore.customModels.value
         val apiKey = settingsRepo.getGeminiApiKey()
         val hasAudio = initialLocalAudioFile != null && initialLocalAudioFile.exists() && initialLocalAudioFile.length() > 0L
         val wantsGemini = router != null &&
             hasAudio &&
             !settings.useCustomTunnel &&
-            SubtitleEngineRouter.shouldUseGeminiForSettings(settings, apiKey, durationSecHint)
+            SubtitleEngineRouter.shouldUseGeminiForSettings(
+                settings = settings,
+                apiKey = apiKey,
+                durationSec = durationSecHint,
+                customModels = customs,
+                optionsOverride = options,
+            )
 
         if (!wantsGemini) {
             runWhisperTranslation(
@@ -5740,6 +6137,8 @@ class SubcolabCoordinator(
             settings = settings,
             apiKey = apiKey,
             hasWarmColabSession = colabClient.activeSession != null,
+            customModels = customs,
+            optionsOverride = options,
         )
 
         try {
@@ -5763,6 +6162,8 @@ class SubcolabCoordinator(
                             vocalBoost = options.vocalBoost,
                             videoTitleHint = videoTitleHint,
                             resumeFromSec = resumeFromSec,
+                            customModels = customs,
+                            optionsOverride = options,
                             onPartialCues = { },
                             onStatus = { msg ->
                                 if (isJobCurrent(jobToken)) appendLog("[WarmRace Gemini] $msg")
@@ -5772,7 +6173,8 @@ class SubcolabCoordinator(
                     runWarmColab = {
                         val runtime = colabClient.activeSession
                             ?: colabClient.ensureWarmT4Runtime { msg -> appendLog("[WarmRace Colab] $msg") }
-                        val remoteRaceAudio = "/content/subcolab_race_${System.currentTimeMillis()}_${initialLocalAudioFile!!.name}"
+                        LocalAudioExtractor.assertAudioOnlyFileForColab(initialLocalAudioFile!!)
+                        val remoteRaceAudio = "/content/subcolab_race_${System.currentTimeMillis()}_${initialLocalAudioFile.name}"
                         colabClient.uploadFile(runtime, initialLocalAudioFile, remoteRaceAudio)
                         try {
                             val workerScript = loadAssetText("colab_worker.py")
@@ -5791,7 +6193,9 @@ class SubcolabCoordinator(
                                 "SUBCOLAB_JOB_ID" to "",
                                 "SUBCOLAB_DOWNLOAD_MP4_ONLY" to "False",
                                 "SUBCOLAB_RESUME_SEC" to String.format(Locale.US, "%.2f", resumeFromSec),
-                            )
+                            ).apply {
+                                putAll(buildWorkerModelEnvVars(options))
+                            }
                             videoTitleHint?.takeIf { it.isNotBlank() }?.let { envVars["SUBCOLAB_VIDEO_TITLE"] = it }
                             colabClient.executeWorkerWithAutoRecover(
                                 workerScript = workerScript,
@@ -5882,6 +6286,8 @@ class SubcolabCoordinator(
                 vocalBoost = options.vocalBoost,
                 videoTitleHint = videoTitleHint,
                 resumeFromSec = resumeFromSec,
+                customModels = customs,
+                optionsOverride = options,
                 onPartialCues = { partial ->
                     assertJobCurrent(jobToken)
                     val merged = (subtitleManager.getSortedCues() + partial)
@@ -6026,6 +6432,7 @@ class SubcolabCoordinator(
         onPrewarmedSession(runtime)
 
         if (initialLocalAudioFile != null && !hasOverrideLocalAudio) {
+            LocalAudioExtractor.assertAudioOnlyFileForColab(initialLocalAudioFile)
             val remoteLocalPath = "/content/subcolab_local_${initialLocalAudioFile.name}"
             val kb = initialLocalAudioFile.length() / 1024
             mutateState {
@@ -6115,7 +6522,9 @@ class SubcolabCoordinator(
             "SUBCOLAB_JOB_ID" to "",
             "SUBCOLAB_DOWNLOAD_MP4_ONLY" to "False",
             "SUBCOLAB_RESUME_SEC" to String.format(Locale.US, "%.2f", resumeFromSec),
-        )
+        ).apply {
+            putAll(buildWorkerModelEnvVars(options))
+        }
         videoTitleHint?.takeIf { it.isNotBlank() }?.let {
             envVars["SUBCOLAB_VIDEO_TITLE"] = it
         }
@@ -6146,27 +6555,39 @@ class SubcolabCoordinator(
                 "Bypassing Colab YouTube block via phone Wi-Fi...",
                 ongoing = true,
             )
-            val relayDir = File(appContext.cacheDir, "relay")
-            val rawRelayed = streamExtractor.downloadAudioForRelay(
-                url = cleanUrl,
-                destDir = relayDir,
-                cookiesFile = settingsRepo.cookiesFile,
-                processId = "relay_audio",
-            )
-            val audioFile = LocalAudioExtractor.extractAudioFromFile(appContext, rawRelayed, relayDir)
-            if (audioFile != rawRelayed && rawRelayed.exists()) rawRelayed.delete()
-            val remoteRelayPath = "/content/subcolab_relay_${audioFile.name}"
-            val runtime = colabClient.activeSession
-                ?: colabClient.ensureWarmT4Runtime { msg -> appendLog(msg) }
-            val kb = audioFile.length() / 1024
-            mutateState {
-                it.copy(
-                    statusMessage = "Uploading relayed audio ($kb KB) to T4...",
-                    translationProgressText = "Uploading relayed audio ($kb KB) to T4...",
+            val relayDir = File(appContext.cacheDir, "relay_fallback_${UUID.randomUUID().toString().take(8)}")
+                .apply { mkdirs() }
+            var rawRelayed: File? = null
+            var audioFile: File? = null
+            val remoteRelayPath: String = try {
+                val downloaded = streamExtractor.downloadAudioForRelay(
+                    url = cleanUrl,
+                    destDir = relayDir,
+                    cookiesFile = settingsRepo.cookiesFile,
+                    processId = "relay_audio",
                 )
+                rawRelayed = downloaded
+                val compact = LocalAudioExtractor.extractAudioFromFile(appContext, downloaded, relayDir)
+                audioFile = compact
+                if (compact != downloaded && downloaded.exists()) downloaded.delete()
+                val remotePath = "/content/subcolab_relay_${compact.name}"
+                val runtime = colabClient.activeSession
+                    ?: colabClient.ensureWarmT4Runtime { msg -> appendLog(msg) }
+                val kb = compact.length() / 1024
+                mutateState {
+                    it.copy(
+                        statusMessage = "Uploading relayed audio ($kb KB) to T4...",
+                        translationProgressText = "Uploading relayed audio ($kb KB) to T4...",
+                    )
+                }
+                LocalAudioExtractor.assertAudioOnlyFileForColab(compact)
+                colabClient.uploadFile(runtime, compact, remotePath)
+                remotePath
+            } finally {
+                runCatching { audioFile?.delete() }
+                runCatching { rawRelayed?.delete() }
+                runCatching { relayDir.deleteRecursively() }
             }
-            colabClient.uploadFile(runtime, audioFile, remoteRelayPath)
-            audioFile.delete()
             runColabWhisperPass(
                 jobToken = jobToken,
                 workerScript = workerScript,
@@ -6178,8 +6599,46 @@ class SubcolabCoordinator(
             )
         }
 
+        val customs = privateStateStore.customModels.value
+        val asrId = options.effectiveTranscribeModelId(customs)
+        val effTransId = AiModelCatalog.resolveEffectiveTranslateModelId(asrId, options.translateModelId, customs)
+        if (AiModelCatalog.isGeminiTranslate(effTransId, customs) &&
+            !AiModelCatalog.isGeminiAsr(asrId, customs) &&
+            subtitleManager.cueCount() == 0 &&
+            subtitleManager.origCueCount() > 0
+        ) {
+            val origCues = subtitleManager.getSortedOrigCues()
+            mutateState {
+                it.copy(
+                    phase = JobPhase.TRANSLATING,
+                    statusMessage = "Translating ${origCues.size} local ASR lines with Gemini AI...",
+                    translationProgressText = "Translating ${origCues.size} lines via Gemini Text Translate...",
+                )
+            }
+            val translatedResult = subtitleEngineRouter?.tryTranslateCuesTextOnly(
+                cues = origCues,
+                qualityMode = options.qualityMode,
+                sourceLangHint = subtitleManager.detectedOrigLang ?: options.sourceLang,
+                onStatus = { msg -> appendLog(msg) },
+            ) ?: Result.failure(IllegalStateException("Gemini text translator unavailable."))
+            val translatedCues = translatedResult.getOrThrow()
+            if (translatedCues.isNotEmpty()) {
+                subtitleManager.loadExternalCues(translatedCues, intoOriginal = false)
+                subtitleManager.writeLiveSrt(liveSrtFile)
+                bumpLiveSrtRevision()
+                mutateState {
+                    it.copy(
+                        cueCount = subtitleManager.cueCount(),
+                        liveSrtPath = liveSrtFile.absolutePath,
+                        translationProgressText = "${subtitleManager.cueCount()} EN cues (Local ASR + Gemini)",
+                        previousJob = it.previousJob?.copy(subtitlesCompleted = true),
+                    )
+                }
+            }
+        }
+
         if (subtitleManager.cueCount() <= 0) {
-            throw IllegalStateException("Colab Whisper returned 0 English subtitle cues. Try selecting the source language manually or check Debug Logs.")
+            throw IllegalStateException("Colab ASR/Translate returned 0 English subtitle cues. Try selecting the source language manually or check Debug Logs.")
         }
     }
 
@@ -6303,9 +6762,15 @@ class SubcolabCoordinator(
             is WorkerEvent.Status -> {
                 val nextPhase = when {
                     event.message.contains("Loading faster-whisper", ignoreCase = true) ||
-                        event.message.contains("Downloading faster-whisper", ignoreCase = true) -> JobPhase.LOADING_MODEL
+                        event.message.contains("Downloading faster-whisper", ignoreCase = true) ||
+                        event.message.contains("Loading Haas", ignoreCase = true) ||
+                        event.message.contains("Loading HuggingFace", ignoreCase = true) ||
+                        event.message.contains("Loading CAT-Translate", ignoreCase = true) ||
+                        event.message.contains("Loading GGUF", ignoreCase = true) -> JobPhase.LOADING_MODEL
                     event.message.contains("Translating speech", ignoreCase = true) ||
-                        event.message.contains("Transcribing original", ignoreCase = true) -> JobPhase.TRANSLATING
+                        event.message.contains("Transcribing original", ignoreCase = true) ||
+                        event.message.contains("Translating lines", ignoreCase = true) ||
+                        event.message.contains("Haas-ja ASR", ignoreCase = true) -> JobPhase.TRANSLATING
                     event.message.contains("Downloading audio", ignoreCase = true) -> JobPhase.EXTRACTING_STREAM
                     else -> _state.value.phase
                 }
@@ -6382,9 +6847,23 @@ class SubcolabCoordinator(
         onProgress: (String) -> Unit,
     ): Result<TrackLyricsState> = withContext(Dispatchers.IO) {
         val settings = settingsRepo.settings.value
+        val customs = privateStateStore.customModels.value
+        val asrId = settings.transcribeModelId.ifBlank { AiModelCatalog.normalizeAsrModelId(settings.modelId, customs) }
+        val effTransId = AiModelCatalog.resolveEffectiveTranslateModelId(asrId, settings.translateModelId, customs)
+        val strictUncensoredBlocking = SubtitleEngineRouter.isStrictUncensoredLocalBlockingGemini(
+            settings = settings,
+            asrModelId = asrId,
+            translateModelId = effTransId,
+            customModels = customs,
+        )
         val apiKey = settingsRepo.getGeminiApiKey()
         val useGemini = subtitleEngineRouter != null &&
-            SubtitleEngineRouter.shouldUseGeminiForSettings(settings, apiKey, durationSec = 0.0)
+            SubtitleEngineRouter.shouldUseGeminiForSettings(
+                settings = settings,
+                apiKey = apiKey,
+                durationSec = 0.0,
+                customModels = customs,
+            )
 
         if (!useGemini && settings.useCustomTunnel && settings.customTunnelUrl.isNotBlank()) {
             return@withContext Result.failure(
@@ -6479,10 +6958,22 @@ class SubcolabCoordinator(
 
             val kb = extractedAudio.length() / 1024
             safeProgress("Uploading track audio ($kb KB) to T4 GPU...")
+            LocalAudioExtractor.assertAudioOnlyFileForColab(extractedAudio)
             colabClient.uploadFile(runtime, extractedAudio, remoteAudioPath)
             ensureActive()
 
             val workerScript = loadAssetText("colab_worker.py")
+            val lyricsOptions = SubtitleRetranslateOptions(
+                sourceLang = "auto",
+                cleanAudio = true,
+                vocalBoost = true,
+                includeOriginal = true,
+                modelId = WhisperModels.normalize(AiModelCatalog.toWorkerFasterWhisperArg(asrId)),
+                beamSize = 5,
+                qualityMode = settings.subtitleQualityMode,
+                transcribeModelId = asrId,
+                translateModelId = effTransId,
+            )
             val envVars = linkedMapOf(
                 "SUBCOLAB_VIDEO_URL" to "",
                 "SUBCOLAB_SOURCE_LANG" to "auto",
@@ -6499,7 +6990,9 @@ class SubcolabCoordinator(
                 "SUBCOLAB_JOB_ID" to "",
                 "SUBCOLAB_DOWNLOAD_MP4_ONLY" to "False",
                 "SUBCOLAB_VIDEO_TITLE" to track.title,
-            )
+            ).apply {
+                putAll(buildWorkerModelEnvVars(lyricsOptions))
+            }
 
             val localSubMgr = SubtitleManager()
             colabClient.executeWorkerWithAutoRecover(
@@ -6525,7 +7018,8 @@ class SubcolabCoordinator(
             val translitCues = localSubMgr.getSortedTranslitCues()
 
             val enrichedVariantMap: Map<LyricsVariant, List<com.subcolab.android.model.LyricsLine>>? =
-                if (origCues.isNotEmpty() &&
+                if (!strictUncensoredBlocking &&
+                    origCues.isNotEmpty() &&
                     subtitleEngineRouter != null &&
                     settings.processingEngine != ProcessingEngine.COLAB_ONLY &&
                     !apiKey.isNullOrBlank()
@@ -6604,6 +7098,22 @@ class SubcolabCoordinator(
         try {
             ensureActive()
             val settings = settingsRepo.settings.value
+            val customs = privateStateStore.customModels.value
+            val asrId = settings.transcribeModelId.ifBlank { AiModelCatalog.normalizeAsrModelId(settings.modelId, customs) }
+            val effTransId = AiModelCatalog.resolveEffectiveTranslateModelId(asrId, settings.translateModelId, customs)
+            val strictUncensoredBlocking = SubtitleEngineRouter.isStrictUncensoredLocalBlockingGemini(
+                settings = settings,
+                asrModelId = asrId,
+                translateModelId = effTransId,
+                customModels = customs,
+            )
+            if (strictUncensoredBlocking) {
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "Strict Uncensored Local mode ($asrId + $effTransId) blocks cloud lyrics enrichment. Enable Cloud Fallback in Settings to translate existing lines via Gemini/GTX.",
+                    ),
+                )
+            }
             val apiKey = settingsRepo.getGeminiApiKey()
             val canUseGemini = subtitleEngineRouter != null &&
                 settings.processingEngine != ProcessingEngine.COLAB_ONLY &&

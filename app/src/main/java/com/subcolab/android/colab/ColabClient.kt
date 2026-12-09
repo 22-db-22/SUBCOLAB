@@ -256,7 +256,11 @@ class ColabClient(
     }
 
     private suspend fun prefetchModelAsync(session: ColabRuntimeSession, modelId: String) {
-        val cleanModel = modelId.trim().ifBlank { "large-v3" }
+        if (!com.subcolab.android.model.AiModelCatalog.isFasterWhisperAdapter(modelId)) {
+            AppLogger.i(TAG, "Skipping faster-whisper prefetch for non-Whisper ASR adapter: $modelId")
+            return
+        }
+        val cleanModel = com.subcolab.android.model.AiModelCatalog.toWorkerFasterWhisperArg(modelId)
         val key = "${session.endpoint}|$cleanModel"
         if (lastPrefetchedModelKey == key) return
         lastPrefetchedModelKey = key

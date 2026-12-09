@@ -7,6 +7,7 @@ import com.subcolab.android.model.MediaClipSection
 import com.subcolab.android.model.SubtitleCue
 import com.subcolab.android.model.VideoChunkInfo
 import com.subcolab.android.util.AppLogger
+import com.subcolab.android.util.TempCacheSweeper
 import com.subcolab.android.util.ThumbnailHelper
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -1726,6 +1727,7 @@ class StreamExtractor(private val appContext: Context? = null) {
 
         val emittedFiles = HashSet<String>()
         val chunks = ArrayList<VideoChunkInfo>()
+        var downloadSucceeded = false
 
         try {
             while (proc.isAlive) {
@@ -1764,6 +1766,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             }
             onProgress(100f, "All ${chunks.size} video chunks downloaded")
             AppLogger.i(TAG, "Chunked download complete: ${chunks.size} chunks")
+            downloadSucceeded = true
             chunks
         } finally {
             unregisterNativeProcess(processId, proc)
@@ -1772,6 +1775,12 @@ class StreamExtractor(private val appContext: Context? = null) {
             }
             drainJob.cancel()
             localProxy.close()
+            if (!downloadSucceeded) {
+                runCatching { segmentsCsv.delete() }
+                workDir.listFiles()?.filter { it.name.startsWith("chunk_") }?.forEach {
+                    runCatching { it.delete() }
+                }
+            }
         }
     }
 
@@ -1869,6 +1878,7 @@ class StreamExtractor(private val appContext: Context? = null) {
 
         val emittedFiles = HashSet<String>()
         val chunks = ArrayList<VideoChunkInfo>()
+        var streamSucceeded = false
 
         try {
             while (proc.isAlive) {
@@ -1907,6 +1917,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             }
             onProgress(100f, "All ${chunks.size} audio chunks queued for Whisper")
             AppLogger.i(TAG, "Audio-only chunk stream complete: ${chunks.size} chunks (${segSec}s adaptive)")
+            streamSucceeded = true
             chunks
         } finally {
             unregisterNativeProcess(processId, proc)
@@ -1915,6 +1926,12 @@ class StreamExtractor(private val appContext: Context? = null) {
             }
             drainJob.cancel()
             ownedProxy?.close()
+            if (!streamSucceeded) {
+                runCatching { segmentsCsv.delete() }
+                workDir.listFiles()?.filter { it.name.startsWith("audio_") && it.name.endsWith(".aac") }?.forEach {
+                    runCatching { it.delete() }
+                }
+            }
         }
     }
 
@@ -2092,12 +2109,14 @@ class StreamExtractor(private val appContext: Context? = null) {
 
         for (attempt in attempts) {
             currentCoroutineContext().ensureActive()
+            TempCacheSweeper.cleanupDownloadWorkDirPartials(destDir, listOf("subcolab_relay_"))
             val result = runCatching {
                 val outTemplate = File(destDir, "subcolab_relay_audio.%(ext)s").absolutePath
                 val req = YoutubeDLRequest(url).apply {
                     addOption("--no-playlist")
                     addOption("--no-warnings")
                     addOption("--force-overwrites")
+                    addOption("--no-part")
                     addOption("--newline")
                     addOption("--socket-timeout", "15")
                     addOption("--retries", "2")
@@ -2116,9 +2135,12 @@ class StreamExtractor(private val appContext: Context? = null) {
                 }
                 executeYtDlpCancellable(req, processId)
                 destDir.listFiles()?.firstOrNull {
-                    it.name.startsWith("subcolab_relay_audio.") && it.length() > 0
+                    it.name.startsWith("subcolab_relay_audio.") &&
+                        !TempCacheSweeper.isYtDlpOrTempPartialName(it.name) &&
+                        it.length() > 0
                 } ?: throw IllegalStateException("Relayed audio file not found after yt-dlp finished.")
             }.onFailure { err ->
+                TempCacheSweeper.cleanupDownloadWorkDirPartials(destDir, listOf("subcolab_relay_"))
                 if (err is CancellationException) throw err
                 AppLogger.w(TAG, "Audio relay (${attempt.client}, sel=${attempt.fmt.take(18)}) failed: ${err.message}")
             }
@@ -2126,6 +2148,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             currentCoroutineContext().ensureActive()
             lastError = result.exceptionOrNull()
         }
+        TempCacheSweeper.cleanupDownloadWorkDirPartials(destDir, listOf("subcolab_relay_"))
         throw lastError ?: IllegalStateException("Phone audio relay download failed.")
     }
 
@@ -2267,6 +2290,7 @@ class StreamExtractor(private val appContext: Context? = null) {
                     outputMp4
                 }
             }.onFailure { err ->
+                runCatching { outputMp4.delete() }
                 if (err is CancellationException) throw err
                 AppLogger.w(TAG, "Proxied MP4 section attempt (client=${resolved.clientUsed}) failed: ${err.message}")
             }
@@ -2412,6 +2436,8 @@ class StreamExtractor(private val appContext: Context? = null) {
                     aacFallbackTarget
                 }
             }.onFailure { err ->
+                runCatching { copyTarget.delete() }
+                runCatching { aacFallbackTarget.delete() }
                 if (err is CancellationException) throw err
                 AppLogger.w(TAG, "Proxied audio section attempt failed: ${err.message}")
             }
@@ -2496,7 +2522,7 @@ class StreamExtractor(private val appContext: Context? = null) {
 
         for (attempt in attempts) {
             currentCoroutineContext().ensureActive()
-            if (outputMp4.exists()) outputMp4.delete()
+            TempCacheSweeper.cleanupPartialDownloadSiblings(outputMp4, deleteTargetToo = true)
             AppLogger.i(TAG, "Starting MP4 download client=${attempt.client} maxH=$h ipv4=${attempt.forceIpv4} ua=${attempt.desktopUa} section=${sectionArg ?: "full"}")
             val result = runCatching {
                 val req = YoutubeDLRequest(url).apply {
@@ -2531,10 +2557,12 @@ class StreamExtractor(private val appContext: Context? = null) {
                 }
                 outputMp4
             }.onFailure { err ->
+                TempCacheSweeper.cleanupPartialDownloadSiblings(outputMp4, deleteTargetToo = true)
                 if (err is CancellationException) throw err
                 AppLogger.w(TAG, "MP4 download (${attempt.client}, ipv4=${attempt.forceIpv4}, ua=${attempt.desktopUa}) failed: ${err.message}")
             }
             if (result.isSuccess) {
+                TempCacheSweeper.cleanupPartialDownloadSiblings(outputMp4, deleteTargetToo = false)
                 val file = result.getOrThrow()
                 AppLogger.i(TAG, "MP4 download complete (${file.length() / (1024 * 1024)} MB, client=${attempt.client}, ipv4=${attempt.forceIpv4})")
                 return@withContext file
@@ -2542,6 +2570,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             currentCoroutineContext().ensureActive()
             lastError = result.exceptionOrNull()
         }
+        TempCacheSweeper.cleanupPartialDownloadSiblings(outputMp4, deleteTargetToo = true)
         throw lastError ?: IllegalStateException("Failed to download <=${h}p MP4.")
     }
 
@@ -2761,7 +2790,7 @@ class StreamExtractor(private val appContext: Context? = null) {
 
         for (attempt in attempts) {
             currentCoroutineContext().ensureActive()
-            outputDir.listFiles()?.filter { it.name.startsWith("raw_audio_") }?.forEach { it.delete() }
+            TempCacheSweeper.cleanupDownloadWorkDirPartials(outputDir, listOf("raw_audio_"))
             AppLogger.i(TAG, "Downloading audio track client=${attempt.client} pref=${qualityPreference.name} fmt=${attempt.fmt.take(40)} ipv4=${attempt.forceIpv4} section=${sectionArg ?: "full"}")
             val result = runCatching {
                 val outTemplate = File(outputDir, "raw_audio_track.%(ext)s").absolutePath
@@ -2792,9 +2821,12 @@ class StreamExtractor(private val appContext: Context? = null) {
                     onTransferProgress?.invoke(parseYtDlpTransferProgress(progress, etaInSeconds, line))
                 }
                 outputDir.listFiles()?.firstOrNull {
-                    it.name.startsWith("raw_audio_track.") && it.length() > 0L
+                    it.name.startsWith("raw_audio_track.") &&
+                        !TempCacheSweeper.isYtDlpOrTempPartialName(it.name) &&
+                        it.length() > 0L
                 } ?: throw IllegalStateException("Audio download output missing.")
             }.onFailure { err ->
+                TempCacheSweeper.cleanupDownloadWorkDirPartials(outputDir, listOf("raw_audio_"))
                 if (err is CancellationException) throw err
                 AppLogger.w(TAG, "Audio track download (${attempt.client}, fmt=${attempt.fmt.take(24)}) failed: ${err.message}")
             }
@@ -2806,6 +2838,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             currentCoroutineContext().ensureActive()
             lastError = result.exceptionOrNull()
         }
+        TempCacheSweeper.cleanupDownloadWorkDirPartials(outputDir, listOf("raw_audio_"))
         throw lastError ?: IllegalStateException("Failed to download audio track on phone network.")
     }
 

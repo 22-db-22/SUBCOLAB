@@ -37,6 +37,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -58,7 +59,10 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -71,12 +75,15 @@ import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -128,6 +135,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -136,10 +145,12 @@ import androidx.compose.ui.window.Dialog
 import com.subcolab.android.colab.AuthUiState
 import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.media.LocalAudioExtractor
+import com.subcolab.android.model.AiModelCatalog
 import com.subcolab.android.model.AppSettings
 import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
 import com.subcolab.android.model.LibraryPrefsState
@@ -159,6 +170,8 @@ import com.subcolab.android.ui.components.ClipSectionSelector
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.UrlUnwrapper
+import com.subcolab.android.vault.VaultHideOutcome
+import com.subcolab.android.vault.VaultPinCrypto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -254,6 +267,24 @@ fun HomeScreen(
     onRemoveTrackFromPodcasts: (AudioTrackItem) -> Unit = {},
     onHideAudioTrack: (AudioTrackItem) -> Unit = {},
     onEditAudioTrackMetadata: (track: AudioTrackItem, title: String, artist: String?, album: String?, year: String?, renameFile: Boolean) -> Boolean = { _, _, _, _, _, _ -> false },
+    customModels: List<ColabModelRecipe> = emptyList(),
+    isVaultUnlocked: Boolean = false,
+    highlightedVideoPackId: String? = null,
+    openVideosTabSignal: Int = 0,
+    hasCustomVaultPin: () -> Boolean = { false },
+    onUnlockVaultWithPin: (String) -> Boolean = { false },
+    onSetupVaultPinAndUnlock: (String) -> Boolean = { false },
+    onLockVault: () -> Unit = {},
+    onImportLocalVideoToLibrary: (Uri, (SavedPack?) -> Unit) -> Unit = { _, cb -> cb(null) },
+    onExtractAudioFromVideoPack: (String, (Result<SavedPack>) -> Unit) -> Unit = { _, cb ->
+        cb(Result.failure(UnsupportedOperationException()))
+    },
+    onHideVideoPackToVault: (String, (Result<VaultHideOutcome>) -> Unit) -> Unit = { _, cb ->
+        cb(Result.failure(UnsupportedOperationException()))
+    },
+    onUnhideVideoPackFromVault: (String, (Result<SavedPack>) -> Unit) -> Unit = { _, cb ->
+        cb(Result.failure(UnsupportedOperationException()))
+    },
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -263,8 +294,14 @@ fun HomeScreen(
     val cancelledOrErrorPacks = remember(jobState.savedPacks) {
         jobState.savedPacks.filter { it.isCancelled || it.isError }
     }
-    val videoPacks = remember(jobState.savedPacks) {
-        jobState.savedPacks.filter { !it.isCancelled && !it.isError && (it.hasVideo || it.hasSubtitles) }
+    val videoPacks = remember(jobState.savedPacks, isVaultUnlocked, highlightedVideoPackId) {
+        val visible = jobState.savedPacks.filter {
+            !it.isCancelled && !it.isError && (it.hasVideo || it.hasSubtitles) &&
+                (!it.isHiddenInVault || isVaultUnlocked)
+        }
+        val hl = highlightedVideoPackId
+        if (hl.isNullOrBlank()) visible
+        else visible.sortedByDescending { it.effectiveId == hl }
     }
 
     val hasCancelledTab = cancelledOrErrorPacks.isNotEmpty()
@@ -302,6 +339,11 @@ fun HomeScreen(
             pagerState.animateScrollToPage(audioTabIdx)
         }
     }
+    LaunchedEffect(openVideosTabSignal) {
+        if (openVideosTabSignal > 0 && pagerState.currentPage != videosTabIdx) {
+            pagerState.animateScrollToPage(videosTabIdx)
+        }
+    }
 
     var showLanguagePickerDialog by remember { mutableStateOf(false) }
     var languagePickerTargetForPack by remember { mutableStateOf<((String) -> Unit)?>(null) }
@@ -323,6 +365,7 @@ fun HomeScreen(
     var videoResolutionDialogPack by remember { mutableStateOf<SavedPack?>(null) }
     var renameDialogPack by remember { mutableStateOf<SavedPack?>(null) }
     var subtitleOptionsDialogPack by remember { mutableStateOf<SavedPack?>(null) }
+    var pendingHideVaultPinPack by remember { mutableStateOf<SavedPack?>(null) }
 
     val localVideoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -348,7 +391,17 @@ fun HomeScreen(
                         Toast.makeText(context, "Could not open selected audio file", Toast.LENGTH_SHORT).show()
                     }
                 } else {
-                    onPickLocalVideo(uri)
+                    onImportLocalVideoToLibrary(uri) { imported ->
+                        if (imported != null) {
+                            Toast.makeText(context, "Opened in Videos: ${imported.displayName}", Toast.LENGTH_SHORT).show()
+                            coroutineScope.launch {
+                                pagerState.animateScrollToPage(videosTabIdx)
+                            }
+                        } else {
+                            onPickLocalVideo(uri)
+                            Toast.makeText(context, "Could not import local video to library", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
             }
         }
@@ -673,6 +726,8 @@ fun HomeScreen(
                 videosTabIdx -> VideosTabContent(
                     savedPacks = videoPacks,
                     activePackId = jobState.activePackId,
+                    highlightedPackId = highlightedVideoPackId,
+                    isVaultUnlocked = isVaultUnlocked,
                     isRunning = isRunning,
                     jobStatusText = jobState.translationProgressText ?: jobState.saveStatusText ?: jobState.statusMessage,
                     onEnsurePackThumbnail = onEnsurePackThumbnail,
@@ -690,6 +745,42 @@ fun HomeScreen(
                         subtitleOptionsDialogPack = pack
                     },
                     onPlayPack = { pack -> onPlaySavedPack(pack.effectiveId) },
+                    onExtractAudioPack = { pack ->
+                        Toast.makeText(context, "Extracting audio from ${pack.displayName}...", Toast.LENGTH_SHORT).show()
+                        onExtractAudioFromVideoPack(pack.effectiveId) { res ->
+                            res.onSuccess {
+                                Toast.makeText(context, "Audio extracted and added to Audio tab.", Toast.LENGTH_SHORT).show()
+                            }.onFailure { err ->
+                                Toast.makeText(context, err.message ?: "Failed to extract audio.", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
+                    onHidePack = { pack ->
+                        if (!hasCustomVaultPin()) {
+                            pendingHideVaultPinPack = pack
+                        } else {
+                            onHideVideoPackToVault(pack.effectiveId) { res ->
+                                res.onSuccess {
+                                    Toast.makeText(context, "Moved \"${pack.displayName}\" to Hidden Video Vault.", Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "Failed to hide video.", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    },
+                    onUnhidePack = { pack ->
+                        onUnhideVideoPackFromVault(pack.effectiveId) { res ->
+                            res.onSuccess {
+                                Toast.makeText(context, "Restored \"${pack.displayName}\" to Videos & Movies/SUBCOLAB.", Toast.LENGTH_SHORT).show()
+                            }.onFailure { err ->
+                                Toast.makeText(context, err.message ?: "Failed to restore video.", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
+                    onLockVault = {
+                        onLockVault()
+                        Toast.makeText(context, "Hidden Video Vault locked.", Toast.LENGTH_SHORT).show()
+                    },
                     onDeletePack = { pack -> onDeleteSavedPack(pack.effectiveId) },
                     onCancelJob = onCancelJob,
                 )
@@ -834,11 +925,13 @@ fun HomeScreen(
     subtitleOptionsDialogPack?.let { targetPack ->
         SubtitleOptionsDialog(
             pack = targetPack,
+            customModels = customModels,
             defaultCleanAudio = settings.cleanAudio,
             defaultVocalBoost = settings.defaultVocalBoost,
             defaultIncludeOriginal = settings.defaultIncludeOriginalSubs,
             defaultHighPrecisionBeam = settings.defaultHighPrecisionBeam,
-            defaultModelId = settings.modelId,
+            defaultTranscribeModelId = settings.transcribeModelId.ifBlank { settings.modelId },
+            defaultTranslateModelId = settings.translateModelId,
             defaultQualityMode = settings.subtitleQualityMode,
             isRunning = isRunning,
             onDismiss = { subtitleOptionsDialogPack = null },
@@ -849,6 +942,29 @@ fun HomeScreen(
             onStartRetranslate = { options ->
                 onRetranslatePackSubtitles(targetPack.effectiveId, options)
                 subtitleOptionsDialogPack = null
+            },
+        )
+    }
+
+    pendingHideVaultPinPack?.let { targetPack ->
+        CreateVaultPinBeforeHideDialog(
+            videoTitle = targetPack.displayName,
+            onDismiss = { pendingHideVaultPinPack = null },
+            onConfirmPinAndHide = { newPin ->
+                val ok = onSetupVaultPinAndUnlock(newPin)
+                if (ok) {
+                    val packToHide = targetPack
+                    pendingHideVaultPinPack = null
+                    onLockVault()
+                    onHideVideoPackToVault(packToHide.effectiveId) { res ->
+                        res.onSuccess {
+                            Toast.makeText(context, "PIN saved & \"${packToHide.displayName}\" hidden in Vault.", Toast.LENGTH_SHORT).show()
+                        }.onFailure { err ->
+                            Toast.makeText(context, err.message ?: "Failed to hide video.", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+                ok
             },
         )
     }
@@ -2206,7 +2322,7 @@ private fun GeneralTabContent(
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Text(
-                    text = "Pick a saved video to generate English subtitles, or pick an audio file to unhide & play it directly in the Audio tab.",
+                    text = "Pick a saved video to open it directly in the Videos tab (Play, Subtitles, Extract Audio, Rename, Hide), or pick an audio file to add & play it in the Audio tab.",
                     fontSize = 12.sp,
                     color = SubcolabColors.TextSecondary,
                 )
@@ -2618,6 +2734,8 @@ private fun CanceledErrorTabContent(
 private fun VideosTabContent(
     savedPacks: List<SavedPack>,
     activePackId: String?,
+    highlightedPackId: String? = null,
+    isVaultUnlocked: Boolean = false,
     isRunning: Boolean,
     jobStatusText: String,
     onEnsurePackThumbnail: (packId: String) -> Unit,
@@ -2625,44 +2743,70 @@ private fun VideosTabContent(
     onClickVideo: (SavedPack) -> Unit,
     onClickSubtitles: (SavedPack) -> Unit,
     onPlayPack: (SavedPack) -> Unit,
+    onExtractAudioPack: (SavedPack) -> Unit,
+    onHidePack: (SavedPack) -> Unit,
+    onUnhidePack: (SavedPack) -> Unit,
+    onLockVault: () -> Unit,
     onDeletePack: (SavedPack) -> Unit,
     onCancelJob: () -> Unit,
 ) {
     if (savedPacks.isEmpty()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(32.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Surface(
-                    color = SubcolabColors.SurfaceElevated,
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier.size(72.dp),
+        Column(modifier = Modifier.fillMaxSize()) {
+            if (isVaultUnlocked) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.End,
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.VideoLibrary,
-                            contentDescription = null,
-                            tint = SubcolabColors.GpuCyan,
-                            modifier = Modifier.size(36.dp),
-                        )
+                    OutlinedButton(
+                        onClick = onLockVault,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.7f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Default.Lock, contentDescription = null, tint = SubcolabColors.SubtitleYellow, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Lock Vault", color = SubcolabColors.SubtitleYellow, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
-                Text(
-                    text = "No Videos Yet",
-                    style = MaterialTheme.typography.titleLarge,
-                )
-                Text(
-                    text = "Downloaded videos and translated subtitle packs appear here so you can rename, play in SUBCOLAB, or switch resolutions. Audio-only tracks live in the Audio tab.",
-                    fontSize = 13.sp,
-                    color = SubcolabColors.TextSecondary,
-                    textAlign = TextAlign.Center,
-                )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(32.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Surface(
+                        color = SubcolabColors.SurfaceElevated,
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier.size(72.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.VideoLibrary,
+                                contentDescription = null,
+                                tint = SubcolabColors.GpuCyan,
+                                modifier = Modifier.size(36.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = "No Videos Yet",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                    Text(
+                        text = "Downloaded videos, opened device videos, and translated subtitle packs appear here so you can play in libmpv, generate subtitles, extract audio, rename, or hide them in your vault.",
+                        fontSize = 13.sp,
+                        color = SubcolabColors.TextSecondary,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
         }
         return
@@ -2674,22 +2818,59 @@ private fun VideosTabContent(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            Text(
-                text = "Saved Videos (Downloads/SUBCOLAB)",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = SubcolabColors.TextSecondary,
-                modifier = Modifier.padding(bottom = 2.dp),
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (isVaultUnlocked) {
+                        "Saved Videos + Hidden Vault (Unlocked)"
+                    } else {
+                        "Saved Videos (Downloads/SUBCOLAB)"
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isVaultUnlocked) SubcolabColors.SubtitleYellow else SubcolabColors.TextSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isVaultUnlocked) {
+                    OutlinedButton(
+                        onClick = onLockVault,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.7f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = SubcolabColors.SubtitleYellow,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Lock Vault",
+                            color = SubcolabColors.SubtitleYellow,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
         }
 
         items(savedPacks, key = { it.effectiveId }) { pack ->
             val isThisPackRunning = isRunning && activePackId == pack.effectiveId
+            val isHighlighted = highlightedPackId == pack.effectiveId
             val hasVideo = pack.hasVideo
             val hasAudio = pack.hasAudioTrack
             val hasSubs = pack.hasSubtitles
+            var menuExpanded by remember(pack.effectiveId) { mutableStateOf(false) }
 
-            LaunchedEffect(pack.effectiveId, pack.thumbnailPath, pack.mp4UriString, pack.internalVideoPath) {
+            LaunchedEffect(pack.effectiveId, pack.thumbnailPath, pack.mp4UriString, pack.internalVideoPath, pack.vaultVideoPath) {
                 if (pack.thumbnailPath.isNullOrBlank()) {
                     onEnsurePackThumbnail(pack.effectiveId)
                 }
@@ -2711,9 +2892,13 @@ private fun VideosTabContent(
             Card(
                 colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
                 border = BorderStroke(
-                    1.dp,
-                    if (isThisPackRunning) SubcolabColors.GpuCyan.copy(alpha = 0.7f)
-                    else SubcolabColors.BorderSubtle,
+                    width = if (isHighlighted || isThisPackRunning) 1.5.dp else 1.dp,
+                    color = when {
+                        isThisPackRunning -> SubcolabColors.GpuCyan.copy(alpha = 0.85f)
+                        isHighlighted -> SubcolabColors.SubtitleYellow.copy(alpha = 0.85f)
+                        pack.isHiddenInVault -> SubcolabColors.SubtitleYellow.copy(alpha = 0.45f)
+                        else -> SubcolabColors.BorderSubtle
+                    },
                 ),
                 shape = RoundedCornerShape(18.dp),
             ) {
@@ -2723,7 +2908,7 @@ private fun VideosTabContent(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    // Header: Video Thumbnail / Album Cover Art + Editable Title + Metadata
+                    // Header: Video Thumbnail / Album Cover Art + Editable Title + Overflow Actions + Metadata
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -2753,6 +2938,34 @@ private fun VideosTabContent(
                                     tint = SubcolabColors.TextSecondary.copy(alpha = 0.65f),
                                     modifier = Modifier.size(24.dp),
                                 )
+                            }
+                            if (pack.isHiddenInVault) {
+                                Surface(
+                                    color = SubcolabColors.SubtitleYellow.copy(alpha = 0.92f),
+                                    shape = RoundedCornerShape(5.dp),
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(4.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Lock,
+                                            contentDescription = null,
+                                            tint = SubcolabColors.Obsidian,
+                                            modifier = Modifier.size(9.dp),
+                                        )
+                                        Text(
+                                            text = "Vault",
+                                            color = SubcolabColors.Obsidian,
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                }
                             }
                             if (pack.isCancelled) {
                                 Surface(
@@ -2792,7 +3005,7 @@ private fun VideosTabContent(
                         Column(modifier = Modifier.weight(1f)) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Text(
                                     text = pack.displayName,
@@ -2815,13 +3028,106 @@ private fun VideosTabContent(
                                         modifier = Modifier.size(16.dp),
                                     )
                                 }
+                                Box {
+                                    IconButton(
+                                        onClick = { menuExpanded = true },
+                                        modifier = Modifier.size(28.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.MoreVert,
+                                            contentDescription = "Video options",
+                                            tint = SubcolabColors.TextSecondary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = menuExpanded,
+                                        onDismissRequest = { menuExpanded = false },
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Play in libmpv") },
+                                            leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null) },
+                                            enabled = hasVideo || hasAudio,
+                                            onClick = {
+                                                menuExpanded = false
+                                                onPlayPack(pack)
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(if (hasSubs) "Re-generate / Improve Subtitles" else "Generate / Translate Subtitles")
+                                            },
+                                            leadingIcon = { Icon(Icons.Default.ClosedCaption, contentDescription = null) },
+                                            enabled = !isRunning,
+                                            onClick = {
+                                                menuExpanded = false
+                                                onClickSubtitles(pack)
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Extract Audio") },
+                                            leadingIcon = { Icon(Icons.Default.MusicNote, contentDescription = null) },
+                                            enabled = !isRunning && hasVideo,
+                                            onClick = {
+                                                menuExpanded = false
+                                                onExtractAudioPack(pack)
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Rename") },
+                                            leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                                            enabled = !isThisPackRunning,
+                                            onClick = {
+                                                menuExpanded = false
+                                                onRenamePack(pack)
+                                            },
+                                        )
+                                        if (pack.isHiddenInVault) {
+                                            if (isVaultUnlocked) {
+                                                DropdownMenuItem(
+                                                    text = { Text("Unhide (Restore)") },
+                                                    leadingIcon = { Icon(Icons.Default.LockOpen, contentDescription = null) },
+                                                    enabled = !isThisPackRunning,
+                                                    onClick = {
+                                                        menuExpanded = false
+                                                        onUnhidePack(pack)
+                                                    },
+                                                )
+                                            }
+                                        } else {
+                                            DropdownMenuItem(
+                                                text = { Text("Hide in Vault") },
+                                                leadingIcon = { Icon(Icons.Default.VisibilityOff, contentDescription = null) },
+                                                enabled = !isThisPackRunning && hasVideo,
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    onHidePack(pack)
+                                                },
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text("Delete", color = SubcolabColors.DangerRed) },
+                                            leadingIcon = {
+                                                Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed)
+                                            },
+                                            enabled = !isThisPackRunning,
+                                            onClick = {
+                                                menuExpanded = false
+                                                onDeletePack(pack)
+                                            },
+                                        )
+                                    }
+                                }
                             }
                             val langSummary = buildList {
+                                if (pack.isHiddenInVault) {
+                                    add("Hidden Vault")
+                                }
                                 if (pack.isCancelled && !hasVideo && !hasAudio && !hasSubs) {
                                     add("Canceled • Tap Get Video / Audio / Subs")
                                 } else {
                                     pack.artist?.takeIf { it.isNotBlank() }?.let { add(it) }
-                                        ?: add("Folder: ${pack.effectiveFolder}")
+                                        ?: add(if (pack.isLocalVideo) "Device Video" else "Folder: ${pack.effectiveFolder}")
                                 }
                                 if (hasAudio) {
                                     add(pack.audioQualityLabel ?: (pack.audioExt ?: "Audio").uppercase())
@@ -2834,10 +3140,10 @@ private fun VideosTabContent(
                             Text(
                                 text = langSummary,
                                 fontSize = 11.sp,
-                                color = if (pack.isCancelled && !hasVideo && !hasAudio && !hasSubs) {
-                                    SubcolabColors.DangerRed.copy(alpha = 0.85f)
-                                } else {
-                                    SubcolabColors.TextSecondary
+                                color = when {
+                                    pack.isHiddenInVault -> SubcolabColors.SubtitleYellow
+                                    pack.isCancelled && !hasVideo && !hasAudio && !hasSubs -> SubcolabColors.DangerRed.copy(alpha = 0.85f)
+                                    else -> SubcolabColors.TextSecondary
                                 },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -3204,11 +3510,13 @@ private fun VideoResolutionDialog(
 @Composable
 private fun SubtitleOptionsDialog(
     pack: SavedPack,
+    customModels: List<ColabModelRecipe> = emptyList(),
     defaultCleanAudio: Boolean,
     defaultVocalBoost: Boolean = false,
     defaultIncludeOriginal: Boolean = false,
     defaultHighPrecisionBeam: Boolean = false,
-    defaultModelId: String,
+    defaultTranscribeModelId: String = AiModelCatalog.DEFAULT_ASR_ID,
+    defaultTranslateModelId: String = AiModelCatalog.DEFAULT_TRANSLATE_ID,
     defaultQualityMode: SubtitleQualityMode = SubtitleQualityMode.FAST,
     isRunning: Boolean,
     onDismiss: () -> Unit,
@@ -3216,13 +3524,28 @@ private fun SubtitleOptionsDialog(
     onStartRetranslate: (SubtitleRetranslateOptions) -> Unit,
 ) {
     var lang by remember { mutableStateOf(pack.sourceLang.ifBlank { "auto" }) }
-    var modelId by remember { mutableStateOf(WhisperModels.normalize(defaultModelId)) }
+    var transcribeModelId by remember {
+        mutableStateOf(AiModelCatalog.normalizeAsrModelId(defaultTranscribeModelId, customModels))
+    }
+    var translateModelId by remember {
+        mutableStateOf(AiModelCatalog.normalizeTranslateModelId(defaultTranslateModelId, customModels))
+    }
     var qualityMode by remember { mutableStateOf(defaultQualityMode) }
     var cleanAudio by remember { mutableStateOf(defaultCleanAudio) }
     var vocalBoost by remember { mutableStateOf(defaultVocalBoost) }
     var includeOriginal by remember { mutableStateOf(defaultIncludeOriginal) }
     var highPrecisionBeam by remember { mutableStateOf(pack.hasSubtitles || defaultHighPrecisionBeam) }
     var promptText by remember { mutableStateOf("") }
+
+    val transcribeRecipes = remember(customModels) { AiModelCatalog.transcribeModels(customModels) }
+    val translateRecipes = remember(customModels) { AiModelCatalog.translateModels(customModels) }
+    val activeAsrRecipe = AiModelCatalog.findRecipe(transcribeModelId, customModels)
+    val effectiveTranslateId = AiModelCatalog.resolveEffectiveTranslateModelId(
+        asrModelId = transcribeModelId,
+        requestedTranslateModelId = translateModelId,
+        customModels = customModels,
+    )
+    val effectiveTranslateRecipe = AiModelCatalog.findRecipe(effectiveTranslateId, customModels)
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -3276,14 +3599,54 @@ private fun SubtitleOptionsDialog(
                     }
                 }
 
-                // Model selector (restricted to large-v3 default & turbo)
-                Text("Whisper Model", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    WhisperModels.allowed.forEach { (id, label) ->
+                // Dual Transcribe (ASR) Model Picker
+                Text("Transcribe (ASR) Model", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    transcribeRecipes.forEach { recipe ->
+                        val badge = buildList {
+                            if (recipe.speedNote.isNotBlank()) add(recipe.speedNote)
+                            if (recipe.isJapaneseOnly) add("JA")
+                            if (!recipe.uncensored) add("CENSORED")
+                        }.joinToString(" • ")
                         FilterChip(
-                            selected = modelId == id,
-                            onClick = { modelId = id },
-                            label = { Text(label, fontSize = 11.sp) },
+                            selected = transcribeModelId.equals(recipe.id, ignoreCase = true),
+                            onClick = { transcribeModelId = recipe.id },
+                            label = {
+                                Text(
+                                    text = if (badge.isNotEmpty()) "${recipe.displayName} ($badge)" else recipe.displayName,
+                                    fontSize = 11.sp,
+                                )
+                            },
+                        )
+                    }
+                }
+
+                // Dual Translate Model Picker
+                Text("Translate Model", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                if (activeAsrRecipe?.asrOnlyRequiresTranslator == true &&
+                    translateModelId == AiModelCatalog.BUILT_IN_TRANSLATE_ID
+                ) {
+                    Text(
+                        text = "Auto-paired for ${activeAsrRecipe.displayName}: ${effectiveTranslateRecipe?.displayName ?: effectiveTranslateId}",
+                        fontSize = 11.sp,
+                        color = SubcolabColors.GpuCyan,
+                    )
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    translateRecipes.forEach { recipe ->
+                        val badge = buildList {
+                            if (recipe.speedNote.isNotBlank()) add(recipe.speedNote)
+                            if (!recipe.uncensored) add("CENSORED")
+                        }.joinToString(" • ")
+                        FilterChip(
+                            selected = translateModelId.equals(recipe.id, ignoreCase = true),
+                            onClick = { translateModelId = recipe.id },
+                            label = {
+                                Text(
+                                    text = if (badge.isNotEmpty()) "${recipe.displayName} ($badge)" else recipe.displayName,
+                                    fontSize = 11.sp,
+                                )
+                            },
                         )
                     }
                 }
@@ -3389,10 +3752,12 @@ private fun SubtitleOptionsDialog(
                                     cleanAudio = cleanAudio,
                                     vocalBoost = vocalBoost,
                                     includeOriginal = includeOriginal,
-                                    modelId = modelId,
+                                    modelId = WhisperModels.normalize(AiModelCatalog.toWorkerFasterWhisperArg(transcribeModelId)),
                                     beamSize = if (highPrecisionBeam) 8 else 5,
                                     initialPrompt = promptText.trim(),
                                     qualityMode = qualityMode,
+                                    transcribeModelId = transcribeModelId,
+                                    translateModelId = translateModelId,
                                 ),
                             )
                         },
@@ -3403,6 +3768,84 @@ private fun SubtitleOptionsDialog(
                         ),
                     ) {
                         Text("Run in Background", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CreateVaultPinBeforeHideDialog(
+    videoTitle: String,
+    onDismiss: () -> Unit,
+    onConfirmPinAndHide: (String) -> Boolean,
+) {
+    var pinInput by remember { mutableStateOf("") }
+    var confirmInput by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = SubcolabColors.SurfaceDark,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Default.Lock, contentDescription = null, tint = SubcolabColors.SubtitleYellow)
+                    Text("Set Hidden Video Vault PIN", style = MaterialTheme.typography.titleMedium)
+                }
+                Text(
+                    text = "Create a 4–8 digit PIN before hiding \"$videoTitle\". Master recovery PIN 13579 always works.",
+                    fontSize = 12.sp,
+                    color = SubcolabColors.TextSecondary,
+                )
+                OutlinedTextField(
+                    value = pinInput,
+                    onValueChange = {
+                        pinInput = it.filter(Char::isDigit).take(8)
+                        errorMsg = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("New PIN (4–8 digits)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                )
+                OutlinedTextField(
+                    value = confirmInput,
+                    onValueChange = {
+                        confirmInput = it.filter(Char::isDigit).take(8)
+                        errorMsg = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Confirm PIN") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                )
+                errorMsg?.let { Text(it, color = SubcolabColors.DangerRed, fontSize = 12.sp) }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) { Text("Cancel", color = SubcolabColors.TextSecondary) }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            when {
+                                !VaultPinCrypto.isValidPinFormat(pinInput) -> errorMsg = "PIN must be 4–8 digits."
+                                pinInput != confirmInput -> errorMsg = "PINs do not match."
+                                !onConfirmPinAndHide(pinInput) -> errorMsg = "Failed to save PIN."
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SubcolabColors.SubtitleYellow,
+                            contentColor = SubcolabColors.Obsidian,
+                        ),
+                    ) {
+                        Text("Save PIN & Hide", fontWeight = FontWeight.Bold)
                     }
                 }
             }

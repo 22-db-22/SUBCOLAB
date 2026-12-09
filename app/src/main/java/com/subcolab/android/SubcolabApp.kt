@@ -20,6 +20,9 @@ import com.subcolab.android.service.SubcolabCoordinator
 import com.subcolab.android.service.SubcolabForegroundService
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.SubtitleManager
+import com.subcolab.android.util.TempCacheSweeper
+import com.subcolab.android.vault.HiddenVaultManager
+import com.subcolab.android.vault.VaultPinStore
 import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -72,6 +75,10 @@ class SubcolabApp : Application() {
         private set
     lateinit var privateStateStore: AppPrivateStateStore
         private set
+    lateinit var vaultPinStore: VaultPinStore
+        private set
+    lateinit var hiddenVaultManager: HiddenVaultManager
+        private set
     lateinit var authManager: ColabAuthManager
         private set
     lateinit var colabClient: ColabClient
@@ -114,6 +121,13 @@ class SubcolabApp : Application() {
                     val mCount = mainStartedCount.updateAndGet { current -> maxOf(0, current - 1) }
                     _isMainActivityForegroundFlow.value = mCount > 0
                 }
+                if (count == 0 &&
+                    !activity.isChangingConfigurations &&
+                    ::hiddenVaultManager.isInitialized &&
+                    !hiddenVaultManager.isDeletePromptActive()
+                ) {
+                    hiddenVaultManager.lockVault()
+                }
             }
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) = Unit
@@ -123,6 +137,8 @@ class SubcolabApp : Application() {
 
         settingsRepository = SettingsRepository(this)
         privateStateStore = AppPrivateStateStore(this)
+        vaultPinStore = VaultPinStore(this)
+        hiddenVaultManager = HiddenVaultManager(this, vaultPinStore)
         authManager = ColabAuthManager(this)
         colabClient = ColabClient(authManager)
         geminiModelRegistry = GeminiModelRegistry(privateStateStore)
@@ -143,8 +159,26 @@ class SubcolabApp : Application() {
             subtitleManager = subtitleManager,
             privateStateStore = privateStateStore,
             subtitleEngineRouter = subtitleEngineRouter,
+            hiddenVaultManager = hiddenVaultManager,
         )
         musicController = MusicPlaybackController(this, privateStateStore, settingsRepository)
+
+        // Automatic startup sweep: delete orphaned temp files in cacheDir older than 24h
+        // without ever touching vaulted files, shared_media, or saved settings.
+        appScope.launch {
+            runCatching {
+                TempCacheSweeper.sweepOrphanedCacheFiles(
+                    context = this@SubcolabApp,
+                    extraProtectedDirs = listOf(
+                        privateStateStore.privateRootDir,
+                        privateStateStore.sharedMediaDir,
+                        hiddenVaultManager.vaultRootDir,
+                    ),
+                )
+            }.onFailure { err ->
+                AppLogger.w(TAG, "Startup cache sweep skipped: ${err.message}")
+            }
+        }
 
         // Sync library prefs (podcasts/hidden tracks) to active music queue & run weekly Gemini model check
         appScope.launch {

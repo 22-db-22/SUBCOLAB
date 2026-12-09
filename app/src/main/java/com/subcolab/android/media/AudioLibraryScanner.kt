@@ -160,7 +160,7 @@ object AudioLibraryScanner {
 
         // 1. All SUBCOLAB completed audio packs first (newest first, preserving full 3-dot pack actions)
         for (pack in savedPacks) {
-            if (pack.isCancelled || pack.isError || !pack.hasAudioTrack) continue
+            if (pack.isHiddenInVault || pack.isCancelled || pack.isError || !pack.hasAudioTrack) continue
             val playableUri = pack.audioUriString?.takeIf { isPlayableUriOrPath(context, it, null) }
                 ?: pack.internalAudioPath?.takeIf { isPlayableUriOrPath(context, null, it) }
                 ?: continue

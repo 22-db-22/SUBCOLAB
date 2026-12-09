@@ -24,6 +24,10 @@ enum class SettingsCategoryId(
         title = "Audio & Podcast Library",
         keywords = "audio music opus m4a mp3 quality folders saf rescan podcast resume position hidden tracks",
     ),
+    HIDDEN_VAULT(
+        title = "Hidden Video Vault",
+        keywords = "hidden video vault pin lock unlock private 13579 hide unhide restore",
+    ),
     LOGS_AND_DIAGNOSTICS(
         title = "Logs & Troubleshooting",
         keywords = "logs crash bug debug error report copy view",
@@ -56,7 +60,10 @@ object SettingsSearchCatalog {
         SettingsSearchItem("prefer_colab_10min", SettingsCategoryId.API_AND_ENGINE, "Prefer Colab for Long Videos (Custom Minutes)", "prefer colab 10 minutes threshold custom duration long video"),
         SettingsSearchItem("race_colab_warm", SettingsCategoryId.API_AND_ENGINE, "Race When Colab Warm", "race warm experimental parallel t4 gpu"),
         SettingsSearchItem("gemini_catalog", SettingsCategoryId.API_AND_ENGINE, "Gemini Weekly Model Catalog", "gemini model catalog weekly auto sync refresh cooldown"),
-        SettingsSearchItem("whisper_model", SettingsCategoryId.API_AND_ENGINE, "faster-whisper Model (T4 GPU)", "whisper model large-v3 large v3 medium small t4 gpu"),
+        SettingsSearchItem("transcribe_model", SettingsCategoryId.API_AND_ENGINE, "Transcribe (ASR) Model", "whisper transcribe asr model faster-whisper large-v3 large v3 turbo haas-ja gemini audio uncensored t4 gpu"),
+        SettingsSearchItem("translate_model", SettingsCategoryId.API_AND_ENGINE, "Translate Model", "translate model built-in cat-translate sugoi 14b gguf nllb opus gemini text uncensored"),
+        SettingsSearchItem("uncensored_routing", SettingsCategoryId.API_AND_ENGINE, "Uncensored Local & Cloud Fallback", "uncensored strict local cloud fallback gemini route"),
+        SettingsSearchItem("add_custom_hf_model", SettingsCategoryId.API_AND_ENGINE, "Custom Hugging Face Models", "huggingface hf custom model add url repo gguf pipeline"),
         SettingsSearchItem("colab_account", SettingsCategoryId.API_AND_ENGINE, "Google Colab Account", "colab google account sign in sign out oauth client loopback"),
         SettingsSearchItem("custom_tunnel", SettingsCategoryId.API_AND_ENGINE, "Custom Colab Tunnel URL", "custom tunnel url trycloudflare bearer token sse"),
 
@@ -84,6 +91,11 @@ object SettingsSearchCatalog {
         SettingsSearchItem("audio_folders", SettingsCategoryId.AUDIO_AND_LIBRARY, "Audio Library Folders", "audio library folders music subcolab add folder rescan"),
         SettingsSearchItem("podcast_resume", SettingsCategoryId.AUDIO_AND_LIBRARY, "Remember Podcast Playback Position", "podcast remember resume playback position progress"),
         SettingsSearchItem("unhide_tracks", SettingsCategoryId.AUDIO_AND_LIBRARY, "Restore Hidden Audio Tracks", "restore unhide hidden audio songs tracks"),
+
+        // Hidden Video Vault
+        SettingsSearchItem("show_hidden_videos", SettingsCategoryId.HIDDEN_VAULT, "Show Hidden Videos", "show hidden videos vault unlock lock pin 13579"),
+        SettingsSearchItem("change_vault_pin", SettingsCategoryId.HIDDEN_VAULT, "Set / Change Hidden Vault PIN", "set change hidden vault pin password reset 13579"),
+        SettingsSearchItem("vault_warning", SettingsCategoryId.HIDDEN_VAULT, "Vault Private Storage Notice", "vault uninstall notice warning private filesdir unhide"),
 
         // Logs & Troubleshooting
         SettingsSearchItem("crash_and_logs", SettingsCategoryId.LOGS_AND_DIAGNOSTICS, "Last Crash / Debug Logs", "last crash debug logs view copy report"),

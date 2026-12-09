@@ -1,0 +1,380 @@
+package com.subcolab.android.colab
+
+import com.subcolab.android.gemini.GeminiModelRegistry
+import com.subcolab.android.model.AiModelCatalog
+import com.subcolab.android.model.ColabModelRecipe
+import com.subcolab.android.model.ModelAdapterType
+import com.subcolab.android.model.ModelRole
+import com.subcolab.android.model.SubtitleQualityMode
+import com.subcolab.android.util.AppLogger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
+
+data class HfFetchedMetadata(
+    val repoId: String,
+    val pipelineTag: String?,
+    val tags: List<String>,
+    val siblings: List<String>,
+    val configJsonSnippet: String,
+    val readmeSnippet: String,
+)
+
+/**
+ * Fetches Hugging Face repository metadata (`api/models/<repo>`, `config.json`, `README.md`),
+ * runs grounded Gemini resolution when a Gemini API key is configured, and ALWAYS falls back to a
+ * deterministic offline heuristic analyzer so custom Hugging Face models resolve cleanly even offline.
+ */
+object HuggingFaceModelResolver {
+    private const val TAG = "HfModelResolver"
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    suspend fun resolveFromInput(
+        rawRepoOrUrl: String,
+        preferredRole: ModelRole,
+        geminiApiKey: String?,
+        geminiRegistry: GeminiModelRegistry? = null,
+    ): Result<ColabModelRecipe> = withContext(Dispatchers.IO) {
+        val repoId = AiModelCatalog.parseHuggingFaceRepoId(rawRepoOrUrl)
+            ?: return@withContext Result.failure(
+                IllegalArgumentException("Enter a valid Hugging Face repo (`owner/repo`) or URL."),
+            )
+
+        // Check if already a built-in model
+        AiModelCatalog.findRecipe(repoId)?.let { builtIn ->
+            return@withContext Result.success(builtIn.copy(isBuiltIn = false, isFallbackProtected = false))
+        }
+
+        val fetched = runCatching { fetchHfMetadata(repoId) }.getOrElse { err ->
+            AppLogger.w(TAG, "HF API fetch failed for $repoId (${err.message}); falling back to repo-name heuristic")
+            HfFetchedMetadata(
+                repoId = repoId,
+                pipelineTag = null,
+                tags = emptyList(),
+                siblings = emptyList(),
+                configJsonSnippet = "",
+                readmeSnippet = "",
+            )
+        }
+
+        val heuristic = inferRecipeFromHfMetadata(fetched, preferredRole)
+
+        val cleanKey = geminiApiKey?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanKey != null) {
+            val grounded = runCatching {
+                refineRecipeWithGeminiSearch(cleanKey, fetched, heuristic, geminiRegistry)
+            }.onFailure { err ->
+                AppLogger.w(TAG, "Gemini grounded HF model analysis skipped (${err.message})")
+            }.getOrNull()
+            if (grounded != null) {
+                return@withContext Result.success(grounded)
+            }
+        }
+
+        Result.success(heuristic)
+    }
+
+    /**
+     * Pure JVM-testable heuristic parser classifying CTranslate2 Faster-Whisper, Haas-ASR,
+     * HF ASR pipelines, GGUF llama.cpp, CAT-Translate, Seq2Seq MT (NLLB/Marian/Opus), and CausalLM.
+     */
+    fun inferRecipeFromHfMetadata(
+        meta: HfFetchedMetadata,
+        preferredRole: ModelRole,
+    ): ColabModelRecipe {
+        val repo = meta.repoId.trim()
+        val lowerRepo = repo.lowercase()
+        val lowerTag = meta.pipelineTag?.trim()?.lowercase().orEmpty()
+        val lowerTags = meta.tags.map { it.lowercase() }
+        val lowerFiles = meta.siblings.map { it.lowercase() }
+        val lowerReadme = meta.readmeSnippet.lowercase()
+        val lowerConfig = meta.configJsonSnippet.lowercase()
+        val combined = "$lowerRepo $lowerTag ${lowerTags.joinToString(" ")} $lowerConfig"
+
+        val ggufFiles = meta.siblings.filter { it.endsWith(".gguf", ignoreCase = true) }
+        val preferredGguf = ggufFiles.firstOrNull { it.contains("q4_k_m", ignoreCase = true) }
+            ?: ggufFiles.firstOrNull { it.contains("q4_k", ignoreCase = true) }
+            ?: ggufFiles.firstOrNull()
+
+        val hasCTranslateBin = lowerFiles.any { it == "model.bin" || it.endsWith("/model.bin") } &&
+            (lowerRepo.contains("faster-whisper") || lowerRepo.contains("whisper") || lowerFiles.any { it.contains("vocabulary") })
+
+        val inferredRole = when {
+            lowerTag == "automatic-speech-recognition" -> ModelRole.TRANSCRIBE
+            hasCTranslateBin -> ModelRole.TRANSCRIBE
+            lowerRepo.contains("haas") || lowerRepo.contains("whisper") || lowerRepo.contains("asr") -> ModelRole.TRANSCRIBE
+            lowerTag == "translation" -> ModelRole.TRANSLATE
+            preferredGguf != null || lowerRepo.contains("translate") || lowerRepo.contains("opus-mt") ||
+                lowerRepo.contains("nllb") || lowerRepo.contains("sugoi") || lowerRepo.contains("cat-translate") -> ModelRole.TRANSLATE
+            else -> preferredRole
+        }
+
+        val isJapaneseOnly = (lowerRepo.contains("-ja-") || lowerRepo.contains("ja-en") ||
+            lowerRepo.contains("haas-ja") || lowerRepo.contains("sugoi") ||
+            lowerRepo.contains("cat-translate") || lowerRepo.contains("japanese") ||
+            ("ja" in lowerTags && "multilingual" !in lowerTags && lowerTags.size <= 4))
+
+        val uncensored = !(lowerRepo.contains("gemini") || lowerRepo.contains("openai") || lowerRepo.contains("gpt-"))
+
+        val adapterType = when {
+            inferredRole == ModelRole.TRANSCRIBE && lowerRepo.contains("haas") -> ModelAdapterType.HAAS_ASR
+            inferredRole == ModelRole.TRANSCRIBE && (hasCTranslateBin || lowerRepo.contains("faster-whisper") || "ctranslate2" in lowerTags) ->
+                ModelAdapterType.FASTER_WHISPER
+            inferredRole == ModelRole.TRANSCRIBE -> ModelAdapterType.HF_ASR_PIPELINE
+            preferredGguf != null || lowerRepo.contains("gguf") -> ModelAdapterType.LLAMA_CPP_GGUF
+            lowerRepo.contains("cat-translate") -> ModelAdapterType.CAT_TRANSLATE
+            lowerTag == "translation" || lowerRepo.contains("nllb") || lowerRepo.contains("opus-mt") ||
+                lowerRepo.contains("marian") || lowerConfig.contains("nllb") || lowerConfig.contains("marian") ->
+                ModelAdapterType.HF_SEQ2SEQ_MT
+            else -> ModelAdapterType.HF_CAUSAL_MT
+        }
+
+        val isAsrOnly = inferredRole == ModelRole.TRANSCRIBE && (
+            adapterType == ModelAdapterType.HAAS_ASR ||
+                (adapterType == ModelAdapterType.HF_ASR_PIPELINE && !lowerReadme.contains("translate task")) ||
+                (isJapaneseOnly && lowerRepo.contains("ja"))
+            )
+
+        val langsLabel = when {
+            isJapaneseOnly && inferredRole == ModelRole.TRANSLATE -> "Japanese → English"
+            isJapaneseOnly -> "Japanese Only"
+            lowerRepo.contains("nllb") -> "Multilingual (200 Languages)"
+            else -> "Multilingual"
+        }
+
+        val vramNote = when (adapterType) {
+            ModelAdapterType.FASTER_WHISPER -> "~2.5–3.2 GB VRAM (T4)"
+            ModelAdapterType.HAAS_ASR -> "float32 ~2.5 GB VRAM (T4)"
+            ModelAdapterType.HF_ASR_PIPELINE -> "~2.8 GB VRAM (T4)"
+            ModelAdapterType.LLAMA_CPP_GGUF -> if (lowerRepo.contains("14b")) "~9.5 GB VRAM (T4 offload guard)" else "~4–7 GB VRAM (GGUF)"
+            ModelAdapterType.CAT_TRANSLATE -> if (lowerRepo.contains("1.4b")) "~3.2 GB VRAM (fp16)" else "~6.8 GB VRAM (fp16)"
+            ModelAdapterType.HF_SEQ2SEQ_MT -> "~1.2–2.2 GB VRAM"
+            ModelAdapterType.HF_CAUSAL_MT -> "~4–7 GB VRAM (fp16)"
+            else -> "Colab T4 GPU"
+        }
+
+        val pipPackages = when (adapterType) {
+            ModelAdapterType.FASTER_WHISPER -> listOf("faster-whisper", "ctranslate2")
+            ModelAdapterType.HAAS_ASR -> listOf("haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git")
+            ModelAdapterType.LLAMA_CPP_GGUF -> listOf("llama-cpp-python", "huggingface_hub")
+            ModelAdapterType.HF_SEQ2SEQ_MT -> listOf("transformers", "sentencepiece", "sacremoses")
+            ModelAdapterType.HF_ASR_PIPELINE, ModelAdapterType.CAT_TRANSLATE, ModelAdapterType.HF_CAUSAL_MT ->
+                listOf("transformers", "accelerate")
+            else -> emptyList()
+        }
+
+        val promptTemplate = when (adapterType) {
+            ModelAdapterType.CAT_TRANSLATE -> "Translate the following Japanese text into English.\n\n{source_text}"
+            ModelAdapterType.HF_CAUSAL_MT -> "Translate into natural English:\n\n{source_text}"
+            else -> ""
+        }
+
+        val promptNotes = when (adapterType) {
+            ModelAdapterType.CAT_TRANSLATE -> "Plain text prompt ONLY (no chat template or system prompt)."
+            ModelAdapterType.LLAMA_CPP_GGUF -> "GGUF quant ${preferredGguf ?: "*Q4_K_M*.gguf"} with T4 VRAM guard."
+            ModelAdapterType.HAAS_ASR -> "Requires float32 and a separate Japanese Translator."
+            else -> if (meta.pipelineTag != null) "HF pipeline: ${meta.pipelineTag}" else "Resolved from HF repo metadata"
+        }
+
+        return ColabModelRecipe(
+            id = repo,
+            repoId = repo,
+            displayName = repo.substringAfter('/'),
+            role = inferredRole,
+            adapterType = adapterType,
+            uncensored = uncensored,
+            languagesLabel = langsLabel,
+            isJapaneseOnly = isJapaneseOnly,
+            asrOnlyRequiresTranslator = isAsrOnly,
+            speedNote = if (adapterType == ModelAdapterType.HAAS_ASR) "Fast JA ASR" else "Custom HF",
+            vramNote = vramNote,
+            ggufFilename = preferredGguf ?: if (adapterType == ModelAdapterType.LLAMA_CPP_GGUF) "*Q4_K_M*.gguf" else null,
+            torchDtype = if (adapterType == ModelAdapterType.HAAS_ASR) "float32" else "float16",
+            pipPackages = pipPackages,
+            promptTemplate = promptTemplate,
+            promptFormatNotes = promptNotes,
+            sourceLangCodeDefault = if (isJapaneseOnly) "jpn_Jpan" else "auto",
+            targetLangCodeDefault = "eng_Latn",
+            isBuiltIn = false,
+            isFallbackProtected = false,
+            hfNotes = combined.take(240),
+        )
+    }
+
+    private fun fetchHfMetadata(repoId: String): HfFetchedMetadata {
+        val apiReq = Request.Builder()
+            .url("https://huggingface.co/api/models/$repoId")
+            .header("Accept", "application/json")
+            .build()
+        var pipelineTag: String? = null
+        val tags = mutableListOf<String>()
+        val siblings = mutableListOf<String>()
+
+        httpClient.newCall(apiReq).execute().use { resp ->
+            if (resp.isSuccessful) {
+                val body = resp.body?.string().orEmpty()
+                if (body.isNotBlank()) {
+                    val obj = json.parseToJsonElement(body).jsonObject
+                    pipelineTag = obj["pipeline_tag"]?.jsonPrimitive?.contentOrNull
+                    obj["tags"]?.jsonArray?.forEach { el ->
+                        el.jsonPrimitive.contentOrNull?.let { tags.add(it) }
+                    }
+                    obj["siblings"]?.jsonArray?.forEach { el ->
+                        el.jsonObject["rfilename"]?.jsonPrimitive?.contentOrNull?.let { siblings.add(it) }
+                    }
+                }
+            }
+        }
+
+        val configSnippet = fetchRawTextFile("https://huggingface.co/$repoId/raw/main/config.json", 4000)
+        val readmeSnippet = fetchRawTextFile("https://huggingface.co/$repoId/raw/main/README.md", 6000)
+
+        return HfFetchedMetadata(
+            repoId = repoId,
+            pipelineTag = pipelineTag,
+            tags = tags,
+            siblings = siblings,
+            configJsonSnippet = configSnippet,
+            readmeSnippet = readmeSnippet,
+        )
+    }
+
+    private fun fetchRawTextFile(url: String, maxChars: Int): String {
+        val req = Request.Builder().url(url).build()
+        return runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) "" else resp.body?.string().orEmpty().take(maxChars)
+            }
+        }.getOrDefault("")
+    }
+
+    private fun refineRecipeWithGeminiSearch(
+        apiKey: String,
+        meta: HfFetchedMetadata,
+        heuristic: ColabModelRecipe,
+        geminiRegistry: GeminiModelRegistry?,
+    ): ColabModelRecipe? {
+        val modelId = geminiRegistry
+            ?.getOrderedCandidates(SubtitleQualityMode.FAST)
+            ?.firstOrNull()
+            ?.id
+            ?: "gemini-2.5-flash"
+
+        val prompt = """
+            Analyze Hugging Face model `${meta.repoId}` for a Colab T4 (15 GB VRAM) worker.
+            Pipeline tag: ${meta.pipelineTag ?: "unknown"}
+            Tags: ${meta.tags.take(16).joinToString(", ")}
+            Files: ${meta.siblings.take(25).joinToString(", ")}
+            config.json snippet: ${meta.configJsonSnippet.take(1500)}
+            README snippet: ${meta.readmeSnippet.take(2500)}
+
+            Determine:
+            1) role: TRANSCRIBE or TRANSLATE
+            2) adapterType: one of FASTER_WHISPER, HAAS_ASR, HF_ASR_PIPELINE, CAT_TRANSLATE, LLAMA_CPP_GGUF, HF_SEQ2SEQ_MT, HF_CAUSAL_MT
+            3) displayName, languagesLabel, isJapaneseOnly, asrOnlyRequiresTranslator, uncensored
+            4) ggufFilename (if GGUF, prefer Q4_K_M filename), torchDtype ("float32" or "float16")
+            5) pipPackages (comma separated), promptTemplate (use {source_text} if CausalLM), promptFormatNotes, speedNote, vramNote
+            Return strict JSON object only with keys:
+            role, adapterType, displayName, languagesLabel, isJapaneseOnly, asrOnlyRequiresTranslator, uncensored, ggufFilename, torchDtype, pipPackages, promptTemplate, promptFormatNotes, speedNote, vramNote
+        """.trimIndent()
+
+        val payload = buildJsonObject {
+            put("contents", buildJsonArray {
+                add(buildJsonObject {
+                    put("role", "user")
+                    put("parts", buildJsonArray {
+                        add(buildJsonObject { put("text", prompt) })
+                    })
+                })
+            })
+            put("tools", buildJsonArray {
+                add(buildJsonObject {
+                    putJsonObject("google_search") {}
+                })
+            })
+            putJsonObject("generationConfig") {
+                put("temperature", 0.1)
+                put("responseMimeType", "application/json")
+            }
+        }
+
+        val req = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .header("x-goog-api-key", apiKey)
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val body = resp.body?.string().orEmpty()
+            val root = json.parseToJsonElement(body).jsonObject
+            val candidateText = root["candidates"]?.jsonArray?.firstOrNull()
+                ?.jsonObject?.get("content")?.jsonObject?.get("parts")?.jsonArray
+                ?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
+                ?.joinToString("\n")
+                ?.trim()
+                ?.removePrefix("```json")
+                ?.removePrefix("```")
+                ?.removeSuffix("```")
+                ?.trim()
+                ?: return null
+
+            val parsed = json.parseToJsonElement(candidateText).jsonObject
+            val role = runCatching {
+                ModelRole.valueOf(parsed["role"]?.jsonPrimitive?.contentOrNull?.uppercase() ?: heuristic.role.name)
+            }.getOrDefault(heuristic.role)
+            val adapter = runCatching {
+                ModelAdapterType.valueOf(parsed["adapterType"]?.jsonPrimitive?.contentOrNull?.uppercase() ?: heuristic.adapterType.name)
+            }.getOrDefault(heuristic.adapterType)
+            val pkgs = parsed["pipPackages"]?.let { el ->
+                when (el) {
+                    is JsonArray -> el.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+                    is JsonPrimitive -> el.contentOrNull.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                    else -> heuristic.pipPackages
+                }
+            } ?: heuristic.pipPackages
+
+            return heuristic.copy(
+                displayName = parsed["displayName"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: heuristic.displayName,
+                role = role,
+                adapterType = adapter,
+                languagesLabel = parsed["languagesLabel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: heuristic.languagesLabel,
+                isJapaneseOnly = parsed["isJapaneseOnly"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: heuristic.isJapaneseOnly,
+                asrOnlyRequiresTranslator = parsed["asrOnlyRequiresTranslator"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: heuristic.asrOnlyRequiresTranslator,
+                uncensored = parsed["uncensored"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: heuristic.uncensored,
+                ggufFilename = parsed["ggufFilename"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: heuristic.ggufFilename,
+                torchDtype = parsed["torchDtype"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: heuristic.torchDtype,
+                pipPackages = pkgs.ifEmpty { heuristic.pipPackages },
+                promptTemplate = parsed["promptTemplate"]?.jsonPrimitive?.contentOrNull ?: heuristic.promptTemplate,
+                promptFormatNotes = parsed["promptFormatNotes"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: heuristic.promptFormatNotes,
+                speedNote = parsed["speedNote"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: heuristic.speedNote,
+                vramNote = parsed["vramNote"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: heuristic.vramNote,
+            )
+        }
+    }
+}

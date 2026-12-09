@@ -226,6 +226,91 @@ object LocalAudioExtractor {
         }.getOrNull()
     }
 
+    private val KNOWN_AUDIO_EXTENSIONS = setOf(
+        "m4a", "mp3", "aac", "ogg", "oga", "opus", "flac", "wav", "wma", "weba",
+    )
+    private val KNOWN_VIDEO_EXTENSIONS = setOf(
+        "mp4", "mkv", "mov", "avi", "flv", "ts", "m4v", "3gp", "webm", "wmv",
+    )
+
+    fun isAudioOnlyExtension(fileNameOrExt: String): Boolean {
+        val ext = fileNameOrExt.substringAfterLast('.', fileNameOrExt).trim().lowercase()
+        return ext in KNOWN_AUDIO_EXTENSIONS
+    }
+
+    fun isKnownVideoExtension(fileNameOrExt: String): Boolean {
+        val ext = fileNameOrExt.substringAfterLast('.', fileNameOrExt).trim().lowercase()
+        return ext in KNOWN_VIDEO_EXTENSIONS
+    }
+
+    /**
+     * Pure deterministic check suitable for JVM unit tests and runtime upload gating.
+     */
+    fun validateAudioOnlyUploadCandidate(
+        fileName: String,
+        hasVideoTrack: Boolean?,
+        hasAudioTrack: Boolean?,
+        byteLength: Long,
+    ): Boolean {
+        if (byteLength <= 0L) return false
+        val ext = fileName.substringAfterLast('.', "").trim().lowercase()
+        if (ext in setOf("bin", "tmp", "part", "apk", "zip", "jpg", "jpeg", "png", "webp")) {
+            return false
+        }
+        if (hasVideoTrack == true) return false
+        if (hasAudioTrack == false) return false
+        if (hasVideoTrack != null && hasAudioTrack != null) {
+            return !hasVideoTrack && hasAudioTrack
+        }
+        return isAudioOnlyExtension(fileName) && !isKnownVideoExtension(fileName)
+    }
+
+    fun isAudioOnlyMediaFile(file: File): Boolean {
+        if (!file.exists() || file.length() <= 0L) return false
+        val ext = file.extension.trim().lowercase()
+        if (ext in setOf("bin", "tmp", "part", "apk", "zip", "jpg", "jpeg", "png", "webp")) {
+            return false
+        }
+        var hasVideoTrack: Boolean? = null
+        var hasAudioTrack: Boolean? = null
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(file.absolutePath)
+            var foundVideo = false
+            var foundAudio = false
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
+                if (mime.startsWith("video/")) foundVideo = true
+                if (mime.startsWith("audio/")) foundAudio = true
+            }
+            hasVideoTrack = foundVideo
+            hasAudioTrack = foundAudio
+        } catch (_: Throwable) {
+            // Fall back to extension validation when container cannot be probed by MediaExtractor (e.g. raw FLAC/OPUS).
+        } finally {
+            runCatching { extractor.release() }
+        }
+        return validateAudioOnlyUploadCandidate(
+            fileName = file.name,
+            hasVideoTrack = hasVideoTrack,
+            hasAudioTrack = hasAudioTrack,
+            byteLength = file.length(),
+        )
+    }
+
+    fun assertAudioOnlyFileForColab(file: File): File {
+        if (!file.exists() || file.length() <= 0L) {
+            throw IllegalStateException("Audio file missing or empty (${file.name}); cannot upload to Colab.")
+        }
+        if (!isAudioOnlyMediaFile(file)) {
+            throw IllegalStateException(
+                "Blocked raw video upload to Colab (${file.name}). Local audio extraction failed.",
+            )
+        }
+        return file
+    }
+
     /**
      * Fast path for local File (e.g. already-downloaded MP4 or progressive relay video).
      * Compresses to 16 kHz mono 24 kbps AAC when >1.5 MB so Colab uploads take seconds instead of ~45s.
@@ -243,7 +328,7 @@ object LocalAudioExtractor {
         // If the input is already compact, fast-mux without re-encoding
         if (inputFile.length() <= COMPACT_SOURCE_THRESHOLD_BYTES) {
             val fastMuxed = runCatching { tryFastMuxFromFile(inputFile, workDir, baseName = uniqueBase) }.getOrNull()
-            if (fastMuxed != null && fastMuxed.exists() && fastMuxed.length() in 1L..MAX_FAST_MUX_BYTES) {
+            if (fastMuxed != null && fastMuxed.exists() && fastMuxed.length() in 1L..MAX_FAST_MUX_BYTES && isAudioOnlyMediaFile(fastMuxed)) {
                 AppLogger.i(TAG, "Extracted compact audio via MediaMuxer: ${fastMuxed.name} (${fastMuxed.length() / 1024} KB)")
                 return fastMuxed
             }
@@ -273,7 +358,7 @@ object LocalAudioExtractor {
         } catch (_: Throwable) {
             false
         }
-        if (ok) {
+        if (ok && isAudioOnlyMediaFile(ffmpegOut)) {
             AppLogger.i(TAG, "Extracted speech-optimized mono AAC via libffmpeg.so (${ffmpegOut.length() / 1024} KB)")
             return ffmpegOut
         }
@@ -281,11 +366,17 @@ object LocalAudioExtractor {
         currentCoroutineContext().ensureActive()
 
         val fallbackMux = runCatching { tryFastMuxFromFile(inputFile, workDir, baseName = uniqueBase) }.getOrNull()
-        if (fallbackMux != null && fallbackMux.exists() && fallbackMux.length() > 0L) {
+        if (fallbackMux != null && fallbackMux.exists() && fallbackMux.length() > 0L && isAudioOnlyMediaFile(fallbackMux)) {
             AppLogger.i(TAG, "Extracted audio from file via MediaMuxer fallback: ${fallbackMux.name} (${fallbackMux.length() / 1024} KB)")
             return fallbackMux
         }
-        return inputFile
+        fallbackMux?.delete()
+
+        if (isAudioOnlyMediaFile(inputFile)) {
+            AppLogger.i(TAG, "Input file is already audio-only (${inputFile.name}, ${inputFile.length() / 1024} KB)")
+            return inputFile
+        }
+        throw IllegalStateException("Could not extract audio track from ${inputFile.name} (raw video upload blocked).")
     }
 
     suspend fun extractAudioForColab(
@@ -312,7 +403,7 @@ object LocalAudioExtractor {
         }
 
         if (fastMuxed != null && fastMuxed.exists() && fastMuxed.length() > 0L) {
-            if (fastMuxed.length() <= MAX_FAST_MUX_BYTES) {
+            if (fastMuxed.length() <= MAX_FAST_MUX_BYTES && isAudioOnlyMediaFile(fastMuxed)) {
                 AppLogger.i(TAG, "Extracted local audio via MediaMuxer: ${fastMuxed.name} (${fastMuxed.length() / 1024} KB)")
                 return ExtractedLocalAudio(fastMuxed, displayName, slug)
             }
@@ -342,12 +433,13 @@ object LocalAudioExtractor {
             } catch (_: Throwable) {
                 false
             }
-            if (ok) {
+            if (ok && isAudioOnlyMediaFile(compressed)) {
                 fastMuxed.delete()
                 AppLogger.i(TAG, "Compressed local audio via libffmpeg.so (${compressed.length() / 1024} KB)")
                 return ExtractedLocalAudio(compressed, displayName, slug)
             }
-            if (fastMuxed.length() <= 45L * 1024L * 1024L) {
+            compressed.delete()
+            if (fastMuxed.length() <= 45L * 1024L * 1024L && isAudioOnlyMediaFile(fastMuxed)) {
                 return ExtractedLocalAudio(fastMuxed, displayName, slug)
             }
             fastMuxed.delete()
@@ -357,6 +449,7 @@ object LocalAudioExtractor {
         onStatus("Compressing audio track for fast upload...")
         val tempVideo = File(workDir, "subcolab_local_src.bin")
         val ffmpegOut = File(workDir, "subcolab_local_audio.m4a")
+        var producedFinalAudio: File? = null
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 tempVideo.outputStream().use { output ->
@@ -381,31 +474,37 @@ object LocalAudioExtractor {
                 )
                 code == 0 && ffmpegOut.exists() && ffmpegOut.length() > 0L
             } catch (ce: CancellationException) {
-                ffmpegOut.delete()
+                runCatching { ffmpegOut.delete() }
                 throw ce
             } catch (_: Throwable) {
                 false
             }
-            if (ffmpegOk) {
-                tempVideo.delete()
+            if (ffmpegOk && isAudioOnlyMediaFile(ffmpegOut)) {
+                runCatching { tempVideo.delete() }
+                producedFinalAudio = ffmpegOut
                 AppLogger.i(TAG, "Extracted compressed mono AAC via libffmpeg.so (${ffmpegOut.length() / 1024} KB)")
                 return ExtractedLocalAudio(ffmpegOut, displayName, slug)
             }
+            runCatching { ffmpegOut.delete() }
 
             currentCoroutineContext().ensureActive()
             val secondMux = runCatching { tryFastMuxFromUri(context, uri, workDir) }.getOrNull()
-            if (secondMux != null && secondMux.exists() && secondMux.length() > 0L) {
-                tempVideo.delete()
+            if (secondMux != null &&
+                secondMux.exists() &&
+                secondMux.length() in 1L..(45L * 1024L * 1024L) &&
+                isAudioOnlyMediaFile(secondMux)
+            ) {
+                runCatching { tempVideo.delete() }
+                producedFinalAudio = secondMux
                 return ExtractedLocalAudio(secondMux, displayName, slug)
             }
-            if (tempVideo.exists() && tempVideo.length() > 0L) {
-                return ExtractedLocalAudio(tempVideo, displayName, slug)
+            runCatching { secondMux?.delete() }
+            throw IllegalStateException("Could not extract audio track from $displayName (raw video upload blocked).")
+        } finally {
+            runCatching { tempVideo.delete() }
+            if (producedFinalAudio == null) {
+                runCatching { ffmpegOut.delete() }
             }
-            throw IllegalStateException("No audio track found in $displayName")
-        } catch (t: Throwable) {
-            tempVideo.delete()
-            ffmpegOut.delete()
-            throw t
         }
     }
 
@@ -461,6 +560,7 @@ object LocalAudioExtractor {
 
         val muxer = MediaMuxer(outFile.absolutePath, muxFormat)
         var muxerStarted = false
+        var muxSuccess = false
         try {
             val writeTrackIndex = muxer.addTrack(audioFormat)
             muxer.start()
@@ -483,11 +583,15 @@ object LocalAudioExtractor {
                 muxer.writeSampleData(writeTrackIndex, buffer, info)
                 extractor.advance()
             }
+            muxSuccess = true
         } finally {
             if (muxerStarted) {
                 runCatching { muxer.stop() }
             }
             runCatching { muxer.release() }
+            if (!muxSuccess || !outFile.exists() || outFile.length() == 0L) {
+                runCatching { outFile.delete() }
+            }
         }
         return outFile.takeIf { it.exists() && it.length() > 0L }
     }

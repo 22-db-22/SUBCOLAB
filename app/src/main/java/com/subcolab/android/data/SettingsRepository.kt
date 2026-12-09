@@ -33,8 +33,28 @@ class SettingsRepository(private val context: Context) {
             else -> 720
         }
         val validSeekStep = raw.playerSeekStepSec.coerceIn(5, 30)
+        val normalizedTranscribe = if (raw.transcribeModelId.isBlank() ||
+            (raw.transcribeModelId == com.subcolab.android.model.AiModelCatalog.DEFAULT_ASR_ID &&
+                (raw.modelId.equals(WhisperModels.TURBO_MODEL_ID, ignoreCase = true) ||
+                    raw.modelId.equals("turbo", ignoreCase = true)))
+        ) {
+            com.subcolab.android.model.AiModelCatalog.normalizeAsrModelId(raw.modelId)
+        } else {
+            raw.transcribeModelId.trim()
+        }
+        val normalizedTranslate = raw.translateModelId.trim().ifBlank {
+            com.subcolab.android.model.AiModelCatalog.DEFAULT_TRANSLATE_ID
+        }
         return raw.copy(
-            modelId = WhisperModels.normalize(raw.modelId),
+            modelId = WhisperModels.normalize(
+                if (normalizedTranscribe == com.subcolab.android.model.AiModelCatalog.TURBO_ASR_ID) {
+                    WhisperModels.TURBO_MODEL_ID
+                } else {
+                    raw.modelId
+                },
+            ),
+            transcribeModelId = normalizedTranscribe,
+            translateModelId = normalizedTranslate,
             hasCookiesFile = cookiesFile.exists() && cookiesFile.length() > 0L,
             floatingBarOpacity = raw.floatingBarOpacity.coerceIn(0.25f, 1.0f),
             hasGeminiApiKey = geminiApiKeyStore.hasApiKey(),

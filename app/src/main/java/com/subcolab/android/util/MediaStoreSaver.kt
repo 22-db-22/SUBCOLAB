@@ -250,6 +250,76 @@ object MediaStoreSaver {
         }
     }
 
+    fun saveMovieFile(
+        context: Context,
+        sourceFile: File,
+        targetFileName: String,
+        mimeType: String = "video/mp4",
+        subfolder: String = "",
+        overwriteExisting: Boolean = false,
+    ): SavedMediaResult? {
+        if (!sourceFile.exists() || sourceFile.length() == 0L) return null
+        val cleanSub = cleanSubfolder(subfolder)
+        val moviesRoot = "Movies/$ROOT_FOLDER_NAME"
+        val relPath = if (cleanSub.isBlank()) moviesRoot else "$moviesRoot/$cleanSub"
+        val displayPath = if (cleanSub.isBlank()) {
+            "Movies/$ROOT_FOLDER_NAME/$targetFileName"
+        } else {
+            "Movies/$ROOT_FOLDER_NAME/$cleanSub/$targetFileName"
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val finalFileName = if (overwriteExisting) {
+                targetFileName
+            } else {
+                findAvailableMediaStoreFileName(resolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, relPath, targetFileName)
+            }
+            val finalDisplay = if (cleanSub.isBlank()) {
+                "Movies/$ROOT_FOLDER_NAME/$finalFileName"
+            } else {
+                "Movies/$ROOT_FOLDER_NAME/$cleanSub/$finalFileName"
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, finalFileName)
+                put(MediaStore.Video.Media.MIME_TYPE, mimeType.ifBlank { "video/mp4" })
+                put(MediaStore.Video.Media.RELATIVE_PATH, relPath)
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    sourceFile.inputStream().use { input ->
+                        input.copyTo(out, bufferSize = 64 * 1024)
+                    }
+                } ?: throw IllegalStateException("Failed to open Movies output stream for $finalFileName")
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                }
+                resolver.update(uri, doneValues, null, null)
+                SavedMediaResult(finalDisplay, uri.toString())
+            } catch (t: Throwable) {
+                resolver.delete(uri, null, null)
+                throw t
+            }
+        } else {
+            val baseDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                ROOT_FOLDER_NAME,
+            )
+            val targetDir = if (cleanSub.isNotBlank()) File(baseDir, cleanSub) else baseDir
+            targetDir.mkdirs()
+            val out = if (overwriteExisting) File(targetDir, targetFileName) else resolveUniqueLegacyFile(targetDir, targetFileName)
+            sourceFile.copyTo(out, overwrite = true)
+            MediaScannerConnection.scanFile(context, arrayOf(out.absolutePath), arrayOf(mimeType.ifBlank { "video/mp4" }), null)
+            val finalDisplay = if (cleanSub.isBlank()) {
+                "Movies/$ROOT_FOLDER_NAME/${out.name}"
+            } else {
+                "Movies/$ROOT_FOLDER_NAME/$cleanSub/${out.name}"
+            }
+            SavedMediaResult(finalDisplay, Uri.fromFile(out).toString())
+        }
+    }
+
     fun saveAudioFile(
         context: Context,
         sourceFile: File,

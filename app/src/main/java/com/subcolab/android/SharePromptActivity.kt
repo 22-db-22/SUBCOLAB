@@ -76,7 +76,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.subcolab.android.media.LocalAudioExtractor
-import com.subcolab.android.media.LocalMediaProbe
+import com.subcolab.android.model.AiModelCatalog
+import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.MediaClipDraftState
 import com.subcolab.android.model.MediaClipSection
 import com.subcolab.android.model.SubtitleQualityMode
@@ -131,16 +132,16 @@ class SharePromptActivity : ComponentActivity() {
                 ?: settings.defaultSourceLang.ifBlank { "auto" }
 
             SubcolabTheme(themeMode = settings.themeMode) {
+                val customModels by app.privateStateStore.customModels.collectAsState()
                 if (sharedMediaUri != null) {
-                    var probeResult by remember { mutableStateOf<LocalMediaProbe?>(null) }
-                    var isImportingAudio by remember { mutableStateOf(false) }
+                    var statusLabel by remember { mutableStateOf("Inspecting media file...") }
 
                     LaunchedEffect(sharedMediaUri) {
                         val probe = withContext(Dispatchers.IO) {
                             LocalAudioExtractor.inspectLocalMediaUri(this@SharePromptActivity, sharedMediaUri)
                         }
                         if (!probe.hasVideo && probe.hasAudio) {
-                            isImportingAudio = true
+                            statusLabel = "Adding audio to SUBCOLAB library..."
                             val imported = withContext(Dispatchers.IO) {
                                 app.coordinator.importSharedOrLocalAudioTrack(sharedMediaUri)
                             }
@@ -158,46 +159,38 @@ class SharePromptActivity : ComponentActivity() {
                                 finish()
                             }
                         } else {
-                            probeResult = probe
+                            statusLabel = "Adding video to SUBCOLAB Videos tab..."
+                            val importedVideo = withContext(Dispatchers.IO) {
+                                app.coordinator.importLocalVideoToLibrary(sharedMediaUri)
+                            }
+                            if (importedVideo != null) {
+                                Toast.makeText(
+                                    this@SharePromptActivity,
+                                    "Added to Videos: ${importedVideo.displayName}",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                startActivity(
+                                    MainActivity.createOpenVideosIntent(
+                                        context = this@SharePromptActivity,
+                                        highlightPackId = importedVideo.effectiveId,
+                                    ),
+                                )
+                                finish()
+                            } else {
+                                Toast.makeText(
+                                    this@SharePromptActivity,
+                                    "Could not open selected video file",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                finish()
+                            }
                         }
                     }
 
-                    val readyProbe = probeResult
-                    when {
-                        readyProbe == null || isImportingAudio -> {
-                            LocalMediaProbingCard(
-                                label = if (isImportingAudio) {
-                                    "Adding audio to SUBCOLAB library..."
-                                } else {
-                                    "Inspecting media file..."
-                                },
-                                onCancel = { finish() },
-                            )
-                        }
-
-                        else -> {
-                            LocalVideoShareCard(
-                                displayName = readyProbe.displayName,
-                                initialLang = initialLang,
-                                defaultCleanAudio = settings.cleanAudio,
-                                defaultVocalBoost = settings.defaultVocalBoost,
-                                defaultHighPrecisionBeam = settings.defaultHighPrecisionBeam,
-                                defaultIncludeOriginalSubs = settings.defaultIncludeOriginalSubs,
-                                defaultModelId = settings.modelId,
-                                defaultQualityMode = settings.subtitleQualityMode,
-                                onCancel = { finish() },
-                                onStart = { lang, qualityMode, subtitleOptions ->
-                                    app.coordinator.startLocalVideoJob(
-                                        videoUriString = sharedMediaUri.toString(),
-                                        sourceLang = lang,
-                                        qualityMode = qualityMode,
-                                        subtitleOptions = subtitleOptions,
-                                    )
-                                    finish()
-                                },
-                            )
-                        }
-                    }
+                    LocalMediaProbingCard(
+                        label = statusLabel,
+                        onCancel = { finish() },
+                    )
                 } else {
                     var showWatchNowNotice by remember { mutableStateOf(false) }
                     var queuedNoticePosition by remember { mutableStateOf<Int?>(null) }
@@ -227,6 +220,9 @@ class SharePromptActivity : ComponentActivity() {
                             defaultIncludeOriginalSubs = settings.defaultIncludeOriginalSubs,
                             defaultVideoMaxHeight = settings.defaultVideoMaxHeight,
                             defaultModelId = WhisperModels.normalize(settings.modelId),
+                            defaultTranscribeModelId = settings.transcribeModelId,
+                            defaultTranslateModelId = settings.translateModelId,
+                            customModels = customModels,
                             defaultQualityMode = settings.subtitleQualityMode,
                             audioQualityLabel = settings.audioQualityPreference.label,
                             onCancel = { finish() },
@@ -323,222 +319,7 @@ private fun LocalMediaProbingCard(
     }
 }
 
-@Composable
-private fun LocalVideoShareCard(
-    displayName: String,
-    initialLang: String,
-    defaultCleanAudio: Boolean,
-    defaultVocalBoost: Boolean,
-    defaultHighPrecisionBeam: Boolean,
-    defaultIncludeOriginalSubs: Boolean,
-    defaultModelId: String,
-    defaultQualityMode: SubtitleQualityMode,
-    onCancel: () -> Unit,
-    onStart: (String, SubtitleQualityMode, SubtitleRetranslateOptions) -> Unit,
-) {
-    var selectedLang by remember { mutableStateOf(initialLang) }
-    var qualityMode by remember { mutableStateOf(defaultQualityMode) }
-    var cleanAudio by remember { mutableStateOf(defaultCleanAudio) }
-    var vocalBoost by remember { mutableStateOf(defaultVocalBoost) }
-    var highPrecisionBeam by remember { mutableStateOf(defaultHighPrecisionBeam) }
-    var showLanguagePicker by remember { mutableStateOf(false) }
 
-    Surface(
-        color = SubcolabColors.SurfaceDark,
-        shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
-        modifier = Modifier
-            .widthIn(min = 310.dp, max = 420.dp)
-            .fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = Icons.Default.VideoFile,
-                    contentDescription = null,
-                    tint = SubcolabColors.GpuCyan,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Generate Subtitles for Video",
-                        color = SubcolabColors.TextPrimary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp,
-                    )
-                    Text(
-                        text = displayName,
-                        color = SubcolabColors.TextSecondary,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                TextButton(onClick = onCancel) {
-                    Text("Cancel", color = SubcolabColors.TextSecondary, fontSize = 12.sp)
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Spoken Language",
-                    color = SubcolabColors.TextPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 12.sp,
-                )
-                Text(
-                    text = "All ~99",
-                    color = SubcolabColors.SkyTextStrong,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clickable { showLanguagePicker = true }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                SHARE_QUICK_CHIPS.forEach { chip ->
-                    val selected = selectedLang.equals(chip.code, ignoreCase = true)
-                    Surface(
-                        onClick = { selectedLang = chip.code },
-                        shape = RoundedCornerShape(9.dp),
-                        color = if (selected) SubcolabColors.SubtitleYellowDark else SubcolabColors.SurfaceElevated,
-                        border = BorderStroke(
-                            1.dp,
-                            if (selected) SubcolabColors.SubtitleYellow else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
-                        ),
-                        modifier = Modifier
-                            .weight(chip.weight)
-                            .height(30.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
-                            Text(
-                                text = chip.label,
-                                color = if (selected) SubcolabColors.SubtitleYellow else SubcolabColors.TextPrimary,
-                                fontSize = 11.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                SubtitleQualityMode.entries.forEach { mode ->
-                    val selected = qualityMode == mode
-                    Surface(
-                        onClick = { qualityMode = mode },
-                        shape = RoundedCornerShape(9.dp),
-                        color = if (selected) SubcolabColors.GpuCyanDark else SubcolabColors.SurfaceElevated,
-                        border = BorderStroke(
-                            1.dp,
-                            if (selected) SubcolabColors.GpuCyan else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(32.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
-                            Text(
-                                text = mode.label,
-                                color = if (selected) SubcolabColors.GpuCyan else SubcolabColors.TextPrimary,
-                                fontSize = 11.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-                }
-            }
-
-            ShareOptionSwitchRow(
-                title = "Clean Audio (Only works in Whisper)",
-                subtitle = "Noise reduction + loudness boost for Colab Whisper",
-                checked = cleanAudio,
-                activeTrackColor = SubcolabColors.GpuCyan,
-                onCheckedChange = { cleanAudio = it },
-            )
-
-            ShareOptionSwitchRow(
-                title = "Vocal Boost / Cut Music",
-                subtitle = "Isolates voice frequencies over BGM (runs on-device for Gemini)",
-                checked = vocalBoost,
-                activeTrackColor = SubcolabColors.GpuCyan,
-                onCheckedChange = { vocalBoost = it },
-            )
-
-            ShareOptionSwitchRow(
-                title = "High-Precision Beam Search (Only works in Whisper)",
-                subtitle = "Beam width 8 + higher accuracy for Colab Whisper",
-                checked = highPrecisionBeam,
-                activeTrackColor = SubcolabColors.SubtitleYellow,
-                onCheckedChange = { highPrecisionBeam = it },
-            )
-
-            Button(
-                onClick = {
-                    val lang = selectedLang.ifBlank { "auto" }
-                    onStart(
-                        lang,
-                        qualityMode,
-                        SubtitleRetranslateOptions(
-                            sourceLang = lang,
-                            cleanAudio = cleanAudio,
-                            vocalBoost = vocalBoost,
-                            includeOriginal = defaultIncludeOriginalSubs,
-                            modelId = WhisperModels.normalize(defaultModelId),
-                            beamSize = if (highPrecisionBeam) 8 else 5,
-                            qualityMode = qualityMode,
-                        ),
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(46.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = SubcolabColors.SagePrimary,
-                    contentColor = Color.White,
-                ),
-            ) {
-                Icon(Icons.Default.ClosedCaption, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Generate Subtitles", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-            }
-        }
-    }
-
-    if (showLanguagePicker) {
-        ShareLanguagePickerDialog(
-            onSelect = { code ->
-                selectedLang = code
-                showLanguagePicker = false
-            },
-            onDismiss = { showLanguagePicker = false },
-        )
-    }
-}
 
 @Composable
 private fun QueuedJobNotice(
@@ -652,13 +433,21 @@ private fun ShareOverlayCard(
     defaultIncludeOriginalSubs: Boolean,
     defaultVideoMaxHeight: Int,
     defaultModelId: String,
+    defaultTranscribeModelId: String = AiModelCatalog.DEFAULT_ASR_ID,
+    defaultTranslateModelId: String = AiModelCatalog.DEFAULT_TRANSLATE_ID,
+    customModels: List<ColabModelRecipe> = emptyList(),
     defaultQualityMode: SubtitleQualityMode,
     audioQualityLabel: String,
     onCancel: () -> Unit,
     onStart: (SubtitleRetranslateOptions, WorkflowMode, Int, MediaClipSection?) -> Unit,
 ) {
     var selectedLang by remember { mutableStateOf(initialLang) }
-    var modelId by remember { mutableStateOf(WhisperModels.normalize(defaultModelId)) }
+    var transcribeModelId by remember {
+        mutableStateOf(AiModelCatalog.normalizeAsrModelId(defaultTranscribeModelId.ifBlank { defaultModelId }, customModels))
+    }
+    var translateModelId by remember {
+        mutableStateOf(AiModelCatalog.normalizeTranslateModelId(defaultTranslateModelId, customModels))
+    }
     var qualityMode by remember { mutableStateOf(defaultQualityMode) }
     var cleanAudio by remember { mutableStateOf(defaultCleanAudio) }
     var vocalBoost by remember { mutableStateOf(defaultVocalBoost) }
@@ -673,15 +462,21 @@ private fun ShareOverlayCard(
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
     val coroutineScope = rememberCoroutineScope()
 
-    fun buildOptions(): SubtitleRetranslateOptions = SubtitleRetranslateOptions(
-        sourceLang = selectedLang.ifBlank { "auto" },
-        cleanAudio = cleanAudio,
-        vocalBoost = vocalBoost,
-        includeOriginal = defaultIncludeOriginalSubs,
-        modelId = WhisperModels.normalize(modelId),
-        beamSize = if (highPrecisionBeam) 8 else 5,
-        qualityMode = qualityMode,
-    )
+    fun buildOptions(): SubtitleRetranslateOptions {
+        val normAsr = AiModelCatalog.normalizeAsrModelId(transcribeModelId, customModels)
+        val normTrans = AiModelCatalog.normalizeTranslateModelId(translateModelId, customModels)
+        return SubtitleRetranslateOptions(
+            sourceLang = selectedLang.ifBlank { "auto" },
+            cleanAudio = cleanAudio,
+            vocalBoost = vocalBoost,
+            includeOriginal = defaultIncludeOriginalSubs,
+            modelId = WhisperModels.normalize(AiModelCatalog.toWorkerFasterWhisperArg(normAsr)),
+            beamSize = if (highPrecisionBeam) 8 else 5,
+            qualityMode = qualityMode,
+            transcribeModelId = normAsr,
+            translateModelId = normTrans,
+        )
+    }
 
     val isCustomLangSelected = SHARE_QUICK_CHIPS.none { it.code.equals(selectedLang, ignoreCase = true) }
 
@@ -914,43 +709,106 @@ private fun ShareOverlayCard(
                             }
                         }
 
-                        // Whisper Model + 3 Subtitle Toggles
+                        // Transcribe (ASR) & Translate Models
+                        val asrRecipe = AiModelCatalog.findRecipe(transcribeModelId, customModels)
+                        val effTransId = AiModelCatalog.resolveEffectiveTranslateModelId(
+                            asrModelId = transcribeModelId,
+                            requestedTranslateModelId = translateModelId,
+                            customModels = customModels,
+                        )
                         Text(
-                            text = "Whisper Model",
+                            text = "Transcribe (ASR) Model",
                             color = SubcolabColors.TextPrimary,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 12.sp,
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            WhisperModels.allowed.forEach { (id, label) ->
-                                val selected = modelId == id
-                                Surface(
-                                    onClick = { modelId = id },
-                                    shape = RoundedCornerShape(9.dp),
-                                    color = if (selected) SubcolabColors.GpuCyanDark else SubcolabColors.SurfaceElevated,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (selected) SubcolabColors.GpuCyan else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
-                                    ),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(30.dp),
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            AiModelCatalog.transcribeModels(customModels).chunked(2).forEach { rowModels ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
-                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
-                                        Text(
-                                            text = label,
-                                            color = if (selected) SubcolabColors.GpuCyan else SubcolabColors.TextPrimary,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
+                                    rowModels.forEach { recipe ->
+                                        val selected = transcribeModelId.equals(recipe.id, ignoreCase = true)
+                                        Surface(
+                                            onClick = { transcribeModelId = recipe.id },
+                                            shape = RoundedCornerShape(9.dp),
+                                            color = if (selected) SubcolabColors.GpuCyanDark else SubcolabColors.SurfaceElevated,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (selected) SubcolabColors.GpuCyan else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
+                                            ),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(32.dp),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 5.dp)) {
+                                                Text(
+                                                    text = recipe.displayName.replace("Systran ", "").replace("Faster-Whisper ", "FW "),
+                                                    color = if (selected) SubcolabColors.GpuCyan else SubcolabColors.TextPrimary,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (rowModels.size == 1) Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+
+                        if (!AiModelCatalog.isGeminiAsr(transcribeModelId, customModels)) {
+                            Text(
+                                text = "Translate Model",
+                                color = SubcolabColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                AiModelCatalog.translateModels(customModels).chunked(2).forEach { rowModels ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        rowModels.forEach { recipe ->
+                                            val selected = translateModelId.equals(recipe.id, ignoreCase = true)
+                                            Surface(
+                                                onClick = { translateModelId = recipe.id },
+                                                shape = RoundedCornerShape(9.dp),
+                                                color = if (selected) SubcolabColors.SubtitleYellowDark else SubcolabColors.SurfaceElevated,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (selected) SubcolabColors.SubtitleYellow else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
+                                                ),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(32.dp),
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 5.dp)) {
+                                                    Text(
+                                                        text = recipe.displayName.replace(" (GGUF Q4_K_M)", "").replace(" Distilled", ""),
+                                                        color = if (selected) SubcolabColors.SubtitleYellow else SubcolabColors.TextPrimary,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (rowModels.size == 1) Spacer(modifier = Modifier.weight(1f))
                                     }
                                 }
                             }
+                        }
+                        if (asrRecipe?.asrOnlyRequiresTranslator == true && translateModelId == AiModelCatalog.DEFAULT_TRANSLATE_ID) {
+                            Text(
+                                text = "Auto-paired translator: ${AiModelCatalog.findRecipe(effTransId, customModels)?.displayName ?: effTransId}",
+                                color = SubcolabColors.GpuCyan,
+                                fontSize = 10.sp,
+                            )
                         }
 
                         ShareOptionSwitchRow(

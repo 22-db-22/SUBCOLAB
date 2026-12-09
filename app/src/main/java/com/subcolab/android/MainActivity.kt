@@ -6,14 +6,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.util.Rational
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.Crossfade
@@ -79,11 +83,15 @@ import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.ui.theme.SubcolabTheme
 import com.subcolab.android.ui.theme.isSubcolabDarkTheme
 
+import com.subcolab.android.vault.VaultOriginalDeleteResult
+
 class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_OPEN_PLAYER = "com.subcolab.android.extra.OPEN_PLAYER"
         const val EXTRA_OPEN_AUDIO = "com.subcolab.android.extra.OPEN_AUDIO"
+        const val EXTRA_OPEN_VIDEOS = "com.subcolab.android.extra.OPEN_VIDEOS"
+        const val EXTRA_HIGHLIGHT_PACK_ID = "com.subcolab.android.extra.HIGHLIGHT_PACK_ID"
         const val EXTRA_SWITCH_QUEUE_ID = "com.subcolab.android.extra.SWITCH_QUEUE_ID"
 
         fun createOpenPlayerIntent(context: Context): Intent {
@@ -100,6 +108,16 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        fun createOpenVideosIntent(context: Context, highlightPackId: String? = null): Intent {
+            return Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_VIDEOS, true)
+                if (!highlightPackId.isNullOrBlank()) {
+                    putExtra(EXTRA_HIGHLIGHT_PACK_ID, highlightPackId)
+                }
+            }
+        }
+
         fun createSwitchToQueuedIntent(context: Context, queueId: String): Intent {
             return Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -111,6 +129,7 @@ class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
     private var openPlayerSignal by mutableStateOf(false)
     private var openAudioTabSignal by mutableIntStateOf(0)
+    private var openVideosTabSignal by mutableIntStateOf(0)
     private var switchQueueIdSignal by mutableStateOf<String?>(null)
     private var isInPipMode by mutableStateOf(false)
     private var currentRoute by mutableStateOf("home")
@@ -126,6 +145,33 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         if (granted) {
             viewModel.rescanAudioLibrary()
+        }
+    }
+
+    private val vaultDeleteLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        viewModel.setVaultDeletePromptActive(false)
+        if (result.resultCode == RESULT_OK) {
+            Toast.makeText(this, "Original media removed & hidden safely in vault.", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(
+                this,
+                "Saved inside vault, but original file removal was skipped by system.",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    private fun launchVaultMediaStoreDelete(uris: List<Uri>) {
+        if (uris.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        viewModel.setVaultDeletePromptActive(true)
+        runCatching {
+            val pendingIntent = MediaStore.createDeleteRequest(contentResolver, uris)
+            vaultDeleteLauncher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
+        }.onFailure { err ->
+            viewModel.setVaultDeletePromptActive(false)
+            Toast.makeText(this, "Moved to vault (original cleanup: ${err.message})", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -200,6 +246,9 @@ class MainActivity : ComponentActivity() {
                         val audioScanStatus by viewModel.audioScanStatus.collectAsState()
                         val trackLyricsStates by viewModel.trackLyricsStates.collectAsState()
                         val libraryPrefs by viewModel.libraryPrefs.collectAsState()
+                        val customModels by viewModel.customModels.collectAsState()
+                        val isVaultUnlocked by viewModel.isVaultUnlocked.collectAsState()
+                        val highlightedVideoPackId by viewModel.highlightedVideoPackId.collectAsState()
                         val geminiRegistry by viewModel.geminiRegistry.collectAsState()
                         val authState by viewModel.authState.collectAsState()
                         val lastCrashText by viewModel.lastCrashText.collectAsState()
@@ -422,6 +471,34 @@ class MainActivity : ComponentActivity() {
                                     onRemoveTrackFromPodcasts = viewModel::removeTrackFromPodcasts,
                                     onHideAudioTrack = viewModel::hideAudioTrack,
                                     onEditAudioTrackMetadata = viewModel::editAudioTrackMetadata,
+                                    customModels = customModels,
+                                    isVaultUnlocked = isVaultUnlocked,
+                                    highlightedVideoPackId = highlightedVideoPackId,
+                                    openVideosTabSignal = openVideosTabSignal,
+                                    hasCustomVaultPin = viewModel::hasCustomVaultPin,
+                                    onUnlockVaultWithPin = viewModel::unlockVaultWithPin,
+                                    onSetupVaultPinAndUnlock = viewModel::setupVaultPinAndUnlock,
+                                    onLockVault = viewModel::lockVault,
+                                    onImportLocalVideoToLibrary = { uri, onDone ->
+                                        viewModel.importLocalVideoToLibrary(uri, onDone)
+                                    },
+                                    onExtractAudioFromVideoPack = { packId, onDone ->
+                                        viewModel.extractAudioFromVideoPack(packId, onDone)
+                                    },
+                                    onHideVideoPackToVault = { packId, onDone ->
+                                        viewModel.hideVideoPackToVault(packId) { res ->
+                                            res.onSuccess { outcome ->
+                                                val del = outcome.deleteResult
+                                                if (del is VaultOriginalDeleteResult.NeedsSystemDeletePermission) {
+                                                    launchVaultMediaStoreDelete(del.mediaStoreUris)
+                                                }
+                                            }
+                                            onDone(res)
+                                        }
+                                    },
+                                    onUnhideVideoPackFromVault = { packId, onDone ->
+                                        viewModel.unhideVideoPackFromVault(packId, onDone)
+                                    },
                                 )
                             }
 
@@ -501,6 +578,20 @@ class MainActivity : ComponentActivity() {
                                     onRestoreQuickTipsAndBanners = viewModel::restoreQuickTipsAndBanners,
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
                                     onCopyAllLogs = viewModel::buildFullLogReport,
+                                    customModels = customModels,
+                                    isVaultUnlocked = isVaultUnlocked,
+                                    hasCustomVaultPin = viewModel::hasCustomVaultPin,
+                                    onUnlockVaultWithPin = viewModel::unlockVaultWithPin,
+                                    onSetupVaultPinAndUnlock = viewModel::setupVaultPinAndUnlock,
+                                    onChangeVaultPin = viewModel::changeVaultPin,
+                                    onLockVault = viewModel::lockVault,
+                                    onSetTranscribeModel = viewModel::setTranscribeModel,
+                                    onSetTranslateModel = viewModel::setTranslateModel,
+                                    onSetAllowCloudFallbackForLocalModels = viewModel::setAllowCloudFallbackForLocalModels,
+                                    onSetStrictUncensoredLocal = viewModel::setStrictUncensoredLocal,
+                                    onResolveHuggingFaceModel = viewModel::resolveHuggingFaceModel,
+                                    onSaveCustomModelRecipe = viewModel::saveCustomModelRecipe,
+                                    onDeleteCustomModelRecipe = viewModel::deleteCustomModelRecipe,
                                     onBack = {
                                         currentRoute = "home"
                                         navController.popBackStack()
@@ -630,6 +721,11 @@ class MainActivity : ComponentActivity() {
             openPlayerSignal = true
         } else if (intent.getBooleanExtra(EXTRA_OPEN_AUDIO, false)) {
             openAudioTabSignal++
+        } else if (intent.getBooleanExtra(EXTRA_OPEN_VIDEOS, false)) {
+            intent.getStringExtra(EXTRA_HIGHLIGHT_PACK_ID)?.takeIf { it.isNotBlank() }?.let {
+                viewModel.highlightVideoPack(it)
+            }
+            openVideosTabSignal++
         }
     }
 

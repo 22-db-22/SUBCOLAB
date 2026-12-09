@@ -7,26 +7,32 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.subcolab.android.SubcolabApp
 import com.subcolab.android.colab.AuthUiState
+import com.subcolab.android.colab.HuggingFaceModelResolver
 import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.media.AudioLibraryScanner
 import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.media.LocalAudioExtractor
 import com.subcolab.android.media.LyricsResolver
+import com.subcolab.android.model.AiModelCatalog
 import com.subcolab.android.model.AppSettings
 import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.GeminiRegistryCache
+import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
 import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MediaClipDraftState
 import com.subcolab.android.model.MediaClipSection
+import com.subcolab.android.model.ModelRole
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.ProcessingEngine
 import com.subcolab.android.model.SavedAudioFolder
+import com.subcolab.android.model.SavedPack
 import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.model.ThemeMode
@@ -37,6 +43,7 @@ import com.subcolab.android.service.SubcolabForegroundService
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.SubtitleManager
+import com.subcolab.android.vault.VaultHideOutcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -74,9 +81,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val authState: StateFlow<AuthUiState> = authManager.authState
     val settings: StateFlow<AppSettings> = settingsRepo.settings
     val libraryPrefs: StateFlow<LibraryPrefsState> = app.privateStateStore.libraryPrefs
+    val customModels: StateFlow<List<ColabModelRecipe>> = app.privateStateStore.customModels
+    val isVaultUnlocked: StateFlow<Boolean> = coordinator.isVaultUnlockedFlow
     val geminiRegistry: StateFlow<GeminiRegistryCache> = app.privateStateStore.geminiRegistry
     val lastCrashText: StateFlow<String?> = AppLogger.lastCrashText
     val debugLogs: StateFlow<List<String>> = AppLogger.logs
+
+    private val _highlightedVideoPackId = MutableStateFlow<String?>(null)
+    val highlightedVideoPackId: StateFlow<String?> = _highlightedVideoPackId.asStateFlow()
 
     private val audioRescanSignal = MutableStateFlow(0)
     private val _audioScanStatus = MutableStateFlow(AudioScanStatus())
@@ -170,6 +182,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 modelId = WhisperModels.normalize(s.modelId),
                 beamSize = if (highPrecisionBeam) 8 else 5,
                 qualityMode = s.subtitleQualityMode,
+                transcribeModelId = s.transcribeModelId,
+                translateModelId = s.translateModelId,
             ),
             videoMaxHeight = s.defaultVideoMaxHeight,
             clipSection = validatedClipSectionOrNull(),
@@ -208,6 +222,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 modelId = WhisperModels.normalize(s.modelId),
                 beamSize = if (highPrecisionBeam) 8 else 5,
                 qualityMode = s.subtitleQualityMode,
+                transcribeModelId = s.transcribeModelId,
+                translateModelId = s.translateModelId,
             ),
             videoMaxHeight = maxHeight,
             clipSection = validatedClipSectionOrNull(),
@@ -266,8 +282,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 modelId = WhisperModels.normalize(s.modelId),
                 beamSize = if (highPrecisionBeam) 8 else 5,
                 qualityMode = s.subtitleQualityMode,
+                transcribeModelId = s.transcribeModelId,
+                translateModelId = s.translateModelId,
             ),
         )
+    }
+
+    fun highlightVideoPack(packId: String?) {
+        _highlightedVideoPackId.value = packId
+    }
+
+    fun importLocalVideoToLibrary(uri: Uri, onComplete: (SavedPack?) -> Unit = {}) {
+        viewModelScope.launch {
+            val pack = withContext(Dispatchers.IO) {
+                coordinator.importLocalVideoToLibrary(uri)
+            }
+            if (pack != null) {
+                _highlightedVideoPackId.value = pack.effectiveId
+            }
+            onComplete(pack)
+        }
+    }
+
+    fun extractAudioFromVideoPack(packId: String, onComplete: (Result<SavedPack>) -> Unit = {}) {
+        viewModelScope.launch {
+            val res = coordinator.extractAudioFromVideoPack(packId)
+            if (res.isSuccess) {
+                rescanAudioLibrary()
+            }
+            onComplete(res)
+        }
+    }
+
+    fun hasCustomVaultPin(): Boolean = app.hiddenVaultManager.hasCustomPin()
+
+    fun unlockVaultWithPin(pin: String): Boolean = app.hiddenVaultManager.unlockWithPin(pin)
+
+    fun setupVaultPinAndUnlock(newPin: String): Boolean = app.hiddenVaultManager.setupPinAndUnlock(newPin)
+
+    fun changeVaultPin(currentOrMasterPin: String, newPin: String): Boolean =
+        app.vaultPinStore.changePin(currentOrMasterPin, newPin)
+
+    fun lockVault() {
+        app.hiddenVaultManager.lockVault()
+    }
+
+    fun setVaultDeletePromptActive(active: Boolean) {
+        app.hiddenVaultManager.setDeletePromptActive(active)
+    }
+
+    fun hideVideoPackToVault(packId: String, onComplete: (Result<VaultHideOutcome>) -> Unit) {
+        viewModelScope.launch {
+            val res = coordinator.hideVideoPackToVault(packId)
+            if (res.isSuccess) {
+                rescanAudioLibrary()
+            }
+            onComplete(res)
+        }
+    }
+
+    fun unhideVideoPackFromVault(packId: String, onComplete: (Result<SavedPack>) -> Unit) {
+        viewModelScope.launch {
+            val res = coordinator.unhideVideoPackFromVault(packId)
+            res.onSuccess { restoredPack ->
+                _highlightedVideoPackId.value = restoredPack.effectiveId
+                rescanAudioLibrary()
+            }
+            onComplete(res)
+        }
     }
 
     fun redownloadPackVideo(packId: String, maxHeight: Int = settingsRepo.settings.value.defaultVideoMaxHeight) {
@@ -965,7 +1047,94 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setModelId(modelId: String) {
-        settingsRepo.update { it.copy(modelId = WhisperModels.normalize(modelId)) }
+        val custom = customModels.value
+        val normAsr = AiModelCatalog.normalizeAsrModelId(modelId, custom)
+        settingsRepo.update {
+            it.copy(
+                modelId = WhisperModels.normalize(AiModelCatalog.toWorkerFasterWhisperArg(normAsr)),
+                transcribeModelId = normAsr,
+            )
+        }
+    }
+
+    fun setTranscribeModel(modelId: String) {
+        val custom = customModels.value
+        val normAsr = AiModelCatalog.normalizeAsrModelId(modelId, custom)
+        settingsRepo.update { cur ->
+            val nextStrict = if (AiModelCatalog.isGeminiAsr(normAsr, custom)) false else cur.strictUncensoredLocal
+            cur.copy(
+                transcribeModelId = normAsr,
+                modelId = WhisperModels.normalize(AiModelCatalog.toWorkerFasterWhisperArg(normAsr)),
+                strictUncensoredLocal = nextStrict,
+            )
+        }
+    }
+
+    fun setTranslateModel(modelId: String) {
+        val custom = customModels.value
+        val normTrans = AiModelCatalog.normalizeTranslateModelId(modelId, custom)
+        settingsRepo.update { cur ->
+            val nextStrict = if (AiModelCatalog.isGeminiTranslate(normTrans, custom)) false else cur.strictUncensoredLocal
+            cur.copy(
+                translateModelId = normTrans,
+                strictUncensoredLocal = nextStrict,
+            )
+        }
+    }
+
+    fun setAllowCloudFallbackForLocalModels(enabled: Boolean) {
+        settingsRepo.update { it.copy(allowCloudFallbackForLocalModels = enabled) }
+    }
+
+    fun setStrictUncensoredLocal(enabled: Boolean) {
+        settingsRepo.update { it.copy(strictUncensoredLocal = enabled) }
+    }
+
+    fun resolveHuggingFaceModel(
+        rawRepoOrUrl: String,
+        preferredRole: ModelRole,
+        onComplete: (Result<ColabModelRecipe>) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val res = HuggingFaceModelResolver.resolveFromInput(
+                rawRepoOrUrl = rawRepoOrUrl,
+                preferredRole = preferredRole,
+                geminiApiKey = settingsRepo.getGeminiApiKey(),
+                geminiRegistry = app.geminiModelRegistry,
+            )
+            onComplete(res)
+        }
+    }
+
+    fun saveCustomModelRecipe(recipe: ColabModelRecipe, setAsDefault: Boolean) {
+        app.privateStateStore.upsertCustomModelRecipe(recipe)
+        if (setAsDefault) {
+            if (recipe.role == ModelRole.TRANSCRIBE) {
+                setTranscribeModel(recipe.id)
+            } else {
+                setTranslateModel(recipe.id)
+            }
+        }
+    }
+
+    fun deleteCustomModelRecipe(modelId: String): Boolean {
+        val deleted = app.privateStateStore.deleteCustomModelRecipe(modelId)
+        if (deleted) {
+            settingsRepo.update { cur ->
+                val nextAsr = if (cur.transcribeModelId.equals(modelId, ignoreCase = true)) {
+                    AiModelCatalog.DEFAULT_ASR_ID
+                } else cur.transcribeModelId
+                val nextTrans = if (cur.translateModelId.equals(modelId, ignoreCase = true)) {
+                    AiModelCatalog.DEFAULT_TRANSLATE_ID
+                } else cur.translateModelId
+                cur.copy(
+                    transcribeModelId = nextAsr,
+                    translateModelId = nextTrans,
+                    modelId = WhisperModels.normalize(AiModelCatalog.toWorkerFasterWhisperArg(nextAsr)),
+                )
+            }
+        }
+        return deleted
     }
 
     fun setThemeMode(mode: ThemeMode) {

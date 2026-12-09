@@ -405,4 +405,62 @@ class AppPrivateStateStore(private val context: Context) {
             cur.copy(cooldowns = cleaned)
         }
     }
+
+    private val customModelsFile: File
+        get() = File(privateRootDir, "custom_model_recipes.json")
+
+    private val _customModels = MutableStateFlow(loadCustomModels())
+    val customModels: StateFlow<List<com.subcolab.android.model.ColabModelRecipe>> = _customModels.asStateFlow()
+
+    private fun loadCustomModels(): List<com.subcolab.android.model.ColabModelRecipe> {
+        return synchronized(lock) {
+            runCatching {
+                if (!customModelsFile.exists()) return@runCatching emptyList()
+                json.decodeFromString<List<com.subcolab.android.model.ColabModelRecipe>>(
+                    customModelsFile.readText(Charsets.UTF_8),
+                )
+            }.onFailure { err ->
+                AppLogger.w(TAG, "Failed loading custom model recipes: ${err.message}")
+            }.getOrDefault(emptyList())
+        }
+    }
+
+    private fun saveCustomModels(list: List<com.subcolab.android.model.ColabModelRecipe>) {
+        _customModels.value = list
+        runCatching {
+            privateRootDir.mkdirs()
+            val tmp = File(privateRootDir, "custom_model_recipes.json.tmp")
+            tmp.writeText(json.encodeToString(list), Charsets.UTF_8)
+            if (!tmp.renameTo(customModelsFile)) {
+                tmp.copyTo(customModelsFile, overwrite = true)
+                tmp.delete()
+            }
+        }.onFailure { err ->
+            AppLogger.w(TAG, "Failed saving custom model recipes: ${err.message}")
+        }
+    }
+
+    fun upsertCustomModelRecipe(recipe: com.subcolab.android.model.ColabModelRecipe) {
+        val clean = recipe.copy(isBuiltIn = false, isFallbackProtected = false)
+        synchronized(lock) {
+            val filtered = _customModels.value.filterNot {
+                it.id.equals(clean.id, ignoreCase = true) ||
+                    (it.repoId.equals(clean.repoId, ignoreCase = true) && it.role == clean.role)
+            }
+            saveCustomModels(filtered + clean)
+        }
+    }
+
+    fun deleteCustomModelRecipe(modelId: String): Boolean {
+        val current = _customModels.value
+        if (!com.subcolab.android.model.AiModelCatalog.canDeleteCustomModel(modelId, current)) {
+            return false
+        }
+        synchronized(lock) {
+            val next = _customModels.value.filterNot { it.id.equals(modelId, ignoreCase = true) }
+            if (next.size == _customModels.value.size) return false
+            saveCustomModels(next)
+            return true
+        }
+    }
 }

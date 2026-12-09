@@ -236,11 +236,377 @@ object WhisperModels {
 
     fun normalize(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
-        return if (trimmed.equals(TURBO_MODEL_ID, ignoreCase = true) || trimmed.equals("turbo", ignoreCase = true)) {
+        return if (trimmed.equals(TURBO_MODEL_ID, ignoreCase = true) ||
+            trimmed.equals("turbo", ignoreCase = true) ||
+            trimmed.equals(AiModelCatalog.TURBO_ASR_ID, ignoreCase = true)
+        ) {
             TURBO_MODEL_ID
         } else {
             DEFAULT_MODEL_ID
         }
+    }
+}
+
+@Serializable
+enum class ModelRole(val label: String) {
+    TRANSCRIBE("Transcribe (ASR)"),
+    TRANSLATE("Translate (Text)"),
+}
+
+@Serializable
+enum class ModelAdapterType(val label: String) {
+    FASTER_WHISPER("Faster-Whisper (CTranslate2)"),
+    HAAS_ASR("Haas-ASR (Japanese Fast ASR)"),
+    HF_ASR_PIPELINE("HuggingFace ASR Pipeline"),
+    GEMINI_AUDIO_DIRECT("Gemini API (Audio Direct)"),
+    BUILT_IN_TRANSLATE("Built-in (ASR Native Translate)"),
+    CAT_TRANSLATE("CAT-Translate (Japanese CausalLM)"),
+    LLAMA_CPP_GGUF("llama.cpp GGUF"),
+    HF_SEQ2SEQ_MT("HuggingFace Seq2Seq Translation"),
+    HF_CAUSAL_MT("HuggingFace CausalLM Translation"),
+    GEMINI_TEXT_TRANSLATE("Gemini API (Text Translate)"),
+}
+
+@Serializable
+data class ColabModelRecipe(
+    val id: String,
+    val repoId: String,
+    val displayName: String,
+    val role: ModelRole,
+    val adapterType: ModelAdapterType,
+    val uncensored: Boolean = true,
+    val languagesLabel: String = "Multilingual",
+    val isJapaneseOnly: Boolean = false,
+    val asrOnlyRequiresTranslator: Boolean = false,
+    val speedNote: String = "",
+    val vramNote: String = "",
+    val ggufFilename: String? = null,
+    val torchDtype: String = "float16",
+    val pipPackages: List<String> = emptyList(),
+    val promptTemplate: String = "",
+    val promptFormatNotes: String = "",
+    val sourceLangCodeDefault: String = "jpn_Jpan",
+    val targetLangCodeDefault: String = "eng_Latn",
+    val isBuiltIn: Boolean = false,
+    val isFallbackProtected: Boolean = false,
+    val hfNotes: String = "",
+)
+
+object AiModelCatalog {
+    const val DEFAULT_ASR_ID = "Systran/faster-whisper-large-v3"
+    const val TURBO_ASR_ID = "Systran/faster-whisper-large-v3-turbo"
+    const val HAAS_JA_ASR_ID = "third-intelligence/Haas-ja-v1.0"
+    const val GEMINI_AUDIO_ASR_ID = "gemini-audio-direct"
+
+    const val DEFAULT_TRANSLATE_ID = "built-in"
+    const val BUILT_IN_TRANSLATE_ID = DEFAULT_TRANSLATE_ID
+    const val CAT_TRANSLATE_3_3B_ID = "cyberagent/CAT-Translate-3.3b"
+    const val CAT_TRANSLATE_1_4B_ID = "cyberagent/CAT-Translate-1.4b"
+    const val SUGOI_14B_GGUF_ID = "sugoitoolkit/Sugoi-14B-Ultra-GGUF"
+    const val NLLB_600M_ID = "facebook/nllb-200-distilled-600M"
+    const val OPUS_JA_EN_ID = "Helsinki-NLP/opus-mt-ja-en"
+    const val GEMINI_TEXT_TRANSLATE_ID = "gemini-text-translate"
+
+    val builtInTranscribeModels: List<ColabModelRecipe> = listOf(
+        ColabModelRecipe(
+            id = DEFAULT_ASR_ID,
+            repoId = DEFAULT_ASR_ID,
+            displayName = "Systran Faster-Whisper Large v3",
+            role = ModelRole.TRANSCRIBE,
+            adapterType = ModelAdapterType.FASTER_WHISPER,
+            uncensored = true,
+            languagesLabel = "Multilingual (99+ langs)",
+            speedNote = "Default Accurate",
+            vramNote = "~3.1 GB VRAM",
+            isBuiltIn = true,
+            isFallbackProtected = true,
+        ),
+        ColabModelRecipe(
+            id = TURBO_ASR_ID,
+            repoId = TURBO_ASR_ID,
+            displayName = "Systran Faster-Whisper Large v3 Turbo",
+            role = ModelRole.TRANSCRIBE,
+            adapterType = ModelAdapterType.FASTER_WHISPER,
+            uncensored = true,
+            languagesLabel = "Multilingual (99+ langs)",
+            speedNote = "~2–4x Faster",
+            vramNote = "~2.2 GB VRAM",
+            isBuiltIn = true,
+        ),
+        ColabModelRecipe(
+            id = HAAS_JA_ASR_ID,
+            repoId = HAAS_JA_ASR_ID,
+            displayName = "Haas-ja-v1.0",
+            role = ModelRole.TRANSCRIBE,
+            adapterType = ModelAdapterType.HAAS_ASR,
+            uncensored = true,
+            languagesLabel = "Japanese Only",
+            isJapaneseOnly = true,
+            asrOnlyRequiresTranslator = true,
+            speedNote = "~15x Faster",
+            vramNote = "float32 ~2.5 GB VRAM",
+            torchDtype = "float32",
+            pipPackages = listOf("haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git"),
+            promptFormatNotes = "ASR Only — requires a Japanese Translator (auto-pairs CAT-Translate-3.3b)",
+            isBuiltIn = true,
+        ),
+        ColabModelRecipe(
+            id = GEMINI_AUDIO_ASR_ID,
+            repoId = GEMINI_AUDIO_ASR_ID,
+            displayName = "Gemini API (Audio Direct)",
+            role = ModelRole.TRANSCRIBE,
+            adapterType = ModelAdapterType.GEMINI_AUDIO_DIRECT,
+            uncensored = false,
+            languagesLabel = "Multilingual (Cloud)",
+            speedNote = "Cloud Direct",
+            vramNote = "No GPU (CENSORED)",
+            isBuiltIn = true,
+        ),
+    )
+
+    val builtInTranslateModels: List<ColabModelRecipe> = listOf(
+        ColabModelRecipe(
+            id = DEFAULT_TRANSLATE_ID,
+            repoId = DEFAULT_TRANSLATE_ID,
+            displayName = "Built-in (ASR Native Translate)",
+            role = ModelRole.TRANSLATE,
+            adapterType = ModelAdapterType.BUILT_IN_TRANSLATE,
+            uncensored = true,
+            languagesLabel = "Same as ASR Model",
+            speedNote = "Single-Pass",
+            vramNote = "0 Extra VRAM",
+            isBuiltIn = true,
+            isFallbackProtected = true,
+        ),
+        ColabModelRecipe(
+            id = CAT_TRANSLATE_3_3B_ID,
+            repoId = CAT_TRANSLATE_3_3B_ID,
+            displayName = "CAT-Translate-3.3b",
+            role = ModelRole.TRANSLATE,
+            adapterType = ModelAdapterType.CAT_TRANSLATE,
+            uncensored = true,
+            languagesLabel = "Japanese → English",
+            isJapaneseOnly = true,
+            speedNote = "Recommended JA Default",
+            vramNote = "~6.8 GB VRAM (fp16)",
+            torchDtype = "float16",
+            pipPackages = listOf("transformers", "accelerate"),
+            promptTemplate = "Translate the following Japanese text into English.\n\n{source_text}",
+            promptFormatNotes = "Plain text prompt ONLY (no chat template or system prompt).",
+            isBuiltIn = true,
+            isFallbackProtected = true,
+        ),
+        ColabModelRecipe(
+            id = CAT_TRANSLATE_1_4B_ID,
+            repoId = CAT_TRANSLATE_1_4B_ID,
+            displayName = "CAT-Translate-1.4b",
+            role = ModelRole.TRANSLATE,
+            adapterType = ModelAdapterType.CAT_TRANSLATE,
+            uncensored = true,
+            languagesLabel = "Japanese → English",
+            isJapaneseOnly = true,
+            speedNote = "Lighter & Faster",
+            vramNote = "~3.2 GB VRAM (fp16)",
+            torchDtype = "float16",
+            pipPackages = listOf("transformers", "accelerate"),
+            promptTemplate = "Translate the following Japanese text into English.\n\n{source_text}",
+            promptFormatNotes = "Plain text prompt ONLY (no chat template or system prompt).",
+            isBuiltIn = true,
+        ),
+        ColabModelRecipe(
+            id = SUGOI_14B_GGUF_ID,
+            repoId = SUGOI_14B_GGUF_ID,
+            displayName = "Sugoi-14B-Ultra (GGUF Q4_K_M)",
+            role = ModelRole.TRANSLATE,
+            adapterType = ModelAdapterType.LLAMA_CPP_GGUF,
+            uncensored = true,
+            languagesLabel = "Japanese → English",
+            isJapaneseOnly = true,
+            speedNote = "Anime / Slang / NSFW",
+            vramNote = "~9.5 GB VRAM (T4 offload guard)",
+            ggufFilename = "*Q4_K_M*.gguf",
+            pipPackages = listOf("llama-cpp-python", "huggingface_hub"),
+            promptFormatNotes = "Moves/unloads ASR model if free T4 VRAM < 10.5 GB before loading GGUF.",
+            isBuiltIn = true,
+        ),
+        ColabModelRecipe(
+            id = NLLB_600M_ID,
+            repoId = NLLB_600M_ID,
+            displayName = "NLLB-200 Distilled 600M",
+            role = ModelRole.TRANSLATE,
+            adapterType = ModelAdapterType.HF_SEQ2SEQ_MT,
+            uncensored = true,
+            languagesLabel = "200 Languages → English",
+            speedNote = "Fast Multilingual",
+            vramNote = "~1.8 GB VRAM",
+            pipPackages = listOf("transformers", "sentencepiece"),
+            sourceLangCodeDefault = "jpn_Jpan",
+            targetLangCodeDefault = "eng_Latn",
+            isBuiltIn = true,
+            isFallbackProtected = true,
+        ),
+        ColabModelRecipe(
+            id = OPUS_JA_EN_ID,
+            repoId = OPUS_JA_EN_ID,
+            displayName = "Opus-MT JA → EN",
+            role = ModelRole.TRANSLATE,
+            adapterType = ModelAdapterType.HF_SEQ2SEQ_MT,
+            uncensored = true,
+            languagesLabel = "Japanese → English",
+            isJapaneseOnly = true,
+            speedNote = "Ultra-Light",
+            vramNote = "~0.6 GB VRAM",
+            pipPackages = listOf("transformers", "sentencepiece", "sacremoses"),
+            isBuiltIn = true,
+        ),
+        ColabModelRecipe(
+            id = GEMINI_TEXT_TRANSLATE_ID,
+            repoId = GEMINI_TEXT_TRANSLATE_ID,
+            displayName = "Gemini API (Flash-Lite / Flash)",
+            role = ModelRole.TRANSLATE,
+            adapterType = ModelAdapterType.GEMINI_TEXT_TRANSLATE,
+            uncensored = false,
+            languagesLabel = "Multilingual (Cloud)",
+            speedNote = "Cloud Text Translate",
+            vramNote = "No GPU (CENSORED)",
+            isBuiltIn = true,
+        ),
+    )
+
+    val allBuiltInModels: List<ColabModelRecipe> = builtInTranscribeModels + builtInTranslateModels
+
+    private val protectedIds: Set<String> = setOf(
+        DEFAULT_ASR_ID.lowercase(),
+        DEFAULT_TRANSLATE_ID.lowercase(),
+        CAT_TRANSLATE_3_3B_ID.lowercase(),
+        NLLB_600M_ID.lowercase(),
+    )
+
+    fun normalizeAsrModelId(raw: String?, customModels: List<ColabModelRecipe> = emptyList()): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isBlank()) return DEFAULT_ASR_ID
+        if (trimmed.equals(WhisperModels.DEFAULT_MODEL_ID, ignoreCase = true)) return DEFAULT_ASR_ID
+        if (trimmed.equals(WhisperModels.TURBO_MODEL_ID, ignoreCase = true) ||
+            trimmed.equals("turbo", ignoreCase = true)
+        ) {
+            return TURBO_ASR_ID
+        }
+        val matchBuiltIn = builtInTranscribeModels.firstOrNull {
+            it.id.equals(trimmed, ignoreCase = true) || it.repoId.equals(trimmed, ignoreCase = true)
+        }
+        if (matchBuiltIn != null) return matchBuiltIn.id
+        val matchCustom = customModels.firstOrNull {
+            it.role == ModelRole.TRANSCRIBE &&
+                (it.id.equals(trimmed, ignoreCase = true) || it.repoId.equals(trimmed, ignoreCase = true))
+        }
+        return matchCustom?.id ?: DEFAULT_ASR_ID
+    }
+
+    fun normalizeTranslateModelId(raw: String?, customModels: List<ColabModelRecipe> = emptyList()): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isBlank()) return DEFAULT_TRANSLATE_ID
+        val matchBuiltIn = builtInTranslateModels.firstOrNull {
+            it.id.equals(trimmed, ignoreCase = true) || it.repoId.equals(trimmed, ignoreCase = true)
+        }
+        if (matchBuiltIn != null) return matchBuiltIn.id
+        val matchCustom = customModels.firstOrNull {
+            it.role == ModelRole.TRANSLATE &&
+                (it.id.equals(trimmed, ignoreCase = true) || it.repoId.equals(trimmed, ignoreCase = true))
+        }
+        return matchCustom?.id ?: DEFAULT_TRANSLATE_ID
+    }
+
+    fun findRecipe(modelId: String?, customModels: List<ColabModelRecipe> = emptyList()): ColabModelRecipe? {
+        val raw = modelId?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val mapped = when {
+            raw.equals(WhisperModels.DEFAULT_MODEL_ID, ignoreCase = true) -> DEFAULT_ASR_ID
+            raw.equals(WhisperModels.TURBO_MODEL_ID, ignoreCase = true) ||
+                raw.equals("turbo", ignoreCase = true) -> TURBO_ASR_ID
+            else -> raw
+        }
+        return allBuiltInModels.firstOrNull { it.id.equals(mapped, ignoreCase = true) || it.repoId.equals(mapped, ignoreCase = true) }
+            ?: customModels.firstOrNull { it.id.equals(mapped, ignoreCase = true) || it.repoId.equals(mapped, ignoreCase = true) }
+    }
+
+    fun transcribeModels(customModels: List<ColabModelRecipe> = emptyList()): List<ColabModelRecipe> =
+        builtInTranscribeModels + customModels.filter { it.role == ModelRole.TRANSCRIBE }
+
+    fun translateModels(customModels: List<ColabModelRecipe> = emptyList()): List<ColabModelRecipe> =
+        builtInTranslateModels + customModels.filter { it.role == ModelRole.TRANSLATE }
+
+    fun toWorkerFasterWhisperArg(asrModelId: String): String {
+        return when (normalizeAsrModelId(asrModelId)) {
+            TURBO_ASR_ID -> WhisperModels.TURBO_MODEL_ID
+            DEFAULT_ASR_ID -> WhisperModels.DEFAULT_MODEL_ID
+            else -> asrModelId.trim().ifBlank { WhisperModels.DEFAULT_MODEL_ID }
+        }
+    }
+
+    fun isFasterWhisperAdapter(asrModelId: String, customModels: List<ColabModelRecipe> = emptyList()): Boolean {
+        val recipe = findRecipe(asrModelId, customModels)
+        return recipe == null || recipe.adapterType == ModelAdapterType.FASTER_WHISPER
+    }
+
+    fun resolveEffectiveTranslateModelId(
+        asrModelId: String,
+        requestedTranslateModelId: String,
+        customModels: List<ColabModelRecipe> = emptyList(),
+    ): String {
+        val normAsr = normalizeAsrModelId(asrModelId, customModels)
+        val normTrans = normalizeTranslateModelId(requestedTranslateModelId, customModels)
+        val asrRecipe = findRecipe(normAsr, customModels)
+        if (asrRecipe?.adapterType == ModelAdapterType.GEMINI_AUDIO_DIRECT) {
+            return GEMINI_TEXT_TRANSLATE_ID
+        }
+        if (asrRecipe?.asrOnlyRequiresTranslator == true && normTrans == BUILT_IN_TRANSLATE_ID) {
+            return if (asrRecipe.isJapaneseOnly) CAT_TRANSLATE_3_3B_ID else NLLB_600M_ID
+        }
+        return normTrans
+    }
+
+    fun isGeminiAsr(asrModelId: String, customModels: List<ColabModelRecipe> = emptyList()): Boolean =
+        findRecipe(asrModelId, customModels)?.adapterType == ModelAdapterType.GEMINI_AUDIO_DIRECT
+
+    fun isGeminiTranslate(translateModelId: String, customModels: List<ColabModelRecipe> = emptyList()): Boolean =
+        findRecipe(translateModelId, customModels)?.adapterType == ModelAdapterType.GEMINI_TEXT_TRANSLATE
+
+    fun isUncensoredLocalPair(
+        asrModelId: String,
+        translateModelId: String,
+        customModels: List<ColabModelRecipe> = emptyList(),
+    ): Boolean {
+        val asr = findRecipe(normalizeAsrModelId(asrModelId, customModels), customModels) ?: return false
+        if (asr.adapterType == ModelAdapterType.GEMINI_AUDIO_DIRECT || !asr.uncensored) return false
+        val effTransId = resolveEffectiveTranslateModelId(asr.id, translateModelId, customModels)
+        val trans = findRecipe(effTransId, customModels) ?: return false
+        return trans.adapterType != ModelAdapterType.GEMINI_TEXT_TRANSLATE && trans.uncensored
+    }
+
+    fun canDeleteCustomModel(modelId: String, customModels: List<ColabModelRecipe>): Boolean {
+        val trimmed = modelId.trim().lowercase()
+        if (trimmed in protectedIds) return false
+        if (allBuiltInModels.any { it.id.equals(trimmed, ignoreCase = true) }) return false
+        return customModels.any { it.id.equals(trimmed, ignoreCase = true) && !it.isBuiltIn && !it.isFallbackProtected }
+    }
+
+    fun parseHuggingFaceRepoId(rawInput: String): String? {
+        var s = rawInput.trim()
+        if (s.isEmpty()) return null
+        s = s.removePrefix("https://").removePrefix("http://")
+        if (s.startsWith("huggingface.co/", ignoreCase = true)) {
+            s = s.substringAfter('/')
+        } else if (s.startsWith("hf.co/", ignoreCase = true)) {
+            s = s.substringAfter('/')
+        }
+        s = s.substringBefore('?').substringBefore('#')
+        val segments = s.split('/').map { it.trim() }.filter { it.isNotEmpty() }
+        if (segments.size < 2) return null
+        val owner = segments[0]
+        val repo = segments[1]
+        if (!owner.matches(Regex("[A-Za-z0-9._-]+")) || !repo.matches(Regex("[A-Za-z0-9._-]+"))) {
+            return null
+        }
+        return "$owner/$repo"
     }
 }
 
@@ -364,7 +730,14 @@ data class SubtitleRetranslateOptions(
     val beamSize: Int = 5,
     val initialPrompt: String = "",
     val qualityMode: SubtitleQualityMode = SubtitleQualityMode.FAST,
-)
+    val transcribeModelId: String = AiModelCatalog.DEFAULT_ASR_ID,
+    val translateModelId: String = AiModelCatalog.DEFAULT_TRANSLATE_ID,
+) {
+    fun effectiveTranscribeModelId(customModels: List<ColabModelRecipe> = emptyList()): String {
+        val candidate = transcribeModelId.takeIf { it.isNotBlank() } ?: modelId
+        return AiModelCatalog.normalizeAsrModelId(candidate, customModels)
+    }
+}
 
 @Serializable
 data class MediaClipSection(
@@ -599,6 +972,13 @@ data class SavedPack(
     val isError: Boolean = false,
     val errorSummary: String? = null,
     val createdAtMs: Long,
+    val isHiddenInVault: Boolean = false,
+    val vaultId: String? = null,
+    val vaultVideoPath: String? = null,
+    val vaultSubtitlePaths: Map<String, String> = emptyMap(),
+    val originalPublicUri: String? = null,
+    val originalDisplayName: String? = null,
+    val originalMimeType: String? = null,
 ) {
     val effectiveId: String
         get() = id.ifBlank { "${folderName.ifBlank { titleSlug }}_$createdAtMs" }
@@ -610,7 +990,10 @@ data class SavedPack(
         get() = titleSlug.replace('_', ' ').trim().ifBlank { effectiveFolder.replace('_', ' ') }
 
     val hasVideo: Boolean
-        get() = !mp4UriString.isNullOrBlank() || !internalVideoPath.isNullOrBlank() || isLocalVideo
+        get() = !mp4UriString.isNullOrBlank() ||
+            !internalVideoPath.isNullOrBlank() ||
+            !vaultVideoPath.isNullOrBlank() ||
+            isLocalVideo
 
     val hasAudioTrack: Boolean
         get() = !audioUriString.isNullOrBlank() || !internalAudioPath.isNullOrBlank()
@@ -620,13 +1003,16 @@ data class SavedPack(
             !srtDisplayPath.isNullOrBlank() ||
                 !internalEnSrtPath.isNullOrBlank() ||
                 !origSrtDisplayPath.isNullOrBlank() ||
-                !internalOrigSrtPath.isNullOrBlank()
+                !internalOrigSrtPath.isNullOrBlank() ||
+                vaultSubtitlePaths.isNotEmpty()
             )
 
     val effectiveLyricsPath: String?
         get() = internalLyricsPath?.takeIf { it.isNotBlank() }
             ?: internalEnSrtPath?.takeIf { it.isNotBlank() }
             ?: internalOrigSrtPath?.takeIf { it.isNotBlank() }
+            ?: vaultSubtitlePaths["en"]?.takeIf { it.isNotBlank() }
+            ?: vaultSubtitlePaths["orig"]?.takeIf { it.isNotBlank() }
 }
 
 @Serializable
@@ -1058,6 +1444,10 @@ data class AppSettings(
     val playerSeekStepSec: Int = 10,
     val floatingMusicBarEnabled: Boolean = true,
     val podcastAutoResumeEnabled: Boolean = true,
+    val transcribeModelId: String = AiModelCatalog.DEFAULT_ASR_ID,
+    val translateModelId: String = AiModelCatalog.DEFAULT_TRANSLATE_ID,
+    val allowCloudFallbackForLocalModels: Boolean = false,
+    val strictUncensoredLocal: Boolean = false,
 ) {
     val resolvedPreferColabThresholdMin: Int
         get() = preferColabThresholdMin.coerceIn(1, 1440)
