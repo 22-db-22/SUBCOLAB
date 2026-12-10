@@ -213,4 +213,68 @@ class AiModelCatalogAndAdaptersTest {
             ),
         )
     }
+
+    @Test
+    fun `WhisperJAV is built-in parses GitHub URLs and deduplicates saved custom entries`() {
+        val wjav = AiModelCatalog.findRecipe(AiModelCatalog.WHISPER_JAV_ID)
+        assertNotNull(wjav)
+        assertEquals(ModelAdapterType.WHISPER_JAV, wjav!!.adapterType)
+        assertTrue(wjav.isJapaneseOnly)
+        assertTrue(wjav.asrOnlyRequiresTranslator)
+        assertEquals(
+            AiModelCatalog.CAT_TRANSLATE_3_3B_ID,
+            AiModelCatalog.resolveEffectiveTranslateModelId(
+                asrModelId = AiModelCatalog.WHISPER_JAV_ID,
+                requestedTranslateModelId = AiModelCatalog.BUILT_IN_TRANSLATE_ID,
+            ),
+        )
+
+        assertEquals(
+            "meizhong986/WhisperJAV",
+            AiModelCatalog.parseHuggingFaceRepoId("https://github.com/meizhong986/WhisperJAV.git"),
+        )
+
+        val inferredWjav = HuggingFaceModelResolver.inferRecipeFromHfMetadata(
+            meta = HfFetchedMetadata(
+                repoId = "meizhong986/WhisperJAV",
+                pipelineTag = null,
+                tags = emptyList(),
+                siblings = emptyList(),
+                configJsonSnippet = "",
+                readmeSnippet = "",
+            ),
+            preferredRole = ModelRole.TRANSCRIBE,
+        )
+        assertEquals(ModelAdapterType.WHISPER_JAV, inferredWjav.adapterType)
+        assertEquals(ModelRole.TRANSCRIBE, inferredWjav.role)
+
+        // Older saved custom entry with HF_ASR_PIPELINE should be deduplicated and overridden by built-in WHISPER_JAV
+        val legacyCustomWjav = ColabModelRecipe(
+            id = "meizhong986/WhisperJAV",
+            repoId = "meizhong986/WhisperJAV",
+            displayName = "WhisperJAV",
+            role = ModelRole.TRANSCRIBE,
+            adapterType = ModelAdapterType.HF_ASR_PIPELINE,
+        )
+        val merged = AiModelCatalog.transcribeModels(listOf(legacyCustomWjav))
+        assertEquals(1, merged.count { it.id.equals("meizhong986/WhisperJAV", ignoreCase = true) })
+        assertEquals(
+            ModelAdapterType.WHISPER_JAV,
+            AiModelCatalog.findRecipe("meizhong986/WhisperJAV", listOf(legacyCustomWjav))?.adapterType,
+        )
+
+        // Custom .nemo HuggingFace model resolves to NeMo/Haas adapter automatically
+        val nemoModel = HuggingFaceModelResolver.inferRecipeFromHfMetadata(
+            meta = HfFetchedMetadata(
+                repoId = "nvidia/parakeet-tdt-0.6b-v2",
+                pipelineTag = "automatic-speech-recognition",
+                tags = listOf("nemo"),
+                siblings = listOf("parakeet-tdt-0.6b-v2.nemo", "README.md"),
+                configJsonSnippet = "",
+                readmeSnippet = "",
+            ),
+            preferredRole = ModelRole.TRANSCRIBE,
+        )
+        assertEquals(ModelAdapterType.HAAS_ASR, nemoModel.adapterType)
+    }
 }

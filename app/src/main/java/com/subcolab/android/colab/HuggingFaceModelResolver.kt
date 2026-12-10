@@ -123,6 +123,9 @@ object HuggingFaceModelResolver {
 
         val hasCTranslateBin = lowerFiles.any { it == "model.bin" || it.endsWith("/model.bin") } &&
             (lowerRepo.contains("faster-whisper") || lowerRepo.contains("whisper") || lowerFiles.any { it.contains("vocabulary") })
+        val hasNemoArchive = lowerFiles.any { it.endsWith(".nemo") }
+
+        val isWhisperJav = lowerRepo.contains("whisperjav") || lowerRepo.contains("whisper-jav")
 
         val isKoreanModel = (lowerRepo.contains("qwen3_asr_1.7b_ko") ||
             lowerRepo.contains("-ko") || lowerRepo.contains("_ko") ||
@@ -138,8 +141,9 @@ object HuggingFaceModelResolver {
             lowerRepo.contains("hymt")
 
         val inferredRole = when {
+            isWhisperJav -> ModelRole.TRANSCRIBE
             lowerTag == "automatic-speech-recognition" -> ModelRole.TRANSCRIBE
-            hasCTranslateBin -> ModelRole.TRANSCRIBE
+            hasCTranslateBin || hasNemoArchive -> ModelRole.TRANSCRIBE
             isQwen3Asr || lowerRepo.contains("haas") || lowerRepo.contains("whisper") || lowerRepo.contains("asr") -> ModelRole.TRANSCRIBE
             lowerTag == "translation" -> ModelRole.TRANSLATE
             preferredGguf != null || isHyMt || lowerRepo.contains("translate") || lowerRepo.contains("opus-mt") ||
@@ -147,7 +151,7 @@ object HuggingFaceModelResolver {
             else -> preferredRole
         }
 
-        val isJapaneseOnly = (lowerRepo.contains("-ja-") || lowerRepo.contains("ja-en") ||
+        val isJapaneseOnly = (isWhisperJav || lowerRepo.contains("-ja-") || lowerRepo.contains("ja-en") ||
             lowerRepo.contains("haas-ja") || lowerRepo.contains("sugoi") ||
             lowerRepo.contains("cat-translate") || lowerRepo.contains("japanese") ||
             ("ja" in lowerTags && "multilingual" !in lowerTags && lowerTags.size <= 4))
@@ -155,8 +159,9 @@ object HuggingFaceModelResolver {
         val uncensored = !(lowerRepo.contains("gemini") || lowerRepo.contains("openai") || lowerRepo.contains("gpt-"))
 
         val adapterType = when {
+            inferredRole == ModelRole.TRANSCRIBE && isWhisperJav -> ModelAdapterType.WHISPER_JAV
             inferredRole == ModelRole.TRANSCRIBE && isQwen3Asr -> ModelAdapterType.QWEN3_ASR
-            inferredRole == ModelRole.TRANSCRIBE && lowerRepo.contains("haas") -> ModelAdapterType.HAAS_ASR
+            inferredRole == ModelRole.TRANSCRIBE && (lowerRepo.contains("haas") || hasNemoArchive) -> ModelAdapterType.HAAS_ASR
             inferredRole == ModelRole.TRANSCRIBE && (hasCTranslateBin || lowerRepo.contains("faster-whisper") || "ctranslate2" in lowerTags) ->
                 ModelAdapterType.FASTER_WHISPER
             inferredRole == ModelRole.TRANSCRIBE -> ModelAdapterType.HF_ASR_PIPELINE
@@ -170,7 +175,8 @@ object HuggingFaceModelResolver {
         }
 
         val isAsrOnly = inferredRole == ModelRole.TRANSCRIBE && (
-            adapterType == ModelAdapterType.HAAS_ASR ||
+            adapterType == ModelAdapterType.WHISPER_JAV ||
+                adapterType == ModelAdapterType.HAAS_ASR ||
                 adapterType == ModelAdapterType.QWEN3_ASR ||
                 (adapterType == ModelAdapterType.HF_ASR_PIPELINE && !lowerReadme.contains("translate task")) ||
                 (isJapaneseOnly && lowerRepo.contains("ja")) ||
@@ -185,6 +191,7 @@ object HuggingFaceModelResolver {
         }
 
         val langsLabel = when {
+            isWhisperJav -> "Japanese (Noisy Audio / JAV)"
             isJapaneseOnly && inferredRole == ModelRole.TRANSLATE -> "Japanese → English"
             isJapaneseOnly -> "Japanese Only"
             isKoreanModel && inferredRole == ModelRole.TRANSLATE -> "Korean → English"
@@ -195,6 +202,7 @@ object HuggingFaceModelResolver {
 
         val vramNote = when (adapterType) {
             ModelAdapterType.FASTER_WHISPER -> "~2.5–3.2 GB VRAM (T4)"
+            ModelAdapterType.WHISPER_JAV -> "~3.1 GB VRAM (fp16)"
             ModelAdapterType.HAAS_ASR -> "float32 ~2.5 GB VRAM (T4)"
             ModelAdapterType.QWEN3_ASR -> "float16 ~4.0 GB VRAM (T4)"
             ModelAdapterType.HF_ASR_PIPELINE -> "~2.8 GB VRAM (T4)"
@@ -207,7 +215,7 @@ object HuggingFaceModelResolver {
         }
 
         val pipPackages = when (adapterType) {
-            ModelAdapterType.FASTER_WHISPER -> listOf("faster-whisper", "ctranslate2")
+            ModelAdapterType.FASTER_WHISPER, ModelAdapterType.WHISPER_JAV -> listOf("faster-whisper", "ctranslate2")
             ModelAdapterType.HAAS_ASR -> listOf("haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git")
             ModelAdapterType.QWEN3_ASR -> listOf("qwen-asr", "transformers", "accelerate", "hf_transfer")
             ModelAdapterType.LLAMA_CPP_GGUF -> listOf("llama-cpp-python", "huggingface_hub")
@@ -226,6 +234,7 @@ object HuggingFaceModelResolver {
         }
 
         val promptNotes = when (adapterType) {
+            ModelAdapterType.WHISPER_JAV -> "Noise-robust Japanese ASR (WhisperJAV balanced VAD + anti-hallucination filter); auto-pairs CAT-Translate-3.3b."
             ModelAdapterType.CAT_TRANSLATE -> "Plain text prompt ONLY (no chat template or system prompt)."
             ModelAdapterType.HY_MT3 -> "Context-aware TV/variety show translator (passes 1–2 prior cue lines)."
             ModelAdapterType.QWEN3_ASR -> "Qwen3-ASR speech-to-text with VAD chunking + optional forced alignment."
@@ -246,6 +255,7 @@ object HuggingFaceModelResolver {
             asrOnlyRequiresTranslator = isAsrOnly,
             preferredTranslatorId = preferredTranslatorId,
             speedNote = when (adapterType) {
+                ModelAdapterType.WHISPER_JAV -> "JAV-Tuned Balanced VAD"
                 ModelAdapterType.HAAS_ASR -> "Fast JA ASR"
                 ModelAdapterType.QWEN3_ASR -> "Noisy TV / Variety ASR"
                 ModelAdapterType.HY_MT3 -> "TV Dialogue MT"
@@ -338,7 +348,7 @@ object HuggingFaceModelResolver {
 
             Determine:
             1) role: TRANSCRIBE or TRANSLATE
-            2) adapterType: one of FASTER_WHISPER, HAAS_ASR, QWEN3_ASR, HF_ASR_PIPELINE, CAT_TRANSLATE, HY_MT3, LLAMA_CPP_GGUF, HF_SEQ2SEQ_MT, HF_CAUSAL_MT
+            2) adapterType: one of FASTER_WHISPER, WHISPER_JAV, HAAS_ASR, QWEN3_ASR, HF_ASR_PIPELINE, CAT_TRANSLATE, HY_MT3, LLAMA_CPP_GGUF, HF_SEQ2SEQ_MT, HF_CAUSAL_MT
             3) displayName, languagesLabel, isJapaneseOnly, asrOnlyRequiresTranslator, uncensored
             4) ggufFilename (if GGUF, prefer Q4_K_M filename), torchDtype ("float32" or "float16")
             5) pipPackages (comma separated), promptTemplate (use {source_text} if CausalLM), promptFormatNotes, speedNote, vramNote

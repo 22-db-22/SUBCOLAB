@@ -1,0 +1,360 @@
+=== SUBCOLAB Debug Report ===
+Generated: 2026-12-10 15:45:10.089
+Device: samsung SM-M366B
+Android: 17 (API 37)
+ABIs: arm64-v8a, armeabi-v7a, armeabi
+
+=== Live Debug Logs (335 entries) ===
+[15:21:42.795] I/SubcolabApp: SubcolabApp.onCreate (Android 17, API 37)
+[15:21:43.011] I/SubcolabCoord: Restored persisted session: mode=DIRECT_AUDIO_ONLY enCues=0 origCues=0 packs=18
+[15:21:43.057] I/SubcolabApp: youtubedl-android, ffmpeg, aria2c initialized
+[15:21:46.846] I/MpvPlayerController: libmpv initialized successfully (fontDir=/data/user/0/com.subcolab.android/files/mpv_fonts)
+[15:21:46.863] I/MpvPlayerController: Surface attached (1080x2340)
+[15:21:46.883] I/MpvPlayerController: Opening seekable content URI via fd://147 (size=107570579)
+[15:21:46.918] I/MpvPlayerController: MPV_EVENT_START_FILE received
+[15:21:46.942] E/MpvPlayerController: mpv[ffmpeg/video]: h264_mediacodec: Both surface and native_window are NULL
+[15:21:47.280] I/MpvPlayerController: MPV_EVENT_FILE_LOADED received (chunkIdx=-1)
+[15:21:47.652] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:21:52.891] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:21:59.886] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:22:12.900] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:22:17.959] I/MpvPlayerController: Surface attached (2340x1080)
+[15:22:18.048] E/MpvPlayerController: mpv[vo/gpu/opengl]: after creating texture: OpenGL error OUT_OF_MEMORY.
+[15:22:26.864] I/MpvPlayerController: Surface attached (2340x1080)
+[15:22:33.481] I/MpvPlayerController: Surface attached (2340x1080)
+[15:22:37.231] I/MpvPlayerController: Surface attached (2340x1080)
+[15:22:42.280] I/MpvPlayerController: Releasing libmpv controller (wasCreated=true, isActive=true)
+[15:22:58.155] I/HiddenVaultManager: Hidden Video Vault unlocked in memory
+[15:25:57.189] I/MpvPlayerController: libmpv initialized successfully (fontDir=/data/user/0/com.subcolab.android/files/mpv_fonts)
+[15:25:57.202] I/MpvPlayerController: Surface attached (1080x2340)
+[15:25:57.210] I/MpvPlayerController: Opening local media: /data/user/0/com.subcolab.android/files/.subcolab_vault/loc_9fec2122e3/Video1.mp
+[15:25:57.225] I/MpvPlayerController: MPV_EVENT_START_FILE received
+[15:25:57.432] E/MpvPlayerController: mpv[ffmpeg/video]: h264_mediacodec: Both surface and native_window are NULL
+[15:25:57.475] I/MpvPlayerController: MPV_EVENT_FILE_LOADED received (chunkIdx=-1)
+[15:25:57.614] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:25:59.954] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:26:02.750] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:26:04.286] I/MpvPlayerController: Releasing libmpv controller (wasCreated=true, isActive=true)
+[15:26:05.845] I/MpvPlayerController: libmpv initialized successfully (fontDir=/data/user/0/com.subcolab.android/files/mpv_fonts)
+[15:26:05.857] I/MpvPlayerController: Surface attached (1080x2340)
+[15:26:05.865] I/MpvPlayerController: Opening local media: /data/user/0/com.subcolab.android/files/.subcolab_vault/loc_9fec2122e3/Video1.mp
+[15:26:05.880] I/MpvPlayerController: MPV_EVENT_START_FILE received
+[15:26:06.063] E/MpvPlayerController: mpv[ffmpeg/video]: h264_mediacodec: Both surface and native_window are NULL
+[15:26:06.105] I/MpvPlayerController: MPV_EVENT_FILE_LOADED received (chunkIdx=-1)
+[15:26:06.208] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:26:07.641] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:26:09.124] I/MpvPlayerController: Releasing libmpv controller (wasCreated=true, isActive=true)
+[15:26:11.884] I/MpvPlayerController: libmpv initialized successfully (fontDir=/data/user/0/com.subcolab.android/files/mpv_fonts)
+[15:26:11.896] I/MpvPlayerController: Surface attached (1080x2340)
+[15:26:11.903] I/MpvPlayerController: Opening local media: /data/user/0/com.subcolab.android/files/.subcolab_vault/loc_29d53c37d1/video3.mp
+[15:26:11.921] I/MpvPlayerController: MPV_EVENT_START_FILE received
+[15:26:12.109] E/MpvPlayerController: mpv[ffmpeg/video]: h264_mediacodec: Both surface and native_window are NULL
+[15:26:12.153] I/MpvPlayerController: MPV_EVENT_FILE_LOADED received (chunkIdx=-1)
+[15:26:12.302] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:26:13.050] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:26:14.916] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:26:15.693] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:26:19.335] I/MpvPlayerController: Releasing libmpv controller (wasCreated=true, isActive=true)
+[15:26:27.966] I/SubcolabCoord: Starting background subtitle job: pack=video3 lang=ja asr=third-intelligence/Haas-ja-v1.0 trans=cyberagent/CAT-Translate-3.3b clean=false vocal=false beam=5
+[15:26:27.975] I/SubcolabFgService: onCreate
+[15:26:27.992] I/StreamExtractor: libffmpeg.so LD_LIBRARY_PATH=/data/user/0/com.subcolab.android/no_backup/youtubedl-android/packages/ffmpeg/usr/lib:/data/user/0/com.subcolab.android/no_backup/youtubedl-android/packages/python/usr/lib:/data/user/0/com.subcolab.android/no_backup/youtubedl-android/packages/aria2c/usr/lib:/data/app/~~TnhnqkMYDhmuMuuU781V3g==/com.subcolab.android-2hjOmIx_sFT6Gq0tHwq1zw==/lib/arm64
+[15:27:47.330] I/LocalAudioExtractor: Extracted speech-optimized mono AAC via libffmpeg.so (41197 KB)
+[15:27:48.256] I/ColabClient: Allocating fresh Colab T4 GPU runtime
+[15:27:56.460] I/ColabClient: T4 runtime assigned: gpu-t4-s-ft-usc1a0-2kg4y138xribr (fresh=true)
+[15:27:57.173] I/ColabClient: Fresh T4 Jupyter readiness check: ready=true endpoint=gpu-t4-s-ft-usc1a0-2kg4y138xribr
+[15:28:33.619] I/ColabClient: Jupyter WebSocket opened (kernel=018d190d-7bd8-427b-9e2e-c39a4b917578)
+[15:28:35.426] I/SubcolabCoord: English title: video3
+[15:28:35.436] I/SubcolabCoord: Step 1/4: Checking Colab Python packages...
+[15:28:35.451] I/SubcolabCoord: Step 1/4: Upgrading packaging>=24.1 for Python 3.13 / transformers compatibility...
+[15:28:36.281] I/SubcolabCoord: Step 1/4: Installing Haas-ja ASR package in Colab...
+[15:28:56.353] I/SubcolabCoord: Step 1/4: Colab packages ready.
+[15:28:56.861] I/SubcolabCoord: Step 2/4: CUDA libs preloaded (cuBLAS=True, cuDNN9=True)
+[15:28:56.886] I/SubcolabCoord: GPU ready: Tesla T4
+[15:28:56.900] I/SubcolabCoord: Using audio relayed/extracted from device...
+[15:28:56.915] I/SubcolabCoord: Converting & syncing audio to 16 kHz mono WAV...
+[15:29:09.620] I/SubcolabCoord: Audio ready in 12.7s
+[15:29:10.398] I/SubcolabCoord: Step 4/4: Loading Haas Japanese ASR (third-intelligence/Haas-ja-v1.0) in float32...
+[15:30:45.115] I/SubcolabCoord: TRACE: Traceback (most recent call last):
+[15:30:45.138] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/71792714.py", line 2601, in _load_haas
+[15:30:45.154] I/SubcolabCoord: TRACE:     return nemo_asr.models.ASRModel.from_pretrained(repo_id)
+[15:30:45.172] I/SubcolabCoord: TRACE:            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^
+[15:30:45.188] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/nemo/core/classes/common.py", line 876, in from_pretrained
+[15:30:45.213] I/SubcolabCoord: TRACE:     instance = class_.restore_from(
+[15:30:45.220] I/SubcolabCoord: TRACE:         restore_path=nemo_model_file_in_cache,
+[15:30:45.224] I/SubcolabCoord: TRACE:     ...<5 lines>...
+[15:30:45.229] I/SubcolabCoord: TRACE:         save_restore_connector=save_restore_connector,
+[15:30:45.238] I/SubcolabCoord: TRACE:     )
+[15:30:45.244] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/nemo/core/classes/modelPT.py", line 501, in restore_from
+[15:30:45.249] I/SubcolabCoord: TRACE:     instance = cls._save_restore_connector.restore_from(
+[15:30:45.253] I/SubcolabCoord: TRACE:         cls,
+[15:30:45.260] I/SubcolabCoord: TRACE:     ...<6 lines>...
+[15:30:45.265] I/SubcolabCoord: TRACE:         validate_access_integrity,
+[15:30:45.269] I/SubcolabCoord: TRACE:     )
+[15:30:45.274] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/nemo/core/connectors/save_restore_connector.py", line 270, in restore_from
+[15:30:45.276] I/SubcolabCoord: TRACE:     loaded_params = self.load_config_and_state_dict(
+[15:30:45.278] I/SubcolabCoord: TRACE:         calling_cls,
+[15:30:45.279] I/SubcolabCoord: TRACE:     ...<6 lines>...
+[15:30:45.281] I/SubcolabCoord: TRACE:         validate_access_integrity,
+[15:30:45.282] I/SubcolabCoord: TRACE:     )
+[15:30:45.284] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/nemo/core/connectors/save_restore_connector.py", line 191, in load_config_and_state_dict
+[15:30:45.286] I/SubcolabCoord: TRACE:     instance = calling_cls.from_config_dict(config=conf, trainer=trainer)
+[15:30:45.288] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/nemo/core/classes/common.py", line 645, in from_config_dict
+[15:30:45.290] I/SubcolabCoord: TRACE:     raise e
+[15:30:45.292] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/nemo/core/classes/common.py", line 637, in from_config_dict
+[15:30:45.294] I/SubcolabCoord: TRACE:     instance = cls(cfg=config, trainer=trainer)
+[15:30:45.295] I/SubcolabCoord: TRACE: TypeError: Can't instantiate abstract class ASRModel without an implementation for abstract methods 'setup_training_data', 'setup_validation_data'
+[15:30:45.297] I/SubcolabCoord: TRACE: During handling of the above exception, another exception occurred:
+[15:30:45.298] I/SubcolabCoord: TRACE: Traceback (most recent call last):
+[15:30:45.300] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/71792714.py", line 2608, in _load_haas
+[15:30:45.302] I/SubcolabCoord: TRACE:     return haas_asr.load_model(repo_id)
+[15:30:45.304] I/SubcolabCoord: TRACE:            ~~~~~~~~~~~~~~~~~~~^^^^^^^^^
+[15:30:45.305] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/haas_asr/model.py", line 41, in load_model
+[15:30:45.307] I/SubcolabCoord: TRACE:     asr_model = ASRModel.from_pretrained(str(model), map_location=device)
+[15:30:45.308] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/nemo/core/classes/common.py", line 876, in from_pretrained
+[15:30:45.310] I/SubcolabCoord: TRACE:     instance = class_.restore_from(
+[15:30:45.312] I/SubcolabCoord: TRACE:         restore_path=nemo_model_file_in_cache,
+[15:30:45.314] I/SubcolabCoord: TRACE:     ...<5 lines>...
+[15:30:45.316] I/SubcolabCoord: TRACE:         save_restore_connector=save_restore_connector,
+[15:30:45.319] I/SubcolabCoord: TRACE:     )
+[15:30:45.321] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/nemo/core/classes/modelPT.py", line 501, in restore_from
+[15:30:45.322] I/SubcolabCoord: TRACE:     instance = cls._save_restore_connector.restore_from(
+[15:30:45.324] I/SubcolabCoord: TRACE:         cls,
+[15:30:45.325] I/SubcolabCoord: TRACE:     ...<6 lines>...
+[15:30:45.327] I/SubcolabCoord: TRACE:         validate_access_integrity,
+[15:30:45.329] I/SubcolabCoord: TRACE:     )
+[15:30:45.331] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/nemo/core/connectors/save_restore_connector.py", line 270, in restore_from
+[15:30:45.334] E/ColabClient: Jupyter execute_reply error: Failed loading Haas-ASR (third-intelligence/Haas-ja-v1.0): Can't instantiate abstract class ASRModel without an implementation for abstract methods 'setup_training_data', 'setup_validation_data'
+[15:30:45.335] I/SubcolabCoord: TRACE:     loaded_params = self.load_config_and_state_dict(
+[15:30:45.336] I/SubcolabCoord: TRACE:         calling_cls,
+[15:30:45.338] I/SubcolabCoord: TRACE:     ...<6 lines>...
+[15:30:45.339] I/SubcolabCoord: TRACE:         validate_access_integrity,
+[15:30:45.341] I/SubcolabCoord: TRACE:     )
+[15:30:45.342] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/nemo/core/connectors/save_restore_connector.py", line 191, in load_config_and_state_dict
+[15:30:45.344] I/SubcolabCoord: TRACE:     instance = calling_cls.from_config_dict(config=conf, trainer=trainer)
+[15:30:45.347] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/nemo/core/classes/common.py", line 645, in from_config_dict
+[15:30:45.349] I/SubcolabCoord: TRACE:     raise e
+[15:30:45.350] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/nemo/core/classes/common.py", line 637, in from_config_dict
+[15:30:45.352] I/SubcolabCoord: TRACE:     instance = cls(cfg=config, trainer=trainer)
+[15:30:45.355] I/SubcolabCoord: TRACE: TypeError: Can't instantiate abstract class ASRModel without an implementation for abstract methods 'setup_training_data', 'setup_validation_data'
+[15:30:45.357] I/SubcolabCoord: TRACE: The above exception was the direct cause of the following exception:
+[15:30:45.358] I/SubcolabCoord: TRACE: Traceback (most recent call last):
+[15:30:45.360] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/71792714.py", line 3434, in main
+[15:30:45.362] I/SubcolabCoord: TRACE:     total_cues = run_modular_asr_and_translate(wav_audio, device, compute_type, asr_recipe, trans_recipe)
+[15:30:45.366] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/71792714.py", line 3295, in run_modular_asr_and_translate
+[15:30:45.368] I/SubcolabCoord: TRACE:     detected_lang, orig_cues = _transcribe_with_haas_asr(audio_arr, device, asr_recipe)
+[15:30:45.370] I/SubcolabCoord: TRACE:                                ~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:30:45.400] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/71792714.py", line 2617, in _transcribe_with_haas_asr
+[15:30:45.402] I/SubcolabCoord: TRACE:     loaded = _self_heal_ml_call(_load_haas, f"Haas-ASR ({repo_id})")
+[15:30:45.404] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/71792714.py", line 748, in _self_heal_ml_call
+[15:30:45.406] I/SubcolabCoord: TRACE:     return fn()
+[15:30:45.408] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/71792714.py", line 2615, in _load_haas
+[15:30:45.409] I/SubcolabCoord: TRACE:     raise RuntimeError(f"Failed loading Haas-ASR ({repo_id}): {haas_err}") from haas_err
+[15:30:45.411] I/SubcolabCoord: TRACE: RuntimeError: Failed loading Haas-ASR (third-intelligence/Haas-ja-v1.0): Can't instantiate abstract class ASRModel without an implementation for abstract methods 'setup_training_data', 'setup_validation_data'
+[15:30:45.413] I/SubcolabCoord: ERROR: Failed loading Haas-ASR (third-intelligence/Haas-ja-v1.0): Can't instantiate abstract class ASRModel without an implementation for abstract methods 'setup_training_data', 'setup_validation_data'
+[15:30:45.420] E/ColabClient: Jupyter execution error: RuntimeError: Failed loading Haas-ASR (third-intelligence/Haas-ja-v1.0): Can't instantiate abstract class ASRModel without an implementation for abstract methods 'setup_training_data', 'setup_validation_data'
+[15:30:45.426] E/SubcolabCoord: Pipeline failed
+java.lang.RuntimeException: RuntimeError: Failed loading Haas-ASR (third-intelligence/Haas-ja-v1.0): Can't instantiate abstract class ASRModel without an implementation for abstract methods 'setup_training_data', 'setup_validation_data'
+	at com.subcolab.android.colab.ColabClient$executeOnRuntime$2$ws$1.onMessage(ColabClient.kt:1216)
+	at okhttp3.internal.ws.RealWebSocket.onReadMessage(RealWebSocket.kt:333)
+	at okhttp3.internal.ws.WebSocketReader.readMessageFrame(WebSocketReader.kt:245)
+	at okhttp3.internal.ws.WebSocketReader.processNextFrame(WebSocketReader.kt:106)
+	at okhttp3.internal.ws.RealWebSocket.loopReader(RealWebSocket.kt:293)
+[15:30:45.815] I/ColabClient: Jupyter WebSocket closed (1000 , sawIdle=true)
+[15:33:07.940] I/HiddenVaultManager: Hidden Video Vault locked
+[15:34:30.945] I/HiddenVaultManager: Hidden Video Vault unlocked in memory
+[15:34:44.009] I/SubcolabCoord: Starting background subtitle job: pack=video3 lang=auto asr=meizhong986/WhisperJAV trans=built-in clean=false vocal=false beam=5
+[15:36:07.326] I/LocalAudioExtractor: Extracted speech-optimized mono AAC via libffmpeg.so (41197 KB)
+[15:36:38.692] I/ColabClient: Jupyter WebSocket opened (kernel=018d190d-7bd8-427b-9e2e-c39a4b917578)
+[15:36:39.692] I/SubcolabCoord: English title: video3
+[15:36:39.698] I/SubcolabCoord: Step 1/4: Checking Colab Python packages...
+[15:36:40.742] I/SubcolabCoord: Step 1/4: Colab packages ready.
+[15:36:40.752] I/SubcolabCoord: Step 2/4: CUDA libs preloaded (cuBLAS=True, cuDNN9=True)
+[15:36:40.761] I/SubcolabCoord: GPU ready: Tesla T4
+[15:36:40.769] I/SubcolabCoord: Using audio relayed/extracted from device...
+[15:36:40.775] I/SubcolabCoord: Converting & syncing audio to 16 kHz mono WAV...
+[15:36:45.514] I/HiddenVaultManager: Hidden Video Vault locked
+[15:36:55.190] I/SubcolabCoord: Audio ready in 14.5s
+[15:36:57.125] I/SubcolabCoord: Step 4/4: Loading HuggingFace ASR pipeline (meizhong986/WhisperJAV, float16)...
+[15:36:58.461] I/SubcolabCoord: TRACE: Traceback (most recent call last):
+[15:36:58.499] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/1763107060.py", line 3434, in main
+[15:36:58.529] I/SubcolabCoord: TRACE:     total_cues = run_modular_asr_and_translate(wav_audio, device, compute_type, asr_recipe, trans_recipe)
+[15:36:58.540] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/1763107060.py", line 3299, in run_modular_asr_and_translate
+[15:36:58.556] I/SubcolabCoord: TRACE:     detected_lang, orig_cues = _transcribe_with_hf_pipeline(audio_arr, device, asr_recipe)
+[15:36:58.570] I/SubcolabCoord: TRACE:                                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:36:58.585] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/1763107060.py", line 2953, in _transcribe_with_hf_pipeline
+[15:36:58.600] I/SubcolabCoord: TRACE:     pipe = _self_heal_ml_call(_load_hf_asr_pipe, f"HuggingFace ASR ({repo_id})")
+[15:36:58.614] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/1763107060.py", line 748, in _self_heal_ml_call
+[15:36:58.620] I/SubcolabCoord: TRACE:     return fn()
+[15:36:58.625] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/1763107060.py", line 2945, in _load_hf_asr_pipe
+[15:36:58.627] I/SubcolabCoord: TRACE:     from transformers import pipeline
+[15:36:58.630] I/SubcolabCoord: TRACE:   File "<frozen importlib._bootstrap>", line 1429, in _handle_fromlist
+[15:36:58.632] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/transformers/utils/import_utils.py", line 2317, in __getattr__
+[15:36:58.635] I/SubcolabCoord: TRACE:     module = self._get_module(self._class_to_module[name])
+[15:36:58.638] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/transformers/utils/import_utils.py", line 2347, in _get_module
+[15:36:58.641] I/SubcolabCoord: TRACE:     raise e
+[15:36:58.643] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/transformers/utils/import_utils.py", line 2345, in _get_module
+[15:36:58.647] I/SubcolabCoord: TRACE:     return importlib.import_module("." + module_name, self.__name__)
+[15:36:58.649] I/SubcolabCoord: TRACE:            ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:36:58.652] I/SubcolabCoord: TRACE:   File "/usr/lib/python3.13/importlib/__init__.py", line 88, in import_module
+[15:36:58.656] I/SubcolabCoord: TRACE:     return _bootstrap._gcd_import(name[level:], package, level)
+[15:36:58.658] I/SubcolabCoord: TRACE:            ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:36:58.663] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/transformers/pipelines/__init__.py", line 26, in <module>
+[15:36:58.665] I/SubcolabCoord: TRACE:     from ..image_processing_utils import BaseImageProcessor
+[15:36:58.668] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/transformers/image_processing_utils.py", line 22, in <module>
+[15:36:58.671] I/SubcolabCoord: TRACE:     from .image_transforms import center_crop, normalize, rescale
+[15:36:58.673] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/transformers/image_transforms.py", line 48, in <module>
+[15:36:58.675] I/SubcolabCoord: TRACE:     import tensorflow as tf
+[15:36:58.678] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/__init__.py", line 49, in <module>
+[15:36:58.682] I/SubcolabCoord: TRACE:     from tensorflow._api.v2 import __internal__
+[15:36:58.685] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/_api/v2/__internal__/__init__.py", line 8, in <module>
+[15:36:58.687] I/SubcolabCoord: TRACE:     from tensorflow._api.v2.__internal__ import autograph
+[15:36:58.690] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/_api/v2/__internal__/autograph/__init__.py", line 8, in <module>
+[15:36:58.692] I/SubcolabCoord: TRACE:     from tensorflow.python.autograph.core.ag_ctx import control_status_ctx # line: 34
+[15:36:58.697] I/SubcolabCoord: TRACE:     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:36:58.699] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/python/autograph/core/ag_ctx.py", line 21, in <module>
+[15:36:58.701] I/SubcolabCoord: TRACE:     from tensorflow.python.autograph.utils import ag_logging
+[15:36:58.704] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/python/autograph/utils/__init__.py", line 17, in <module>
+[15:36:58.706] I/SubcolabCoord: TRACE:     from tensorflow.python.autograph.utils.context_managers import control_dependency_on_returns
+[15:36:58.708] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/python/autograph/utils/context_managers.py", line 19, in <module>
+[15:36:58.709] I/SubcolabCoord: TRACE:     from tensorflow.python.framework import ops
+[15:36:58.713] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/python/framework/ops.py", line 33, in <module>
+[15:36:58.715] I/SubcolabCoord: TRACE:     from tensorflow.core.framework import attr_value_pb2
+[15:36:58.726] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/core/framework/attr_value_pb2.py", line 12, in <module>
+[15:36:58.732] I/SubcolabCoord: TRACE:     _runtime_version.ValidateProtobufRuntimeVersion(
+[15:36:58.734] I/SubcolabCoord: TRACE:     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+[15:36:58.738] I/SubcolabCoord: TRACE:         _runtime_version.Domain.PUBLIC,
+[15:36:58.740] I/SubcolabCoord: TRACE:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:36:58.742] I/SubcolabCoord: TRACE:     ...<4 lines>...
+[15:36:58.746] I/SubcolabCoord: TRACE:         'tensorflow/core/framework/attr_value.proto'
+[15:36:58.751] I/SubcolabCoord: TRACE:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:36:58.753] I/SubcolabCoord: TRACE:     )
+[15:36:58.755] I/SubcolabCoord: TRACE:     ^
+[15:36:58.757] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/google/protobuf/runtime_version.py", line 100, in ValidateProtobufRuntimeVersion
+[15:36:58.759] I/SubcolabCoord: TRACE:     _ReportVersionError(
+[15:36:58.764] I/SubcolabCoord: TRACE:     ~~~~~~~~~~~~~~~~~~~^
+[15:36:58.766] I/SubcolabCoord: TRACE:         'Detected incompatible Protobuf Gencode/Runtime versions when loading'
+[15:36:58.768] I/SubcolabCoord: TRACE:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:36:58.770] I/SubcolabCoord: TRACE:         f' {location}: gencode {gen_version} runtime {version}. Runtime version'
+[15:36:58.773] I/SubcolabCoord: TRACE:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:36:58.775] I/SubcolabCoord: TRACE:         f' cannot be older than the linked gencode version. {error_prompt}'
+[15:36:58.776] I/SubcolabCoord: TRACE:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:36:58.782] I/SubcolabCoord: TRACE:     )
+[15:36:58.784] I/SubcolabCoord: TRACE:     ^
+[15:36:58.787] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/google/protobuf/runtime_version.py", line 50, in _ReportVersionError
+[15:36:58.789] I/SubcolabCoord: TRACE:     raise VersionError(msg)
+[15:36:58.790] I/SubcolabCoord: TRACE: google.protobuf.runtime_version.VersionError: Detected incompatible Protobuf Gencode/Runtime versions when loading tensorflow/core/framework/attr_value.proto: gencode 6.31.1 runtime 5.29.6. Runtime version cannot be older than the linked gencode version. See Protobuf version guarantees at https://protobuf.dev/support/cross-version-runtime-guarantee.
+[15:36:58.793] I/SubcolabCoord: ERROR: Detected incompatible Protobuf Gencode/Runtime versions when loading tensorflow/core/framework/attr_value.proto: gencode 6.31.1 runtime 5.29.6. Runtime version cannot be older than the linked gencode version. See Protobuf version guarantees at https://protobuf.dev/support/cross-version-runtime-guarantee.
+[15:36:58.798] E/ColabClient: Jupyter execution error: VersionError: Detected incompatible Protobuf Gencode/Runtime versions when loading tensorflow/core/framework/attr_value.proto: gencode 6.31.1 runtime 5.29.6. Runtime version cannot be older than the linked gencode version. See Protobuf version guarantees at https://protobuf.dev/support/cross-version-runtime-guarantee.
+[15:36:58.808] E/SubcolabCoord: Pipeline failed
+java.lang.RuntimeException: VersionError: Detected incompatible Protobuf Gencode/Runtime versions when loading tensorflow/core/framework/attr_value.proto: gencode 6.31.1 runtime 5.29.6. Runtime version cannot be older than the linked gencode version. See Protobuf version guarantees at https://protobuf.dev/support/cross-version-runtime-guarantee.
+	at com.subcolab.android.colab.ColabClient$executeOnRuntime$2$ws$1.onMessage(ColabClient.kt:1216)
+	at okhttp3.internal.ws.RealWebSocket.onReadMessage(RealWebSocket.kt:333)
+	at okhttp3.internal.ws.WebSocketReader.readMessageFrame(WebSocketReader.kt:245)
+	at okhttp3.internal.ws.WebSocketReader.processNextFrame(WebSocketReader.kt:106)
+	at okhttp3.internal.ws.RealWebSocket.loopReader(RealWebSocket.kt:293)
+[15:36:59.172] I/ColabClient: Jupyter WebSocket closed (1000 , sawIdle=true)
+[15:41:19.132] I/SubcolabCoord: Starting URL job: mode=DIRECT_VIDEO_ONLY url=https://youtu.be/wbJuCcb1MH8?si=SXfWsFmM8-7xxUwR lang=auto maxH=720p model=large-v3 externalShare=true reuse=false resumeSec=0.0
+[15:41:42.455] I/StreamExtractor: Inspected formats (default): audio=22, heights=[144, 240, 360, 480, 720, 1080]
+[15:41:43.483] I/StreamExtractor: Starting MP4 download attempt=1/5 mode=YTDLP_NATIVE_CONCURRENT N=4 continue=true client=default maxH=720 ipv4=true ua=false section=full
+[15:42:05.930] I/StreamExtractor: MP4 download complete (2 MB, attempt=1, mode=YTDLP_NATIVE_CONCURRENT, client=default)
+[15:42:09.852] I/MpvPlayerController: libmpv initialized successfully (fontDir=/data/user/0/com.subcolab.android/files/mpv_fonts)
+[15:42:09.862] I/MpvPlayerController: Surface attached (1080x2340)
+[15:42:09.874] I/MpvPlayerController: Opening seekable content URI via fd://160 (size=2967155)
+[15:42:09.890] I/MpvPlayerController: MPV_EVENT_START_FILE received
+[15:42:09.914] E/MpvPlayerController: mpv[ffmpeg/video]: h264_mediacodec: Both surface and native_window are NULL
+[15:42:09.982] I/MpvPlayerController: MPV_EVENT_FILE_LOADED received (chunkIdx=-1)
+[15:42:10.141] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:42:12.082] W/MpvPlayerController: mpv[cplayer]: Audio device underrun detected.
+[15:42:16.933] I/MpvPlayerController: Releasing libmpv controller (wasCreated=true, isActive=true)
+[15:42:43.966] I/SubcolabCoord: Starting background subtitle job: pack=Episode_6_Preview_From_change_dates_to_late_night_dates lang=auto asr=TeamUNIVA/qwen3_asr_1.7b_ko trans=built-in clean=false vocal=false beam=5
+[15:42:44.588] I/LocalAudioExtractor: Extracted local audio via MediaMuxer: subcolab_local_audio.m4a (633 KB)
+[15:42:48.361] I/ColabClient: Jupyter WebSocket opened (kernel=018d190d-7bd8-427b-9e2e-c39a4b917578)
+[15:42:49.200] I/SubcolabCoord: English title: Episode_6_Preview_From_change_dates_to_late_night_dates_on_a_first_come
+[15:42:49.210] I/SubcolabCoord: Step 1/4: Checking Colab Python packages...
+[15:42:56.151] I/SubcolabCoord: Step 1/4: Colab packages ready.
+[15:42:56.172] I/SubcolabCoord: Step 2/4: CUDA libs preloaded (cuBLAS=True, cuDNN9=True)
+[15:42:56.190] I/SubcolabCoord: GPU ready: Tesla T4
+[15:42:56.210] I/SubcolabCoord: Using audio relayed/extracted from device...
+[15:42:56.220] I/SubcolabCoord: Converting & syncing audio to 16 kHz mono WAV...
+[15:42:56.452] I/SubcolabCoord: Audio ready in 0.3s
+[15:42:56.461] I/SubcolabCoord: Step 4/4: Loading Qwen3-ASR (TeamUNIVA/qwen3_asr_1.7b_ko)...
+[15:42:57.688] I/SubcolabCoord: TRACE: Traceback (most recent call last):
+[15:42:57.701] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/4097449458.py", line 3434, in main
+[15:42:57.792] I/SubcolabCoord: TRACE:     total_cues = run_modular_asr_and_translate(wav_audio, device, compute_type, asr_recipe, trans_recipe)
+[15:42:57.808] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/4097449458.py", line 3297, in run_modular_asr_and_translate
+[15:42:57.827] I/SubcolabCoord: TRACE:     detected_lang, orig_cues = _transcribe_with_qwen3_asr(audio_arr, device, asr_recipe)
+[15:42:57.838] I/SubcolabCoord: TRACE:                                ~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:42:57.848] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/4097449458.py", line 2794, in _transcribe_with_qwen3_asr
+[15:42:57.853] I/SubcolabCoord: TRACE:     qwen_model = _self_heal_ml_call(_load_qwen3, f"Qwen3-ASR ({repo_id})")
+[15:42:57.864] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/4097449458.py", line 748, in _self_heal_ml_call
+[15:42:57.869] I/SubcolabCoord: TRACE:     return fn()
+[15:42:57.874] I/SubcolabCoord: TRACE:   File "/tmp/ipykernel_589/4097449458.py", line 2787, in _load_qwen3
+[15:42:57.878] I/SubcolabCoord: TRACE:     from qwen_asr import Qwen3ASRModel
+[15:42:57.883] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/qwen_asr/__init__.py", line 20, in <module>
+[15:42:57.887] I/SubcolabCoord: TRACE:     from .inference.qwen3_asr import Qwen3ASRModel
+[15:42:57.892] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/qwen_asr/inference/qwen3_asr.py", line 21, in <module>
+[15:42:57.896] I/SubcolabCoord: TRACE:     from qwen_asr.core.transformers_backend import (
+[15:42:57.897] I/SubcolabCoord: TRACE:     ...<3 lines>...
+[15:42:57.899] I/SubcolabCoord: TRACE:     )
+[15:42:57.901] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/qwen_asr/core/transformers_backend/__init__.py", line 17, in <module>
+[15:42:57.903] I/SubcolabCoord: TRACE:     from .modeling_qwen3_asr import Qwen3ASRForConditionalGeneration
+[15:42:57.906] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/qwen_asr/core/transformers_backend/modeling_qwen3_asr.py", line 30, in <module>
+[15:42:57.909] I/SubcolabCoord: TRACE:     from transformers.modeling_layers import GradientCheckpointingLayer
+[15:42:57.911] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/transformers/modeling_layers.py", line 28, in <module>
+[15:42:57.913] I/SubcolabCoord: TRACE:     from .processing_utils import Unpack
+[15:42:57.915] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/transformers/processing_utils.py", line 39, in <module>
+[15:42:57.918] I/SubcolabCoord: TRACE:     from .video_utils import VideoInput, VideoMetadata
+[15:42:57.920] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/transformers/video_utils.py", line 28, in <module>
+[15:42:57.922] I/SubcolabCoord: TRACE:     from .image_transforms import PaddingMode, to_channel_dimension_format
+[15:42:57.925] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/transformers/image_transforms.py", line 48, in <module>
+[15:42:57.927] I/SubcolabCoord: TRACE:     import tensorflow as tf
+[15:42:57.930] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/__init__.py", line 49, in <module>
+[15:42:57.933] I/SubcolabCoord: TRACE:     from tensorflow._api.v2 import __internal__
+[15:42:57.944] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/_api/v2/__internal__/__init__.py", line 8, in <module>
+[15:42:57.947] I/SubcolabCoord: TRACE:     from tensorflow._api.v2.__internal__ import autograph
+[15:42:57.950] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/_api/v2/__internal__/autograph/__init__.py", line 8, in <module>
+[15:42:57.952] I/SubcolabCoord: TRACE:     from tensorflow.python.autograph.core.ag_ctx import control_status_ctx # line: 34
+[15:42:57.954] I/SubcolabCoord: TRACE:     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:42:57.956] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/python/autograph/core/ag_ctx.py", line 21, in <module>
+[15:42:57.959] I/SubcolabCoord: TRACE:     from tensorflow.python.autograph.utils import ag_logging
+[15:42:57.961] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/python/autograph/utils/__init__.py", line 17, in <module>
+[15:42:57.964] I/SubcolabCoord: TRACE:     from tensorflow.python.autograph.utils.context_managers import control_dependency_on_returns
+[15:42:57.965] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/python/autograph/utils/context_managers.py", line 19, in <module>
+[15:42:57.967] I/SubcolabCoord: TRACE:     from tensorflow.python.framework import ops
+[15:42:57.970] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/python/framework/ops.py", line 33, in <module>
+[15:42:57.971] I/SubcolabCoord: TRACE:     from tensorflow.core.framework import attr_value_pb2
+[15:42:57.973] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/tensorflow/core/framework/attr_value_pb2.py", line 12, in <module>
+[15:42:57.975] I/SubcolabCoord: TRACE:     _runtime_version.ValidateProtobufRuntimeVersion(
+[15:42:57.977] I/SubcolabCoord: TRACE:     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+[15:42:57.979] I/SubcolabCoord: TRACE:         _runtime_version.Domain.PUBLIC,
+[15:42:57.981] I/SubcolabCoord: TRACE:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:42:57.982] I/SubcolabCoord: TRACE:     ...<4 lines>...
+[15:42:57.984] I/SubcolabCoord: TRACE:         'tensorflow/core/framework/attr_value.proto'
+[15:42:57.989] E/ColabClient: Jupyter execute_reply error: Detected incompatible Protobuf Gencode/Runtime versions when loading tensorflow/core/framework/attr_value.proto: gencode 6.31.1 runtime 5.29.6. Runtime version cannot be older than the linked gencode version. See Protobuf version guarantees at https://protobuf.dev/support/cross-version-runtime-guarantee.
+[15:42:57.991] I/SubcolabCoord: TRACE:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:42:57.992] I/SubcolabCoord: TRACE:     )
+[15:42:57.994] I/SubcolabCoord: TRACE:     ^
+[15:42:57.995] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/google/protobuf/runtime_version.py", line 100, in ValidateProtobufRuntimeVersion
+[15:42:57.996] I/SubcolabCoord: TRACE:     _ReportVersionError(
+[15:42:57.998] I/SubcolabCoord: TRACE:     ~~~~~~~~~~~~~~~~~~~^
+[15:42:57.999] I/SubcolabCoord: TRACE:         'Detected incompatible Protobuf Gencode/Runtime versions when loading'
+[15:42:58.001] I/SubcolabCoord: TRACE:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:42:58.003] I/SubcolabCoord: TRACE:         f' {location}: gencode {gen_version} runtime {version}. Runtime version'
+[15:42:58.005] I/SubcolabCoord: TRACE:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:42:58.006] I/SubcolabCoord: TRACE:         f' cannot be older than the linked gencode version. {error_prompt}'
+[15:42:58.008] I/SubcolabCoord: TRACE:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[15:42:58.010] I/SubcolabCoord: TRACE:     )
+[15:42:58.011] I/SubcolabCoord: TRACE:     ^
+[15:42:58.013] I/SubcolabCoord: TRACE:   File "/usr/local/lib/python3.13/dist-packages/google/protobuf/runtime_version.py", line 50, in _ReportVersionError
+[15:42:58.014] I/SubcolabCoord: TRACE:     raise VersionError(msg)
+[15:42:58.016] I/SubcolabCoord: TRACE: google.protobuf.runtime_version.VersionError: Detected incompatible Protobuf Gencode/Runtime versions when loading tensorflow/core/framework/attr_value.proto: gencode 6.31.1 runtime 5.29.6. Runtime version cannot be older than the linked gencode version. See Protobuf version guarantees at https://protobuf.dev/support/cross-version-runtime-guarantee.
+[15:42:58.018] I/SubcolabCoord: ERROR: Detected incompatible Protobuf Gencode/Runtime versions when loading tensorflow/core/framework/attr_value.proto: gencode 6.31.1 runtime 5.29.6. Runtime version cannot be older than the linked gencode version. See Protobuf version guarantees at https://protobuf.dev/support/cross-version-runtime-guarantee.
+[15:42:58.021] E/ColabClient: Jupyter execution error: VersionError: Detected incompatible Protobuf Gencode/Runtime versions when loading tensorflow/core/framework/attr_value.proto: gencode 6.31.1 runtime 5.29.6. Runtime version cannot be older than the linked gencode version. See Protobuf version guarantees at https://protobuf.dev/support/cross-version-runtime-guarantee.
+[15:42:58.023] E/SubcolabCoord: Pipeline failed
+java.lang.RuntimeException: VersionError: Detected incompatible Protobuf Gencode/Runtime versions when loading tensorflow/core/framework/attr_value.proto: gencode 6.31.1 runtime 5.29.6. Runtime version cannot be older than the linked gencode version. See Protobuf version guarantees at https://protobuf.dev/support/cross-version-runtime-guarantee.
+	at com.subcolab.android.colab.ColabClient$executeOnRuntime$2$ws$1.onMessage(ColabClient.kt:1216)
+	at okhttp3.internal.ws.RealWebSocket.onReadMessage(RealWebSocket.kt:333)
+	at okhttp3.internal.ws.WebSocketReader.readMessageFrame(WebSocketReader.kt:245)
+	at okhttp3.internal.ws.WebSocketReader.processNextFrame(WebSocketReader.kt:106)
+	at okhttp3.internal.ws.RealWebSocket.loopReader(RealWebSocket.kt:293)
+[15:42:58.397] D/ColabClient: Jupyter WebSocket closed after completion (EOFException)

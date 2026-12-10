@@ -256,6 +256,7 @@ enum class ModelRole(val label: String) {
 @Serializable
 enum class ModelAdapterType(val label: String) {
     FASTER_WHISPER("Faster-Whisper (CTranslate2)"),
+    WHISPER_JAV("WhisperJAV (Noisy Japanese ASR)"),
     HAAS_ASR("Haas-ASR (Japanese Fast ASR)"),
     QWEN3_ASR("Qwen3-ASR (Korean / Multilingual)"),
     HF_ASR_PIPELINE("HuggingFace ASR Pipeline"),
@@ -298,6 +299,7 @@ data class ColabModelRecipe(
 object AiModelCatalog {
     const val DEFAULT_ASR_ID = "Systran/faster-whisper-large-v3"
     const val TURBO_ASR_ID = "Systran/faster-whisper-large-v3-turbo"
+    const val WHISPER_JAV_ID = "meizhong986/WhisperJAV"
     const val HAAS_JA_ASR_ID = "third-intelligence/Haas-ja-v1.0"
     const val QWEN3_ASR_KO_ID = "TeamUNIVA/qwen3_asr_1.7b_ko"
     const val QWEN3_ASR_1_7B_ID = "Qwen/Qwen3-ASR-1.7B"
@@ -339,6 +341,25 @@ object AiModelCatalog {
             languagesLabel = "Multilingual (99+ langs)",
             speedNote = "~2–4x Faster",
             vramNote = "~2.2 GB VRAM",
+            isBuiltIn = true,
+        ),
+        ColabModelRecipe(
+            id = WHISPER_JAV_ID,
+            repoId = WHISPER_JAV_ID,
+            displayName = "WhisperJAV (Noisy Japanese / Anti-Hallucination)",
+            role = ModelRole.TRANSCRIBE,
+            adapterType = ModelAdapterType.WHISPER_JAV,
+            uncensored = true,
+            languagesLabel = "Japanese (Noisy Audio / JAV)",
+            isJapaneseOnly = true,
+            asrOnlyRequiresTranslator = true,
+            preferredTranslatorId = CAT_TRANSLATE_3_3B_ID,
+            speedNote = "JAV-Tuned Balanced VAD",
+            vramNote = "~3.1 GB VRAM (fp16)",
+            torchDtype = "float16",
+            pipPackages = listOf("faster-whisper", "ctranslate2"),
+            promptFormatNotes = "Noise-robust Japanese ASR (anti-hallucination VAD + loop filter); auto-pairs CAT-Translate-3.3b.",
+            sourceLangCodeDefault = "jpn_Jpan",
             isBuiltIn = true,
         ),
         ColabModelRecipe(
@@ -624,11 +645,25 @@ object AiModelCatalog {
             ?: customModels.firstOrNull { it.id.equals(mapped, ignoreCase = true) || it.repoId.equals(mapped, ignoreCase = true) }
     }
 
-    fun transcribeModels(customModels: List<ColabModelRecipe> = emptyList()): List<ColabModelRecipe> =
-        builtInTranscribeModels + customModels.filter { it.role == ModelRole.TRANSCRIBE }
+    fun transcribeModels(customModels: List<ColabModelRecipe> = emptyList()): List<ColabModelRecipe> {
+        val builtInIds = builtInTranscribeModels.flatMap { listOf(it.id.lowercase(), it.repoId.lowercase()) }.toSet()
+        val extra = customModels.filter {
+            it.role == ModelRole.TRANSCRIBE &&
+                it.id.lowercase() !in builtInIds &&
+                it.repoId.lowercase() !in builtInIds
+        }
+        return builtInTranscribeModels + extra
+    }
 
-    fun translateModels(customModels: List<ColabModelRecipe> = emptyList()): List<ColabModelRecipe> =
-        builtInTranslateModels + customModels.filter { it.role == ModelRole.TRANSLATE }
+    fun translateModels(customModels: List<ColabModelRecipe> = emptyList()): List<ColabModelRecipe> {
+        val builtInIds = builtInTranslateModels.flatMap { listOf(it.id.lowercase(), it.repoId.lowercase()) }.toSet()
+        val extra = customModels.filter {
+            it.role == ModelRole.TRANSLATE &&
+                it.id.lowercase() !in builtInIds &&
+                it.repoId.lowercase() !in builtInIds
+        }
+        return builtInTranslateModels + extra
+    }
 
     fun toWorkerFasterWhisperArg(asrModelId: String): String {
         return when (normalizeAsrModelId(asrModelId)) {
@@ -698,17 +733,19 @@ object AiModelCatalog {
     fun parseHuggingFaceRepoId(rawInput: String): String? {
         var s = rawInput.trim()
         if (s.isEmpty()) return null
-        s = s.removePrefix("https://").removePrefix("http://")
+        s = s.removePrefix("https://").removePrefix("http://").removePrefix("www.")
         if (s.startsWith("huggingface.co/", ignoreCase = true)) {
             s = s.substringAfter('/')
         } else if (s.startsWith("hf.co/", ignoreCase = true)) {
+            s = s.substringAfter('/')
+        } else if (s.startsWith("github.com/", ignoreCase = true)) {
             s = s.substringAfter('/')
         }
         s = s.substringBefore('?').substringBefore('#')
         val segments = s.split('/').map { it.trim() }.filter { it.isNotEmpty() }
         if (segments.size < 2) return null
         val owner = segments[0]
-        val repo = segments[1]
+        val repo = segments[1].removeSuffix(".git")
         if (!owner.matches(Regex("[A-Za-z0-9._-]+")) || !repo.matches(Regex("[A-Za-z0-9._-]+"))) {
             return null
         }

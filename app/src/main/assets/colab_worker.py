@@ -13,6 +13,8 @@ import fnmatch
 import gc
 import glob
 import importlib
+import importlib.abc
+import importlib.machinery
 import importlib.metadata
 import json
 import os
@@ -22,11 +24,93 @@ import signal
 import site
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import threading
 import time
 import traceback
+
+# Force PyTorch-only runtime BEFORE any ML library is imported.
+# Prevents Google Colab's preinstalled TensorFlow (built with protobuf 6.x gencode)
+# from crashing transformers / qwen_asr / HF models with protobuf VersionError.
+os.environ["USE_TF"] = "0"
+os.environ["USE_FLAX"] = "0"
+os.environ["USE_JAX"] = "0"
+os.environ["USE_TORCH"] = "1"
+os.environ["TRANSFORMERS_NO_TF"] = "1"
+os.environ["TRANSFORMERS_NO_FLAX"] = "1"
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+_BLOCKED_NON_TORCH_PREFIXES = (
+    "tensorflow",
+    "tensorflow_core",
+    "tensorflow_probability",
+    "tensorboard",
+    "tf_keras",
+    "keras",
+    "jax",
+    "jaxlib",
+    "flax",
+)
+
+
+class _BlockedFrameworkLoader(importlib.abc.Loader):
+    def __init__(self, fullname: str):
+        self.fullname = fullname
+
+    def create_module(self, spec):
+        raise ImportError(f"'{self.fullname}' is disabled in SUBCOLAB PyTorch-only runtime.")
+
+    def exec_module(self, module):
+        raise ImportError(f"'{self.fullname}' is disabled in SUBCOLAB PyTorch-only runtime.")
+
+
+class _BlockUnwantedFrameworksFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == p or fullname.startswith(p + ".") for p in _BLOCKED_NON_TORCH_PREFIXES):
+            return importlib.machinery.ModuleSpec(fullname, _BlockedFrameworkLoader(fullname))
+        return None
+
+
+def _activate_pytorch_only_shield() -> None:
+    os.environ["USE_TF"] = "0"
+    os.environ["USE_FLAX"] = "0"
+    os.environ["USE_JAX"] = "0"
+    os.environ["USE_TORCH"] = "1"
+    os.environ["TRANSFORMERS_NO_TF"] = "1"
+    os.environ["TRANSFORMERS_NO_FLAX"] = "1"
+    os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+
+    if not any(isinstance(f, _BlockUnwantedFrameworksFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _BlockUnwantedFrameworksFinder())
+
+    # Purge any already-loaded broken TF/JAX/Flax modules in a warm Colab kernel
+    for mod_name in list(sys.modules.keys()):
+        if any(mod_name == p or mod_name.startswith(p + ".") for p in _BLOCKED_NON_TORCH_PREFIXES):
+            sys.modules.pop(mod_name, None)
+
+    # If transformers was already imported in a warm kernel with TF enabled, purge it so it reloads PyTorch-only
+    iu = sys.modules.get("transformers.utils.import_utils")
+    if iu is not None:
+        tf_was_enabled = bool(
+            getattr(iu, "_tensorflow_available", False)
+            or getattr(iu, "_tf_available", False)
+        )
+        for attr in ("_tensorflow_available", "_tf_available", "_flax_available", "_jax_available"):
+            if hasattr(iu, attr):
+                try:
+                    setattr(iu, attr, False)
+                except Exception:
+                    pass
+        if tf_was_enabled:
+            for mod_name in list(sys.modules.keys()):
+                if mod_name == "transformers" or mod_name.startswith("transformers."):
+                    sys.modules.pop(mod_name, None)
+
+
+_activate_pytorch_only_shield()
 
 VIDEO_URL        = os.environ.get("SUBCOLAB_VIDEO_URL", "").strip()
 SOURCE_LANG      = os.environ.get("SUBCOLAB_SOURCE_LANG", "auto").strip() or "auto"
@@ -73,12 +157,43 @@ DESKTOP_UA     = (
 )
 
 
+def _normalize_repo_id(raw: str) -> str:
+    s = (raw or "").strip()
+    for prefix in ("https://", "http://"):
+        if s.lower().startswith(prefix):
+            s = s[len(prefix):]
+    if s.lower().startswith("www."):
+        s = s[4:]
+    for host in ("huggingface.co/", "hf.co/", "github.com/"):
+        if s.lower().startswith(host):
+            s = s[len(host):]
+            break
+    s = s.split("?", 1)[0].split("#", 1)[0].strip("/")
+    parts = [p for p in s.split("/") if p]
+    if len(parts) >= 2:
+        repo = parts[1][:-4] if parts[1].lower().endswith(".git") else parts[1]
+        return f"{parts[0]}/{repo}"
+    return s
+
+
 def _default_asr_recipe(model_id: str) -> dict:
-    low = (model_id or "").lower()
+    norm_id = _normalize_repo_id(model_id) if "/" in (model_id or "") else (model_id or "").strip()
+    low = norm_id.lower()
+    if "whisperjav" in low or "whisper-jav" in low:
+        return {
+            "id": norm_id or "meizhong986/WhisperJAV",
+            "repoId": norm_id or "meizhong986/WhisperJAV",
+            "adapterType": "WHISPER_JAV",
+            "isJapaneseOnly": True,
+            "asrOnlyRequiresTranslator": True,
+            "preferredTranslatorId": "cyberagent/CAT-Translate-3.3b",
+            "torchDtype": "float16",
+            "pipPackages": ["faster-whisper", "ctranslate2"],
+        }
     if "qwen3_asr" in low or "qwen3-asr" in low or "qwen3asr" in low:
         return {
-            "id": model_id,
-            "repoId": model_id,
+            "id": norm_id,
+            "repoId": norm_id,
             "adapterType": "QWEN3_ASR",
             "isJapaneseOnly": False,
             "asrOnlyRequiresTranslator": True,
@@ -88,8 +203,8 @@ def _default_asr_recipe(model_id: str) -> dict:
         }
     if "haas" in low:
         return {
-            "id": model_id,
-            "repoId": model_id if "/" in model_id else "third-intelligence/Haas-ja-v1.0",
+            "id": norm_id,
+            "repoId": norm_id if "/" in norm_id else "third-intelligence/Haas-ja-v1.0",
             "adapterType": "HAAS_ASR",
             "isJapaneseOnly": True,
             "asrOnlyRequiresTranslator": True,
@@ -97,10 +212,10 @@ def _default_asr_recipe(model_id: str) -> dict:
             "torchDtype": "float32",
             "pipPackages": ["haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git"],
         }
-    if "/" in model_id and "faster-whisper" not in low:
+    if "/" in norm_id and "faster-whisper" not in low:
         return {
-            "id": model_id,
-            "repoId": model_id,
+            "id": norm_id,
+            "repoId": norm_id,
             "adapterType": "HF_ASR_PIPELINE",
             "isJapaneseOnly": False,
             "asrOnlyRequiresTranslator": True,
@@ -109,8 +224,8 @@ def _default_asr_recipe(model_id: str) -> dict:
             "pipPackages": ["transformers", "accelerate"],
         }
     return {
-        "id": model_id,
-        "repoId": model_id,
+        "id": norm_id or model_id,
+        "repoId": norm_id or model_id,
         "adapterType": "FASTER_WHISPER",
         "isJapaneseOnly": False,
         "asrOnlyRequiresTranslator": False,
@@ -120,15 +235,16 @@ def _default_asr_recipe(model_id: str) -> dict:
 
 
 def _default_translate_recipe(model_id: str) -> dict:
-    low = (model_id or "built-in").lower()
+    norm_id = _normalize_repo_id(model_id) if "/" in (model_id or "") else (model_id or "built-in").strip()
+    low = (norm_id or "built-in").lower()
     if low in ("built-in", "builtin", ""):
         return {"id": "built-in", "repoId": "built-in", "adapterType": "BUILT_IN_TRANSLATE"}
     if "gemini" in low:
-        return {"id": model_id, "repoId": model_id, "adapterType": "GEMINI_TEXT_TRANSLATE"}
+        return {"id": norm_id, "repoId": norm_id, "adapterType": "GEMINI_TEXT_TRANSLATE"}
     if "gguf" in low or "sugoi" in low:
         return {
-            "id": model_id,
-            "repoId": model_id,
+            "id": norm_id,
+            "repoId": norm_id,
             "adapterType": "LLAMA_CPP_GGUF",
             "ggufFilename": "*Q4_K_M*.gguf",
             "pipPackages": ["llama-cpp-python", "huggingface_hub"],
@@ -140,8 +256,8 @@ def _default_translate_recipe(model_id: str) -> dict:
         }
     if "hy-mt" in low or "hy_mt" in low or "hymt" in low:
         return {
-            "id": model_id,
-            "repoId": model_id,
+            "id": norm_id,
+            "repoId": norm_id,
             "adapterType": "HY_MT3",
             "torchDtype": "float16",
             "pipPackages": ["transformers", "accelerate", "sentencepiece"],
@@ -153,8 +269,8 @@ def _default_translate_recipe(model_id: str) -> dict:
         }
     if "cat-translate" in low:
         return {
-            "id": model_id,
-            "repoId": model_id,
+            "id": norm_id,
+            "repoId": norm_id,
             "adapterType": "CAT_TRANSLATE",
             "torchDtype": "float16",
             "pipPackages": ["transformers", "accelerate"],
@@ -162,16 +278,16 @@ def _default_translate_recipe(model_id: str) -> dict:
         }
     if "nllb" in low or "opus-mt" in low:
         return {
-            "id": model_id,
-            "repoId": model_id,
+            "id": norm_id,
+            "repoId": norm_id,
             "adapterType": "HF_SEQ2SEQ_MT",
             "pipPackages": ["transformers", "sentencepiece", "sacremoses"],
             "sourceLangCodeDefault": "jpn_Jpan",
             "targetLangCodeDefault": "eng_Latn",
         }
     return {
-        "id": model_id,
-        "repoId": model_id,
+        "id": norm_id,
+        "repoId": norm_id,
         "adapterType": "HF_CAUSAL_MT",
         "torchDtype": "float16",
         "pipPackages": ["transformers", "accelerate"],
@@ -189,6 +305,20 @@ def _load_model_recipes():
         except Exception:
             pass
 
+    # Normalize & auto-repair saved custom recipes (e.g. meizhong986/WhisperJAV saved earlier as HF_ASR_PIPELINE)
+    if asr_rec.get("repoId"):
+        asr_rec["repoId"] = _normalize_repo_id(str(asr_rec["repoId"]))
+    asr_low_id = str(asr_rec.get("repoId") or asr_rec.get("id") or "").lower()
+    if ("whisperjav" in asr_low_id or "whisper-jav" in asr_low_id) and asr_rec.get("adapterType") != "WHISPER_JAV":
+        asr_rec["adapterType"] = "WHISPER_JAV"
+        asr_rec["isJapaneseOnly"] = True
+        asr_rec["asrOnlyRequiresTranslator"] = True
+        asr_rec.setdefault("preferredTranslatorId", "cyberagent/CAT-Translate-3.3b")
+    elif ("qwen3_asr" in asr_low_id or "qwen3-asr" in asr_low_id) and asr_rec.get("adapterType") == "HF_ASR_PIPELINE":
+        asr_rec["adapterType"] = "QWEN3_ASR"
+    elif "haas" in asr_low_id and asr_rec.get("adapterType") == "HF_ASR_PIPELINE":
+        asr_rec["adapterType"] = "HAAS_ASR"
+
     trans_rec = _default_translate_recipe(TRANSLATE_MODEL_ID)
     if TRANSLATE_RECIPE_JSON:
         try:
@@ -197,6 +327,8 @@ def _load_model_recipes():
                 trans_rec.update(parsed)
         except Exception:
             pass
+    if trans_rec.get("repoId") and "/" in str(trans_rec.get("repoId")):
+        trans_rec["repoId"] = _normalize_repo_id(str(trans_rec["repoId"]))
 
     if asr_rec.get("asrOnlyRequiresTranslator") and trans_rec.get("adapterType") == "BUILT_IN_TRANSLATE":
         pref = (asr_rec.get("preferredTranslatorId") or "").strip()
@@ -632,10 +764,61 @@ _STALE_ML_MODULE_PREFIXES = (
     "peft",
     "nemo",
     "haas_asr",
+    "fla",
+    "qwen_asr",
     "llama_cpp",
     "faster_whisper",
     "ctranslate2",
+    "sentencepiece",
+    "google.protobuf",
+    "tensorflow",
+    "tf_keras",
+    "keras",
+    "jax",
+    "flax",
 )
+
+_ML_PACKAGE_MAP = {
+    "llama_cpp": "llama-cpp-python",
+    "huggingface_hub": "huggingface_hub",
+    "hf_transfer": "hf_transfer",
+    "haas_asr": "haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git",
+    "faster_whisper": "faster-whisper",
+    "ctranslate2": "ctranslate2",
+    "qwen_asr": "qwen-asr",
+    "nemo": "nemo_toolkit[asr]",
+    "fla": "flash-linear-attention",
+    "hydra": "hydra-core",
+    "omegaconf": "omegaconf",
+    "lhotse": "lhotse",
+    "sentencepiece": "sentencepiece",
+    "sacremoses": "sacremoses",
+    "einops": "einops",
+    "timm": "timm",
+    "librosa": "librosa",
+    "soundfile": "soundfile",
+    "scipy": "scipy",
+    "tiktoken": "tiktoken",
+    "protobuf": "protobuf",
+    "google": "protobuf",
+    "accelerate": "accelerate",
+    "transformers": "transformers",
+    "tokenizers": "tokenizers",
+    "safetensors": "safetensors",
+    "peft": "peft",
+    "bitsandbytes": "bitsandbytes",
+    "silero_vad": "silero-vad",
+    "pykakasi": "pykakasi",
+    "korean_romanizer": "korean-romanizer",
+    "fugashi": "fugashi",
+    "unidic_lite": "unidic-lite",
+    "opencc": "opencc-python-reimplemented",
+    "soxr": "soxr",
+    "resampy": "resampy",
+    "pydub": "pydub",
+    "noisereduce": "noisereduce",
+    "whisper": "openai-whisper",
+}
 
 
 def _purge_python_import_caches() -> None:
@@ -643,6 +826,7 @@ def _purge_python_import_caches() -> None:
     for mod_name in list(sys.modules.keys()):
         if any(mod_name == p or mod_name.startswith(p + ".") for p in _STALE_ML_MODULE_PREFIXES):
             sys.modules.pop(mod_name, None)
+    _activate_pytorch_only_shield()
 
 
 def _build_torch_constraints_file(requested_pkgs):
@@ -716,49 +900,138 @@ def _install_python_packages(pkgs, label: str, extra_args=None) -> None:
         _purge_python_import_caches()
 
 
-def _self_heal_ml_call(fn, label: str):
-    try:
-        return fn()
-    except (ImportError, ModuleNotFoundError) as imp_err:
-        err_msg = str(imp_err or "")
-        is_packaging_err = (
-            "_TrimmedRelease" in err_msg
-            or "packaging.version" in err_msg
-            or (isinstance(imp_err, ModuleNotFoundError) and (getattr(imp_err, "name", "") or "").startswith("packaging"))
-        )
-        if is_packaging_err:
-            status(f"{label}: Repairing stale 'packaging' in Colab kernel (packaging>=24.1) & retrying...")
-            _install_python_packages(
-                ["packaging>=24.1"],
-                f"{label}: Repairing packaging>=24.1",
-                extra_args=["--force-reinstall", "--no-deps"],
-            )
-            _purge_python_import_caches()
+def _self_heal_ml_call(fn, label: str, max_attempts: int = 4):
+    """Runs an ML model load/call with automatic self-healing for common Colab errors:
+    - Protobuf / TensorFlow VersionError (blocks TF & upgrades protobuf if non-TF code needs it)
+    - Stale packaging._TrimmedRelease in Colab kernel
+    - Missing pip packages (ModuleNotFoundError)
+    - Stale transformers / tokenizers / huggingface_hub / accelerate API mismatches
+    - Transient CUDA OOM (evicts warm models & clears VRAM cache)
+    """
+    _activate_pytorch_only_shield()
+    repaired_actions = set()
+    for attempt in range(max_attempts):
+        try:
             return fn()
-        if isinstance(imp_err, ModuleNotFoundError) and getattr(imp_err, "name", None):
-            mod_root = str(imp_err.name).split(".", 1)[0].strip()
-            pkg_map = {
-                "llama_cpp": "llama-cpp-python",
-                "huggingface_hub": "huggingface_hub",
-                "hf_transfer": "hf_transfer",
-                "haas_asr": "haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git",
-                "faster_whisper": "faster-whisper",
-            }
-            pkg = pkg_map.get(mod_root, mod_root.replace("_", "-"))
-            if pkg:
-                status(f"{label}: Missing module '{mod_root}', installing {pkg} & retrying...")
-                _install_python_packages([pkg], f"{label}: Installing {pkg}")
+        except Exception as err:
+            if attempt >= max_attempts - 1:
+                raise
+            err_type = type(err).__name__
+            err_msg = str(err or "")
+            low_msg = err_msg.lower()
+
+            # 1. Protobuf / TensorFlow gencode-runtime VersionError
+            is_protobuf_tf_err = (
+                "versionerror" in err_type.lower()
+                or "protobuf" in low_msg
+                or "gencode" in low_msg
+                or ("tensorflow" in low_msg and ("version" in low_msg or "import" in low_msg or "proto" in low_msg))
+            )
+            if is_protobuf_tf_err:
+                if "tf_shield_purge" not in repaired_actions:
+                    repaired_actions.add("tf_shield_purge")
+                    status(f"{label}: Detected TensorFlow/Protobuf version mismatch — enforcing PyTorch-only shield & retrying...")
+                    _purge_python_import_caches()
+                    continue
+                if "protobuf_upgrade" not in repaired_actions:
+                    repaired_actions.add("protobuf_upgrade")
+                    m_gen = re.search(r"gencode\s+(\d+\.\d+(?:\.\d+)?)", low_msg)
+                    pb_spec = f"protobuf>={m_gen.group(1)}" if m_gen else "protobuf>=5.29.6"
+                    status(f"{label}: Repairing Protobuf runtime ({pb_spec}) & retrying...")
+                    _install_python_packages([pb_spec], f"{label}: Upgrading {pb_spec}", extra_args=["--upgrade"])
+                    _purge_python_import_caches()
+                    continue
+
+            # 2. Stale packaging._TrimmedRelease
+            is_packaging_err = (
+                "_trimmedrelease" in low_msg
+                or "packaging.version" in low_msg
+                or (isinstance(err, ModuleNotFoundError) and (getattr(err, "name", "") or "").startswith("packaging"))
+            )
+            if is_packaging_err and "packaging" not in repaired_actions:
+                repaired_actions.add("packaging")
+                status(f"{label}: Repairing stale 'packaging' in Colab kernel (packaging>=24.1) & retrying...")
+                _install_python_packages(
+                    ["packaging>=24.1"],
+                    f"{label}: Repairing packaging>=24.1",
+                    extra_args=["--force-reinstall", "--no-deps"],
+                )
                 _purge_python_import_caches()
-                return fn()
-        raise
+                continue
+
+            # 3. Missing Python module (ModuleNotFoundError)
+            missing_mod = None
+            if isinstance(err, ModuleNotFoundError) and getattr(err, "name", None):
+                missing_mod = str(err.name).split(".", 1)[0].strip()
+            else:
+                m_mod = re.search(r"no module named ['\"]([A-Za-z0-9_.-]+)['\"]", low_msg)
+                if m_mod:
+                    missing_mod = m_mod.group(1).split(".", 1)[0].strip()
+            if missing_mod and missing_mod not in _BLOCKED_NON_TORCH_PREFIXES:
+                action_key = f"mod:{missing_mod}"
+                if action_key not in repaired_actions:
+                    repaired_actions.add(action_key)
+                    pkg = _ML_PACKAGE_MAP.get(missing_mod, missing_mod.replace("_", "-"))
+                    status(f"{label}: Missing module '{missing_mod}', installing {pkg} & retrying...")
+                    _install_python_packages([pkg], f"{label}: Installing {pkg}")
+                    _purge_python_import_caches()
+                    continue
+
+            # 4. Stale transformers / huggingface_hub / tokenizers / accelerate mismatch
+            is_hf_version_err = (
+                isinstance(err, (ImportError, AttributeError, KeyError, ValueError))
+                and any(
+                    kw in low_msg
+                    for kw in (
+                        "transformers",
+                        "huggingface_hub",
+                        "tokenizers",
+                        "accelerate",
+                        "does not recognize this architecture",
+                        "unrecognized model",
+                        "cannot import name",
+                        "requires the latest version",
+                        "sentencepiece",
+                    )
+                )
+            )
+            if is_hf_version_err and "hf_upgrade" not in repaired_actions:
+                repaired_actions.add("hf_upgrade")
+                upgrade_pkgs = ["transformers", "huggingface_hub", "tokenizers", "accelerate"]
+                if "sentencepiece" in low_msg:
+                    upgrade_pkgs.append("sentencepiece")
+                status(f"{label}: Upgrading HuggingFace stack ({err_type}) & retrying...")
+                _install_python_packages(upgrade_pkgs, f"{label}: Upgrading transformers stack", extra_args=["--upgrade"])
+                _purge_python_import_caches()
+                continue
+
+            # 5. CUDA OOM recovery
+            if "out of memory" in low_msg and "cuda_oom" not in repaired_actions:
+                repaired_actions.add("cuda_oom")
+                status(f"{label}: Freeing GPU VRAM after CUDA OOM & retrying...")
+                try:
+                    _evict_cached_models_for_vram(min_free_gb=12.0)
+                except Exception:
+                    pass
+                gc.collect()
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                continue
+
+            raise
 
 
 def ensure_packages() -> None:
+    _activate_pytorch_only_shield()
     asr_recipe, trans_recipe = _load_model_recipes()
     asr_adapter = asr_recipe.get("adapterType", "FASTER_WHISPER")
     trans_adapter = trans_recipe.get("adapterType", "BUILT_IN_TRANSLATE")
 
-    if asr_adapter == "FASTER_WHISPER":
+    if asr_adapter in ("FASTER_WHISPER", "WHISPER_JAV"):
         _wait_for_prefetch_if_running(wait_for="packages", max_wait_sec=45.0)
     need_ytdlp = COLAB_CHUNK_STREAM or ((not SKIP_COLAB_YT) and (not STREAMING_QUEUE) and (not os.environ.get("SUBCOLAB_LOCAL_AUDIO", "").strip()))
     status("Step 1/4: Checking Colab Python packages...")
@@ -780,7 +1053,7 @@ def ensure_packages() -> None:
         _ensure_ytdlp(upgrade=False)
 
     # 1. Core ASR runtime packages
-    if asr_adapter == "FASTER_WHISPER":
+    if asr_adapter in ("FASTER_WHISPER", "WHISPER_JAV"):
         has_whisper_stack = False
         has_hf_transfer = False
         try:
@@ -813,17 +1086,23 @@ def ensure_packages() -> None:
             _install_python_packages(["hf_transfer"], "Step 1/4: Installing hf_transfer")
 
     elif asr_adapter == "HAAS_ASR":
-        need_haas = False
+        has_haas = False
+        has_nemo = False
+        try:
+            import haas_asr  # noqa: F401
+            has_haas = True
+        except Exception:
+            has_haas = False
         try:
             import nemo.collections.asr  # noqa: F401
+            has_nemo = True
         except Exception:
-            try:
-                import haas_asr  # noqa: F401
-            except Exception:
-                need_haas = True
-        if need_haas:
+            has_nemo = False
+        if not (has_haas and has_nemo):
             haas_pkgs = list(asr_recipe.get("pipPackages") or ["haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git"])
-            status("Step 1/4: Installing Haas-ja ASR package in Colab...")
+            if not has_nemo and not any("nemo" in p.lower() or "haas" in p.lower() for p in haas_pkgs):
+                haas_pkgs.append("nemo_toolkit[asr]")
+            status("Step 1/4: Installing Haas-ja ASR & NeMo runtime in Colab...")
             _install_python_packages(haas_pkgs, "Step 1/4: Installing Haas-ASR runtime")
         try:
             import hf_transfer  # noqa: F401
@@ -864,7 +1143,11 @@ def ensure_packages() -> None:
                 need_pkgs.append(pkg)
         for p in (asr_recipe.get("pipPackages") or []):
             if p and p not in need_pkgs:
-                need_pkgs.append(p)
+                base_mod = p.split("==")[0].split(">=")[0].strip().replace("-", "_")
+                try:
+                    __import__(base_mod)
+                except Exception:
+                    need_pkgs.append(p)
         if need_pkgs:
             _install_python_packages(need_pkgs, "Step 1/4: Installing HuggingFace ASR packages")
 
@@ -2553,13 +2836,123 @@ def _transcribe_with_faster_whisper_orig(audio_arr, device: str, compute_type: s
     return detected_lang, orig_cues
 
 
+def _call_with_dtype_compat(loader_fn, *args, dtype=None, **kwargs):
+    """Calls a HuggingFace/transformers loader handling v4 `torch_dtype=` vs v5 `dtype=`,
+    missing `trust_remote_code=True`, and T4 float16/bfloat16 fallback cleanly."""
+    base_kwargs = dict(kwargs)
+    attempts = []
+    if dtype is not None:
+        attempts.append({**base_kwargs, "torch_dtype": dtype})
+        attempts.append({**base_kwargs, "dtype": dtype})
+    else:
+        attempts.append(dict(base_kwargs))
+
+    last_err = None
+    for kw in attempts:
+        try:
+            return loader_fn(*args, **kw)
+        except TypeError as te:
+            te_low = str(te).lower()
+            if "torch_dtype" in te_low or "unexpected keyword argument 'dtype'" in te_low:
+                last_err = te
+                continue
+            raise
+        except Exception as err:
+            err_low = str(err).lower()
+            if "trust_remote_code" in err_low and not kw.get("trust_remote_code"):
+                kw_trust = {**kw, "trust_remote_code": True}
+                return loader_fn(*args, **kw_trust)
+            if dtype is not None and ("bfloat16" in err_low or "half" in err_low or "fp16" in err_low):
+                try:
+                    import torch
+                    kw_f32 = {**kw}
+                    if "torch_dtype" in kw_f32:
+                        kw_f32["torch_dtype"] = torch.float32
+                    if "dtype" in kw_f32:
+                        kw_f32["dtype"] = torch.float32
+                    return loader_fn(*args, **kw_f32)
+                except Exception:
+                    pass
+            last_err = err
+            raise
+    if last_err is not None:
+        return loader_fn(*args, **base_kwargs)
+    return loader_fn(*args, **base_kwargs)
+
+
+def _restore_nemo_archive_with_concrete_cls(repo_id: str, nemo_asr):
+    """Downloads the .nemo checkpoint from HuggingFace and restores it via a concrete
+    NeMo ASR subclass (EncDecRNNTBPEModel / EncDecHybridRNNTCTCBPEModel / EncDecCTCModelBPE),
+    bypassing abstract ASRModel instantiation errors in NeMo 2.x."""
+    from huggingface_hub import hf_hub_download, list_repo_files
+    from omegaconf import OmegaConf
+
+    files = list_repo_files(repo_id)
+    nemo_files = [f for f in files if f.lower().endswith(".nemo")]
+    if not nemo_files:
+        raise RuntimeError(f"No .nemo checkpoint found in HuggingFace repo '{repo_id}'.")
+
+    chosen = nemo_files[0]
+    status(f"Step 4/4: Downloading NeMo archive ({os.path.basename(chosen)}) for concrete restore...")
+    nemo_path = hf_hub_download(repo_id=repo_id, filename=chosen, cache_dir=MODEL_CACHE)
+
+    cfg = None
+    try:
+        with tarfile.open(nemo_path, "r:*") as tf:
+            for member in tf.getmembers():
+                if member.name.endswith("model_config.yaml"):
+                    extracted = tf.extractfile(member)
+                    if extracted is not None:
+                        cfg = OmegaConf.load(extracted)
+                    break
+    except Exception:
+        cfg = None
+
+    # Pick concrete NeMo subclass order based on model_config.yaml architecture
+    cls_candidates = []
+    has_aux_ctc = bool(cfg is not None and ("aux_ctc" in cfg))
+    has_joint = bool(cfg is not None and ("joint" in cfg or "rnnt" in str(cfg.get("target", "")).lower() or "tdt" in str(cfg.get("decoding", "")).lower()))
+    if has_aux_ctc:
+        ordered_names = ("EncDecHybridRNNTCTCBPEModel", "EncDecRNNTBPEModel", "EncDecCTCModelBPE")
+    elif has_joint:
+        ordered_names = ("EncDecRNNTBPEModel", "EncDecHybridRNNTCTCBPEModel", "EncDecCTCModelBPE")
+    else:
+        ordered_names = ("EncDecRNNTBPEModel", "EncDecHybridRNNTCTCBPEModel", "EncDecCTCModelBPE", "EncDecCTCModel")
+
+    for cname in ordered_names:
+        c = getattr(nemo_asr.models, cname, None)
+        if c is not None:
+            cls_candidates.append((cname, c))
+
+    errors = []
+    for cname, concrete_cls in cls_candidates:
+        try:
+            restore_kwargs = {"restore_path": nemo_path, "map_location": "cpu"}
+            if cfg is not None:
+                patched_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+                target_str = str(patched_cfg.get("target", "") or "")
+                if not target_str or target_str.endswith(".ASRModel") or target_str == "ASRModel":
+                    patched_cfg["target"] = f"{concrete_cls.__module__}.{concrete_cls.__name__}"
+                restore_kwargs["override_config_path"] = patched_cfg
+            return concrete_cls.restore_from(**restore_kwargs)
+        except Exception as restore_err:
+            errors.append(f"{cname}.restore_from: {restore_err}")
+            # Also try without override_config_path in case NeMo expects raw archive config
+            try:
+                return concrete_cls.restore_from(restore_path=nemo_path, map_location="cpu")
+            except Exception as raw_err:
+                errors.append(f"{cname}.restore_from(raw): {raw_err}")
+
+    raise RuntimeError("Concrete NeMo archive restore failed: " + " | ".join(errors[-4:]))
+
+
 def _transcribe_with_haas_asr(audio_arr, device: str, asr_recipe: dict):
     import wave
     import numpy as np
     import torch
 
     repo_id = (asr_recipe.get("repoId") or "third-intelligence/Haas-ja-v1.0").strip()
-    status(f"Step 4/4: Loading Haas Japanese ASR ({repo_id}) in float32...")
+    status(f"Step 4/4: Loading Haas / NeMo ASR ({repo_id}) in float32...")
     _evict_cached_models_for_vram(min_free_gb=3.5)
 
     model_store = globals().setdefault("_SUBCOLAB_MODEL_CACHE", {})
@@ -2569,23 +2962,73 @@ def _transcribe_with_haas_asr(audio_arr, device: str, asr_recipe: dict):
         _evict_cached_models_for_vram(min_free_gb=3.5, keep_keys=(cache_key,))
 
         def _load_haas():
+            # CRITICAL: Import haas_asr FIRST so Haas registers its custom KDA decoder/modules in NeMo/Hydra
+            haas_mod = None
             try:
-                import nemo.collections.asr as nemo_asr
-                return nemo_asr.models.ASRModel.from_pretrained(repo_id)
-            except ImportError:
-                raise
-            except Exception as nemo_err:
-                try:
-                    import haas_asr
-                    if hasattr(haas_asr, "load_model"):
-                        return haas_asr.load_model(repo_id)
-                    if hasattr(haas_asr, "HaasASR"):
-                        return haas_asr.HaasASR.from_pretrained(repo_id)
-                    raise RuntimeError(f"Unsupported haas_asr module API; NeMo error: {nemo_err}")
-                except ImportError:
+                import haas_asr as _haas_mod
+                haas_mod = _haas_mod
+            except ModuleNotFoundError:
+                if "haas" in repo_id.lower():
                     raise
-                except Exception as haas_err:
-                    raise RuntimeError(f"Failed loading Haas-ASR ({repo_id}): {haas_err}") from haas_err
+            except Exception:
+                pass
+
+            import nemo.collections.asr as nemo_asr
+
+            load_errors = []
+
+            # Strategy 1: Official haas_asr helper if available
+            if haas_mod is not None:
+                for fn_name in ("load_model", "from_pretrained"):
+                    fn = getattr(haas_mod, fn_name, None)
+                    if callable(fn):
+                        try:
+                            return fn(repo_id)
+                        except ModuleNotFoundError:
+                            raise
+                        except Exception as e:
+                            load_errors.append(f"haas_asr.{fn_name}: {e}")
+                haas_cls = getattr(haas_mod, "HaasASR", None)
+                if haas_cls is not None and hasattr(haas_cls, "from_pretrained"):
+                    try:
+                        return haas_cls.from_pretrained(repo_id)
+                    except ModuleNotFoundError:
+                        raise
+                    except Exception as e:
+                        load_errors.append(f"HaasASR.from_pretrained: {e}")
+
+            # Strategy 2: Standard NeMo ASRModel.from_pretrained (works once haas_asr is imported first)
+            try:
+                return nemo_asr.models.ASRModel.from_pretrained(repo_id)
+            except ModuleNotFoundError:
+                raise
+            except Exception as e:
+                load_errors.append(f"ASRModel.from_pretrained: {e}")
+
+            # Strategy 3: Concrete NeMo subclasses (bypasses abstract ASRModel instantiation TypeError)
+            for cname in ("EncDecRNNTBPEModel", "EncDecHybridRNNTCTCBPEModel", "EncDecCTCModelBPE"):
+                concrete_cls = getattr(nemo_asr.models, cname, None)
+                if concrete_cls is None:
+                    continue
+                try:
+                    return concrete_cls.from_pretrained(repo_id)
+                except ModuleNotFoundError:
+                    raise
+                except Exception as e:
+                    load_errors.append(f"{cname}.from_pretrained: {e}")
+
+            # Strategy 4: Direct .nemo archive restore with patched concrete target class
+            try:
+                return _restore_nemo_archive_with_concrete_cls(repo_id, nemo_asr)
+            except ModuleNotFoundError:
+                raise
+            except Exception as e:
+                load_errors.append(f"restore_nemo_archive: {e}")
+
+            raise RuntimeError(
+                f"Failed loading Haas/NeMo ASR ({repo_id}) across all strategies: "
+                + " ; ".join(load_errors[-4:])
+            )
 
         loaded = _self_heal_ml_call(_load_haas, f"Haas-ASR ({repo_id})")
 
@@ -2758,11 +3201,21 @@ def _transcribe_with_qwen3_asr(audio_arr, device: str, asr_recipe: dict):
 
         def _load_qwen3():
             from qwen_asr import Qwen3ASRModel
-            return Qwen3ASRModel.from_pretrained(
-                repo_id,
-                dtype=dtype,
-                device_map="cuda:0" if device == "cuda" else "cpu",
-            )
+            dev_map = "cuda:0" if device == "cuda" else "cpu"
+            try:
+                return Qwen3ASRModel.from_pretrained(
+                    repo_id,
+                    dtype=dtype,
+                    device_map=dev_map,
+                )
+            except TypeError as te:
+                if "dtype" in str(te).lower():
+                    return Qwen3ASRModel.from_pretrained(
+                        repo_id,
+                        torch_dtype=dtype,
+                        device_map=dev_map,
+                    )
+                raise
 
         qwen_model = _self_heal_ml_call(_load_qwen3, f"Qwen3-ASR ({repo_id})")
         model_store[cache_key] = qwen_model
@@ -2900,10 +3353,183 @@ def _transcribe_with_qwen3_asr(audio_arr, device: str, asr_recipe: dict):
     return final_lang, orig_cues
 
 
-def _transcribe_with_hf_pipeline(audio_arr, device: str, asr_recipe: dict):
+_WHISPERJAV_PHANTOM_RE = re.compile(
+    r"^(?:ご視聴ありがとうございました|チャンネル登録(?:よろしく)?お願いします|字幕(?:作成|提供)|お疲れ様でした|ありがとうございました|ではまた(?:次回)?|最後まで(?:ご覧いただき)?ありがとうございました|おやすみなさい)[。！!？?♪\s]*$"
+)
+_WHISPERJAV_KANA_LOOP_RE = re.compile(r"([ぁ-んァ-ンーっッあいうえおんア-ン])\1{5,}")
+_WHISPERJAV_PHRASE_LOOP_RE = re.compile(r"(.{2,8}?)\1{4,}")
+
+
+def _clean_whisperjav_ja_text(raw_text: str) -> str:
+    txt = clean_text(raw_text or "", require_ascii=False)
+    if not txt:
+        return ""
+    if _WHISPERJAV_PHANTOM_RE.match(txt):
+        return ""
+    # Collapse excessive non-verbal vocalization / stutter loops typical in noisy JAV audio
+    txt = _WHISPERJAV_KANA_LOOP_RE.sub(lambda m: m.group(1) * 3, txt)
+    txt = _WHISPERJAV_PHRASE_LOOP_RE.sub(lambda m: m.group(1) * 2, txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    # Drop pure punctuation or meaningless 1-char groan artifacts
+    stripped_core = re.sub(r"[。、.,!?！？…♪♡♥〜~\-\s]+", "", txt)
+    if len(stripped_core) <= 1 and stripped_core in ("", "あ", "あっ", "ん", "んっ", "は", "ふ", "う", "い", "お"):
+        return ""
+    return txt
+
+
+def _transcribe_with_whisperjav(audio_arr, device: str, compute_type: str, asr_recipe: dict, task_name: str = "transcribe"):
+    """Runs WhisperJAV's Balanced JAV-optimized anti-hallucination pipeline natively on
+    faster-whisper (CTranslate2 CUDA) with zero TensorFlow/Protobuf dependency conflicts."""
+    import numpy as np
+
+    repo_low = str(asr_recipe.get("repoId") or "").lower()
+    # WhisperJAV balanced mode defaults to large-v2 (strongest anti-hallucination for noisy JAV/Japanese audio)
+    fw_model_name = "large-v3" if "large-v3" in repo_low else "large-v2"
+    status(f"Step 4/4: Loading WhisperJAV Balanced Engine ({fw_model_name}, {device}/{compute_type})...")
+    _evict_cached_models_for_vram(min_free_gb=3.5)
+
+    def _load_fw():
+        from faster_whisper import WhisperModel
+        os.makedirs(MODEL_CACHE, exist_ok=True)
+        return WhisperModel(
+            fw_model_name,
+            device=device,
+            compute_type=compute_type,
+            download_root=MODEL_CACHE,
+        )
+
+    model_store = globals().setdefault("_SUBCOLAB_MODEL_CACHE", {})
+    cache_key = ("WHISPER_JAV", fw_model_name, device, compute_type)
+    model = model_store.get(cache_key)
+    if model is None:
+        _evict_cached_models_for_vram(min_free_gb=3.5, keep_keys=(cache_key,))
+        model = _self_heal_ml_call(_load_fw, f"WhisperJAV ({fw_model_name})")
+        model_store[cache_key] = model
+        status(f"Step 4/4: WhisperJAV Balanced ({fw_model_name}) ready.")
+    else:
+        status(f"Step 4/4: Reusing warm WhisperJAV ({fw_model_name}) from cache.")
+
+    lang_hint = normalize_language(SOURCE_LANG, valid_codes=None) or "ja"
+    emit_line(f"@@SUBCOLAB_ORIG_LANG@@ {lang_hint}")
+
+    sr = 16000
+    total_sec = len(audio_arr) / float(sr) if len(audio_arr) > 0 else 0.0
+    chunk_span_sec = 90.0
+    orig_cues = []
+    beam = max(3, min(8, BEAM_SIZE))
+
+    cur_start = max(0.0, RESUME_SEC)
+    while cur_start < total_sec:
+        if abort_requested():
+            break
+        cur_end = min(total_sec, cur_start + chunk_span_sec)
+        s0 = int(round(cur_start * sr))
+        s1 = int(round(cur_end * sr))
+        sub_arr = audio_arr[s0:s1]
+        if len(sub_arr) < 1600:
+            break
+
+        pct = int(min(99, round((cur_start / max(1.0, total_sec)) * 100.0)))
+        status(f"WhisperJAV transcribing {int(cur_start)}s–{int(cur_end)}s / {int(total_sec)}s ({pct}%)...")
+
+        def _decode_chunk(use_vad: bool):
+            kwargs = {
+                "task": task_name,
+                "language": lang_hint,
+                "beam_size": beam,
+                "best_of": min(5, beam),
+                "temperature": (0.0, 0.2, 0.4),
+                "condition_on_previous_text": False,
+                "repetition_penalty": 1.15,
+                "no_repeat_ngram_size": 3,
+                "compression_ratio_threshold": 2.2,
+                "log_prob_threshold": -0.85,
+                "no_speech_threshold": 0.65,
+                "hallucination_silence_threshold": 1.2,
+                "vad_filter": use_vad,
+                "vad_parameters": {
+                    "min_silence_duration_ms": 350,
+                    "speech_pad_ms": 220,
+                    "min_speech_duration_ms": 200,
+                    "max_speech_duration_s": 14.0,
+                },
+            }
+            if INITIAL_PROMPT:
+                kwargs["initial_prompt"] = INITIAL_PROMPT
+            try:
+                segs, _ = model.transcribe(sub_arr, **kwargs)
+            except TypeError:
+                kwargs.pop("hallucination_silence_threshold", None)
+                kwargs.pop("repetition_penalty", None)
+                kwargs.pop("no_repeat_ngram_size", None)
+                segs, _ = model.transcribe(sub_arr, **kwargs)
+            cues_local = []
+            for seg in segs:
+                if abort_requested():
+                    break
+                abs_s = cur_start + float(seg.start)
+                abs_e = max(abs_s + 0.35, cur_start + float(seg.end))
+                cleaned = _clean_whisperjav_ja_text(seg.text)
+                if not cleaned:
+                    continue
+                if RESUME_SEC > 0.0 and abs_e <= RESUME_SEC + 0.25:
+                    continue
+                cues_local.append((max(RESUME_SEC, abs_s) if RESUME_SEC > 0.0 else abs_s, abs_e, cleaned))
+            return cues_local
+
+        chunk_cues = _decode_chunk(use_vad=True)
+        # Rescue pass if aggressive VAD filtered out quiet whispered speech in an active chunk
+        if not abort_requested():
+            chunk_rms = float(np.sqrt(np.mean(sub_arr * sub_arr))) if len(sub_arr) > 0 else 0.0
+            if (cur_end - cur_start) >= 12.0 and chunk_rms > 0.005 and len(chunk_cues) < 2:
+                retry_cues = _decode_chunk(use_vad=False)
+                if len(retry_cues) > len(chunk_cues):
+                    chunk_cues = retry_cues
+        orig_cues.extend(chunk_cues)
+        cur_start = cur_end
+
+    return lang_hint, orig_cues
+
+
+def _transcribe_with_hf_pipeline(audio_arr, device: str, asr_recipe: dict, compute_type: str = "float16"):
     import torch
 
-    repo_id = (asr_recipe.get("repoId") or "").strip()
+    repo_id = _normalize_repo_id(asr_recipe.get("repoId") or "")
+    repo_low = repo_id.lower()
+
+    # Auto-route misclassified or newly added custom models cleanly before hitting transformers.pipeline
+    if "whisperjav" in repo_low or "whisper-jav" in repo_low:
+        status(f"Auto-routing {repo_id} to WhisperJAV Balanced Engine...")
+        return _transcribe_with_whisperjav(audio_arr, device, compute_type, asr_recipe)
+    if "qwen3_asr" in repo_low or "qwen3-asr" in repo_low or "qwen3asr" in repo_low:
+        status(f"Auto-routing {repo_id} to Qwen3-ASR Engine...")
+        return _transcribe_with_qwen3_asr(audio_arr, device, asr_recipe)
+
+    # Probe HuggingFace repo file layout (best-effort) so custom NeMo (.nemo) or CTranslate2 (model.bin)
+    # models added by users in Settings automatically use the right engine instead of crashing!
+    try:
+        from huggingface_hub import list_repo_files
+        repo_files = [f.lower() for f in list_repo_files(repo_id)]
+        if any(f.endswith(".nemo") for f in repo_files):
+            status(f"Detected NeMo .nemo checkpoint in {repo_id} — routing to concrete NeMo ASR loader...")
+            return _transcribe_with_haas_asr(audio_arr, device, asr_recipe)
+        if any(f == "model.bin" or f.endswith("/model.bin") for f in repo_files) and any("vocabulary" in f for f in repo_files):
+            status(f"Detected CTranslate2 Faster-Whisper repo ({repo_id}) — routing to faster-whisper...")
+            from faster_whisper import WhisperModel
+            fw = WhisperModel(repo_id, device=device, compute_type=compute_type, download_root=MODEL_CACHE)
+            lang_hint = normalize_language(SOURCE_LANG, valid_codes=None)
+            segs, info = fw.transcribe(audio_arr, task="transcribe", language=lang_hint, vad_filter=True)
+            det_lang = getattr(info, "language", None) or lang_hint or "auto"
+            emit_line(f"@@SUBCOLAB_ORIG_LANG@@ {det_lang}")
+            out = []
+            for seg in segs:
+                txt = clean_text(seg.text, require_ascii=False)
+                if txt:
+                    out.append((float(seg.start), max(float(seg.start) + 0.35, float(seg.end)), txt))
+            return det_lang, out
+    except Exception:
+        pass
+
     dtype_str = (asr_recipe.get("torchDtype") or "float16").lower()
     dtype = torch.float32 if (device != "cuda" or dtype_str == "float32") else torch.float16
     status(f"Step 4/4: Loading HuggingFace ASR pipeline ({repo_id}, {dtype_str})...")
@@ -2916,10 +3542,11 @@ def _transcribe_with_hf_pipeline(audio_arr, device: str, asr_recipe: dict):
 
         def _load_hf_asr_pipe():
             from transformers import pipeline
-            return pipeline(
+            return _call_with_dtype_compat(
+                pipeline,
                 "automatic-speech-recognition",
                 model=repo_id,
-                torch_dtype=dtype,
+                dtype=dtype,
                 device=0 if device == "cuda" else -1,
             )
 
@@ -2932,12 +3559,12 @@ def _transcribe_with_hf_pipeline(audio_arr, device: str, asr_recipe: dict):
         status(f"Step 4/4: Reusing warm HF ASR pipeline ({repo_id}) from cache.")
 
     lang_hint = normalize_language(SOURCE_LANG, valid_codes=None)
-    repo_low = repo_id.lower()
     default_lang = "ja" if asr_recipe.get("isJapaneseOnly") else ("ko" if ("-ko" in repo_low or "_ko" in repo_low or "korean" in repo_low) else "auto")
     emit_line(f"@@SUBCOLAB_ORIG_LANG@@ {lang_hint or default_lang}")
     sr = 16000
     segments = _detect_speech_segments(audio_arr, sr=sr, min_seg_sec=0.45, max_seg_sec=20.0)
     orig_cues = []
+    use_gen_kwargs = bool(lang_hint and lang_hint != "auto")
     try:
         for idx, (s_sec, e_sec) in enumerate(segments):
             if abort_requested():
@@ -2947,7 +3574,15 @@ def _transcribe_with_hf_pipeline(audio_arr, device: str, asr_recipe: dict):
             status(f"HF ASR transcribing segment {idx + 1}/{len(segments)}...")
             s0 = max(0, int(round(s_sec * sr)))
             s1 = min(len(audio_arr), int(round(e_sec * sr)))
-            res = pipe({"raw": audio_arr[s0:s1], "sampling_rate": sr})
+            sample = {"raw": audio_arr[s0:s1], "sampling_rate": sr}
+            if use_gen_kwargs:
+                try:
+                    res = pipe(sample, generate_kwargs={"language": lang_hint, "task": "transcribe"})
+                except Exception:
+                    use_gen_kwargs = False
+                    res = pipe(sample)
+            else:
+                res = pipe(sample)
             txt = clean_text((res.get("text") if isinstance(res, dict) else str(res)), require_ascii=False)
             if txt:
                 orig_cues.append((max(RESUME_SEC, s_sec) if RESUME_SEC > 0.0 else s_sec, e_sec, txt))
@@ -3028,9 +3663,10 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
                 loaded_tok = AutoTokenizer.from_pretrained(repo_id, trust_remote_code=True)
                 if loaded_tok.pad_token is None and loaded_tok.eos_token is not None:
                     loaded_tok.pad_token = loaded_tok.eos_token
-                loaded_model = AutoModelForCausalLM.from_pretrained(
+                loaded_model = _call_with_dtype_compat(
+                    AutoModelForCausalLM.from_pretrained,
                     repo_id,
-                    torch_dtype=dtype,
+                    dtype=dtype,
                     device_map="auto" if device == "cuda" else None,
                     trust_remote_code=True,
                 )
@@ -3221,7 +3857,11 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
                     loaded_tok = AutoTokenizer.from_pretrained(repo_id, src_lang=src_flores)
                 else:
                     loaded_tok = AutoTokenizer.from_pretrained(repo_id)
-                loaded_model = AutoModelForSeq2SeqLM.from_pretrained(repo_id, torch_dtype=dtype)
+                loaded_model = _call_with_dtype_compat(
+                    AutoModelForSeq2SeqLM.from_pretrained,
+                    repo_id,
+                    dtype=dtype,
+                )
                 if device == "cuda":
                     loaded_model = loaded_model.to("cuda")
                 loaded_model.eval()
@@ -3264,12 +3904,14 @@ def run_modular_asr_and_translate(wav_path: str, device: str, compute_type: str,
     asr_adapter = asr_recipe.get("adapterType", "FASTER_WHISPER")
     trans_adapter = trans_recipe.get("adapterType", "BUILT_IN_TRANSLATE")
 
-    if asr_adapter == "HAAS_ASR":
+    if asr_adapter == "WHISPER_JAV":
+        detected_lang, orig_cues = _transcribe_with_whisperjav(audio_arr, device, compute_type, asr_recipe)
+    elif asr_adapter == "HAAS_ASR":
         detected_lang, orig_cues = _transcribe_with_haas_asr(audio_arr, device, asr_recipe)
     elif asr_adapter == "QWEN3_ASR":
         detected_lang, orig_cues = _transcribe_with_qwen3_asr(audio_arr, device, asr_recipe)
     elif asr_adapter == "HF_ASR_PIPELINE":
-        detected_lang, orig_cues = _transcribe_with_hf_pipeline(audio_arr, device, asr_recipe)
+        detected_lang, orig_cues = _transcribe_with_hf_pipeline(audio_arr, device, asr_recipe, compute_type=compute_type)
     else:
         detected_lang, orig_cues = _transcribe_with_faster_whisper_orig(audio_arr, device, compute_type)
 

@@ -98,6 +98,10 @@ class MpvPlayerController(private val context: Context) {
 
     @Volatile
     private var lastMpvErrorLog: String? = null
+    @Volatile
+    private var gpuFallbackTriggered = false
+    @Volatile
+    private var attachedSurfaceRef: Surface? = null
 
     private var pendingSurface: Surface? = null
     private var pendingSurfaceWidth: Int = 0
@@ -115,6 +119,18 @@ class MpvPlayerController(private val context: Context) {
                     lastMpvErrorLog = "[$prefix] $clean"
                 }
                 AppLogger.e(TAG, "mpv[$prefix]: $clean")
+
+                // Self-heal black screen caused by Mali/Samsung OpenGL texture OUT_OF_MEMORY
+                // or Android 17 MediaCodec NULL surface errors during playback or rotation.
+                val isGpuOrCodecFault =
+                    (prefix.contains("vo/gpu", ignoreCase = true) && clean.contains("OUT_OF_MEMORY", ignoreCase = true)) ||
+                        (prefix.contains("vo/gpu", ignoreCase = true) && clean.contains("OpenGL error", ignoreCase = true)) ||
+                        (prefix.contains("mediacodec", ignoreCase = true) && clean.contains("NULL", ignoreCase = true)) ||
+                        (prefix.contains("ffmpeg/video", ignoreCase = true) && clean.contains("Both surface and native_window are NULL", ignoreCase = true))
+                if (isGpuOrCodecFault && !gpuFallbackTriggered) {
+                    gpuFallbackTriggered = true
+                    mainHandler.post { recoverVideoOutputSafely(reason = "[$prefix] $clean") }
+                }
             } else if (level <= 30) {
                 AppLogger.w(TAG, "mpv[$prefix]: $clean")
             }
@@ -341,12 +357,24 @@ class MpvPlayerController(private val context: Context) {
     ): Boolean {
         return try {
             MPVLib.create(context.applicationContext)
-            setOpt("vo", "gpu")
+            // Keep vo=null until an Android Surface is attached (prevents MediaCodec NULL surface
+            // and EGL/GL texture OUT_OF_MEMORY before the SurfaceView window is ready).
+            setOpt("vo", "null")
+            setOpt("force-window", "no")
             setOpt("gpu-context", "android")
             setOpt("gpu-api", "opengl")
             setOpt("opengl-es", "yes")
             setOpt("hwdec", hwdecMode)
+            setOpt("hwdec-codecs", "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1")
+            // Keep OpenGL texture memory minimal to prevent Mali/Samsung OUT_OF_MEMORY on rotation
+            setOpt("vd-lavc-dr", "no")
+            setOpt("opengl-pbo", "no")
+            setOpt("scale", "bilinear")
+            setOpt("cscale", "bilinear")
+            setOpt("dscale", "bilinear")
+            setOpt("sws-fast", "yes")
             setOpt("ao", "audiotrack,opensles")
+            setOpt("audio-buffer", "0.4")
             setOpt("ytdl", "no")
             setOpt("keep-open", "yes")
             setOpt("cache", "yes")
@@ -388,6 +416,30 @@ class MpvPlayerController(private val context: Context) {
             AppLogger.e(TAG, "libmpv init failed (hwdec=$hwdecMode)", t)
             _uiState.update { it.copy(error = t.message ?: "libmpv init failed ($hwdecMode)") }
             false
+        }
+    }
+
+    private fun recoverVideoOutputSafely(reason: String) {
+        synchronized(mpvLock) {
+            if (!isCreated || activeController !== this) return
+            AppLogger.w(TAG, "Triggering safe video output recovery after: $reason")
+            runCatching {
+                MPVLib.setPropertyString("hwdec", "no")
+                MPVLib.setPropertyString("gpu-dumb-mode", "yes")
+                val surf = pendingSurface
+                if (isSurfaceAttached && surf != null && surf.isValid) {
+                    MPVLib.setPropertyString("vo", "null")
+                    if (pendingSurfaceWidth > 0 && pendingSurfaceHeight > 0) {
+                        MPVLib.setPropertyString("android-surface-size", "${pendingSurfaceWidth}x${pendingSurfaceHeight}")
+                    }
+                    MPVLib.setPropertyString("vo", "gpu")
+                    if (isFileLoaded) {
+                        MPVLib.command(arrayOf("seek", "0", "relative+exact"))
+                    }
+                }
+            }.onFailure { err ->
+                AppLogger.w(TAG, "Video output recovery failed", err)
+            }
         }
     }
 
@@ -453,13 +505,32 @@ class MpvPlayerController(private val context: Context) {
             AppLogger.w(TAG, "attachSurface skipped: Surface is invalid")
             return
         }
+        // Avoid redundant attachSurface calls for the exact same Surface instance
+        if (isSurfaceAttached && attachedSurfaceRef === surface) {
+            if (width > 0 && height > 0) {
+                runMpvSafe("updateSurfaceSize(${width}x${height})") {
+                    MPVLib.setPropertyString("android-surface-size", "${width}x${height}")
+                }
+            }
+            flushPendingLoadLocked()
+            return
+        }
         runMpvSafe("attachSurface") {
+            val wasLoadedBeforeAttach = isFileLoaded
             MPVLib.attachSurface(surface)
             if (width > 0 && height > 0) {
                 MPVLib.setPropertyString("android-surface-size", "${width}x${height}")
             }
+            // Activate GPU video output only AFTER a valid Surface is attached
+            MPVLib.setPropertyString("force-window", "yes")
+            MPVLib.setPropertyString("vo", "gpu")
+            attachedSurfaceRef = surface
             isSurfaceAttached = true
-            AppLogger.i(TAG, "Surface attached (${width}x${height})")
+            AppLogger.i(TAG, "Surface attached (${width}x${height}, vo=gpu)")
+            if (wasLoadedBeforeAttach) {
+                // Force immediate frame redraw after rotation / PiP return so screen never stays black
+                runCatching { MPVLib.command(arrayOf("seek", "0", "relative+exact")) }
+            }
             flushPendingLoadLocked()
         }
     }
@@ -478,9 +549,14 @@ class MpvPlayerController(private val context: Context) {
     fun detachSurface() {
         synchronized(mpvLock) {
             pendingSurface = null
+            attachedSurfaceRef = null
             isSurfaceAttached = false
             if (!isCreated || activeController !== this) return
             runMpvSafe("detachSurface") {
+                // CRITICAL: Disable GPU VO BEFORE detaching Android Surface so EGL textures
+                // are cleanly torn down (prevents OpenGL OUT_OF_MEMORY & black screen on rotation).
+                runCatching { MPVLib.setPropertyString("vo", "null") }
+                runCatching { MPVLib.setPropertyString("force-window", "no") }
                 MPVLib.detachSurface()
             }
         }
@@ -988,6 +1064,8 @@ class MpvPlayerController(private val context: Context) {
         pendingSeekInChunkSec = null
         eofHandledForCurrentChunk = false
         pendingSurface = null
+        attachedSurfaceRef = null
+        gpuFallbackTriggered = false
         lastMpvErrorLog = null
 
         val wasActiveInstance = isCreated && activeController === this
@@ -995,6 +1073,7 @@ class MpvPlayerController(private val context: Context) {
         if (wasActiveInstance) {
             activeController = null
             runCatching { MPVLib.command(arrayOf("stop")) }
+            runCatching { MPVLib.setPropertyString("vo", "null") }
             runCatching { MPVLib.removeObserver(observer) }
             runCatching { MPVLib.removeLogObserver(logObserver) }
             runCatching { MPVLib.detachSurface() }

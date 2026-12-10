@@ -2934,7 +2934,7 @@ private fun AddCustomHuggingFaceModelDialog(
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Text(
-                    text = "Enter a Hugging Face repo URL or `owner/repo`. Resolves pipeline, GGUF quants, dtype, and Colab worker adapter automatically.",
+                    text = "Enter a Hugging Face or GitHub repo URL or `owner/repo`. Resolves pipeline, GGUF quants, dtype, and Colab worker adapter automatically.",
                     fontSize = 11.sp,
                     color = SubcolabColors.TextSecondary,
                 )
@@ -2945,7 +2945,7 @@ private fun AddCustomHuggingFaceModelDialog(
                         resolveError = null
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("HF Repo / URL") },
+                    label = { Text("HF / GitHub Repo or URL") },
                     placeholder = { Text("https://huggingface.co/owner/model-name") },
                     singleLine = true,
                 )
@@ -3021,6 +3021,7 @@ private fun AddCustomHuggingFaceModelDialog(
                         val relevantAdapters = if (roleState == ModelRole.TRANSCRIBE) {
                             listOf(
                                 ModelAdapterType.FASTER_WHISPER,
+                                ModelAdapterType.WHISPER_JAV,
                                 ModelAdapterType.HAAS_ASR,
                                 ModelAdapterType.QWEN3_ASR,
                                 ModelAdapterType.HF_ASR_PIPELINE,
