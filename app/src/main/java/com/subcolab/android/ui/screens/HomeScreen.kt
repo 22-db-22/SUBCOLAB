@@ -12,9 +12,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -44,6 +46,8 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AddLink
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
@@ -68,7 +72,9 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoFile
@@ -153,6 +159,9 @@ import com.subcolab.android.model.AppSettings
 import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.BatchItemStatus
+import com.subcolab.android.model.BatchSubtitleItem
+import com.subcolab.android.model.BatchSubtitleState
 import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
@@ -290,6 +299,15 @@ fun HomeScreen(
     onUnhideVideoPackFromVault: (String, (Result<SavedPack>) -> Unit) -> Unit = { _, cb ->
         cb(Result.failure(UnsupportedOperationException()))
     },
+    batchSubtitleState: BatchSubtitleState = BatchSubtitleState(),
+    preselectVideoPackIds: List<String> = emptyList(),
+    onConsumePreselectVideoPackIds: () -> Unit = {},
+    onImportMultipleLocalVideosToLibrary: (List<Uri>, (List<SavedPack>) -> Unit) -> Unit = { _, cb -> cb(emptyList()) },
+    onStartBatchSubtitles: (packIds: List<String>, options: SubtitleRetranslateOptions) -> Boolean = { _, _ -> false },
+    onRetryFailedBatchSubtitles: () -> Boolean = { false },
+    onSkipCurrentBatchSubtitleItem: () -> Unit = {},
+    onCancelBatchSubtitles: () -> Unit = {},
+    onDismissBatchSubtitleBanner: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -370,19 +388,53 @@ fun HomeScreen(
     var videoResolutionDialogPack by remember { mutableStateOf<SavedPack?>(null) }
     var renameDialogPack by remember { mutableStateOf<SavedPack?>(null) }
     var subtitleOptionsDialogPack by remember { mutableStateOf<SavedPack?>(null) }
+    var batchOptionsDialogPackIds by remember { mutableStateOf<List<String>?>(null) }
+    var isBatchSelectMode by remember { mutableStateOf(false) }
+    var selectedBatchPackIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingHideVaultPinPack by remember { mutableStateOf<SavedPack?>(null) }
     var deleteDialogPack by remember { mutableStateOf<SavedPack?>(null) }
 
+    LaunchedEffect(videoPacks) {
+        val visibleIds = videoPacks.mapTo(HashSet(videoPacks.size)) { it.effectiveId }
+        val filtered = selectedBatchPackIds.filter { it in visibleIds }.toSet()
+        if (filtered != selectedBatchPackIds) {
+            selectedBatchPackIds = filtered
+            if (filtered.isEmpty() && isBatchSelectMode) {
+                isBatchSelectMode = false
+            }
+        }
+    }
+
+    LaunchedEffect(preselectVideoPackIds, videosTabIdx) {
+        if (preselectVideoPackIds.isNotEmpty()) {
+            selectedBatchPackIds = preselectVideoPackIds.toSet()
+            isBatchSelectMode = true
+            onConsumePreselectVideoPackIds()
+            if (pagerState.currentPage != videosTabIdx) {
+                pagerState.animateScrollToPage(videosTabIdx)
+            }
+        }
+    }
+
+    BackHandler(enabled = isBatchSelectMode && pagerState.currentPage == videosTabIdx) {
+        isBatchSelectMode = false
+        selectedBatchPackIds = emptySet()
+    }
+
     val localVideoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri: Uri? ->
-        if (uri != null) {
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris: List<Uri> ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        uris.forEach { uri ->
             runCatching {
                 context.contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION,
                 )
             }
+        }
+        if (uris.size == 1) {
+            val uri = uris.first()
             coroutineScope.launch {
                 val probe = withContext(Dispatchers.IO) {
                     LocalAudioExtractor.inspectLocalMediaUri(context, uri)
@@ -410,16 +462,83 @@ fun HomeScreen(
                     }
                 }
             }
+        } else {
+            coroutineScope.launch {
+                val (audioUris, videoUris) = withContext(Dispatchers.IO) {
+                    val audios = mutableListOf<Uri>()
+                    val videos = mutableListOf<Uri>()
+                    for (uri in uris) {
+                        val probe = LocalAudioExtractor.inspectLocalMediaUri(context, uri)
+                        if (!probe.hasVideo && probe.hasAudio) {
+                            audios += uri
+                        } else {
+                            videos += uri
+                        }
+                    }
+                    audios to videos
+                }
+
+                var importedAudioCount = 0
+                for (audioUri in audioUris) {
+                    if (onImportLocalOrSharedAudioUri(audioUri) != null) {
+                        importedAudioCount++
+                    }
+                }
+
+                if (videoUris.isNotEmpty()) {
+                    onImportMultipleLocalVideosToLibrary(videoUris) { importedPacks ->
+                        if (importedPacks.size >= 2) {
+                            selectedBatchPackIds = importedPacks.map { it.effectiveId }.toSet()
+                            isBatchSelectMode = true
+                            val audioNote = if (importedAudioCount > 0) " (+$importedAudioCount audio)" else ""
+                            Toast.makeText(
+                                context,
+                                "Imported ${importedPacks.size} videos$audioNote — tap Get Subtitles to run batch.",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            coroutineScope.launch {
+                                pagerState.animateScrollToPage(videosTabIdx)
+                            }
+                        } else if (importedPacks.size == 1) {
+                            Toast.makeText(
+                                context,
+                                "Opened in Videos: ${importedPacks.first().displayName}",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            coroutineScope.launch {
+                                pagerState.animateScrollToPage(videosTabIdx)
+                            }
+                        } else if (importedAudioCount > 0) {
+                            Toast.makeText(
+                                context,
+                                "Added $importedAudioCount audio track(s) to Audio tab.",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            coroutineScope.launch {
+                                pagerState.animateScrollToPage(audioTabIdx)
+                            }
+                        } else {
+                            Toast.makeText(context, "Could not import selected media files", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else if (importedAudioCount > 0) {
+                    Toast.makeText(context, "Added $importedAudioCount audio track(s) to Audio tab.", Toast.LENGTH_SHORT).show()
+                    pagerState.animateScrollToPage(audioTabIdx)
+                } else {
+                    Toast.makeText(context, "Could not open selected files", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
-    val isRunning = jobState.phase in setOf(
+    val isSingleJobRunning = jobState.phase in setOf(
         JobPhase.BOOTING_GPU,
         JobPhase.EXTRACTING_STREAM,
         JobPhase.LOADING_MODEL,
         JobPhase.TRANSLATING,
         JobPhase.SAVING_PACK,
     )
+    val isRunning = isSingleJobRunning || batchSubtitleState.isRunning
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val sheetMaxHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
@@ -737,7 +856,55 @@ fun HomeScreen(
                     highlightedPackId = highlightedVideoPackId,
                     isVaultUnlocked = isVaultUnlocked,
                     isRunning = isRunning,
+                    isSingleJobRunning = isSingleJobRunning,
                     jobStatusText = jobState.translationProgressText ?: jobState.saveStatusText ?: jobState.statusMessage,
+                    batchSubtitleState = batchSubtitleState,
+                    isSelectMode = isBatchSelectMode,
+                    selectedPackIds = selectedBatchPackIds,
+                    onEnterSelectMode = { initialPackId ->
+                        isBatchSelectMode = true
+                        if (!initialPackId.isNullOrBlank()) {
+                            selectedBatchPackIds = selectedBatchPackIds + initialPackId
+                        }
+                    },
+                    onExitSelectMode = {
+                        isBatchSelectMode = false
+                        selectedBatchPackIds = emptySet()
+                    },
+                    onToggleSelectPack = { packId ->
+                        selectedBatchPackIds = if (packId in selectedBatchPackIds) {
+                            selectedBatchPackIds - packId
+                        } else {
+                            selectedBatchPackIds + packId
+                        }
+                    },
+                    onSelectAllPacks = {
+                        selectedBatchPackIds = videoPacks.mapTo(LinkedHashSet(videoPacks.size)) { it.effectiveId }
+                    },
+                    onClearPackSelection = {
+                        selectedBatchPackIds = emptySet()
+                    },
+                    onOpenBatchSubtitleOptions = {
+                        val orderedSelectedIds = videoPacks
+                            .map { it.effectiveId }
+                            .filter { it in selectedBatchPackIds }
+                        if (orderedSelectedIds.isNotEmpty()) {
+                            batchOptionsDialogPackIds = orderedSelectedIds
+                        }
+                    },
+                    onSkipCurrentBatchItem = onSkipCurrentBatchSubtitleItem,
+                    onCancelBatch = onCancelBatchSubtitles,
+                    onRetryFailedBatch = {
+                        val retried = onRetryFailedBatchSubtitles()
+                        if (!retried) {
+                            Toast.makeText(
+                                context,
+                                "Finish or cancel the active job before retrying.",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    },
+                    onDismissBatchBanner = onDismissBatchSubtitleBanner,
                     onEnsurePackThumbnail = onEnsurePackThumbnail,
                     onRenamePack = { pack -> renameDialogPack = pack },
                     onClickVideo = { pack ->
@@ -929,11 +1096,13 @@ fun HomeScreen(
         )
     }
 
-    // Subtitle Options / Improve Dialog (triggered when clicking Lit or Dull Subtitles badge)
+    // Subtitle Options / Improve Dialog (single video or batch multi-video)
     subtitleOptionsDialogPack?.let { targetPack ->
         SubtitleOptionsDialog(
             pack = targetPack,
+            batchCount = 1,
             customModels = customModels,
+            defaultSourceLang = settings.defaultSourceLang,
             defaultCleanAudio = settings.cleanAudio,
             defaultVocalBoost = settings.defaultVocalBoost,
             defaultIncludeOriginal = settings.defaultIncludeOriginalSubs,
@@ -952,6 +1121,49 @@ fun HomeScreen(
                 subtitleOptionsDialogPack = null
             },
         )
+    }
+
+    batchOptionsDialogPackIds?.let { targetPackIds ->
+        if (targetPackIds.isNotEmpty()) {
+            SubtitleOptionsDialog(
+                pack = null,
+                batchCount = targetPackIds.size,
+                customModels = customModels,
+                defaultSourceLang = settings.defaultSourceLang,
+                defaultCleanAudio = settings.cleanAudio,
+                defaultVocalBoost = settings.defaultVocalBoost,
+                defaultIncludeOriginal = settings.defaultIncludeOriginalSubs,
+                defaultHighPrecisionBeam = settings.defaultHighPrecisionBeam,
+                defaultTranscribeModelId = settings.transcribeModelId.ifBlank { settings.modelId },
+                defaultTranslateModelId = settings.translateModelId,
+                defaultQualityMode = settings.subtitleQualityMode,
+                isRunning = isRunning,
+                onDismiss = { batchOptionsDialogPackIds = null },
+                onPickAllLanguages = { setter ->
+                    languagePickerTargetForPack = setter
+                    showLanguagePickerDialog = true
+                },
+                onStartRetranslate = { options ->
+                    val started = onStartBatchSubtitles(targetPackIds, options)
+                    if (started) {
+                        batchOptionsDialogPackIds = null
+                        isBatchSelectMode = false
+                        selectedBatchPackIds = emptySet()
+                        Toast.makeText(
+                            context,
+                            "Started batch subtitles for ${targetPackIds.size} video${if (targetPackIds.size == 1) "" else "s"}.",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "Finish or cancel the active job before starting a batch.",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                },
+            )
+        }
     }
 
     pendingHideVaultPinPack?.let { targetPack ->
@@ -2860,6 +3072,7 @@ private fun CanceledErrorTabContent(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun VideosTabContent(
     savedPacks: List<SavedPack>,
@@ -2867,7 +3080,21 @@ private fun VideosTabContent(
     highlightedPackId: String? = null,
     isVaultUnlocked: Boolean = false,
     isRunning: Boolean,
+    isSingleJobRunning: Boolean = isRunning,
     jobStatusText: String,
+    batchSubtitleState: BatchSubtitleState = BatchSubtitleState(),
+    isSelectMode: Boolean = false,
+    selectedPackIds: Set<String> = emptySet(),
+    onEnterSelectMode: (initialPackId: String?) -> Unit = {},
+    onExitSelectMode: () -> Unit = {},
+    onToggleSelectPack: (String) -> Unit = {},
+    onSelectAllPacks: () -> Unit = {},
+    onClearPackSelection: () -> Unit = {},
+    onOpenBatchSubtitleOptions: () -> Unit = {},
+    onSkipCurrentBatchItem: () -> Unit = {},
+    onCancelBatch: () -> Unit = {},
+    onRetryFailedBatch: () -> Unit = {},
+    onDismissBatchBanner: () -> Unit = {},
     onEnsurePackThumbnail: (packId: String) -> Unit,
     onRenamePack: (SavedPack) -> Unit,
     onClickVideo: (SavedPack) -> Unit,
@@ -2882,6 +3109,18 @@ private fun VideosTabContent(
 ) {
     if (savedPacks.isEmpty()) {
         Column(modifier = Modifier.fillMaxSize()) {
+            if (batchSubtitleState.hasVisibleBanner) {
+                Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    BatchSubtitleBanner(
+                        state = batchSubtitleState,
+                        isAnyOtherRunning = isSingleJobRunning,
+                        onSkipCurrent = onSkipCurrentBatchItem,
+                        onCancelBatch = onCancelBatch,
+                        onRetryFailed = onRetryFailedBatch,
+                        onDismiss = onDismissBatchBanner,
+                    )
+                }
+            }
             if (isVaultUnlocked) {
                 Row(
                     modifier = Modifier
@@ -2942,114 +3181,235 @@ private fun VideosTabContent(
         return
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (isVaultUnlocked) {
-                        "Saved Videos + Hidden Vault (Unlocked)"
-                    } else {
-                        "Saved Videos (Downloads/SUBCOLAB)"
-                    },
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (isVaultUnlocked) SubcolabColors.SubtitleYellow else SubcolabColors.TextSecondary,
-                    modifier = Modifier.weight(1f),
-                )
-                if (isVaultUnlocked) {
-                    OutlinedButton(
-                        onClick = onLockVault,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.7f)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(30.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = null,
-                            tint = SubcolabColors.SubtitleYellow,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "Lock Vault",
-                            color = SubcolabColors.SubtitleYellow,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
-            }
-        }
-
-        items(savedPacks, key = { it.effectiveId }) { pack ->
-            val isThisPackRunning = isRunning && activePackId == pack.effectiveId
-            val isHighlighted = highlightedPackId == pack.effectiveId
-            val hasVideo = pack.hasVideo
-            val hasAudio = pack.hasAudioTrack
-            val hasSubs = pack.hasSubtitles
-            var menuExpanded by remember(pack.effectiveId) { mutableStateOf(false) }
-
-            LaunchedEffect(pack.effectiveId, pack.thumbnailPath, pack.mp4UriString, pack.internalVideoPath, pack.vaultVideoPath) {
-                if (pack.thumbnailPath.isNullOrBlank()) {
-                    onEnsurePackThumbnail(pack.effectiveId)
+    Column(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (batchSubtitleState.hasVisibleBanner) {
+                item(key = "batch_subtitle_banner") {
+                    BatchSubtitleBanner(
+                        state = batchSubtitleState,
+                        isAnyOtherRunning = isSingleJobRunning,
+                        onSkipCurrent = onSkipCurrentBatchItem,
+                        onCancelBatch = onCancelBatch,
+                        onRetryFailed = onRetryFailedBatch,
+                        onDismiss = onDismissBatchBanner,
+                    )
                 }
             }
 
-            val thumbBitmap by produceState<ImageBitmap?>(
-                initialValue = null,
-                key1 = pack.thumbnailPath,
-                key2 = pack.effectiveId,
-            ) {
-                val path = pack.thumbnailPath
-                value = if (!path.isNullOrBlank()) {
-                    withContext(Dispatchers.IO) {
-                        runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
-                    }
-                } else null
-            }
-
-            Card(
-                colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
-                border = BorderStroke(
-                    width = if (isHighlighted || isThisPackRunning) 1.5.dp else 1.dp,
-                    color = when {
-                        isThisPackRunning -> SubcolabColors.GpuCyan.copy(alpha = 0.85f)
-                        isHighlighted -> SubcolabColors.SubtitleYellow.copy(alpha = 0.85f)
-                        pack.isHiddenInVault -> SubcolabColors.SubtitleYellow.copy(alpha = 0.45f)
-                        else -> SubcolabColors.BorderSubtle
-                    },
-                ),
-                shape = RoundedCornerShape(18.dp),
-            ) {
-                Column(
+            item {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                        .padding(bottom = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // Header: Video Thumbnail / Album Cover Art + Editable Title + Overflow Actions + Metadata
+                    Text(
+                        text = when {
+                            isSelectMode -> "${selectedPackIds.size} of ${savedPacks.size} selected"
+                            isVaultUnlocked -> "Saved Videos + Hidden Vault (Unlocked)"
+                            else -> "Saved Videos (Downloads/SUBCOLAB)"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = when {
+                            isSelectMode -> SubcolabColors.GpuCyan
+                            isVaultUnlocked -> SubcolabColors.SubtitleYellow
+                            else -> SubcolabColors.TextSecondary
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
                     Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(width = 96.dp, height = 56.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(SubcolabColors.SurfaceElevated),
-                            contentAlignment = Alignment.Center,
+                        if (isSelectMode) {
+                            val allSelected = selectedPackIds.size >= savedPacks.size
+                            TextButton(
+                                onClick = {
+                                    if (allSelected) onClearPackSelection() else onSelectAllPacks()
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp),
+                            ) {
+                                Text(
+                                    text = if (allSelected) "Clear" else "Select All",
+                                    color = SubcolabColors.GpuCyan,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onExitSelectMode,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(30.dp),
+                            ) {
+                                Text(
+                                    text = "Cancel",
+                                    color = SubcolabColors.TextPrimary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { onEnterSelectMode(null) },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.55f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(30.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SelectAll,
+                                    contentDescription = null,
+                                    tint = SubcolabColors.GpuCyan,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Select",
+                                    color = SubcolabColors.GpuCyan,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            if (isVaultUnlocked) {
+                                OutlinedButton(
+                                    onClick = onLockVault,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.7f)),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(30.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = null,
+                                        tint = SubcolabColors.SubtitleYellow,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Lock Vault",
+                                        color = SubcolabColors.SubtitleYellow,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            items(savedPacks, key = { it.effectiveId }) { pack ->
+                val isSelected = pack.effectiveId in selectedPackIds
+                val isBatchActiveOnThisPack = batchSubtitleState.isRunning &&
+                    (batchSubtitleState.currentGpuPackId == pack.effectiveId || batchSubtitleState.currentPrepPackId == pack.effectiveId)
+                val isThisPackRunning = (isSingleJobRunning && activePackId == pack.effectiveId) || isBatchActiveOnThisPack
+                val activeBatchItem = remember(batchSubtitleState.items, pack.effectiveId) {
+                    batchSubtitleState.items.firstOrNull { it.packId == pack.effectiveId }
+                }
+                val activePackStatusText = when {
+                    isSingleJobRunning && activePackId == pack.effectiveId -> jobStatusText
+                    isBatchActiveOnThisPack -> activeBatchItem?.progressText
+                        ?: if (batchSubtitleState.currentGpuPackId == pack.effectiveId) batchSubtitleState.currentGpuStatus else batchSubtitleState.currentPrepStatus
+                    else -> null
+                } ?: jobStatusText
+                val isHighlighted = highlightedPackId == pack.effectiveId
+                val hasVideo = pack.hasVideo
+                val hasAudio = pack.hasAudioTrack
+                val hasSubs = pack.hasSubtitles
+                var menuExpanded by remember(pack.effectiveId) { mutableStateOf(false) }
+
+                LaunchedEffect(pack.effectiveId, pack.thumbnailPath, pack.mp4UriString, pack.internalVideoPath, pack.vaultVideoPath) {
+                    if (pack.thumbnailPath.isNullOrBlank()) {
+                        onEnsurePackThumbnail(pack.effectiveId)
+                    }
+                }
+
+                val thumbBitmap by produceState<ImageBitmap?>(
+                    initialValue = null,
+                    key1 = pack.thumbnailPath,
+                    key2 = pack.effectiveId,
+                ) {
+                    val path = pack.thumbnailPath
+                    value = if (!path.isNullOrBlank()) {
+                        withContext(Dispatchers.IO) {
+                            runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+                        }
+                    } else null
+                }
+
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .combinedClickable(
+                            onClick = {
+                                if (isSelectMode) {
+                                    onToggleSelectPack(pack.effectiveId)
+                                }
+                            },
+                            onLongClick = {
+                                if (!isSelectMode) {
+                                    onEnterSelectMode(pack.effectiveId)
+                                } else {
+                                    onToggleSelectPack(pack.effectiveId)
+                                }
+                            },
+                        ),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (isSelectMode && isSelected) {
+                            SubcolabColors.GpuCyanDark.copy(alpha = 0.35f)
+                        } else {
+                            SubcolabColors.SurfaceDark
+                        },
+                    ),
+                    border = BorderStroke(
+                        width = if (isSelected || isHighlighted || isThisPackRunning) 1.5.dp else 1.dp,
+                        color = when {
+                            isSelectMode && isSelected -> SubcolabColors.GpuCyan
+                            isThisPackRunning -> SubcolabColors.GpuCyan.copy(alpha = 0.85f)
+                            isHighlighted -> SubcolabColors.SubtitleYellow.copy(alpha = 0.85f)
+                            pack.isHiddenInVault -> SubcolabColors.SubtitleYellow.copy(alpha = 0.45f)
+                            else -> SubcolabColors.BorderSubtle
+                        },
+                    ),
+                    shape = RoundedCornerShape(18.dp),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        // Header: Video Thumbnail / Album Cover Art + Editable Title + Overflow Actions + Metadata
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
+                            if (isSelectMode) {
+                                Icon(
+                                    imageVector = if (isSelected) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                    contentDescription = if (isSelected) "Selected" else "Not selected",
+                                    tint = if (isSelected) SubcolabColors.GpuCyan else SubcolabColors.TextSecondary,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 96.dp, height = 56.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(SubcolabColors.SurfaceElevated),
+                                contentAlignment = Alignment.Center,
+                            ) {
                             if (thumbBitmap != null) {
                                 Image(
                                     bitmap = thumbBitmap!!,
@@ -3148,7 +3508,7 @@ private fun VideosTabContent(
                                 )
                                 IconButton(
                                     onClick = { onRenamePack(pack) },
-                                    enabled = !isThisPackRunning,
+                                    enabled = !isSelectMode && !isThisPackRunning,
                                     modifier = Modifier.size(28.dp),
                                 ) {
                                     Icon(
@@ -3161,6 +3521,7 @@ private fun VideosTabContent(
                                 Box {
                                     IconButton(
                                         onClick = { menuExpanded = true },
+                                        enabled = !isSelectMode,
                                         modifier = Modifier.size(28.dp),
                                     ) {
                                         Icon(
@@ -3295,7 +3656,7 @@ private fun VideosTabContent(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = jobStatusText,
+                                text = activePackStatusText,
                                 fontSize = 11.sp,
                                 color = SubcolabColors.GpuCyan,
                                 maxLines = 1,
@@ -3303,10 +3664,20 @@ private fun VideosTabContent(
                                 modifier = Modifier.weight(1f),
                             )
                             TextButton(
-                                onClick = onCancelJob,
+                                onClick = {
+                                    if (isBatchActiveOnThisPack) {
+                                        onSkipCurrentBatchItem()
+                                    } else {
+                                        onCancelJob()
+                                    }
+                                },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             ) {
-                                Text("Stop", color = SubcolabColors.DangerRed, fontSize = 11.sp)
+                                Text(
+                                    text = if (isBatchActiveOnThisPack) "Skip" else "Stop",
+                                    color = SubcolabColors.DangerRed,
+                                    fontSize = 11.sp,
+                                )
                             }
                         }
                     }
@@ -3319,7 +3690,7 @@ private fun VideosTabContent(
                         // Video Button
                         Surface(
                             onClick = { onClickVideo(pack) },
-                            enabled = !isRunning && !(pack.isLocalVideo && hasVideo),
+                            enabled = !isSelectMode && !isRunning && !(pack.isLocalVideo && hasVideo),
                             shape = RoundedCornerShape(12.dp),
                             color = if (hasVideo) {
                                 SubcolabColors.GpuCyanDark.copy(alpha = 0.75f)
@@ -3363,7 +3734,7 @@ private fun VideosTabContent(
                         // Subtitles Button
                         Surface(
                             onClick = { onClickSubtitles(pack) },
-                            enabled = !isRunning,
+                            enabled = !isSelectMode && !isRunning,
                             shape = RoundedCornerShape(12.dp),
                             color = if (hasSubs) {
                                 SubcolabColors.SubtitleYellowDark.copy(alpha = 0.85f)
@@ -3412,7 +3783,7 @@ private fun VideosTabContent(
                     ) {
                         Button(
                             onClick = { onPlayPack(pack) },
-                            enabled = hasVideo || hasAudio,
+                            enabled = !isSelectMode && (hasVideo || hasAudio),
                             modifier = Modifier
                                 .weight(1.3f)
                                 .height(42.dp),
@@ -3439,7 +3810,7 @@ private fun VideosTabContent(
 
                         OutlinedButton(
                             onClick = { onDeletePack(pack) },
-                            enabled = !isThisPackRunning,
+                            enabled = !isSelectMode && !isThisPackRunning,
                             modifier = Modifier
                                 .weight(0.95f)
                                 .height(42.dp),
@@ -3461,7 +3832,334 @@ private fun VideosTabContent(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(20.dp)) }
+            item { Spacer(modifier = Modifier.height(20.dp)) }
+        }
+
+        if (isSelectMode && selectedPackIds.isNotEmpty()) {
+            Surface(
+                color = SubcolabColors.SurfaceDark,
+                tonalElevation = 6.dp,
+                border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${selectedPackIds.size} video${if (selectedPackIds.size == 1) "" else "s"} selected",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = SubcolabColors.TextPrimary,
+                        )
+                        Text(
+                            text = "Pipelined batch subtitles • Vault items stay confined",
+                            fontSize = 11.sp,
+                            color = SubcolabColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Button(
+                        onClick = onOpenBatchSubtitleOptions,
+                        enabled = !isRunning,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SubcolabColors.SubtitleYellow,
+                            contentColor = SubcolabColors.Obsidian,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ClosedCaption,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Get Subtitles (${selectedPackIds.size})",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BatchSubtitleBanner(
+    state: BatchSubtitleState,
+    isAnyOtherRunning: Boolean,
+    onSkipCurrent: () -> Unit,
+    onCancelBatch: () -> Unit,
+    onRetryFailed: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var itemsExpanded by remember(state.startedAtMs) { mutableStateOf(true) }
+    val total = state.totalCount.coerceAtLeast(1)
+    val progress = (state.doneCount.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+    val headerTitle = when {
+        state.isRunning -> "Batch Subtitles • ${state.doneCount} / ${state.totalCount}"
+        state.isCancelled -> "Batch Cancelled • ${state.completedCount} / ${state.totalCount} done"
+        state.failedCount > 0 -> "Batch Finished • ${state.completedCount} done, ${state.failedCount} failed"
+        else -> "Batch Complete • ${state.completedCount} / ${state.totalCount} done"
+    }
+    val headerColor = when {
+        state.isRunning -> SubcolabColors.GpuCyan
+        state.failedCount > 0 || state.isCancelled -> SubcolabColors.SubtitleYellow
+        else -> SubcolabColors.SagePrimary
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceElevated),
+        border = BorderStroke(1.2.dp, headerColor.copy(alpha = 0.65f)),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (state.isRunning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = SubcolabColors.GpuCyan,
+                        strokeWidth = 2.dp,
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (state.failedCount > 0 || state.isCancelled) Icons.Default.WarningAmber else Icons.Default.CheckCircle,
+                        contentDescription = null,
+                        tint = headerColor,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = headerTitle,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = SubcolabColors.TextPrimary,
+                    )
+                    val summaryParts = buildList {
+                        if (state.completedCount > 0) add("${state.completedCount} done")
+                        if (state.failedCount > 0) add("${state.failedCount} failed")
+                        if (state.skippedCount > 0) add("${state.skippedCount} skipped")
+                        val remaining = (state.totalCount - state.doneCount).coerceAtLeast(0)
+                        if (state.isRunning && remaining > 0) add("$remaining remaining")
+                    }
+                    if (summaryParts.isNotEmpty()) {
+                        Text(
+                            text = summaryParts.joinToString(" • "),
+                            fontSize = 11.sp,
+                            color = SubcolabColors.TextSecondary,
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = { itemsExpanded = !itemsExpanded },
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        imageVector = if (itemsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (itemsExpanded) "Collapse items" else "Expand items",
+                        tint = SubcolabColors.TextSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                if (!state.isRunning) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Dismiss batch summary",
+                            tint = SubcolabColors.TextSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(4.dp)),
+                color = headerColor,
+                trackColor = SubcolabColors.SurfaceDark,
+            )
+
+            if (state.isRunning) {
+                val prepLine = state.currentPrepStatus?.takeIf { it.isNotBlank() }
+                val gpuLine = state.currentGpuStatus?.takeIf { it.isNotBlank() }
+                if (prepLine != null || gpuLine != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        if (prepLine != null) {
+                            Text(
+                                text = "Lane 1 (Audio Prep): $prepLine",
+                                fontSize = 11.sp,
+                                color = SubcolabColors.SkyTextStrong,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (gpuLine != null) {
+                            Text(
+                                text = "Lane 2 (Subtitles / GPU): $gpuLine",
+                                fontSize = 11.sp,
+                                color = SubcolabColors.GpuCyan,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (itemsExpanded && state.items.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 180.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    state.items.forEach { item: BatchSubtitleItem ->
+                        val statusColor = when (item.status) {
+                            BatchItemStatus.COMPLETED -> SubcolabColors.SagePrimary
+                            BatchItemStatus.FAILED -> SubcolabColors.DangerRed
+                            BatchItemStatus.SKIPPED -> SubcolabColors.SubtitleYellow
+                            BatchItemStatus.TRANSLATING -> SubcolabColors.GpuCyan
+                            BatchItemStatus.EXTRACTING_AUDIO -> SubcolabColors.SkyTextStrong
+                            BatchItemStatus.QUEUED -> SubcolabColors.TextSecondary
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = item.title,
+                                fontSize = 11.sp,
+                                color = SubcolabColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = when (item.status) {
+                                    BatchItemStatus.COMPLETED -> if (item.cueCount > 0) "Done (${item.cueCount})" else "Done"
+                                    BatchItemStatus.FAILED -> item.errorMessage?.takeIf { it.isNotBlank() } ?: "Failed"
+                                    BatchItemStatus.TRANSLATING, BatchItemStatus.EXTRACTING_AUDIO ->
+                                        item.progressText?.takeIf { it.isNotBlank() } ?: item.status.label
+                                    else -> item.status.label
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = statusColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (state.isRunning) {
+                    OutlinedButton(
+                        onClick = onSkipCurrent,
+                        enabled = !state.currentGpuPackId.isNullOrBlank(),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.7f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SkipNext,
+                            contentDescription = null,
+                            tint = SubcolabColors.SubtitleYellow,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Skip Current",
+                            color = SubcolabColors.SubtitleYellow,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = onCancelBatch,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.75f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Text(
+                            text = "Cancel Batch",
+                            color = SubcolabColors.DangerRed,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                } else {
+                    if (state.failedCount > 0) {
+                        Button(
+                            onClick = onRetryFailed,
+                            enabled = !isAnyOtherRunning,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SubcolabColors.SubtitleYellow,
+                                contentColor = SubcolabColors.Obsidian,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Replay,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Retry Failed (${state.failedCount})",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    TextButton(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Text("Dismiss", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3639,8 +4337,10 @@ private fun VideoResolutionDialog(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SubtitleOptionsDialog(
-    pack: SavedPack,
+    pack: SavedPack? = null,
+    batchCount: Int = 1,
     customModels: List<ColabModelRecipe> = emptyList(),
+    defaultSourceLang: String = "auto",
     defaultCleanAudio: Boolean,
     defaultVocalBoost: Boolean = false,
     defaultIncludeOriginal: Boolean = false,
@@ -3653,7 +4353,13 @@ private fun SubtitleOptionsDialog(
     onPickAllLanguages: (setter: (String) -> Unit) -> Unit,
     onStartRetranslate: (SubtitleRetranslateOptions) -> Unit,
 ) {
-    var lang by remember { mutableStateOf(pack.sourceLang.ifBlank { "auto" }) }
+    val isBatch = batchCount > 1
+    var lang by remember {
+        mutableStateOf(
+            if (isBatch) defaultSourceLang.ifBlank { "auto" }
+            else pack?.sourceLang?.ifBlank { "auto" } ?: defaultSourceLang.ifBlank { "auto" },
+        )
+    }
     var transcribeModelId by remember {
         mutableStateOf(AiModelCatalog.normalizeAsrModelId(defaultTranscribeModelId, customModels))
     }
@@ -3664,7 +4370,9 @@ private fun SubtitleOptionsDialog(
     var cleanAudio by remember { mutableStateOf(defaultCleanAudio) }
     var vocalBoost by remember { mutableStateOf(defaultVocalBoost) }
     var includeOriginal by remember { mutableStateOf(defaultIncludeOriginal) }
-    var highPrecisionBeam by remember { mutableStateOf(pack.hasSubtitles || defaultHighPrecisionBeam) }
+    var highPrecisionBeam by remember {
+        mutableStateOf((!isBatch && pack?.hasSubtitles == true) || defaultHighPrecisionBeam)
+    }
     var promptText by remember { mutableStateOf("") }
 
     val transcribeRecipes = remember(customModels) { AiModelCatalog.transcribeModels(customModels) }
@@ -3696,7 +4404,11 @@ private fun SubtitleOptionsDialog(
                 ) {
                     Icon(Icons.Default.Tune, contentDescription = null, tint = SubcolabColors.SubtitleYellow)
                     Text(
-                        text = if (pack.hasSubtitles) "Download Again / Improve Subtitles" else "Generate Subtitles",
+                        text = when {
+                            isBatch -> "Generate Subtitles ($batchCount Videos)"
+                            pack?.hasSubtitles == true -> "Download Again / Improve Subtitles"
+                            else -> "Generate Subtitles"
+                        },
                         style = MaterialTheme.typography.titleMedium,
                     )
                 }
@@ -3917,7 +4629,10 @@ private fun SubtitleOptionsDialog(
                             contentColor = SubcolabColors.Obsidian,
                         ),
                     ) {
-                        Text("Run in Background", fontWeight = FontWeight.Bold)
+                        Text(
+                            text = if (isBatch) "Start Batch ($batchCount)" else "Run in Background",
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
                 }
             }
