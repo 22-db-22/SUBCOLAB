@@ -5852,15 +5852,7 @@ class SubcolabCoordinator(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            handlePipelineFailure(
-                jobToken = jobToken,
-                t = t,
-                fromExternalShare = false,
-                resumableUrl = pack.sourceUrl,
-                resumableMaxHeight = pack.videoResolution,
-                resumableIsAudio = true,
-                resumableFormatId = preferredFormatId,
-            )
+            handlePipelineFailure(jobToken, t, fromExternalShare = false)
         } finally {
             runCatching { extractedAudioFile?.delete() }
             runCatching { localDir.deleteRecursively() }
@@ -6553,7 +6545,15 @@ class SubcolabCoordinator(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            handlePipelineFailure(jobToken, t, fromExternalShare = false)
+            handlePipelineFailure(
+                jobToken = jobToken,
+                t = t,
+                fromExternalShare = false,
+                resumableUrl = pack.sourceUrl,
+                resumableMaxHeight = pack.videoResolution,
+                resumableIsAudio = true,
+                resumableFormatId = preferredFormatId,
+            )
         } finally {
             runCatching { workDir.deleteRecursively() }
             if (isJobCurrent(jobToken)) {
