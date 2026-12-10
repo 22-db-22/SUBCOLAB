@@ -148,7 +148,12 @@ class SubcolabCoordinator(
             loadWorkerScript = { loadAssetText("colab_worker.py") },
             buildWorkerEnvVars = { opts -> buildWorkerModelEnvVars(opts) },
             extractAudioFromPack = { pack, workDir, onStatus ->
-                extractAudioFromPlayablePackSources(pack, workDir, onStatus)
+                extractAudioFromPlayablePackSources(
+                    pack = pack,
+                    workDir = workDir,
+                    onStatus = onStatus,
+                    allowLockedVaultForAuthorizedJob = true,
+                )
             },
             isVaultUnlocked = { hiddenVaultManager.isVaultUnlocked.value },
             onPrewarmedSession = { session -> onPrewarmedSession(session) },
@@ -1070,10 +1075,11 @@ class SubcolabCoordinator(
         pack: SavedPack,
         workDir: File,
         onStatus: (String) -> Unit,
+        allowLockedVaultForAuthorizedJob: Boolean = false,
     ): File? {
         val candidates = linkedSetOf<String>()
         if (pack.isHiddenInVault) {
-            if (!hiddenVaultManager.isVaultUnlocked.value) return null
+            if (!allowLockedVaultForAuthorizedJob && !hiddenVaultManager.isVaultUnlocked.value) return null
             pack.vaultVideoPath?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
         } else {
             pack.mp4UriString?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
@@ -2398,6 +2404,8 @@ class SubcolabCoordinator(
                 origSrtUriString = null,
                 origAssUriString = null,
                 origVttUriString = null,
+                internalEnSrtPath = null,
+                internalOrigSrtPath = null,
                 isCancelled = false,
                 isError = false,
             )
@@ -3582,10 +3590,13 @@ class SubcolabCoordinator(
                 updatedVaultMap.remove("orig")
             }
 
-            if (!isBatch) {
+            if (!isBatch && hiddenVaultManager.isVaultUnlocked.value) {
                 mgr.writeLiveSrt(liveSrtFile)
                 if (origCount > 0) mgr.writeOrigSrt(liveOrigSrtFile) else if (liveOrigSrtFile.exists()) liveOrigSrtFile.delete()
                 bumpLiveSrtRevision()
+            } else if (!isBatch) {
+                runCatching { if (liveSrtFile.exists()) liveSrtFile.delete() }
+                runCatching { if (liveOrigSrtFile.exists()) liveOrigSrtFile.delete() }
             }
 
             return SavedSubtitleBundle(
@@ -6861,6 +6872,7 @@ class SubcolabCoordinator(
             tempAudioFile = extractAudioFromPlayablePackSources(
                 pack = pack,
                 workDir = localDir,
+                allowLockedVaultForAuthorizedJob = true,
                 onStatus = { msg ->
                     if (isJobCurrent(jobToken)) {
                         mutateState { it.copy(statusMessage = msg, translationProgressText = msg) }
@@ -6927,9 +6939,12 @@ class SubcolabCoordinator(
             )
 
             assertJobCurrent(jobToken)
-            val subBundle = saveSubtitlesToDownloads(packId, folder, pack.titleSlug, pack)
+            // Always re-read latest pack snapshot so if the video was hidden into Vault mid-job (or screen locked),
+            // subtitles are strictly written inside the private vault folder and NEVER leaked to public Downloads.
+            val latestPack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: pack
+            val subBundle = saveSubtitlesToDownloads(packId, folder, latestPack.titleSlug, latestPack)
 
-            val updatedPack = applyBundleToPack(pack, subBundle, options.sourceLang)
+            val updatedPack = applyBundleToPack(latestPack, subBundle, options.sourceLang)
             upsertSavedPack(updatedPack)
             ensurePackThumbnail(updatedPack.effectiveId)
 
@@ -6947,11 +6962,19 @@ class SubcolabCoordinator(
                     cueCount = subBundle.enCueCount,
                     origCueCount = subBundle.origCueCount,
                     detectedOrigLang = subBundle.detectedOrigLang,
-                    liveSrtPath = liveSrtFile.absolutePath,
-                    liveOrigSrtPath = liveOrigSrtFile.takeIf { f -> f.exists() && f.length() > 0L }?.absolutePath,
+                    liveSrtPath = if (latestPack.isHiddenInVault && !hiddenVaultManager.isVaultUnlocked.value) {
+                        null
+                    } else {
+                        liveSrtFile.absolutePath
+                    },
+                    liveOrigSrtPath = if (latestPack.isHiddenInVault && !hiddenVaultManager.isVaultUnlocked.value) {
+                        null
+                    } else {
+                        liveOrigSrtFile.takeIf { f -> f.exists() && f.length() > 0L }?.absolutePath
+                    },
                     activePackId = null,
                     savePackStatus = SavePackStatus.SAVED,
-                    saveStatusText = if (pack.isHiddenInVault) "Updated inside Hidden Vault" else "Updated in Downloads/SUBCOLAB/$folder/",
+                    saveStatusText = if (latestPack.isHiddenInVault) "Updated inside Hidden Vault" else "Updated in Downloads/SUBCOLAB/$folder/",
                     downloadPercent = -1,
                     downloadSpeedText = null,
                     downloadEtaText = null,

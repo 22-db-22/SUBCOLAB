@@ -463,4 +463,13 @@ class AppPrivateStateStore(private val context: Context) {
             return true
         }
     }
+
+    fun clearAllCustomModelRecipes(): Int {
+        synchronized(lock) {
+            val count = _customModels.value.size
+            if (count == 0) return 0
+            saveCustomModels(emptyList())
+            return count
+        }
+    }
 }

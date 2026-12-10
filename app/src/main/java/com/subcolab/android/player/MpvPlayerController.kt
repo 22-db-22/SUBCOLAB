@@ -372,6 +372,7 @@ class MpvPlayerController(private val context: Context) {
             setOpt("scale", "bilinear")
             setOpt("cscale", "bilinear")
             setOpt("dscale", "bilinear")
+            setOpt("correct-downscaling", "no")
             setOpt("sws-fast", "yes")
             setOpt("ao", "audiotrack,opensles")
             setOpt("audio-buffer", "0.4")

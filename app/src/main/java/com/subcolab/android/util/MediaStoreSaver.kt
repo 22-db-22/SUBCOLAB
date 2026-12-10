@@ -694,6 +694,51 @@ object MediaStoreSaver {
         )
     }
 
+    fun listDownloadsSubfolderEntries(context: Context, subfolder: String): List<Pair<Uri, String>> {
+        val cleanSub = cleanSubfolder(subfolder)
+        if (cleanSub.isBlank()) return emptyList()
+        val results = mutableListOf<Pair<Uri, String>>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relPath = resolveRelativePath(cleanSub)
+            runCatching {
+                context.contentResolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME),
+                    "${MediaStore.Downloads.RELATIVE_PATH} = ? OR ${MediaStore.Downloads.RELATIVE_PATH} = ?",
+                    arrayOf(relPath, "$relPath/"),
+                    null,
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+                    val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads.DISPLAY_NAME)
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(idCol)
+                        val name = cursor.getString(nameCol).orEmpty()
+                        if (name.isNotBlank()) {
+                            val itemUri = android.content.ContentUris.withAppendedId(
+                                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                id,
+                            )
+                            results.add(itemUri to name)
+                        }
+                    }
+                }
+            }
+        } else {
+            runCatching {
+                val dir = File(
+                    File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), ROOT_FOLDER_NAME),
+                    cleanSub,
+                )
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.length() > 0L) {
+                        results.add(Uri.fromFile(f) to f.name)
+                    }
+                }
+            }
+        }
+        return results
+    }
+
     fun deleteSubfolderIfEmpty(subfolder: String) {
         val cleanSub = cleanSubfolder(subfolder)
         if (cleanSub.isBlank()) return

@@ -224,11 +224,19 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val settings by viewModel.settings.collectAsState()
+            val keepScreenAwake by viewModel.keepScreenAwake.collectAsState()
             val enginesReady by app.enginesReady.collectAsState()
             val isDarkTheme = isSubcolabDarkTheme(settings.themeMode)
 
             SubcolabTheme(themeMode = settings.themeMode) {
                 val rootView = LocalView.current
+                LaunchedEffect(keepScreenAwake, currentRoute) {
+                    if (keepScreenAwake || currentRoute == "player") {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
                 LaunchedEffect(currentRoute, isAudioTabSelectedInHome) {
                     val onAudioTab = currentRoute == "home" && isAudioTabSelectedInHome
                     SubcolabApp.setAudioTabSelected(onAudioTab)
@@ -565,6 +573,16 @@ class MainActivity : ComponentActivity() {
                                     onSkipCurrentBatchSubtitleItem = viewModel::skipCurrentBatchSubtitleItem,
                                     onCancelBatchSubtitles = viewModel::cancelBatchSubtitleJob,
                                     onDismissBatchSubtitleBanner = viewModel::dismissBatchSubtitleState,
+                                    keepScreenAwake = keepScreenAwake,
+                                    onToggleKeepScreenAwake = {
+                                        viewModel.toggleKeepScreenAwake()
+                                        val nowOn = viewModel.keepScreenAwake.value
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            if (nowOn) "WakeLock ON — Screen will stay awake" else "WakeLock OFF — Normal screen timeout",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    },
                                 )
                             }
 
@@ -596,6 +614,7 @@ class MainActivity : ComponentActivity() {
                                     onCancelQueuedOffer = { queueId ->
                                         viewModel.cancelQueuedOffer(this@MainActivity, queueId)
                                     },
+                                    globalKeepScreenAwake = keepScreenAwake,
                                     onBack = {
                                         currentRoute = "home"
                                         navController.popBackStack()
@@ -658,6 +677,9 @@ class MainActivity : ComponentActivity() {
                                     onResolveHuggingFaceModel = viewModel::resolveHuggingFaceModel,
                                     onSaveCustomModelRecipe = viewModel::saveCustomModelRecipe,
                                     onDeleteCustomModelRecipe = viewModel::deleteCustomModelRecipe,
+                                    onClearAllCustomModels = viewModel::clearAllCustomModels,
+                                    onClearCachedColabModels = viewModel::clearCachedColabModels,
+                                    onCheckAndUpdateModels = viewModel::checkAndUpdateAllModels,
                                     onBack = {
                                         currentRoute = "home"
                                         navController.popBackStack()

@@ -215,17 +215,25 @@ class AiModelCatalogAndAdaptersTest {
     }
 
     @Test
-    fun `WhisperJAV is built-in parses GitHub URLs and deduplicates saved custom entries`() {
+    fun `WhisperJAV uses native English translation parses GitHub URLs and smart-detects model capabilities`() {
         val wjav = AiModelCatalog.findRecipe(AiModelCatalog.WHISPER_JAV_ID)
         assertNotNull(wjav)
         assertEquals(ModelAdapterType.WHISPER_JAV, wjav!!.adapterType)
         assertTrue(wjav.isJapaneseOnly)
-        assertTrue(wjav.asrOnlyRequiresTranslator)
+        // WhisperJAV uses faster-whisper large-v2 which natively supports task="translate" -> English
+        assertFalse(wjav.asrOnlyRequiresTranslator)
+        assertNull(wjav.preferredTranslatorId)
         assertEquals(
-            AiModelCatalog.CAT_TRANSLATE_3_3B_ID,
+            AiModelCatalog.BUILT_IN_TRANSLATE_ID,
             AiModelCatalog.resolveEffectiveTranslateModelId(
                 asrModelId = AiModelCatalog.WHISPER_JAV_ID,
                 requestedTranslateModelId = AiModelCatalog.BUILT_IN_TRANSLATE_ID,
+            ),
+        )
+        assertTrue(
+            AiModelCatalog.isWhisperBeamSearchApplicable(
+                asrModelId = AiModelCatalog.WHISPER_JAV_ID,
+                processingEngine = ProcessingEngine.COLAB_ONLY,
             ),
         )
 
@@ -247,6 +255,40 @@ class AiModelCatalogAndAdaptersTest {
         )
         assertEquals(ModelAdapterType.WHISPER_JAV, inferredWjav.adapterType)
         assertEquals(ModelRole.TRANSCRIBE, inferredWjav.role)
+        assertFalse(inferredWjav.asrOnlyRequiresTranslator)
+        assertNull(inferredWjav.preferredTranslatorId)
+
+        // Custom multilingual HF Whisper model auto-detects native English translation (no extra translator forced)
+        val multilingualHfWhisper = HuggingFaceModelResolver.inferRecipeFromHfMetadata(
+            meta = HfFetchedMetadata(
+                repoId = "openai/whisper-large-v3",
+                pipelineTag = "automatic-speech-recognition",
+                tags = listOf("whisper", "multilingual"),
+                siblings = listOf("model.safetensors", "config.json"),
+                configJsonSnippet = """{"model_type":"whisper"}""",
+                readmeSnippet = "Multilingual speech recognition and translation to English.",
+            ),
+            preferredRole = ModelRole.TRANSCRIBE,
+        )
+        assertEquals(ModelAdapterType.HF_ASR_PIPELINE, multilingualHfWhisper.adapterType)
+        assertFalse(multilingualHfWhisper.asrOnlyRequiresTranslator)
+        assertNull(multilingualHfWhisper.preferredTranslatorId)
+
+        // Monolingual Japanese Whisper (kotoba-whisper) auto-detects ASR-only and pairs CAT-Translate-3.3b
+        val kotobaJa = HuggingFaceModelResolver.inferRecipeFromHfMetadata(
+            meta = HfFetchedMetadata(
+                repoId = "kotoba-tech/kotoba-whisper-v2.0-faster",
+                pipelineTag = "automatic-speech-recognition",
+                tags = listOf("ctranslate2", "ja"),
+                siblings = listOf("model.bin", "vocabulary.json"),
+                configJsonSnippet = "",
+                readmeSnippet = "Japanese ASR transcribe only model.",
+            ),
+            preferredRole = ModelRole.TRANSCRIBE,
+        )
+        assertEquals(ModelAdapterType.FASTER_WHISPER, kotobaJa.adapterType)
+        assertTrue(kotobaJa.asrOnlyRequiresTranslator)
+        assertEquals(AiModelCatalog.CAT_TRANSLATE_3_3B_ID, kotobaJa.preferredTranslatorId)
 
         // Older saved custom entry with HF_ASR_PIPELINE should be deduplicated and overridden by built-in WHISPER_JAV
         val legacyCustomWjav = ColabModelRecipe(
@@ -263,7 +305,7 @@ class AiModelCatalogAndAdaptersTest {
             AiModelCatalog.findRecipe("meizhong986/WhisperJAV", listOf(legacyCustomWjav))?.adapterType,
         )
 
-        // Custom .nemo HuggingFace model resolves to NeMo/Haas adapter automatically
+        // Custom .nemo HuggingFace model resolves to NeMo/Haas adapter automatically and requires a translator
         val nemoModel = HuggingFaceModelResolver.inferRecipeFromHfMetadata(
             meta = HfFetchedMetadata(
                 repoId = "nvidia/parakeet-tdt-0.6b-v2",
@@ -276,5 +318,6 @@ class AiModelCatalogAndAdaptersTest {
             preferredRole = ModelRole.TRANSCRIBE,
         )
         assertEquals(ModelAdapterType.HAAS_ASR, nemoModel.adapterType)
+        assertTrue(nemoModel.asrOnlyRequiresTranslator)
     }
 }

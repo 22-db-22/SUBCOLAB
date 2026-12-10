@@ -140,6 +140,7 @@ fun PlayerScreen(
     onRetryStream: suspend () -> Pair<String, String?>? = { null },
     onSwitchToQueuedOffer: (String) -> Unit = {},
     onCancelQueuedOffer: (String) -> Unit = {},
+    globalKeepScreenAwake: Boolean = false,
     onBack: () -> Unit,
 ) {
     val seekStepSec = playerSeekStepSec.coerceIn(5, 30)
@@ -206,7 +207,9 @@ fun PlayerScreen(
             onPlayerVisibilityChange(false)
             val window = activity?.window
             if (window != null) {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (!globalKeepScreenAwake) {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
                 runCatching {
                     val lp = window.attributes
                     if (lp.screenBrightness != WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {

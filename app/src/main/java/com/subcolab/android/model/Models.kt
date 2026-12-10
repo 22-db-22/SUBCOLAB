@@ -350,15 +350,15 @@ object AiModelCatalog {
             role = ModelRole.TRANSCRIBE,
             adapterType = ModelAdapterType.WHISPER_JAV,
             uncensored = true,
-            languagesLabel = "Japanese (Noisy Audio / JAV)",
+            languagesLabel = "Japanese → English (Noisy Audio / JAV)",
             isJapaneseOnly = true,
-            asrOnlyRequiresTranslator = true,
-            preferredTranslatorId = CAT_TRANSLATE_3_3B_ID,
-            speedNote = "JAV-Tuned Balanced VAD",
+            asrOnlyRequiresTranslator = false,
+            preferredTranslatorId = null,
+            speedNote = "JAV-Tuned + Native EN",
             vramNote = "~3.1 GB VRAM (fp16)",
             torchDtype = "float16",
-            pipPackages = listOf("faster-whisper", "ctranslate2"),
-            promptFormatNotes = "Noise-robust Japanese ASR (anti-hallucination VAD + loop filter); auto-pairs CAT-Translate-3.3b.",
+            pipPackages = listOf("faster-whisper", "ctranslate2", "hf_transfer"),
+            promptFormatNotes = "Noise-robust Japanese ASR + built-in Whisper English translate (single-pass with Built-in, or optionally pair CAT-Translate / Sugoi).",
             sourceLangCodeDefault = "jpn_Jpan",
             isBuiltIn = true,
         ),
@@ -684,7 +684,10 @@ object AiModelCatalog {
         customModels: List<ColabModelRecipe> = emptyList(),
     ): Boolean {
         if (processingEngine == ProcessingEngine.GEMINI_ONLY) return false
-        return isFasterWhisperAdapter(asrModelId, customModels)
+        val recipe = findRecipe(asrModelId, customModels)
+        return recipe == null ||
+            recipe.adapterType == ModelAdapterType.FASTER_WHISPER ||
+            recipe.adapterType == ModelAdapterType.WHISPER_JAV
     }
 
     fun resolveEffectiveTranslateModelId(

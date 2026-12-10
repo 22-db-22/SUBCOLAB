@@ -93,6 +93,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _highlightedVideoPackId = MutableStateFlow<String?>(null)
     val highlightedVideoPackId: StateFlow<String?> = _highlightedVideoPackId.asStateFlow()
 
+    private val _keepScreenAwake = MutableStateFlow(false)
+    val keepScreenAwake: StateFlow<Boolean> = _keepScreenAwake.asStateFlow()
+
+    fun toggleKeepScreenAwake() {
+        _keepScreenAwake.value = !_keepScreenAwake.value
+        AppLogger.i("WakeLock", "Keep screen awake toggled ${if (_keepScreenAwake.value) "ON" else "OFF"}")
+    }
+
     private val audioRescanSignal = MutableStateFlow(0)
     private val _audioScanStatus = MutableStateFlow(AudioScanStatus())
     val audioScanStatus: StateFlow<AudioScanStatus> = _audioScanStatus.asStateFlow()
@@ -1212,6 +1220,109 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         return deleted
+    }
+
+    fun clearAllCustomModels(onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
+        val removed = app.privateStateStore.clearAllCustomModelRecipes()
+        settingsRepo.update { cur ->
+            val nextAsr = AiModelCatalog.normalizeAsrModelId(cur.transcribeModelId, emptyList())
+            val nextTrans = AiModelCatalog.normalizeTranslateModelId(cur.translateModelId, emptyList())
+            cur.copy(
+                transcribeModelId = nextAsr,
+                translateModelId = nextTrans,
+                modelId = WhisperModels.normalize(AiModelCatalog.toWorkerFasterWhisperArg(nextAsr)),
+            )
+        }
+        val msg = if (removed > 0) {
+            "Removed $removed saved custom model${if (removed == 1) "" else "s"} (built-in protected models kept)."
+        } else {
+            "No custom models saved to remove."
+        }
+        AppLogger.i("Models", msg)
+        onComplete(true, msg)
+    }
+
+    fun clearCachedColabModels(onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
+        viewModelScope.launch {
+            val res = app.colabClient.clearColabModelCaches()
+            res.onSuccess { msg ->
+                onComplete(true, msg)
+            }.onFailure { err ->
+                val msg = "Colab cache cleanup failed: ${err.message ?: err::class.simpleName}"
+                AppLogger.w("Models", msg, err)
+                onComplete(false, msg)
+            }
+        }
+    }
+
+    fun checkAndUpdateAllModels(onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
+        viewModelScope.launch {
+            val notes = mutableListOf<String>()
+            var anyError = false
+
+            // 1. Refresh Gemini models if API key exists
+            val geminiKey = settingsRepo.getGeminiApiKey()
+            if (!geminiKey.isNullOrBlank()) {
+                val gemRes = app.geminiModelRegistry.refreshCatalog(geminiKey, force = true)
+                gemRes.onSuccess { cache ->
+                    notes.add("Gemini: ${cache.models.size} models")
+                }.onFailure { err ->
+                    anyError = true
+                    notes.add("Gemini: ${err.message ?: "sync failed"}")
+                }
+            }
+
+            // 2. Re-resolve saved custom HuggingFace/GitHub models for updated adapter/translation capabilities
+            val savedCustom = app.privateStateStore.customModels.value
+            if (savedCustom.isNotEmpty()) {
+                var refreshedCount = 0
+                for (recipe in savedCustom) {
+                    val res = HuggingFaceModelResolver.resolveFromInput(
+                        rawRepoOrUrl = recipe.repoId,
+                        preferredRole = recipe.role,
+                        geminiApiKey = geminiKey,
+                        geminiRegistry = app.geminiModelRegistry,
+                    )
+                    res.onSuccess { updated ->
+                        app.privateStateStore.upsertCustomModelRecipe(
+                            updated.copy(id = recipe.id, repoId = recipe.repoId),
+                        )
+                        refreshedCount++
+                    }
+                }
+                notes.add("Custom models updated: $refreshedCount/${savedCustom.size}")
+            }
+
+            // 3. Upgrade active Colab runtime ML packages (if T4 session is connected)
+            val colabRes = app.colabClient.upgradeColabRuntimePackages()
+            colabRes.onSuccess { msg ->
+                notes.add(msg)
+            }.onFailure { err ->
+                anyError = true
+                notes.add("Colab update: ${err.message ?: "failed"}")
+            }
+
+            // 4. Refresh local yt-dlp if idle
+            if (!coordinator.hasActiveJob()) {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            com.yausername.youtubedl_android.YoutubeDL.getInstance()
+                                .updateYoutubeDL(app, com.yausername.youtubedl_android.YoutubeDL.UpdateChannel._STABLE)
+                        }.recoverCatching {
+                            com.yausername.youtubedl_android.YoutubeDL.getInstance()
+                                .updateYoutubeDL(app, com.yausername.youtubedl_android.YoutubeDL.UpdateChannel._NIGHTLY)
+                        }.getOrNull()
+                    }
+                }.onSuccess { status ->
+                    notes.add("yt-dlp: ${status?.name?.lowercase() ?: "checked"}")
+                }
+            }
+
+            val summary = notes.joinToString(" • ").ifBlank { "All models and runtimes are up to date." }
+            AppLogger.i("Models", "Model update check: $summary")
+            onComplete(!anyError, summary)
+        }
     }
 
     fun setThemeMode(mode: ThemeMode) {

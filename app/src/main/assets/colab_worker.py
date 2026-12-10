@@ -42,6 +42,10 @@ os.environ["TRANSFORMERS_NO_TF"] = "1"
 os.environ["TRANSFORMERS_NO_FLAX"] = "1"
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+# Enable Rust hf_transfer + Xet parallel downloads so 3B-7B models download in seconds instead of 9+ minutes
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["HF_HUB_ENABLE_HF_XET"] = "1"
+os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "60"
 
 _BLOCKED_NON_TORCH_PREFIXES = (
     "tensorflow",
@@ -185,10 +189,10 @@ def _default_asr_recipe(model_id: str) -> dict:
             "repoId": norm_id or "meizhong986/WhisperJAV",
             "adapterType": "WHISPER_JAV",
             "isJapaneseOnly": True,
-            "asrOnlyRequiresTranslator": True,
-            "preferredTranslatorId": "cyberagent/CAT-Translate-3.3b",
+            "asrOnlyRequiresTranslator": False,
+            "preferredTranslatorId": None,
             "torchDtype": "float16",
-            "pipPackages": ["faster-whisper", "ctranslate2"],
+            "pipPackages": ["faster-whisper", "ctranslate2", "hf_transfer"],
         }
     if "qwen3_asr" in low or "qwen3-asr" in low or "qwen3asr" in low:
         return {
@@ -210,18 +214,25 @@ def _default_asr_recipe(model_id: str) -> dict:
             "asrOnlyRequiresTranslator": True,
             "preferredTranslatorId": "cyberagent/CAT-Translate-3.3b",
             "torchDtype": "float32",
-            "pipPackages": ["haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git"],
+            "pipPackages": ["haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git", "hf_transfer"],
         }
     if "/" in norm_id and "faster-whisper" not in low:
+        is_mono_whisper = any(k in low for k in ("kotoba", "reazonspeech", "anime-whisper", "thaki", "-ja-only", "japanese-asr")) or low.endswith(".en")
+        is_multilingual_whisper = ("whisper" in low) and not is_mono_whisper
+        is_asr_only = not is_multilingual_whisper
         return {
             "id": norm_id,
             "repoId": norm_id,
             "adapterType": "HF_ASR_PIPELINE",
             "isJapaneseOnly": False,
-            "asrOnlyRequiresTranslator": True,
-            "preferredTranslatorId": "tencent/Hy-MT3-1.8B" if ("-ko" in low or "_ko" in low or "korean" in low) else None,
+            "asrOnlyRequiresTranslator": is_asr_only,
+            "preferredTranslatorId": (
+                None if not is_asr_only else (
+                    "tencent/Hy-MT3-1.8B" if ("-ko" in low or "_ko" in low or "korean" in low) else None
+                )
+            ),
             "torchDtype": "float16",
-            "pipPackages": ["transformers", "accelerate"],
+            "pipPackages": ["transformers", "accelerate", "hf_transfer"],
         }
     return {
         "id": norm_id or model_id,
@@ -309,11 +320,12 @@ def _load_model_recipes():
     if asr_rec.get("repoId"):
         asr_rec["repoId"] = _normalize_repo_id(str(asr_rec["repoId"]))
     asr_low_id = str(asr_rec.get("repoId") or asr_rec.get("id") or "").lower()
-    if ("whisperjav" in asr_low_id or "whisper-jav" in asr_low_id) and asr_rec.get("adapterType") != "WHISPER_JAV":
+    if "whisperjav" in asr_low_id or "whisper-jav" in asr_low_id:
         asr_rec["adapterType"] = "WHISPER_JAV"
         asr_rec["isJapaneseOnly"] = True
-        asr_rec["asrOnlyRequiresTranslator"] = True
-        asr_rec.setdefault("preferredTranslatorId", "cyberagent/CAT-Translate-3.3b")
+        # WhisperJAV runs on faster-whisper large-v2 which HAS built-in English speech translation
+        asr_rec["asrOnlyRequiresTranslator"] = False
+        asr_rec["preferredTranslatorId"] = None
     elif ("qwen3_asr" in asr_low_id or "qwen3-asr" in asr_low_id) and asr_rec.get("adapterType") == "HF_ASR_PIPELINE":
         asr_rec["adapterType"] = "QWEN3_ASR"
     elif "haas" in asr_low_id and asr_rec.get("adapterType") == "HF_ASR_PIPELINE":
@@ -1151,16 +1163,16 @@ def ensure_packages() -> None:
         if need_pkgs:
             _install_python_packages(need_pkgs, "Step 1/4: Installing HuggingFace ASR packages")
 
-    # 2. Additional Translator packages
+    # 2. Additional Translator packages (always include hf_transfer for blazing parallel weight downloads)
     trans_missing = []
     if trans_adapter in ("CAT_TRANSLATE", "HY_MT3", "HF_CAUSAL_MT"):
-        for mod, pkg in (("transformers", "transformers"), ("accelerate", "accelerate"), ("sentencepiece", "sentencepiece")):
+        for mod, pkg in (("transformers", "transformers"), ("accelerate", "accelerate"), ("sentencepiece", "sentencepiece"), ("hf_transfer", "hf_transfer")):
             try:
                 __import__(mod)
             except Exception:
                 trans_missing.append(pkg)
     elif trans_adapter == "HF_SEQ2SEQ_MT":
-        for mod, pkg in (("transformers", "transformers"), ("sentencepiece", "sentencepiece"), ("sacremoses", "sacremoses")):
+        for mod, pkg in (("transformers", "transformers"), ("sentencepiece", "sentencepiece"), ("sacremoses", "sacremoses"), ("hf_transfer", "hf_transfer")):
             try:
                 __import__(mod)
             except Exception:
@@ -3377,15 +3389,48 @@ def _clean_whisperjav_ja_text(raw_text: str) -> str:
     return txt
 
 
-def _transcribe_with_whisperjav(audio_arr, device: str, compute_type: str, asr_recipe: dict, task_name: str = "transcribe"):
+def _prefetch_hf_repo_fast(repo_id: str, label: str = "HuggingFace model") -> str:
+    """Pre-downloads PyTorch/safetensors model weights in parallel with Rust hf_transfer/Xet
+    (ignoring unused multi-GB Flax/TensorFlow/Rust checkpoints) so 3B-7B models download in seconds."""
+    if not repo_id or "/" not in repo_id or os.path.isdir(repo_id):
+        return repo_id
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    os.environ["HF_HUB_ENABLE_HF_XET"] = "1"
+    try:
+        from huggingface_hub import snapshot_download
+        status(f"Fast-downloading {label} ({repo_id}) via parallel HF transfer...")
+        t0 = time.time()
+        local_dir = snapshot_download(
+            repo_id=repo_id,
+            max_workers=8,
+            ignore_patterns=["*.msgpack", "*.h5", "*.ot", "flax_model*", "tf_model*", "rust_model*"],
+        )
+        elapsed = time.time() - t0
+        status(f"{label} weights ready in {elapsed:.1f}s.")
+        return local_dir
+    except Exception as err:
+        status(f"Parallel HF pre-fetch skipped for {repo_id} ({type(err).__name__}); using standard loader...")
+        return repo_id
+
+
+def _transcribe_with_whisperjav(
+    audio_arr,
+    device: str,
+    compute_type: str,
+    asr_recipe: dict,
+    task_name: str = "transcribe",
+    on_chunk_cues=None,
+):
     """Runs WhisperJAV's Balanced JAV-optimized anti-hallucination pipeline natively on
-    faster-whisper (CTranslate2 CUDA) with zero TensorFlow/Protobuf dependency conflicts."""
+    faster-whisper (CTranslate2 CUDA) with zero TensorFlow/Protobuf dependency conflicts.
+    Supports BOTH native English speech translation (task_name='translate') and Japanese ASR ('transcribe')."""
     import numpy as np
 
     repo_low = str(asr_recipe.get("repoId") or "").lower()
     # WhisperJAV balanced mode defaults to large-v2 (strongest anti-hallucination for noisy JAV/Japanese audio)
     fw_model_name = "large-v3" if "large-v3" in repo_low else "large-v2"
-    status(f"Step 4/4: Loading WhisperJAV Balanced Engine ({fw_model_name}, {device}/{compute_type})...")
+    mode_verb = "translating" if task_name == "translate" else "transcribing"
+    status(f"Step 4/4: Loading WhisperJAV Balanced Engine ({fw_model_name}, {device}/{compute_type}, task={task_name})...")
     _evict_cached_models_for_vram(min_free_gb=3.5)
 
     def _load_fw():
@@ -3430,7 +3475,7 @@ def _transcribe_with_whisperjav(audio_arr, device: str, compute_type: str, asr_r
             break
 
         pct = int(min(99, round((cur_start / max(1.0, total_sec)) * 100.0)))
-        status(f"WhisperJAV transcribing {int(cur_start)}s–{int(cur_end)}s / {int(total_sec)}s ({pct}%)...")
+        status(f"WhisperJAV {mode_verb} {int(cur_start)}s–{int(cur_end)}s / {int(total_sec)}s ({pct}%)...")
 
         def _decode_chunk(use_vad: bool):
             kwargs = {
@@ -3469,7 +3514,11 @@ def _transcribe_with_whisperjav(audio_arr, device: str, compute_type: str, asr_r
                     break
                 abs_s = cur_start + float(seg.start)
                 abs_e = max(abs_s + 0.35, cur_start + float(seg.end))
-                cleaned = _clean_whisperjav_ja_text(seg.text)
+                cleaned = (
+                    clean_text(seg.text, require_ascii=False)
+                    if task_name == "translate"
+                    else _clean_whisperjav_ja_text(seg.text)
+                )
                 if not cleaned:
                     continue
                 if RESUME_SEC > 0.0 and abs_e <= RESUME_SEC + 0.25:
@@ -3486,12 +3535,20 @@ def _transcribe_with_whisperjav(audio_arr, device: str, compute_type: str, asr_r
                 if len(retry_cues) > len(chunk_cues):
                     chunk_cues = retry_cues
         orig_cues.extend(chunk_cues)
+        if on_chunk_cues and chunk_cues and not abort_requested():
+            on_chunk_cues(chunk_cues)
         cur_start = cur_end
 
     return lang_hint, orig_cues
 
 
-def _transcribe_with_hf_pipeline(audio_arr, device: str, asr_recipe: dict, compute_type: str = "float16"):
+def _transcribe_with_hf_pipeline(
+    audio_arr,
+    device: str,
+    asr_recipe: dict,
+    compute_type: str = "float16",
+    task_name: str = "transcribe",
+):
     import torch
 
     repo_id = _normalize_repo_id(asr_recipe.get("repoId") or "")
@@ -3500,7 +3557,7 @@ def _transcribe_with_hf_pipeline(audio_arr, device: str, asr_recipe: dict, compu
     # Auto-route misclassified or newly added custom models cleanly before hitting transformers.pipeline
     if "whisperjav" in repo_low or "whisper-jav" in repo_low:
         status(f"Auto-routing {repo_id} to WhisperJAV Balanced Engine...")
-        return _transcribe_with_whisperjav(audio_arr, device, compute_type, asr_recipe)
+        return _transcribe_with_whisperjav(audio_arr, device, compute_type, asr_recipe, task_name=task_name)
     if "qwen3_asr" in repo_low or "qwen3-asr" in repo_low or "qwen3asr" in repo_low:
         status(f"Auto-routing {repo_id} to Qwen3-ASR Engine...")
         return _transcribe_with_qwen3_asr(audio_arr, device, asr_recipe)
@@ -3514,11 +3571,11 @@ def _transcribe_with_hf_pipeline(audio_arr, device: str, asr_recipe: dict, compu
             status(f"Detected NeMo .nemo checkpoint in {repo_id} — routing to concrete NeMo ASR loader...")
             return _transcribe_with_haas_asr(audio_arr, device, asr_recipe)
         if any(f == "model.bin" or f.endswith("/model.bin") for f in repo_files) and any("vocabulary" in f for f in repo_files):
-            status(f"Detected CTranslate2 Faster-Whisper repo ({repo_id}) — routing to faster-whisper...")
+            status(f"Detected CTranslate2 Faster-Whisper repo ({repo_id}) — routing to faster-whisper (task={task_name})...")
             from faster_whisper import WhisperModel
             fw = WhisperModel(repo_id, device=device, compute_type=compute_type, download_root=MODEL_CACHE)
             lang_hint = normalize_language(SOURCE_LANG, valid_codes=None)
-            segs, info = fw.transcribe(audio_arr, task="transcribe", language=lang_hint, vad_filter=True)
+            segs, info = fw.transcribe(audio_arr, task=task_name, language=lang_hint, vad_filter=True)
             det_lang = getattr(info, "language", None) or lang_hint or "auto"
             emit_line(f"@@SUBCOLAB_ORIG_LANG@@ {det_lang}")
             out = []
@@ -3542,10 +3599,11 @@ def _transcribe_with_hf_pipeline(audio_arr, device: str, asr_recipe: dict, compu
 
         def _load_hf_asr_pipe():
             from transformers import pipeline
+            local_repo = _prefetch_hf_repo_fast(repo_id, f"HF ASR ({repo_id.split('/')[-1]})")
             return _call_with_dtype_compat(
                 pipeline,
                 "automatic-speech-recognition",
-                model=repo_id,
+                model=local_repo,
                 dtype=dtype,
                 device=0 if device == "cuda" else -1,
             )
@@ -3564,20 +3622,23 @@ def _transcribe_with_hf_pipeline(audio_arr, device: str, asr_recipe: dict, compu
     sr = 16000
     segments = _detect_speech_segments(audio_arr, sr=sr, min_seg_sec=0.45, max_seg_sec=20.0)
     orig_cues = []
-    use_gen_kwargs = bool(lang_hint and lang_hint != "auto")
+    use_gen_kwargs = bool((lang_hint and lang_hint != "auto") or task_name == "translate")
     try:
         for idx, (s_sec, e_sec) in enumerate(segments):
             if abort_requested():
                 break
             if RESUME_SEC > 0.0 and e_sec <= RESUME_SEC + 0.25:
                 continue
-            status(f"HF ASR transcribing segment {idx + 1}/{len(segments)}...")
+            status(f"HF ASR {'translating' if task_name == 'translate' else 'transcribing'} segment {idx + 1}/{len(segments)}...")
             s0 = max(0, int(round(s_sec * sr)))
             s1 = min(len(audio_arr), int(round(e_sec * sr)))
             sample = {"raw": audio_arr[s0:s1], "sampling_rate": sr}
             if use_gen_kwargs:
+                gen_kw = {"task": task_name}
+                if lang_hint and lang_hint != "auto":
+                    gen_kw["language"] = lang_hint
                 try:
-                    res = pipe(sample, generate_kwargs={"language": lang_hint, "task": "transcribe"})
+                    res = pipe(sample, generate_kwargs=gen_kw)
                 except Exception:
                     use_gen_kwargs = False
                     res = pipe(sample)
@@ -3624,7 +3685,24 @@ def _friendly_source_lang_name(code: str) -> str:
     return names.get(low, "source language" if low in ("", "auto") else low.upper())
 
 
-def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, trans_recipe: dict):
+def _clean_single_translated_line(decoded: str, fallback: str) -> str:
+    lines = [ln.strip() for ln in (decoded or "").splitlines() if ln.strip()]
+    if not lines:
+        return fallback
+    first = lines[0]
+    for prefix in ("English:", "Translation:", "Translated:", "EN:", "Output:"):
+        if first.lower().startswith(prefix.lower()):
+            first = first[len(prefix):].strip()
+    return first or fallback
+
+
+def _translate_cues_with_recipe(
+    orig_cues,
+    detected_lang: str,
+    device: str,
+    trans_recipe: dict,
+    on_batch_ready=None,
+):
     trans_adapter = trans_recipe.get("adapterType", "BUILT_IN_TRANSLATE")
     repo_id = (trans_recipe.get("repoId") or "").strip()
 
@@ -3660,12 +3738,14 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
 
             def _load_causal_mt():
                 from transformers import AutoModelForCausalLM, AutoTokenizer
-                loaded_tok = AutoTokenizer.from_pretrained(repo_id, trust_remote_code=True)
+                local_repo = _prefetch_hf_repo_fast(repo_id, repo_id.split("/")[-1])
+                loaded_tok = AutoTokenizer.from_pretrained(local_repo, trust_remote_code=True)
                 if loaded_tok.pad_token is None and loaded_tok.eos_token is not None:
                     loaded_tok.pad_token = loaded_tok.eos_token
+                loaded_tok.padding_side = "left"
                 loaded_model = _call_with_dtype_compat(
                     AutoModelForCausalLM.from_pretrained,
-                    repo_id,
+                    local_repo,
                     dtype=dtype,
                     device_map="auto" if device == "cuda" else None,
                     trust_remote_code=True,
@@ -3677,6 +3757,11 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
 
             tok, model = _self_heal_ml_call(_load_causal_mt, f"Causal Translator ({repo_id})")
             model_store[cache_key] = (tok, model)
+
+        # Ensure left padding for true GPU-batched CausalLM generation
+        if getattr(tok, "pad_token", None) is None and getattr(tok, "eos_token", None) is not None:
+            tok.pad_token = tok.eos_token
+        tok.padding_side = "left"
 
         tmpl = (trans_recipe.get("promptTemplate") or "").strip()
         if is_cat or not tmpl:
@@ -3690,8 +3775,10 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
                 tmpl = "Translate the following Japanese text into English.\n\n{source_text}"
 
         src_lang_label = _friendly_source_lang_name(detected_lang)
+        short_model = repo_id.split("/")[-1]
+        target_dev = next(model.parameters()).device
 
-        def _generate_one(source_block: str, context_lines=(), max_tokens: int = 384) -> str:
+        def _build_prompt(source_line: str, context_lines=()) -> str:
             ctx_block = ""
             if context_lines:
                 ctx_joined = " / ".join(ln.replace("\n", " ").strip() for ln in context_lines if ln.strip())
@@ -3700,7 +3787,7 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
             prompt = (
                 tmpl.replace("{source_lang}", src_lang_label)
                 .replace("{context_block}", ctx_block)
-                .replace("{source_text}", source_block)
+                .replace("{source_text}", source_line)
             )
             if is_hymt and hasattr(tok, "apply_chat_template") and getattr(tok, "chat_template", None):
                 try:
@@ -3711,60 +3798,111 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
                     )
                 except Exception:
                     pass
-            inputs = tok(prompt, return_tensors="pt")
-            target_dev = next(model.parameters()).device
+            return prompt
+
+        def _generate_batch(prompts_list, raw_sources):
+            if not prompts_list:
+                return []
+            max_src_chars = max((len(s) for s in raw_sources), default=24)
+            dyn_max_tokens = min(96, max(24, int(max_src_chars * 2.5) + 16))
+            inputs = tok(
+                prompts_list,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=512,
+            )
             inputs = {k: v.to(target_dev) for k, v in inputs.items()}
-            in_len = inputs["input_ids"].shape[1]
-            with torch.no_grad():
+            padded_in_len = inputs["input_ids"].shape[1]
+            with torch.inference_mode():
                 out_ids = model.generate(
                     **inputs,
-                    max_new_tokens=max_tokens,
+                    max_new_tokens=dyn_max_tokens,
                     do_sample=False,
                     num_beams=1,
-                    pad_token_id=tok.eos_token_id,
+                    use_cache=True,
+                    pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
                 )
-            gen_ids = out_ids[0][in_len:]
-            decoded = tok.decode(gen_ids, skip_special_tokens=True).strip()
-            return decoded
+            gen_slice = out_ids[:, padded_in_len:]
+            decoded_list = tok.batch_decode(gen_slice, skip_special_tokens=True)
+            return [
+                _clean_single_translated_line(dec, src)
+                for dec, src in zip(decoded_list, raw_sources)
+            ]
 
         out_en = []
+        memo_cache = {}
+        cur_batch_sz = (12 if is_hymt else 16) if device == "cuda" else 4
+        t_trans_start = time.time()
         try:
-            if is_hymt:
-                # Hy-MT3 excels at line-by-line dialogue with 1-2 prior cue context lines
-                for i, single in enumerate(texts):
-                    if abort_requested():
-                        break
-                    if i % 4 == 0:
-                        status(f"Hy-MT3 translating cue {i + 1}/{len(texts)}...")
-                    prev_ctx = texts[max(0, i - 2) : i]
-                    tr = _generate_one(single.replace("\n", " ").strip(), context_lines=prev_ctx, max_tokens=160)
-                    first_line = " ".join(ln.strip() for ln in tr.splitlines() if ln.strip()).strip()
-                    out_en.append(first_line or single)
-            else:
-                batch_sz = 5
-                idx = 0
-                while idx < len(texts):
-                    if abort_requested():
-                        break
-                    chunk = texts[idx : idx + batch_sz]
-                    status(f"Translating lines {idx + 1}–{idx + len(chunk)}/{len(texts)} via {repo_id.split('/')[-1]}...")
-                    if len(chunk) > 1:
-                        joined = "\n".join(line.replace("\n", " ").strip() for line in chunk)
-                        raw_resp = _generate_one(joined, max_tokens=min(640, len(chunk) * 72 + 48))
-                        resp_lines = [ln.strip() for ln in raw_resp.splitlines() if ln.strip()]
-                        if len(resp_lines) == len(chunk):
-                            out_en.extend(resp_lines)
-                            idx += len(chunk)
-                            continue
+            idx = 0
+            total_lines = len(texts)
+            while idx < total_lines:
+                if abort_requested():
+                    break
+                end_idx = min(total_lines, idx + cur_batch_sz)
+                chunk_raw = [t.replace("\n", " ").strip() for t in texts[idx:end_idx]]
 
-                    # Deterministic 1:1 cue-by-cue fallback on batch count mismatch
-                    for single in chunk:
-                        if abort_requested():
-                            break
-                        tr = _generate_one(single.replace("\n", " ").strip(), max_tokens=160)
-                        first_line = " ".join(ln.strip() for ln in tr.splitlines() if ln.strip()).strip()
-                        out_en.append(first_line or single)
-                    idx += len(chunk)
+                # Resolve cached duplicates in 0ms; only send uncached lines to GPU
+                chunk_out = [None] * len(chunk_raw)
+                to_run_positions = []
+                to_run_prompts = []
+                to_run_sources = []
+                seen_in_batch = {}
+
+                for rel_i, src_clean in enumerate(chunk_raw):
+                    abs_i = idx + rel_i
+                    if not src_clean:
+                        chunk_out[rel_i] = ""
+                        continue
+                    cache_key_txt = None if is_hymt else src_clean
+                    if cache_key_txt is not None and cache_key_txt in memo_cache:
+                        chunk_out[rel_i] = memo_cache[cache_key_txt]
+                    elif cache_key_txt is not None and cache_key_txt in seen_in_batch:
+                        seen_in_batch[cache_key_txt].append(rel_i)
+                    else:
+                        if cache_key_txt is not None:
+                            seen_in_batch[cache_key_txt] = [rel_i]
+                        prev_ctx = texts[max(0, abs_i - 2) : abs_i] if is_hymt else ()
+                        to_run_positions.append((rel_i, cache_key_txt))
+                        to_run_prompts.append(_build_prompt(src_clean, context_lines=prev_ctx))
+                        to_run_sources.append(src_clean)
+
+                if to_run_prompts:
+                    elapsed_s = max(0.1, time.time() - t_trans_start)
+                    lps = idx / elapsed_s if idx > 0 else 0.0
+                    rate_note = f" ({lps:.1f} lines/s)" if lps >= 0.2 else ""
+                    status(
+                        f"Translating lines {idx + 1}–{end_idx}/{total_lines} via {short_model} "
+                        f"[batch={len(to_run_prompts)}]{rate_note}..."
+                    )
+                    try:
+                        batch_results = _generate_batch(to_run_prompts, to_run_sources)
+                    except RuntimeError as oom_err:
+                        if "out of memory" in str(oom_err).lower() and cur_batch_sz > 2:
+                            cur_batch_sz = max(2, cur_batch_sz // 2)
+                            status(f"{short_model}: Lowering GPU batch size to {cur_batch_sz} after VRAM peak...")
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                            continue
+                        raise
+
+                    for (rel_i, cache_key_txt), tr_txt in zip(to_run_positions, batch_results):
+                        if cache_key_txt is not None:
+                            memo_cache[cache_key_txt] = tr_txt
+                            for dup_pos in seen_in_batch.get(cache_key_txt, (rel_i,)):
+                                chunk_out[dup_pos] = tr_txt
+                        else:
+                            chunk_out[rel_i] = tr_txt
+
+                finalized_chunk = [
+                    (tr if tr is not None else src)
+                    for tr, src in zip(chunk_out, chunk_raw)
+                ]
+                out_en.extend(finalized_chunk)
+                if on_batch_ready and not abort_requested():
+                    on_batch_ready(idx, finalized_chunk)
+                idx = end_idx
         finally:
             # Keep model warm in CPU RAM across batch jobs rather than discarding weights
             _move_cached_entry_to_device(model, "cpu")
@@ -3779,6 +3917,7 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
         status(f"Resolving GGUF weights ({glob_pat}) in {repo_id}...")
 
         def _fetch_gguf_and_import():
+            os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
             from huggingface_hub import hf_hub_download, list_repo_files
             from llama_cpp import Llama as LlamaCls
             files = list_repo_files(repo_id)
@@ -3787,7 +3926,7 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
             chosen_file = matched[0] if matched else (gguf_candidates[0] if gguf_candidates else None)
             if not chosen_file:
                 raise RuntimeError(f"No .gguf file found in {repo_id}")
-            status(f"Downloading GGUF {os.path.basename(chosen_file)}...")
+            status(f"Fast-downloading GGUF {os.path.basename(chosen_file)}...")
             dl_path = hf_hub_download(repo_id=repo_id, filename=chosen_file, cache_dir=MODEL_CACHE)
             return LlamaCls, chosen_file, dl_path
 
@@ -3811,20 +3950,38 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
         src_lang_label = _friendly_source_lang_name(detected_lang)
 
         out_en = []
+        memo_cache = {}
+        stream_buf = []
+        stream_start = 0
         for i, src_text in enumerate(texts):
             if abort_requested():
                 break
-            if i % 5 == 0:
-                status(f"GGUF translating line {i + 1}/{len(texts)}...")
-            prompt = tmpl.replace("{source_lang}", src_lang_label).replace("{source_text}", src_text.replace("\n", " ").strip())
-            res = llm(
-                prompt,
-                max_tokens=160,
-                temperature=0.0,
-                stop=["\nJapanese:", "\nSource:", "\n\n", "</s>"],
-            )
-            txt = (res.get("choices", [{}])[0].get("text") or "").strip()
-            out_en.append(" ".join(txt.splitlines()).strip() or src_text)
+            src_clean = src_text.replace("\n", " ").strip()
+            if src_clean in memo_cache:
+                translated_line = memo_cache[src_clean]
+            else:
+                if i % 5 == 0:
+                    status(f"GGUF translating line {i + 1}/{len(texts)}...")
+                prompt = tmpl.replace("{source_lang}", src_lang_label).replace("{source_text}", src_clean)
+                dyn_tok = min(96, max(28, int(len(src_clean) * 2.5) + 16))
+                res = llm(
+                    prompt,
+                    max_tokens=dyn_tok,
+                    temperature=0.0,
+                    stop=["\nJapanese:", "\nSource:", "\n\n", "</s>"],
+                )
+                txt = (res.get("choices", [{}])[0].get("text") or "").strip()
+                translated_line = _clean_single_translated_line(txt, src_clean)
+                memo_cache[src_clean] = translated_line
+            out_en.append(translated_line)
+            stream_buf.append(translated_line)
+            if on_batch_ready and len(stream_buf) >= 8:
+                on_batch_ready(stream_start, stream_buf)
+                stream_start = i + 1
+                stream_buf = []
+
+        if on_batch_ready and stream_buf and not abort_requested():
+            on_batch_ready(stream_start, stream_buf)
 
         del llm
         gc.collect()
@@ -3853,13 +4010,14 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
 
             def _load_seq2seq_mt():
                 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+                local_repo = _prefetch_hf_repo_fast(repo_id, repo_id.split("/")[-1])
                 if is_nllb:
-                    loaded_tok = AutoTokenizer.from_pretrained(repo_id, src_lang=src_flores)
+                    loaded_tok = AutoTokenizer.from_pretrained(local_repo, src_lang=src_flores)
                 else:
-                    loaded_tok = AutoTokenizer.from_pretrained(repo_id)
+                    loaded_tok = AutoTokenizer.from_pretrained(local_repo)
                 loaded_model = _call_with_dtype_compat(
                     AutoModelForSeq2SeqLM.from_pretrained,
-                    repo_id,
+                    local_repo,
                     dtype=dtype,
                 )
                 if device == "cuda":
@@ -3871,24 +4029,49 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
             model_store[cache_key] = (tok, model)
 
         out_en = []
+        memo_cache = {}
         try:
-            batch_sz = 16
+            batch_sz = 32 if device == "cuda" else 12
             forced_bos = tok.convert_tokens_to_ids(tgt_flores) if is_nllb else None
+            seq_beams = 2 if BEAM_SIZE >= 7 else 1
             for i in range(0, len(texts), batch_sz):
                 if abort_requested():
                     break
-                batch = [t.replace("\n", " ").strip() for t in texts[i : i + batch_sz]]
-                status(f"Seq2Seq translating {i + 1}–{i + len(batch)}/{len(texts)}...")
-                encoded = tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=256)
-                if device == "cuda":
-                    encoded = {k: v.to("cuda") for k, v in encoded.items()}
-                gen_kwargs = {"max_new_tokens": 160, "num_beams": 2}
-                if forced_bos is not None and forced_bos >= 0:
-                    gen_kwargs["forced_bos_token_id"] = forced_bos
-                with torch.no_grad():
-                    generated = model.generate(**encoded, **gen_kwargs)
-                decoded = tok.batch_decode(generated, skip_special_tokens=True)
-                out_en.extend(d.strip() or orig for d, orig in zip(decoded, batch))
+                raw_batch = [t.replace("\n", " ").strip() for t in texts[i : i + batch_sz]]
+                chunk_out = [None] * len(raw_batch)
+                uncached_idx = []
+                uncached_texts = []
+                for rel_j, s_txt in enumerate(raw_batch):
+                    if s_txt in memo_cache:
+                        chunk_out[rel_j] = memo_cache[s_txt]
+                    else:
+                        uncached_idx.append(rel_j)
+                        uncached_texts.append(s_txt)
+
+                if uncached_texts:
+                    status(f"Seq2Seq translating {i + 1}–{i + len(raw_batch)}/{len(texts)}...")
+                    encoded = tok(uncached_texts, return_tensors="pt", padding=True, truncation=True, max_length=256)
+                    if device == "cuda":
+                        encoded = {k: v.to("cuda") for k, v in encoded.items()}
+                    max_chars = max((len(s) for s in uncached_texts), default=24)
+                    gen_kwargs = {
+                        "max_new_tokens": min(128, max(32, int(max_chars * 2.5) + 16)),
+                        "num_beams": seq_beams,
+                    }
+                    if forced_bos is not None and forced_bos >= 0:
+                        gen_kwargs["forced_bos_token_id"] = forced_bos
+                    with torch.inference_mode():
+                        generated = model.generate(**encoded, **gen_kwargs)
+                    decoded = tok.batch_decode(generated, skip_special_tokens=True)
+                    for rel_j, dec, orig in zip(uncached_idx, decoded, uncached_texts):
+                        tr_clean = dec.strip() or orig
+                        memo_cache[orig] = tr_clean
+                        chunk_out[rel_j] = tr_clean
+
+                finalized = [tr if tr is not None else orig for tr, orig in zip(chunk_out, raw_batch)]
+                out_en.extend(finalized)
+                if on_batch_ready and not abort_requested():
+                    on_batch_ready(i, finalized)
         finally:
             _move_cached_entry_to_device(model, "cpu")
             gc.collect()
@@ -3904,8 +4087,78 @@ def run_modular_asr_and_translate(wav_path: str, device: str, compute_type: str,
     asr_adapter = asr_recipe.get("adapterType", "FASTER_WHISPER")
     trans_adapter = trans_recipe.get("adapterType", "BUILT_IN_TRANSLATE")
 
+    # Fast single-pass native English translation for WhisperJAV & multilingual Whisper HF models!
+    if asr_adapter == "WHISPER_JAV" and trans_adapter == "BUILT_IN_TRANSLATE":
+        en_count = 0
+
+        def _stream_en_chunk(chunk_cues):
+            nonlocal en_count
+            for s_sec, e_sec, en_txt in chunk_cues:
+                cleaned_en = clean_text(en_txt, require_ascii=False)
+                if not cleaned_en:
+                    continue
+                en_count += 1
+                _maybe_emit_english_title(cleaned_en, from_cue=True)
+                emit_srt_block(en_count, s_sec, e_sec, cleaned_en, is_original=False)
+
+        detected_lang, _ = _transcribe_with_whisperjav(
+            audio_arr,
+            device,
+            compute_type,
+            asr_recipe,
+            task_name="translate",
+            on_chunk_cues=_stream_en_chunk,
+        )
+        if abort_requested():
+            return en_count
+
+        if EMIT_ORIGINAL or EMIT_TRANSLIT:
+            status("WhisperJAV: Running warm-model original Japanese caption pass...")
+            _, orig_cues = _transcribe_with_whisperjav(
+                audio_arr,
+                device,
+                compute_type,
+                asr_recipe,
+                task_name="transcribe",
+            )
+            if not abort_requested() and orig_cues:
+                if EMIT_ORIGINAL:
+                    for o_idx, (s_sec, e_sec, txt) in enumerate(orig_cues, start=1):
+                        emit_srt_block(o_idx, s_sec, e_sec, txt, is_original=True)
+                if EMIT_TRANSLIT:
+                    rom_texts = _romanize_cues(orig_cues, source_lang=detected_lang or "ja")
+                    for t_idx, ((s_sec, e_sec, _), rom_txt) in enumerate(zip(orig_cues, rom_texts), start=1):
+                        emit_srt_block(t_idx, s_sec, e_sec, rom_txt, is_translit=True)
+
+        if not abort_requested():
+            emit_line("@@SUBCOLAB_ALL_DONE@@")
+        return en_count
+
+    if asr_adapter == "HF_ASR_PIPELINE" and trans_adapter == "BUILT_IN_TRANSLATE" and not asr_recipe.get("asrOnlyRequiresTranslator"):
+        detected_lang, en_cues = _transcribe_with_hf_pipeline(
+            audio_arr,
+            device,
+            asr_recipe,
+            compute_type=compute_type,
+            task_name="translate",
+        )
+        if abort_requested():
+            return 0
+        emit_line(f"@@SUBCOLAB_ORIG_LANG@@ {detected_lang or 'auto'}")
+        en_count = 0
+        for s_sec, e_sec, en_txt in en_cues:
+            cleaned_en = clean_text(en_txt, require_ascii=False)
+            if not cleaned_en:
+                continue
+            en_count += 1
+            _maybe_emit_english_title(cleaned_en, from_cue=True)
+            emit_srt_block(en_count, s_sec, e_sec, cleaned_en, is_original=False)
+        if not abort_requested():
+            emit_line("@@SUBCOLAB_ALL_DONE@@")
+        return en_count
+
     if asr_adapter == "WHISPER_JAV":
-        detected_lang, orig_cues = _transcribe_with_whisperjav(audio_arr, device, compute_type, asr_recipe)
+        detected_lang, orig_cues = _transcribe_with_whisperjav(audio_arr, device, compute_type, asr_recipe, task_name="transcribe")
     elif asr_adapter == "HAAS_ASR":
         detected_lang, orig_cues = _transcribe_with_haas_asr(audio_arr, device, asr_recipe)
     elif asr_adapter == "QWEN3_ASR":
@@ -3934,14 +4187,38 @@ def run_modular_asr_and_translate(wav_path: str, device: str, compute_type: str,
     if trans_adapter == "GEMINI_TEXT_TRANSLATE":
         _translate_cues_with_recipe(orig_cues, detected_lang, device, trans_recipe)
     else:
-        en_texts = _translate_cues_with_recipe(orig_cues, detected_lang, device, trans_recipe)
-        for idx, ((s_sec, e_sec, _), en_txt) in enumerate(zip(orig_cues, en_texts), start=1):
-            cleaned_en = clean_text(en_txt, require_ascii=False)
-            if not cleaned_en:
-                continue
-            en_count += 1
-            _maybe_emit_english_title(cleaned_en, from_cue=True)
-            emit_srt_block(en_count, s_sec, e_sec, cleaned_en, is_original=False)
+        streamed_any = False
+
+        def _emit_translated_batch(start_idx: int, batch_en_texts):
+            nonlocal en_count, streamed_any
+            streamed_any = True
+            for offset, en_txt in enumerate(batch_en_texts):
+                cue_pos = start_idx + offset
+                if cue_pos >= len(orig_cues):
+                    break
+                s_sec, e_sec, _ = orig_cues[cue_pos]
+                cleaned_en = clean_text(en_txt, require_ascii=False)
+                if not cleaned_en:
+                    continue
+                en_count += 1
+                _maybe_emit_english_title(cleaned_en, from_cue=True)
+                emit_srt_block(en_count, s_sec, e_sec, cleaned_en, is_original=False)
+
+        en_texts = _translate_cues_with_recipe(
+            orig_cues,
+            detected_lang,
+            device,
+            trans_recipe,
+            on_batch_ready=_emit_translated_batch,
+        )
+        if not streamed_any:
+            for (s_sec, e_sec, _), en_txt in zip(orig_cues, en_texts):
+                cleaned_en = clean_text(en_txt, require_ascii=False)
+                if not cleaned_en:
+                    continue
+                en_count += 1
+                _maybe_emit_english_title(cleaned_en, from_cue=True)
+                emit_srt_block(en_count, s_sec, e_sec, cleaned_en, is_original=False)
 
     if not abort_requested():
         emit_line("@@SUBCOLAB_ALL_DONE@@")

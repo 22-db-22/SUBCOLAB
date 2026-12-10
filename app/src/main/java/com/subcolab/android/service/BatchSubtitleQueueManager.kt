@@ -334,9 +334,6 @@ class BatchSubtitleQueueManager(
                             var stagedAudio: File? = null
                             var sentToChannel = false
                             try {
-                                if (pack.isHiddenInVault && !isVaultUnlocked()) {
-                                    throw IllegalStateException("Vault locked — unlock Vault before generating subtitles.")
-                                }
                                 updateState { st ->
                                     BatchSubtitlePlanner.reduceItemStatus(
                                         st.copy(

@@ -192,6 +192,9 @@ fun SettingsScreen(
     },
     onSaveCustomModelRecipe: (ColabModelRecipe, Boolean) -> Unit = { _, _ -> },
     onDeleteCustomModelRecipe: (String) -> Boolean = { false },
+    onClearAllCustomModels: ((Boolean, String) -> Unit) -> Unit = { cb -> cb(true, "") },
+    onClearCachedColabModels: ((Boolean, String) -> Unit) -> Unit = { cb -> cb(true, "") },
+    onCheckAndUpdateModels: ((Boolean, String) -> Unit) -> Unit = { cb -> cb(true, "") },
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -218,6 +221,8 @@ fun SettingsScreen(
     var showGeminiKeyPlaintext by remember { mutableStateOf(false) }
     var isRefreshingModels by remember { mutableStateOf(false) }
     var geminiStatusMsg by remember { mutableStateOf<String?>(null) }
+    var isModelMaintenanceBusy by remember { mutableStateOf(false) }
+    var modelMaintenanceStatusMsg by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(audioScanStatus.isScanning, audioScanStatus.message) {
         if (!audioScanStatus.isScanning && !audioScanStatus.message.isNullOrBlank()) {
@@ -483,6 +488,29 @@ fun SettingsScreen(
                                         onSetStrictUncensoredLocal = onSetStrictUncensoredLocal,
                                         onOpenAddCustomModel = { showAddCustomModelDialog = true },
                                         onDeleteCustomModel = onDeleteCustomModelRecipe,
+                                        isModelMaintenanceBusy = isModelMaintenanceBusy,
+                                        modelMaintenanceStatusMsg = modelMaintenanceStatusMsg,
+                                        onClearCachedColabModels = {
+                                            isModelMaintenanceBusy = true
+                                            modelMaintenanceStatusMsg = "Clearing loaded Colab models & disk cache..."
+                                            onClearCachedColabModels { _, msg ->
+                                                isModelMaintenanceBusy = false
+                                                modelMaintenanceStatusMsg = msg
+                                            }
+                                        },
+                                        onClearAllCustomModels = {
+                                            onClearAllCustomModels { _, msg ->
+                                                modelMaintenanceStatusMsg = msg
+                                            }
+                                        },
+                                        onCheckAndUpdateModels = {
+                                            isModelMaintenanceBusy = true
+                                            modelMaintenanceStatusMsg = "Checking & updating models, metadata, and Colab packages..."
+                                            onCheckAndUpdateModels { _, msg ->
+                                                isModelMaintenanceBusy = false
+                                                modelMaintenanceStatusMsg = msg
+                                            }
+                                        },
                                         onSignInLoopback = onSignInLoopback,
                                         onLaunchCopyPasteAuth = onLaunchCopyPasteAuth,
                                         onCompleteCopyPasteAuth = onCompleteCopyPasteAuth,
@@ -1010,6 +1038,11 @@ private fun ApiAndEngineSectionContent(
     onSetStrictUncensoredLocal: (Boolean) -> Unit,
     onOpenAddCustomModel: () -> Unit,
     onDeleteCustomModel: (String) -> Boolean,
+    isModelMaintenanceBusy: Boolean = false,
+    modelMaintenanceStatusMsg: String? = null,
+    onClearCachedColabModels: () -> Unit = {},
+    onClearAllCustomModels: () -> Unit = {},
+    onCheckAndUpdateModels: () -> Unit = {},
     onSignInLoopback: () -> Unit,
     onLaunchCopyPasteAuth: () -> Unit,
     onCompleteCopyPasteAuth: (String) -> Unit,
@@ -1438,25 +1471,72 @@ private fun ApiAndEngineSectionContent(
     }
 
     if ("add_custom_hf_model" in visibleKeys) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = "Custom Hugging Face Models (${customModels.size} saved)",
+                text = "Custom Models, Cache & Updates (${customModels.size} saved)",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = SubcolabColors.TextPrimary,
             )
             Text(
-                text = "Add any Hugging Face ASR, Seq2Seq, CausalLM, or GGUF translator repo URL. Protected fallback models cannot be deleted.",
+                text = "Add any Hugging Face or GitHub ASR/translator repo URL. You can also update saved models & Colab ML libraries or wipe previously loaded Colab model caches.",
                 color = SubcolabColors.TextSecondary,
                 fontSize = 11.sp,
             )
-            OutlinedButton(
-                onClick = onOpenAddCustomModel,
-                border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.75f)),
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Default.Add, contentDescription = null, tint = SubcolabColors.GpuCyan, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("+ Add Custom Model", color = SubcolabColors.GpuCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                OutlinedButton(
+                    onClick = onOpenAddCustomModel,
+                    enabled = !isModelMaintenanceBusy,
+                    border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.75f)),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, tint = SubcolabColors.GpuCyan, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("+ Add Custom Model", color = SubcolabColors.GpuCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = onCheckAndUpdateModels,
+                    enabled = !isModelMaintenanceBusy,
+                    border = BorderStroke(1.dp, SubcolabColors.SagePrimary.copy(alpha = 0.8f)),
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, tint = SubcolabColors.SagePrimary, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = if (isModelMaintenanceBusy) "Updating..." else "Update Models & Runtime",
+                        color = SubcolabColors.SagePrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onClearCachedColabModels,
+                    enabled = !isModelMaintenanceBusy,
+                    border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.75f)),
+                ) {
+                    Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = SubcolabColors.SubtitleYellow, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text("Clear Loaded Colab Cache", color = SubcolabColors.SubtitleYellow, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                }
+                if (customModels.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = onClearAllCustomModels,
+                        enabled = !isModelMaintenanceBusy,
+                        border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.65f)),
+                    ) {
+                        Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = SubcolabColors.DangerRed, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Remove All Custom Models", color = SubcolabColors.DangerRed, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    }
+                }
+            }
+            if (!modelMaintenanceStatusMsg.isNullOrBlank()) {
+                Text(
+                    text = modelMaintenanceStatusMsg,
+                    color = SubcolabColors.SkyTextStrong,
+                    fontSize = 11.sp,
+                )
             }
         }
     }

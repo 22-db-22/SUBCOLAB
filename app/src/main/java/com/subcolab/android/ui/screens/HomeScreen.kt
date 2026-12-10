@@ -308,6 +308,8 @@ fun HomeScreen(
     onSkipCurrentBatchSubtitleItem: () -> Unit = {},
     onCancelBatchSubtitles: () -> Unit = {},
     onDismissBatchSubtitleBanner: () -> Unit = {},
+    keepScreenAwake: Boolean = false,
+    onToggleKeepScreenAwake: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -570,12 +572,68 @@ fun HomeScreen(
                                 )
                             }
                             Spacer(modifier = Modifier.width(10.dp))
-                            Column {
-                                Text(
-                                    text = "SUBCOLAB",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 19.sp,
-                                )
+                            Column(modifier = Modifier.weight(1f, fill = false)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = "SUBCOLAB",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 19.sp,
+                                        maxLines = 1,
+                                    )
+                                    Surface(
+                                        onClick = onToggleKeepScreenAwake,
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (keepScreenAwake) {
+                                            SubcolabColors.SubtitleYellow.copy(alpha = 0.22f)
+                                        } else {
+                                            SubcolabColors.SurfaceElevated
+                                        },
+                                        border = BorderStroke(
+                                            width = 1.dp,
+                                            color = if (keepScreenAwake) {
+                                                SubcolabColors.SubtitleYellow
+                                            } else {
+                                                SubcolabColors.BorderSubtle
+                                            },
+                                        ),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Lightbulb,
+                                                contentDescription = if (keepScreenAwake) {
+                                                    "WakeLock ON — Keep screen awake"
+                                                } else {
+                                                    "WakeLock OFF — Allow screen sleep"
+                                                },
+                                                tint = if (keepScreenAwake) {
+                                                    SubcolabColors.SubtitleYellow
+                                                } else {
+                                                    SubcolabColors.TextSecondary
+                                                },
+                                                modifier = Modifier.size(13.dp),
+                                            )
+                                            Text(
+                                                text = if (keepScreenAwake) "Awake" else "Wake",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (keepScreenAwake) {
+                                                    SubcolabColors.SubtitleYellow
+                                                } else {
+                                                    SubcolabColors.TextSecondary
+                                                },
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
                                     text = if (jobState.isGpuWarm) {
                                         "T4 GPU Warm • ${jobState.gpuRuntimeLabel ?: "Connected"}"
@@ -584,6 +642,8 @@ fun HomeScreen(
                                     },
                                     fontSize = 11.sp,
                                     color = if (jobState.isGpuWarm) SubcolabColors.SkyTextStrong else SubcolabColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -1542,9 +1602,6 @@ private fun GeneralTabContent(
     var linkCleanAudio by remember(settings.cleanAudio) { mutableStateOf(settings.cleanAudio) }
     var linkVocalBoost by remember(settings.defaultVocalBoost) { mutableStateOf(settings.defaultVocalBoost) }
     var linkHighPrecisionBeam by remember(settings.defaultHighPrecisionBeam) { mutableStateOf(settings.defaultHighPrecisionBeam) }
-    var localCleanAudio by remember(settings.cleanAudio) { mutableStateOf(settings.cleanAudio) }
-    var localVocalBoost by remember(settings.defaultVocalBoost) { mutableStateOf(settings.defaultVocalBoost) }
-    var localHighPrecisionBeam by remember(settings.defaultHighPrecisionBeam) { mutableStateOf(settings.defaultHighPrecisionBeam) }
     LaunchedEffect(jobState.queuedJobs.size) {
         if (jobState.queuedJobs.size <= QueuePaginationHelpers.PAGE_SIZE) {
             visibleQueuedCount = QueuePaginationHelpers.PAGE_SIZE
@@ -2659,74 +2716,91 @@ private fun GeneralTabContent(
                     }
                 }
 
-                val localBeamApplicable = AiModelCatalog.isWhisperBeamSearchApplicable(
-                    asrModelId = settings.transcribeModelId.ifBlank { settings.modelId },
-                    processingEngine = settings.processingEngine,
-                    customModels = customModels,
-                )
-                HomeAudioPreFiltersSection(
-                    cleanAudio = localCleanAudio,
-                    onCleanAudioChange = { localCleanAudio = it },
-                    vocalBoost = localVocalBoost,
-                    onVocalBoostChange = { localVocalBoost = it },
-                    highPrecisionBeam = localHighPrecisionBeam,
-                    onHighPrecisionBeamChange = { localHighPrecisionBeam = it },
-                    beamApplicable = localBeamApplicable,
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
+                if (selectedLocalVideoUri == null) {
                     OutlinedButton(
                         onClick = onPickLocalVideo,
                         enabled = !isRunning,
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp),
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.7f)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Default.FolderOpen,
                             contentDescription = null,
                             tint = SubcolabColors.GpuCyan,
-                            modifier = Modifier.size(17.dp),
+                            modifier = Modifier.size(18.dp),
                         )
-                        Spacer(modifier = Modifier.width(5.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (selectedLocalVideoUri == null) "Choose Media" else "Change",
+                            text = "Choose Media from Device / Drive",
                             color = SubcolabColors.GpuCyan,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             textAlign = TextAlign.Center,
                         )
                     }
-
-                    Button(
-                        onClick = {
-                            onStartLocalVideoJob(localCleanAudio, localVocalBoost, localHighPrecisionBeam)
-                        },
-                        enabled = selectedLocalVideoUri != null && !isRunning,
-                        modifier = Modifier
-                            .weight(1.25f)
-                            .heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SubcolabColors.SagePrimary,
-                            contentColor = Color.White,
-                        ),
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Icon(Icons.Default.ClosedCaption, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = "Generate Subtitles",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                            textAlign = TextAlign.Center,
-                        )
+                        OutlinedButton(
+                            onClick = onPickLocalVideo,
+                            enabled = !isRunning,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.7f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = SubcolabColors.GpuCyan,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Change",
+                                color = SubcolabColors.GpuCyan,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                onStartLocalVideoJob(
+                                    settings.cleanAudio,
+                                    settings.defaultVocalBoost,
+                                    settings.defaultHighPrecisionBeam,
+                                )
+                            },
+                            enabled = !isRunning,
+                            modifier = Modifier
+                                .weight(1.25f)
+                                .heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SubcolabColors.SagePrimary,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Icon(Icons.Default.ClosedCaption, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Generate Subtitles",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
                     }
                 }
             }

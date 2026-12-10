@@ -225,19 +225,45 @@ class HiddenVaultManager(
             }
         }
 
+        // Also archive every subtitle file inside Downloads/SUBCOLAB/<effectiveFolder>/ so the whole folder is hidden
+        val publicFolderEntries = MediaStoreSaver.listDownloadsSubfolderEntries(context, pack.effectiveFolder)
+        val extraPublicFolderSubUris = mutableListOf<String>()
+        publicFolderEntries.forEachIndexed { idx, (entryUri, entryName) ->
+            if (VaultPathSecurity.isSubtitleFileName(entryName)) {
+                extraPublicFolderSubUris.add(entryUri.toString())
+                val lowerName = entryName.lowercase()
+                val alreadyArchived = (lowerName.endsWith(".en.srt") && "en" in vaultSubMap) ||
+                    (lowerName.endsWith(".orig.srt") && "orig" in vaultSubMap)
+                if (!alreadyArchived) {
+                    val safeSubName = VaultPathSecurity.sanitizeVaultFileName("pub_${idx}_$entryName", "pub_$idx.srt")
+                    val destPub = File(itemDir, safeSubName)
+                    if (VaultPathSecurity.isPathStrictlyConfined(itemDir, destPub)) {
+                        runCatching {
+                            copyUriToTargetVerified(entryUri, destPub)
+                            vaultSubMap["pub_${idx}_$entryName"] = destPub.absolutePath
+                        }
+                    }
+                }
+            }
+        }
+
         // 3. Verify copied vault video exists and is non-empty before removing original
         check(destVideoFile.exists() && destVideoFile.length() > 0L) {
             "Vault copy verification failed; original video left untouched."
         }
 
-        // 4. Delete originals (app-private staged copies, SUBCOLAB-owned MediaStore entries, or request system permission)
+        // 4. Delete originals (app-private staged copies, non-vault internal subtitles, SUBCOLAB-owned MediaStore entries, or request system permission)
         val pendingPermissionUris = mutableListOf<Uri>()
         var hadFailure = false
 
         val sharedRoot = AppPrivateStateStore(context).sharedMediaDir.canonicalFile
-        pack.internalVideoPath?.let { path ->
+        listOfNotNull(
+            pack.internalVideoPath,
+            pack.internalEnSrtPath,
+            pack.internalOrigSrtPath,
+        ).distinct().forEach { path ->
             val f = File(path)
-            if (f.exists()) {
+            if (f.exists() && !VaultPathSecurity.isPathStrictlyConfined(vaultRootDir, f)) {
                 val isAppPrivateCopy = runCatching {
                     f.canonicalFile.toPath().startsWith(sharedRoot.toPath()) ||
                         f.canonicalFile.toPath().startsWith(context.filesDir.canonicalFile.toPath())
@@ -250,15 +276,17 @@ class HiddenVaultManager(
             }
         }
 
-        val candidateUris = listOfNotNull(
-            publicVideoUri,
-            pack.enSrtUriString?.takeIf { it.isNotBlank() },
-            pack.enAssUriString?.takeIf { it.isNotBlank() },
-            pack.enVttUriString?.takeIf { it.isNotBlank() },
-            pack.origSrtUriString?.takeIf { it.isNotBlank() },
-            pack.origAssUriString?.takeIf { it.isNotBlank() },
-            pack.origVttUriString?.takeIf { it.isNotBlank() },
-        ).distinct()
+        val candidateUris = (
+            listOfNotNull(
+                publicVideoUri,
+                pack.enSrtUriString?.takeIf { it.isNotBlank() },
+                pack.enAssUriString?.takeIf { it.isNotBlank() },
+                pack.enVttUriString?.takeIf { it.isNotBlank() },
+                pack.origSrtUriString?.takeIf { it.isNotBlank() },
+                pack.origAssUriString?.takeIf { it.isNotBlank() },
+                pack.origVttUriString?.takeIf { it.isNotBlank() },
+            ) + extraPublicFolderSubUris
+            ).distinct()
 
         for (uriStr in candidateUris) {
             val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: continue
@@ -280,6 +308,9 @@ class HiddenVaultManager(
                 }
             }
         }
+
+        // Remove public Downloads/SUBCOLAB/<effectiveFolder>/ once its subtitle files are moved into the vault
+        MediaStoreSaver.deleteSubfolderIfEmpty(pack.effectiveFolder)
 
         val deleteResult = when {
             pendingPermissionUris.isNotEmpty() -> VaultOriginalDeleteResult.NeedsSystemDeletePermission(pendingPermissionUris)
