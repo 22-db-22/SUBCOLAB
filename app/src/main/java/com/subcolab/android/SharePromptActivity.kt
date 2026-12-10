@@ -104,20 +104,20 @@ class SharePromptActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setFinishOnTouchOutside(true)
 
-        val sharedMediaUri = extractSharedMediaUri(intent)
-        val rawInput = if (sharedMediaUri == null) extractSharedText(intent) else ""
-        val cleanUrl = if (sharedMediaUri == null) UrlUnwrapper.extractAndUnwrap(rawInput) else ""
-        val hasValidUrl = sharedMediaUri == null && UrlUnwrapper.isValidVideoUrl(cleanUrl)
+        val sharedMediaUris = extractSharedMediaUris(intent)
+        val rawInput = if (sharedMediaUris.isEmpty()) extractSharedText(intent) else ""
+        val cleanUrl = if (sharedMediaUris.isEmpty()) UrlUnwrapper.extractAndUnwrap(rawInput) else ""
+        val hasValidUrl = sharedMediaUris.isEmpty() && UrlUnwrapper.isValidVideoUrl(cleanUrl)
 
-        if (sharedMediaUri == null && !hasValidUrl) {
+        if (sharedMediaUris.isEmpty() && !hasValidUrl) {
             finish()
             return
         }
 
-        if (sharedMediaUri != null) {
+        sharedMediaUris.forEach { uri ->
             runCatching {
                 contentResolver.takePersistableUriPermission(
-                    sharedMediaUri,
+                    uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION,
                 )
             }
@@ -133,7 +133,8 @@ class SharePromptActivity : ComponentActivity() {
 
             SubcolabTheme(themeMode = settings.themeMode) {
                 val customModels by app.privateStateStore.customModels.collectAsState()
-                if (sharedMediaUri != null) {
+                if (sharedMediaUris.size == 1) {
+                    val sharedMediaUri = sharedMediaUris.first()
                     var statusLabel by remember { mutableStateOf("Inspecting media file...") }
 
                     LaunchedEffect(sharedMediaUri) {
@@ -184,6 +185,59 @@ class SharePromptActivity : ComponentActivity() {
                                 ).show()
                                 finish()
                             }
+                        }
+                    }
+
+                    LocalMediaProbingCard(
+                        label = statusLabel,
+                        onCancel = { finish() },
+                    )
+                } else if (sharedMediaUris.size > 1) {
+                    var statusLabel by remember { mutableStateOf("Importing ${sharedMediaUris.size} shared files...") }
+
+                    LaunchedEffect(sharedMediaUris) {
+                        val result = withContext(Dispatchers.IO) {
+                            val audioUris = mutableListOf<Uri>()
+                            val videoUris = mutableListOf<Uri>()
+                            for (uri in sharedMediaUris) {
+                                val probe = LocalAudioExtractor.inspectLocalMediaUri(this@SharePromptActivity, uri)
+                                if (!probe.hasVideo && probe.hasAudio) {
+                                    audioUris.add(uri)
+                                } else {
+                                    videoUris.add(uri)
+                                }
+                            }
+                            val importedAudio = audioUris.mapNotNull { app.coordinator.importSharedOrLocalAudioTrack(it) }
+                            val importedVideos = app.coordinator.importMultipleLocalVideosToLibrary(videoUris)
+                            importedAudio to importedVideos
+                        }
+                        val (importedAudio, importedVideos) = result
+                        if (importedVideos.isNotEmpty()) {
+                            Toast.makeText(
+                                this@SharePromptActivity,
+                                "Added ${importedVideos.size} videos — ready for batch subtitles",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            startActivity(
+                                MainActivity.createOpenVideosIntent(
+                                    context = this@SharePromptActivity,
+                                    highlightPackId = importedVideos.first().effectiveId,
+                                    preselectPackIds = importedVideos.map { it.effectiveId },
+                                ),
+                            )
+                            finish()
+                        } else if (importedAudio.isNotEmpty()) {
+                            SubcolabApp.rearmFloatingMusicBar()
+                            app.musicController.playTrack(importedAudio.first(), importedAudio)
+                            startActivity(MainActivity.createOpenAudioIntent(this@SharePromptActivity))
+                            finish()
+                        } else {
+                            Toast.makeText(
+                                this@SharePromptActivity,
+                                "Could not import shared media files",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            finish()
                         }
                     }
 
@@ -262,25 +316,42 @@ class SharePromptActivity : ComponentActivity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun extractSharedMediaUri(intent: Intent?): Uri? {
-        if (intent == null) return null
-        return when (intent.action) {
+    private fun extractSharedMediaUris(intent: Intent?): List<Uri> {
+        if (intent == null) return emptyList()
+        val out = LinkedHashSet<Uri>()
+        when (intent.action) {
             Intent.ACTION_SEND -> {
                 if (intent.type != "text/plain") {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                     } else {
                         intent.getParcelableExtra(Intent.EXTRA_STREAM)
                     }
-                } else null
+                    if (single != null) out.add(single)
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                list?.forEach { out.add(it) }
+                intent.clipData?.let { clip ->
+                    for (i in 0 until clip.itemCount) {
+                        clip.getItemAt(i)?.uri?.let { out.add(it) }
+                    }
+                }
             }
             Intent.ACTION_VIEW -> {
                 val data = intent.data
                 val scheme = data?.scheme?.lowercase()
-                if (data != null && (scheme == "content" || scheme == "file")) data else null
+                if (data != null && (scheme == "content" || scheme == "file")) {
+                    out.add(data)
+                }
             }
-            else -> null
         }
+        return out.toList()
     }
 }
 
@@ -811,9 +882,10 @@ private fun ShareOverlayCard(
                             )
                         }
 
+                        val beamApplicable = AiModelCatalog.isFasterWhisperAdapter(transcribeModelId, customModels)
                         ShareOptionSwitchRow(
-                            title = "Clean Audio (Only works in Whisper)",
-                            subtitle = "Noise reduction + loudness boost for Colab Whisper",
+                            title = "Clean Audio",
+                            subtitle = "Noise reduction + loudness normalization (Colab models & Gemini)",
                             checked = cleanAudio,
                             activeTrackColor = SubcolabColors.GpuCyan,
                             onCheckedChange = { cleanAudio = it },
@@ -821,17 +893,22 @@ private fun ShareOverlayCard(
 
                         ShareOptionSwitchRow(
                             title = "Vocal Boost / Cut Music",
-                            subtitle = "Isolates voice frequencies over BGM (runs on-device for Gemini)",
+                            subtitle = "Isolates voice frequencies over BGM (Colab models & Gemini)",
                             checked = vocalBoost,
                             activeTrackColor = SubcolabColors.GpuCyan,
                             onCheckedChange = { vocalBoost = it },
                         )
 
                         ShareOptionSwitchRow(
-                            title = "High-Precision Beam Search (Only works in Whisper)",
-                            subtitle = "Beam width 8 + higher accuracy for Colab Whisper",
+                            title = "High-Precision Beam Search (Whisper models only)",
+                            subtitle = if (beamApplicable) {
+                                "Beam width 8 + higher accuracy for Colab Whisper"
+                            } else {
+                                "Disabled — ${asrRecipe?.displayName ?: transcribeModelId} is not Whisper"
+                            },
                             checked = highPrecisionBeam,
                             activeTrackColor = SubcolabColors.SubtitleYellow,
+                            enabled = beamApplicable,
                             onCheckedChange = { highPrecisionBeam = it },
                         )
 
@@ -1168,12 +1245,13 @@ private fun ShareOptionSwitchRow(
     subtitle: String,
     checked: Boolean,
     activeTrackColor: Color,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .then(if (enabled) Modifier.clickable { onCheckedChange(!checked) } else Modifier)
             .padding(vertical = 1.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -1183,7 +1261,7 @@ private fun ShareOptionSwitchRow(
                 text = title,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
-                color = SubcolabColors.TextPrimary,
+                color = if (enabled) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1197,6 +1275,7 @@ private fun ShareOptionSwitchRow(
         }
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = onCheckedChange,
             modifier = Modifier.scale(0.84f),
             colors = SwitchDefaults.colors(checkedTrackColor = activeTrackColor),

@@ -64,6 +64,11 @@ class SettingsRepository(private val context: Context) {
             defaultSourceLang = raw.defaultSourceLang.ifBlank { "auto" },
             defaultVideoMaxHeight = validHeight,
             playerSeekStepSec = validSeekStep,
+            nonYoutubeStreamCount = when (raw.nonYoutubeStreamCount) {
+                4 -> 4
+                6 -> 6
+                else -> 8
+            },
         )
     }
 

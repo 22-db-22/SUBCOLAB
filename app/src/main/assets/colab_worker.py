@@ -12,6 +12,8 @@ import ctypes
 import fnmatch
 import gc
 import glob
+import importlib
+import importlib.metadata
 import json
 import os
 import re
@@ -20,9 +22,11 @@ import signal
 import site
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
+import traceback
 
 VIDEO_URL        = os.environ.get("SUBCOLAB_VIDEO_URL", "").strip()
 SOURCE_LANG      = os.environ.get("SUBCOLAB_SOURCE_LANG", "auto").strip() or "auto"
@@ -71,6 +75,17 @@ DESKTOP_UA     = (
 
 def _default_asr_recipe(model_id: str) -> dict:
     low = (model_id or "").lower()
+    if "qwen3_asr" in low or "qwen3-asr" in low or "qwen3asr" in low:
+        return {
+            "id": model_id,
+            "repoId": model_id,
+            "adapterType": "QWEN3_ASR",
+            "isJapaneseOnly": False,
+            "asrOnlyRequiresTranslator": True,
+            "preferredTranslatorId": "tencent/Hy-MT3-1.8B",
+            "torchDtype": "float16",
+            "pipPackages": ["qwen-asr", "transformers", "accelerate", "hf_transfer"],
+        }
     if "haas" in low:
         return {
             "id": model_id,
@@ -78,6 +93,7 @@ def _default_asr_recipe(model_id: str) -> dict:
             "adapterType": "HAAS_ASR",
             "isJapaneseOnly": True,
             "asrOnlyRequiresTranslator": True,
+            "preferredTranslatorId": "cyberagent/CAT-Translate-3.3b",
             "torchDtype": "float32",
             "pipPackages": ["haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git"],
         }
@@ -88,6 +104,7 @@ def _default_asr_recipe(model_id: str) -> dict:
             "adapterType": "HF_ASR_PIPELINE",
             "isJapaneseOnly": False,
             "asrOnlyRequiresTranslator": True,
+            "preferredTranslatorId": "tencent/Hy-MT3-1.8B" if ("-ko" in low or "_ko" in low or "korean" in low) else None,
             "torchDtype": "float16",
             "pipPackages": ["transformers", "accelerate"],
         }
@@ -108,6 +125,32 @@ def _default_translate_recipe(model_id: str) -> dict:
         return {"id": "built-in", "repoId": "built-in", "adapterType": "BUILT_IN_TRANSLATE"}
     if "gemini" in low:
         return {"id": model_id, "repoId": model_id, "adapterType": "GEMINI_TEXT_TRANSLATE"}
+    if "gguf" in low or "sugoi" in low:
+        return {
+            "id": model_id,
+            "repoId": model_id,
+            "adapterType": "LLAMA_CPP_GGUF",
+            "ggufFilename": "*Q4_K_M*.gguf",
+            "pipPackages": ["llama-cpp-python", "huggingface_hub"],
+            "promptTemplate": (
+                "Translate the following line into natural English cleanly without commentary.\n\nSource: {source_text}\nEnglish:"
+                if ("hy-mt" in low or "hy_mt" in low or "hymt" in low)
+                else "Translate the following Japanese text to natural English cleanly without commentary.\n\nJapanese: {source_text}\nEnglish:"
+            ),
+        }
+    if "hy-mt" in low or "hy_mt" in low or "hymt" in low:
+        return {
+            "id": model_id,
+            "repoId": model_id,
+            "adapterType": "HY_MT3",
+            "torchDtype": "float16",
+            "pipPackages": ["transformers", "accelerate", "sentencepiece"],
+            "promptTemplate": (
+                "Translate the following {source_lang} subtitle line into natural spoken English. "
+                "Preserve slang, interjections, and conversational tone without commentary.\n\n"
+                "{context_block}Line:\n{source_text}"
+            ),
+        }
     if "cat-translate" in low:
         return {
             "id": model_id,
@@ -116,15 +159,6 @@ def _default_translate_recipe(model_id: str) -> dict:
             "torchDtype": "float16",
             "pipPackages": ["transformers", "accelerate"],
             "promptTemplate": "Translate the following Japanese text into English.\n\n{source_text}",
-        }
-    if "gguf" in low or "sugoi" in low:
-        return {
-            "id": model_id,
-            "repoId": model_id,
-            "adapterType": "LLAMA_CPP_GGUF",
-            "ggufFilename": "*Q4_K_M*.gguf",
-            "pipPackages": ["llama-cpp-python", "huggingface_hub"],
-            "promptTemplate": "Translate the following Japanese text to natural English cleanly without commentary.\n\nJapanese: {source_text}\nEnglish:",
         }
     if "nllb" in low or "opus-mt" in low:
         return {
@@ -165,10 +199,17 @@ def _load_model_recipes():
             pass
 
     if asr_rec.get("asrOnlyRequiresTranslator") and trans_rec.get("adapterType") == "BUILT_IN_TRANSLATE":
-        if asr_rec.get("isJapaneseOnly"):
+        pref = (asr_rec.get("preferredTranslatorId") or "").strip()
+        if pref:
+            trans_rec = _default_translate_recipe(pref)
+        elif asr_rec.get("isJapaneseOnly"):
             trans_rec = _default_translate_recipe("cyberagent/CAT-Translate-3.3b")
         else:
-            trans_rec = _default_translate_recipe("facebook/nllb-200-distilled-600M")
+            asr_low = str(asr_rec.get("repoId") or asr_rec.get("id") or "").lower()
+            if "qwen3" in asr_low or "-ko" in asr_low or "_ko" in asr_low or "korean" in asr_low:
+                trans_rec = _default_translate_recipe("tencent/Hy-MT3-1.8B")
+            else:
+                trans_rec = _default_translate_recipe("facebook/nllb-200-distilled-600M")
     return asr_rec, trans_rec
 
 LANG_ALIASES = {
@@ -581,14 +622,65 @@ def _wait_for_prefetch_if_running(wait_for: str = "model", max_wait_sec: float =
     return stalled
 
 
-def _install_python_packages(pkgs, label: str, extra_args=None) -> None:
-    if not pkgs:
-        return
+_STALE_ML_MODULE_PREFIXES = (
+    "packaging",
+    "huggingface_hub",
+    "transformers",
+    "tokenizers",
+    "accelerate",
+    "safetensors",
+    "peft",
+    "nemo",
+    "haas_asr",
+    "llama_cpp",
+    "faster_whisper",
+    "ctranslate2",
+)
+
+
+def _purge_python_import_caches() -> None:
+    importlib.invalidate_caches()
+    for mod_name in list(sys.modules.keys()):
+        if any(mod_name == p or mod_name.startswith(p + ".") for p in _STALE_ML_MODULE_PREFIXES):
+            sys.modules.pop(mod_name, None)
+
+
+def _build_torch_constraints_file(requested_pkgs):
+    req_names = set()
+    for p in (requested_pkgs or []):
+        base = re.split(r"[<>=!~;\[\s@]", str(p).strip(), maxsplit=1)[0].lower().replace("_", "-")
+        if base:
+            req_names.add(base)
+    lines = []
+    for pkg_name in ("torch", "torchaudio", "torchvision"):
+        if pkg_name in req_names:
+            continue
+        try:
+            ver = importlib.metadata.version(pkg_name)
+            if ver:
+                lines.append(f"{pkg_name}=={ver}")
+        except Exception:
+            pass
+    if not lines:
+        return None
+    try:
+        fd, path = tempfile.mkstemp(prefix="subcolab_constraints_", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        return path
+    except OSError:
+        return None
+
+
+def _run_pip_install_cmd(pkgs, label: str, extra_args=None, constraint_path=None):
     uv_bin = shutil.which("uv")
     extra = list(extra_args or [])
+    if constraint_path:
+        extra.extend(["-c", constraint_path])
     installed = False
+    tail = ""
     if uv_bin:
-        rc, _ = _run_with_progress(
+        rc, tail = _run_with_progress(
             [uv_bin, "pip", "install", "--system", "-q", *extra, *pkgs],
             label,
         )
@@ -598,8 +690,67 @@ def _install_python_packages(pkgs, label: str, extra_args=None) -> None:
             [sys.executable, "-m", "pip", "install", "-q", *extra, *pkgs],
             f"{label} (pip)",
         )
-        if rc != 0:
+        installed = (rc == 0)
+    return installed, tail
+
+
+def _install_python_packages(pkgs, label: str, extra_args=None) -> None:
+    if not pkgs:
+        return
+    extra = list(extra_args or [])
+    skip_constraints = ("--no-deps" in extra)
+    constraint_path = None if skip_constraints else _build_torch_constraints_file(pkgs)
+    try:
+        installed, tail = _run_pip_install_cmd(pkgs, label, extra_args=extra, constraint_path=constraint_path)
+        if not installed and constraint_path:
+            status(f"{label}: Retrying install without torch constraints...")
+            installed, tail = _run_pip_install_cmd(pkgs, label, extra_args=extra, constraint_path=None)
+        if not installed:
             raise RuntimeError(f"Package installation failed for {pkgs}:\n{tail}")
+    finally:
+        if constraint_path and os.path.isfile(constraint_path):
+            try:
+                os.remove(constraint_path)
+            except OSError:
+                pass
+        _purge_python_import_caches()
+
+
+def _self_heal_ml_call(fn, label: str):
+    try:
+        return fn()
+    except (ImportError, ModuleNotFoundError) as imp_err:
+        err_msg = str(imp_err or "")
+        is_packaging_err = (
+            "_TrimmedRelease" in err_msg
+            or "packaging.version" in err_msg
+            or (isinstance(imp_err, ModuleNotFoundError) and (getattr(imp_err, "name", "") or "").startswith("packaging"))
+        )
+        if is_packaging_err:
+            status(f"{label}: Repairing stale 'packaging' in Colab kernel (packaging>=24.1) & retrying...")
+            _install_python_packages(
+                ["packaging>=24.1"],
+                f"{label}: Repairing packaging>=24.1",
+                extra_args=["--force-reinstall", "--no-deps"],
+            )
+            _purge_python_import_caches()
+            return fn()
+        if isinstance(imp_err, ModuleNotFoundError) and getattr(imp_err, "name", None):
+            mod_root = str(imp_err.name).split(".", 1)[0].strip()
+            pkg_map = {
+                "llama_cpp": "llama-cpp-python",
+                "huggingface_hub": "huggingface_hub",
+                "hf_transfer": "hf_transfer",
+                "haas_asr": "haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git",
+                "faster_whisper": "faster-whisper",
+            }
+            pkg = pkg_map.get(mod_root, mod_root.replace("_", "-"))
+            if pkg:
+                status(f"{label}: Missing module '{mod_root}', installing {pkg} & retrying...")
+                _install_python_packages([pkg], f"{label}: Installing {pkg}")
+                _purge_python_import_caches()
+                return fn()
+        raise
 
 
 def ensure_packages() -> None:
@@ -611,6 +762,18 @@ def ensure_packages() -> None:
         _wait_for_prefetch_if_running(wait_for="packages", max_wait_sec=45.0)
     need_ytdlp = COLAB_CHUNK_STREAM or ((not SKIP_COLAB_YT) and (not STREAMING_QUEUE) and (not os.environ.get("SUBCOLAB_LOCAL_AUDIO", "").strip()))
     status("Step 1/4: Checking Colab Python packages...")
+
+    try:
+        import packaging.version as _pv
+        if not hasattr(_pv, "_TrimmedRelease"):
+            raise ImportError("_TrimmedRelease missing from packaging.version")
+    except Exception:
+        status("Step 1/4: Upgrading packaging>=24.1 for Python 3.13 / transformers compatibility...")
+        _install_python_packages(
+            ["packaging>=24.1"],
+            "Step 1/4: Upgrading packaging>=24.1",
+            extra_args=["--force-reinstall", "--no-deps"],
+        )
 
     _ensure_ffmpeg()
     if need_ytdlp:
@@ -665,7 +828,32 @@ def ensure_packages() -> None:
         try:
             import hf_transfer  # noqa: F401
         except Exception:
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "hf_transfer"], capture_output=True)
+            try:
+                _install_python_packages(["hf_transfer"], "Step 1/4: Installing hf_transfer")
+            except Exception:
+                pass
+
+    elif asr_adapter == "QWEN3_ASR":
+        need_pkgs = []
+        for mod, pkg in (
+            ("qwen_asr", "qwen-asr"),
+            ("transformers", "transformers"),
+            ("accelerate", "accelerate"),
+            ("hf_transfer", "hf_transfer"),
+        ):
+            try:
+                __import__(mod)
+            except Exception:
+                need_pkgs.append(pkg)
+        for p in (asr_recipe.get("pipPackages") or []):
+            if p and "vllm" not in p.lower() and p not in need_pkgs:
+                base_mod = p.split("==")[0].split(">=")[0].strip().replace("-", "_")
+                try:
+                    __import__(base_mod)
+                except Exception:
+                    need_pkgs.append(p)
+        if need_pkgs:
+            _install_python_packages(need_pkgs, "Step 1/4: Installing Qwen3-ASR packages")
 
     elif asr_adapter == "HF_ASR_PIPELINE":
         need_pkgs = []
@@ -682,7 +870,7 @@ def ensure_packages() -> None:
 
     # 2. Additional Translator packages
     trans_missing = []
-    if trans_adapter in ("CAT_TRANSLATE", "HF_CAUSAL_MT"):
+    if trans_adapter in ("CAT_TRANSLATE", "HY_MT3", "HF_CAUSAL_MT"):
         for mod, pkg in (("transformers", "transformers"), ("accelerate", "accelerate"), ("sentencepiece", "sentencepiece")):
             try:
                 __import__(mod)
@@ -732,13 +920,18 @@ def ensure_packages() -> None:
     if trans_missing:
         _install_python_packages(trans_missing, f"Step 1/4: Installing {trans_adapter} packages")
 
-    # 3. Offline Romaji package when local uncensored music/lyrics transliteration is requested
-    if EMIT_TRANSLIT and not ALLOW_GTX_FALLBACK:
-        try:
-            import pykakasi  # noqa: F401
-        except Exception:
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pykakasi"], capture_output=True)
+    # 3. Offline Romaji / Korean Romanizer packages when transliteration is requested
+    if EMIT_TRANSLIT and (not ALLOW_GTX_FALLBACK or normalize_language(SOURCE_LANG) in ("ko", "ja")):
+        for mod, pkg in (("pykakasi", "pykakasi"), ("korean_romanizer", "korean-romanizer")):
+            try:
+                __import__(mod)
+            except Exception:
+                try:
+                    _install_python_packages([pkg], f"Step 1/4: Installing {pkg}")
+                except Exception:
+                    pass
 
+    _purge_python_import_caches()
     status("Step 1/4: Colab packages ready.")
 
 
@@ -833,7 +1026,29 @@ def _romanize_single(text: str, source_lang: str = "auto") -> str:
 
 
 def _romanize_cues_local_offline(texts, source_lang: str = "auto"):
-    has_ja = (source_lang or "").lower() in ("ja", "jp", "japanese") or any(
+    low_lang = (source_lang or "").strip().lower()
+    has_ko = low_lang in ("ko", "kr", "korean") or any(
+        any(
+            "\uac00" <= ch <= "\ud7a3" or "\u1100" <= ch <= "\u11ff" or "\u3130" <= ch <= "\u318f"
+            for ch in t
+        )
+        for t in texts
+    )
+    if has_ko:
+        try:
+            from korean_romanizer.romanizer import Romanizer
+            out = []
+            for line in texts:
+                if not line or not any(ord(c) > 127 for c in line):
+                    out.append(line)
+                    continue
+                rom = re.sub(r"\s+", " ", Romanizer(line).romanize() or "").strip()
+                out.append(rom or line)
+            return out
+        except Exception:
+            pass
+
+    has_ja = low_lang in ("ja", "jp", "japanese") or any(
         any("\u3040" <= ch <= "\u30ff" or "\u4e00" <= ch <= "\u9fff" for ch in t)
         for t in texts
     )
@@ -1311,7 +1526,14 @@ def extract_clean_wav(raw_path: str, wav_path: str, quiet: bool = False) -> None
         status("Converting & syncing audio to 16 kHz mono WAV...")
     t_ff = time.time()
     filter_parts = ["aresample=async=1:first_pts=0"]
-    if VOCAL_BOOST:
+    if VOCAL_BOOST and CLEAN_AUDIO:
+        filter_parts.extend([
+            "highpass=f=120",
+            "lowpass=f=7500",
+            "afftdn=nf=-25",
+            "dynaudnorm=f=150:g=15",
+        ])
+    elif VOCAL_BOOST:
         filter_parts.extend([
             "highpass=f=120",
             "lowpass=f=7500",
@@ -1513,6 +1735,13 @@ def _has_cached_model_weights(model_id: str) -> bool:
 
 
 def _load_faster_whisper_model(device: str, compute_type: str):
+    return _self_heal_ml_call(
+        lambda: _load_faster_whisper_model_inner(device, compute_type),
+        f"faster-whisper {MODEL_ID}",
+    )
+
+
+def _load_faster_whisper_model_inner(device: str, compute_type: str):
     import importlib.util
     from faster_whisper import WhisperModel
 
@@ -1524,16 +1753,8 @@ def _load_faster_whisper_model(device: str, compute_type: str):
         status(f"Step 4/4: Reusing warm {MODEL_ID} model already in VRAM (0.0s)")
         return model_store[cache_key]
 
-    # Evict other cached models to prevent GPU VRAM exhaustion
-    if model_store:
-        model_store.clear()
-        gc.collect()
-        try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+    # Offload cached PyTorch models to CPU first; evict only if VRAM remains insufficient
+    _evict_cached_models_for_vram(min_free_gb=3.5, keep_keys=(cache_key,))
 
     use_local_only = _has_cached_model_weights(MODEL_ID)
     has_hf_transfer = (not prefetch_stalled) and (importlib.util.find_spec("hf_transfer") is not None)
@@ -2116,22 +2337,71 @@ def stream_queue_faster_whisper(device: str, compute_type: str) -> int:
     return state["en_cue_idx"]
 
 
-def _evict_cached_models_for_vram(min_free_gb: float = 10.5) -> None:
+def _move_cached_entry_to_device(entry, target_device: str) -> bool:
+    """Moves cached PyTorch model / tuple (tok, model) / Qwen3ASRModel / HF pipeline cleanly."""
+    moved = False
+    try:
+        if isinstance(entry, tuple) and len(entry) >= 2:
+            mdl = entry[1]
+            if hasattr(mdl, "to"):
+                mdl.to(target_device)
+                moved = True
+        elif hasattr(entry, "model") and hasattr(entry.model, "to"):
+            entry.model.to(target_device)
+            if hasattr(entry, "device") and not isinstance(entry.device, (int, str)):
+                try:
+                    import torch
+                    entry.device = torch.device(target_device)
+                except Exception:
+                    pass
+            moved = True
+        elif hasattr(entry, "to"):
+            entry.to(target_device)
+            moved = True
+    except Exception:
+        return False
+    return moved
+
+
+def _evict_cached_models_for_vram(min_free_gb: float = 10.5, keep_keys=()) -> None:
     model_store = globals().setdefault("_SUBCOLAB_MODEL_CACHE", {})
+    keep_set = set(keep_keys or ())
     try:
         import torch
         if not torch.cuda.is_available():
             return
+
+        # Step 1: Move non-active PyTorch models to CPU RAM cleanly instead of destroying cache
+        offloaded_any = False
+        for k, entry in list(model_store.items()):
+            if k in keep_set:
+                continue
+            if _move_cached_entry_to_device(entry, "cpu"):
+                offloaded_any = True
+        if offloaded_any:
+            gc.collect()
+            torch.cuda.empty_cache()
+
         free_bytes, _total_bytes = torch.cuda.mem_get_info(0)
         free_gb = free_bytes / float(1024 ** 3)
         if free_gb >= min_free_gb:
             return
-        status(f"Free T4 VRAM {free_gb:.1f} GB < {min_free_gb:.1f} GB — unloading previous model from GPU...")
-        model_store.clear()
-        gc.collect()
-        torch.cuda.empty_cache()
+
+        # Step 2: Drop oldest non-kept entries (including CTranslate2 or CPU-cached weights) if still short
+        status(f"Free T4 VRAM {free_gb:.1f} GB < {min_free_gb:.1f} GB — unloading inactive cached models...")
+        for k in list(model_store.keys()):
+            if k in keep_set:
+                continue
+            model_store.pop(k, None)
+            gc.collect()
+            torch.cuda.empty_cache()
+            free_bytes, _ = torch.cuda.mem_get_info(0)
+            if (free_bytes / float(1024 ** 3)) >= min_free_gb:
+                break
     except Exception:
-        model_store.clear()
+        for k in list(model_store.keys()):
+            if k not in keep_set:
+                model_store.pop(k, None)
         gc.collect()
 
 
@@ -2296,26 +2566,28 @@ def _transcribe_with_haas_asr(audio_arr, device: str, asr_recipe: dict):
     cache_key = ("HAAS_ASR", repo_id, device)
     asr_model = model_store.get(cache_key)
     if asr_model is None:
-        model_store.clear()
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        _evict_cached_models_for_vram(min_free_gb=3.5, keep_keys=(cache_key,))
 
-        loaded = None
-        try:
-            import nemo.collections.asr as nemo_asr
-            loaded = nemo_asr.models.ASRModel.from_pretrained(repo_id)
-        except Exception as nemo_err:
+        def _load_haas():
             try:
-                import haas_asr
-                if hasattr(haas_asr, "load_model"):
-                    loaded = haas_asr.load_model(repo_id)
-                elif hasattr(haas_asr, "HaasASR"):
-                    loaded = haas_asr.HaasASR.from_pretrained(repo_id)
-                else:
+                import nemo.collections.asr as nemo_asr
+                return nemo_asr.models.ASRModel.from_pretrained(repo_id)
+            except ImportError:
+                raise
+            except Exception as nemo_err:
+                try:
+                    import haas_asr
+                    if hasattr(haas_asr, "load_model"):
+                        return haas_asr.load_model(repo_id)
+                    if hasattr(haas_asr, "HaasASR"):
+                        return haas_asr.HaasASR.from_pretrained(repo_id)
                     raise RuntimeError(f"Unsupported haas_asr module API; NeMo error: {nemo_err}")
-            except Exception as haas_err:
-                raise RuntimeError(f"Failed loading Haas-ASR ({repo_id}): {haas_err}") from haas_err
+                except ImportError:
+                    raise
+                except Exception as haas_err:
+                    raise RuntimeError(f"Failed loading Haas-ASR ({repo_id}): {haas_err}") from haas_err
+
+        loaded = _self_heal_ml_call(_load_haas, f"Haas-ASR ({repo_id})")
 
         # CRITICAL: Haas-ja-v1.0 requires strict float32 (~2.5 GB VRAM)
         if hasattr(loaded, "float"):
@@ -2327,6 +2599,11 @@ def _transcribe_with_haas_asr(audio_arr, device: str, asr_recipe: dict):
         model_store[cache_key] = loaded
         asr_model = loaded
         status(f"Step 4/4: Haas-ja-v1.0 loaded ({device}, float32).")
+    else:
+        if device == "cuda" and hasattr(asr_model, "to"):
+            _evict_cached_models_for_vram(min_free_gb=3.5, keep_keys=(cache_key,))
+            asr_model.to("cuda")
+        status(f"Step 4/4: Reusing warm Haas-ja-v1.0 from cache.")
 
     emit_line("@@SUBCOLAB_ORIG_LANG@@ ja")
     sr = 16000
@@ -2394,54 +2671,292 @@ def _transcribe_with_haas_asr(audio_arr, device: str, asr_recipe: dict):
                     pass
     finally:
         shutil.rmtree(seg_dir, ignore_errors=True)
+        _move_cached_entry_to_device(asr_model, "cpu")
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     return "ja", orig_cues
 
 
+def _split_text_to_proportional_cues(s_sec: float, e_sec: float, text: str):
+    """Splits long ASR text at sentence/clause punctuation proportionally across [s_sec, e_sec]."""
+    cleaned = clean_text(text, require_ascii=False)
+    if not cleaned:
+        return []
+    dur = max(0.35, e_sec - s_sec)
+    if dur <= 4.8 and len(cleaned) <= 52:
+        return [(s_sec, e_sec, cleaned)]
+
+    raw_parts = [p.strip() for p in re.split(r"(?<=[.!?。？！,…])\s+", cleaned) if p.strip()]
+    if len(raw_parts) <= 1 and len(cleaned) > 64:
+        # Word-level split into ~32-44 char subtitle lines
+        words = cleaned.split()
+        raw_parts = []
+        buf = []
+        cur_len = 0
+        for w in words:
+            if cur_len + len(w) + (1 if buf else 0) > 42 and buf:
+                raw_parts.append(" ".join(buf))
+                buf = [w]
+                cur_len = len(w)
+            else:
+                buf.append(w)
+                cur_len += len(w) + (1 if len(buf) > 1 else 0)
+        if buf:
+            raw_parts.append(" ".join(buf))
+
+    if len(raw_parts) <= 1:
+        return [(s_sec, e_sec, cleaned)]
+
+    total_chars = max(1, sum(len(p) for p in raw_parts))
+    out = []
+    cur_t = s_sec
+    for idx, part in enumerate(raw_parts):
+        frac = len(part) / float(total_chars)
+        nxt_t = e_sec if idx == len(raw_parts) - 1 else min(e_sec, cur_t + max(0.45, dur * frac))
+        if nxt_t - cur_t < 0.35 and idx == len(raw_parts) - 1 and out:
+            prev_s, _, prev_txt = out[-1]
+            out[-1] = (prev_s, e_sec, f"{prev_txt} {part}".strip())
+        else:
+            out.append((cur_t, nxt_t, part))
+            cur_t = nxt_t
+    return out
+
+
+def _qwen3_language_hint_name(code: str, recipe: dict) -> str:
+    low_code = (code or "").strip().lower()
+    repo_low = (recipe.get("repoId") or "").lower()
+    if low_code in ("ko", "kr", "korean") or "_ko" in repo_low or "-ko" in repo_low:
+        return "Korean"
+    mapping = {
+        "ja": "Japanese",
+        "zh": "Chinese",
+        "en": "English",
+        "es": "Spanish",
+        "fr": "French",
+        "de": "German",
+        "yue": "Cantonese",
+    }
+    return mapping.get(low_code)
+
+
+def _transcribe_with_qwen3_asr(audio_arr, device: str, asr_recipe: dict):
+    import wave
+    import numpy as np
+    import torch
+
+    repo_id = (asr_recipe.get("repoId") or "TeamUNIVA/qwen3_asr_1.7b_ko").strip()
+    dtype = torch.float16 if (device == "cuda" and (asr_recipe.get("torchDtype") or "float16").lower() != "float32") else torch.float32
+    model_store = globals().setdefault("_SUBCOLAB_MODEL_CACHE", {})
+    cache_key = ("QWEN3_ASR", repo_id)
+
+    status(f"Step 4/4: Loading Qwen3-ASR ({repo_id})...")
+    qwen_model = model_store.get(cache_key)
+    if qwen_model is None:
+        _evict_cached_models_for_vram(min_free_gb=4.5, keep_keys=(cache_key,))
+
+        def _load_qwen3():
+            from qwen_asr import Qwen3ASRModel
+            return Qwen3ASRModel.from_pretrained(
+                repo_id,
+                dtype=dtype,
+                device_map="cuda:0" if device == "cuda" else "cpu",
+            )
+
+        qwen_model = _self_heal_ml_call(_load_qwen3, f"Qwen3-ASR ({repo_id})")
+        model_store[cache_key] = qwen_model
+        status(f"Step 4/4: Qwen3-ASR {repo_id} loaded ({device}).")
+    else:
+        _evict_cached_models_for_vram(min_free_gb=4.2, keep_keys=(cache_key,))
+        if device == "cuda":
+            _move_cached_entry_to_device(qwen_model, "cuda")
+        status(f"Step 4/4: Reusing warm Qwen3-ASR ({repo_id}) from cache.")
+
+    lang_code = normalize_language(SOURCE_LANG, valid_codes=None)
+    lang_name = _qwen3_language_hint_name(lang_code or "", asr_recipe)
+    align_lang_name = lang_name or "Korean"
+    emit_lang = lang_code or ("ko" if ("ko" in repo_id.lower()) else "auto")
+    emit_line(f"@@SUBCOLAB_ORIG_LANG@@ {emit_lang}")
+
+    # Optional Qwen3 ForcedAligner for sharper noisy-TV cue boundaries when VRAM >= 2.2 GB
+    aligner = None
+    aligner_key = ("QWEN3_ALIGNER", "Qwen/Qwen3-ForcedAligner-0.6B")
+    if device == "cuda":
+        cached_aligner = model_store.get(aligner_key)
+        try:
+            free_b, _ = torch.cuda.mem_get_info(0)
+            free_gb = free_b / float(1024 ** 3)
+            if cached_aligner is not None and free_gb >= 1.8:
+                _move_cached_entry_to_device(cached_aligner, "cuda")
+                aligner = cached_aligner
+            elif cached_aligner is None and free_gb >= 2.5:
+                from qwen_asr import Qwen3ForcedAligner
+                status("Step 4/4: Loading Qwen3-ForcedAligner-0.6B for word timestamps...")
+                aligner = Qwen3ForcedAligner.from_pretrained(
+                    "Qwen/Qwen3-ForcedAligner-0.6B",
+                    dtype=dtype,
+                    device_map="cuda:0",
+                )
+                model_store[aligner_key] = aligner
+        except Exception:
+            aligner = None
+
+    sr = 16000
+    segments = _detect_speech_segments(audio_arr, sr=sr, min_seg_sec=0.45, max_seg_sec=28.0)
+    seg_dir = os.path.join(WORKDIR, "qwen3_segs")
+    os.makedirs(seg_dir, exist_ok=True)
+    orig_cues = []
+    hangul_hits = 0
+
+    try:
+        total_segs = len(segments)
+        for idx, (s_sec, e_sec) in enumerate(segments):
+            if abort_requested():
+                break
+            if RESUME_SEC > 0.0 and e_sec <= RESUME_SEC + 0.25:
+                continue
+            s0 = max(0, int(round(s_sec * sr)))
+            s1 = min(len(audio_arr), int(round(e_sec * sr)))
+            seg_pcm = (np.clip(audio_arr[s0:s1], -1.0, 1.0) * 32767.0).astype("<i2")
+            if len(seg_pcm) < 3200:
+                continue
+            wpath = os.path.join(seg_dir, f"qseg_{idx:04d}.wav")
+            with wave.open(wpath, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(seg_pcm.tobytes())
+
+            try:
+                status(f"Qwen3-ASR transcribing segment {idx + 1}/{total_segs}...")
+                with torch.no_grad():
+                    results = qwen_model.transcribe(audio=wpath, language=lang_name)
+                if not results:
+                    continue
+                first = results[0] if isinstance(results, (list, tuple)) else results
+                raw_txt = getattr(first, "text", None) or (first.get("text") if isinstance(first, dict) else str(first))
+                txt = clean_text(raw_txt or "", require_ascii=False)
+                if not txt:
+                    continue
+                if any("\uac00" <= c <= "\ud7a3" for c in txt):
+                    hangul_hits += 1
+
+                used_aligner = False
+                if aligner is not None and (e_sec - s_sec) > 4.5:
+                    try:
+                        with torch.no_grad():
+                            aligned = aligner.align(audio=wpath, text=txt, language=align_lang_name)
+                        tokens = aligned[0] if (isinstance(aligned, (list, tuple)) and aligned) else aligned
+                        if tokens and hasattr(tokens[0], "start_time"):
+                            # Group words into readable <= 4.5s / <= 42 char subtitle lines
+                            cur_s = None
+                            cur_e = None
+                            buf = []
+                            for tok_item in tokens:
+                                w_txt = str(getattr(tok_item, "text", "") or "").strip()
+                                if not w_txt:
+                                    continue
+                                w_s = s_sec + float(getattr(tok_item, "start_time", 0.0) or 0.0)
+                                w_e = s_sec + float(getattr(tok_item, "end_time", w_s) or w_s)
+                                if cur_s is None:
+                                    cur_s = w_s
+                                buf.append(w_txt)
+                                cur_e = max(w_e, cur_s + 0.35)
+                                joined = " ".join(buf)
+                                if (cur_e - cur_s >= 4.2 or len(joined) >= 40 or w_txt.endswith((".", "?", "!", "。", "？", "！"))):
+                                    adj_s = max(RESUME_SEC, cur_s) if RESUME_SEC > 0.0 else cur_s
+                                    if cur_e > adj_s + 0.15:
+                                        orig_cues.append((adj_s, min(e_sec, cur_e), joined))
+                                    cur_s = None
+                                    cur_e = None
+                                    buf = []
+                            if buf and cur_s is not None:
+                                adj_s = max(RESUME_SEC, cur_s) if RESUME_SEC > 0.0 else cur_s
+                                orig_cues.append((adj_s, min(e_sec, max(cur_e or e_sec, adj_s + 0.35)), " ".join(buf)))
+                            used_aligner = True
+                    except Exception:
+                        used_aligner = False
+
+                if not used_aligner:
+                    eff_s = max(RESUME_SEC, s_sec) if RESUME_SEC > 0.0 else s_sec
+                    orig_cues.extend(_split_text_to_proportional_cues(eff_s, e_sec, txt))
+            finally:
+                try:
+                    os.remove(wpath)
+                except OSError:
+                    pass
+    finally:
+        shutil.rmtree(seg_dir, ignore_errors=True)
+        # Keep Qwen3-ASR / aligner warm in CPU RAM so translator gets full T4 VRAM immediately
+        _move_cached_entry_to_device(qwen_model, "cpu")
+        if aligner is not None:
+            _move_cached_entry_to_device(aligner, "cpu")
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    final_lang = "ko" if (hangul_hits > 0 or emit_lang == "ko") else emit_lang
+    return final_lang, orig_cues
+
+
 def _transcribe_with_hf_pipeline(audio_arr, device: str, asr_recipe: dict):
     import torch
-    from transformers import pipeline
 
     repo_id = (asr_recipe.get("repoId") or "").strip()
     dtype_str = (asr_recipe.get("torchDtype") or "float16").lower()
     dtype = torch.float32 if (device != "cuda" or dtype_str == "float32") else torch.float16
     status(f"Step 4/4: Loading HuggingFace ASR pipeline ({repo_id}, {dtype_str})...")
-    _evict_cached_models_for_vram(min_free_gb=4.0)
 
     model_store = globals().setdefault("_SUBCOLAB_MODEL_CACHE", {})
     cache_key = ("HF_ASR", repo_id, str(dtype), device)
     pipe = model_store.get(cache_key)
     if pipe is None:
-        model_store.clear()
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        pipe = pipeline(
-            "automatic-speech-recognition",
-            model=repo_id,
-            torch_dtype=dtype,
-            device=0 if device == "cuda" else -1,
-        )
+        _evict_cached_models_for_vram(min_free_gb=4.0, keep_keys=(cache_key,))
+
+        def _load_hf_asr_pipe():
+            from transformers import pipeline
+            return pipeline(
+                "automatic-speech-recognition",
+                model=repo_id,
+                torch_dtype=dtype,
+                device=0 if device == "cuda" else -1,
+            )
+
+        pipe = _self_heal_ml_call(_load_hf_asr_pipe, f"HuggingFace ASR ({repo_id})")
         model_store[cache_key] = pipe
+    else:
+        _evict_cached_models_for_vram(min_free_gb=3.8, keep_keys=(cache_key,))
+        if device == "cuda":
+            _move_cached_entry_to_device(pipe, "cuda")
+        status(f"Step 4/4: Reusing warm HF ASR pipeline ({repo_id}) from cache.")
 
     lang_hint = normalize_language(SOURCE_LANG, valid_codes=None)
-    emit_line(f"@@SUBCOLAB_ORIG_LANG@@ {lang_hint or 'ja' if asr_recipe.get('isJapaneseOnly') else (lang_hint or 'auto')}")
+    repo_low = repo_id.lower()
+    default_lang = "ja" if asr_recipe.get("isJapaneseOnly") else ("ko" if ("-ko" in repo_low or "_ko" in repo_low or "korean" in repo_low) else "auto")
+    emit_line(f"@@SUBCOLAB_ORIG_LANG@@ {lang_hint or default_lang}")
     sr = 16000
     segments = _detect_speech_segments(audio_arr, sr=sr, min_seg_sec=0.45, max_seg_sec=20.0)
     orig_cues = []
-    for idx, (s_sec, e_sec) in enumerate(segments):
-        if abort_requested():
-            break
-        if RESUME_SEC > 0.0 and e_sec <= RESUME_SEC + 0.25:
-            continue
-        status(f"HF ASR transcribing segment {idx + 1}/{len(segments)}...")
-        s0 = max(0, int(round(s_sec * sr)))
-        s1 = min(len(audio_arr), int(round(e_sec * sr)))
-        res = pipe({"raw": audio_arr[s0:s1], "sampling_rate": sr})
-        txt = clean_text((res.get("text") if isinstance(res, dict) else str(res)), require_ascii=False)
-        if txt:
-            orig_cues.append((max(RESUME_SEC, s_sec) if RESUME_SEC > 0.0 else s_sec, e_sec, txt))
-    return lang_hint or ("ja" if asr_recipe.get("isJapaneseOnly") else "auto"), orig_cues
+    try:
+        for idx, (s_sec, e_sec) in enumerate(segments):
+            if abort_requested():
+                break
+            if RESUME_SEC > 0.0 and e_sec <= RESUME_SEC + 0.25:
+                continue
+            status(f"HF ASR transcribing segment {idx + 1}/{len(segments)}...")
+            s0 = max(0, int(round(s_sec * sr)))
+            s1 = min(len(audio_arr), int(round(e_sec * sr)))
+            res = pipe({"raw": audio_arr[s0:s1], "sampling_rate": sr})
+            txt = clean_text((res.get("text") if isinstance(res, dict) else str(res)), require_ascii=False)
+            if txt:
+                orig_cues.append((max(RESUME_SEC, s_sec) if RESUME_SEC > 0.0 else s_sec, e_sec, txt))
+    finally:
+        _move_cached_entry_to_device(pipe, "cpu")
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return lang_hint or default_lang, orig_cues
 
 
 def _nllb_flores_code(iso_code: str, fallback_code: str = "jpn_Jpan") -> str:
@@ -2463,6 +2978,17 @@ def _nllb_flores_code(iso_code: str, fallback_code: str = "jpn_Jpan") -> str:
     return table.get(low, fallback_code)
 
 
+def _friendly_source_lang_name(code: str) -> str:
+    low = (code or "").strip().lower()
+    names = {
+        "ko": "Korean", "kr": "Korean", "kor_hang": "Korean",
+        "ja": "Japanese", "jp": "Japanese", "jpn_jpan": "Japanese",
+        "zh": "Chinese", "yue": "Cantonese",
+        "es": "Spanish", "fr": "French", "de": "German",
+    }
+    return names.get(low, "source language" if low in ("", "auto") else low.upper())
+
+
 def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, trans_recipe: dict):
     trans_adapter = trans_recipe.get("adapterType", "BUILT_IN_TRANSLATE")
     repo_id = (trans_recipe.get("repoId") or "").strip()
@@ -2475,36 +3001,80 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
     if not texts:
         return []
 
-    if trans_adapter in ("CAT_TRANSLATE", "HF_CAUSAL_MT"):
+    if trans_adapter in ("CAT_TRANSLATE", "HY_MT3", "HF_CAUSAL_MT"):
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
 
         is_cat = (trans_adapter == "CAT_TRANSLATE")
-        _evict_cached_models_for_vram(min_free_gb=8.0 if "3.3b" in repo_id.lower() else 5.0)
-        status(f"Loading Causal Translator ({repo_id})...")
+        is_hymt = (trans_adapter == "HY_MT3")
+        model_store = globals().setdefault("_SUBCOLAB_MODEL_CACHE", {})
+        cache_key = (trans_adapter, repo_id)
+        needed_gb = 7.2 if (is_cat or "3.3b" in repo_id.lower() or "3b" in repo_id.lower()) else 4.5
         dtype_str = (trans_recipe.get("torchDtype") or "float16").lower()
         dtype = torch.float32 if (device != "cuda" or dtype_str == "float32") else torch.float16
 
-        tok = AutoTokenizer.from_pretrained(repo_id, trust_remote_code=True)
-        if tok.pad_token is None and tok.eos_token is not None:
-            tok.pad_token = tok.eos_token
-        model = AutoModelForCausalLM.from_pretrained(
-            repo_id,
-            torch_dtype=dtype,
-            device_map="auto" if device == "cuda" else None,
-            trust_remote_code=True,
-        )
-        if device != "cuda":
-            model = model.to("cpu")
-        model.eval()
+        cached_pair = model_store.get(cache_key)
+        if cached_pair is not None:
+            _evict_cached_models_for_vram(min_free_gb=needed_gb, keep_keys=(cache_key,))
+            tok, model = cached_pair
+            if device == "cuda" and hasattr(model, "to"):
+                model.to("cuda")
+            status(f"Reusing warm Causal Translator ({repo_id}) from cache.")
+        else:
+            _evict_cached_models_for_vram(min_free_gb=needed_gb, keep_keys=(cache_key,))
+            status(f"Loading Causal Translator ({repo_id})...")
 
-        # CAT-Translate requires plain prompt ONLY (no chat template / no system prompt)
+            def _load_causal_mt():
+                from transformers import AutoModelForCausalLM, AutoTokenizer
+                loaded_tok = AutoTokenizer.from_pretrained(repo_id, trust_remote_code=True)
+                if loaded_tok.pad_token is None and loaded_tok.eos_token is not None:
+                    loaded_tok.pad_token = loaded_tok.eos_token
+                loaded_model = AutoModelForCausalLM.from_pretrained(
+                    repo_id,
+                    torch_dtype=dtype,
+                    device_map="auto" if device == "cuda" else None,
+                    trust_remote_code=True,
+                )
+                if device != "cuda":
+                    loaded_model = loaded_model.to("cpu")
+                loaded_model.eval()
+                return loaded_tok, loaded_model
+
+            tok, model = _self_heal_ml_call(_load_causal_mt, f"Causal Translator ({repo_id})")
+            model_store[cache_key] = (tok, model)
+
         tmpl = (trans_recipe.get("promptTemplate") or "").strip()
         if is_cat or not tmpl:
-            tmpl = "Translate the following Japanese text into English.\n\n{source_text}"
+            if is_hymt:
+                tmpl = (
+                    "Translate the following {source_lang} subtitle line into natural spoken English. "
+                    "Preserve slang, interjections, and conversational tone without commentary.\n\n"
+                    "{context_block}Line:\n{source_text}"
+                )
+            else:
+                tmpl = "Translate the following Japanese text into English.\n\n{source_text}"
 
-        def _generate_one(source_block: str, max_tokens: int = 384) -> str:
-            prompt = tmpl.replace("{source_text}", source_block)
+        src_lang_label = _friendly_source_lang_name(detected_lang)
+
+        def _generate_one(source_block: str, context_lines=(), max_tokens: int = 384) -> str:
+            ctx_block = ""
+            if context_lines:
+                ctx_joined = " / ".join(ln.replace("\n", " ").strip() for ln in context_lines if ln.strip())
+                if ctx_joined:
+                    ctx_block = f"Previous context (for reference only, do not translate): {ctx_joined}\n"
+            prompt = (
+                tmpl.replace("{source_lang}", src_lang_label)
+                .replace("{context_block}", ctx_block)
+                .replace("{source_text}", source_block)
+            )
+            if is_hymt and hasattr(tok, "apply_chat_template") and getattr(tok, "chat_template", None):
+                try:
+                    prompt = tok.apply_chat_template(
+                        [{"role": "user", "content": prompt}],
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                except Exception:
+                    pass
             inputs = tok(prompt, return_tensors="pt")
             target_dev = next(model.parameters()).device
             inputs = {k: v.to(target_dev) for k, v in inputs.items()}
@@ -2522,53 +3092,70 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
             return decoded
 
         out_en = []
-        batch_sz = 5
-        idx = 0
-        while idx < len(texts):
-            if abort_requested():
-                break
-            chunk = texts[idx : idx + batch_sz]
-            status(f"Translating lines {idx + 1}–{idx + len(chunk)}/{len(texts)} via {repo_id.split('/')[-1]}...")
-            if len(chunk) > 1:
-                joined = "\n".join(line.replace("\n", " ").strip() for line in chunk)
-                raw_resp = _generate_one(joined, max_tokens=min(640, len(chunk) * 72 + 48))
-                resp_lines = [ln.strip() for ln in raw_resp.splitlines() if ln.strip()]
-                if len(resp_lines) == len(chunk):
-                    out_en.extend(resp_lines)
+        try:
+            if is_hymt:
+                # Hy-MT3 excels at line-by-line dialogue with 1-2 prior cue context lines
+                for i, single in enumerate(texts):
+                    if abort_requested():
+                        break
+                    if i % 4 == 0:
+                        status(f"Hy-MT3 translating cue {i + 1}/{len(texts)}...")
+                    prev_ctx = texts[max(0, i - 2) : i]
+                    tr = _generate_one(single.replace("\n", " ").strip(), context_lines=prev_ctx, max_tokens=160)
+                    first_line = " ".join(ln.strip() for ln in tr.splitlines() if ln.strip()).strip()
+                    out_en.append(first_line or single)
+            else:
+                batch_sz = 5
+                idx = 0
+                while idx < len(texts):
+                    if abort_requested():
+                        break
+                    chunk = texts[idx : idx + batch_sz]
+                    status(f"Translating lines {idx + 1}–{idx + len(chunk)}/{len(texts)} via {repo_id.split('/')[-1]}...")
+                    if len(chunk) > 1:
+                        joined = "\n".join(line.replace("\n", " ").strip() for line in chunk)
+                        raw_resp = _generate_one(joined, max_tokens=min(640, len(chunk) * 72 + 48))
+                        resp_lines = [ln.strip() for ln in raw_resp.splitlines() if ln.strip()]
+                        if len(resp_lines) == len(chunk):
+                            out_en.extend(resp_lines)
+                            idx += len(chunk)
+                            continue
+
+                    # Deterministic 1:1 cue-by-cue fallback on batch count mismatch
+                    for single in chunk:
+                        if abort_requested():
+                            break
+                        tr = _generate_one(single.replace("\n", " ").strip(), max_tokens=160)
+                        first_line = " ".join(ln.strip() for ln in tr.splitlines() if ln.strip()).strip()
+                        out_en.append(first_line or single)
                     idx += len(chunk)
-                    continue
-
-            # Deterministic 1:1 cue-by-cue fallback on batch count mismatch
-            for single in chunk:
-                if abort_requested():
-                    break
-                tr = _generate_one(single.replace("\n", " ").strip(), max_tokens=160)
-                first_line = " ".join(ln.strip() for ln in tr.splitlines() if ln.strip()).strip()
-                out_en.append(first_line or single)
-            idx += len(chunk)
-
-        del model
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        finally:
+            # Keep model warm in CPU RAM across batch jobs rather than discarding weights
+            _move_cached_entry_to_device(model, "cpu")
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         return out_en
 
     if trans_adapter == "LLAMA_CPP_GGUF":
-        from huggingface_hub import hf_hub_download, list_repo_files
-        from llama_cpp import Llama
-
         _evict_cached_models_for_vram(min_free_gb=10.5)
         glob_pat = (trans_recipe.get("ggufFilename") or "*Q4_K_M*.gguf").strip()
         status(f"Resolving GGUF weights ({glob_pat}) in {repo_id}...")
-        files = list_repo_files(repo_id)
-        gguf_candidates = [f for f in files if f.lower().endswith(".gguf")]
-        matched = [f for f in gguf_candidates if fnmatch.fnmatch(os.path.basename(f), glob_pat)]
-        chosen = matched[0] if matched else (gguf_candidates[0] if gguf_candidates else None)
-        if not chosen:
-            raise RuntimeError(f"No .gguf file found in {repo_id}")
 
-        status(f"Downloading GGUF {os.path.basename(chosen)}...")
-        gguf_path = hf_hub_download(repo_id=repo_id, filename=chosen, cache_dir=MODEL_CACHE)
+        def _fetch_gguf_and_import():
+            from huggingface_hub import hf_hub_download, list_repo_files
+            from llama_cpp import Llama as LlamaCls
+            files = list_repo_files(repo_id)
+            gguf_candidates = [f for f in files if f.lower().endswith(".gguf")]
+            matched = [f for f in gguf_candidates if fnmatch.fnmatch(os.path.basename(f), glob_pat)]
+            chosen_file = matched[0] if matched else (gguf_candidates[0] if gguf_candidates else None)
+            if not chosen_file:
+                raise RuntimeError(f"No .gguf file found in {repo_id}")
+            status(f"Downloading GGUF {os.path.basename(chosen_file)}...")
+            dl_path = hf_hub_download(repo_id=repo_id, filename=chosen_file, cache_dir=MODEL_CACHE)
+            return LlamaCls, chosen_file, dl_path
+
+        Llama, chosen, gguf_path = _self_heal_ml_call(_fetch_gguf_and_import, f"GGUF Translator ({repo_id})")
 
         llm = None
         for n_gpu in (-1, 32, 24, 16, 0):
@@ -2585,6 +3172,7 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
         tmpl = (trans_recipe.get("promptTemplate") or "").strip()
         if not tmpl:
             tmpl = "Translate the following Japanese text to natural English cleanly without commentary.\n\nJapanese: {source_text}\nEnglish:"
+        src_lang_label = _friendly_source_lang_name(detected_lang)
 
         out_en = []
         for i, src_text in enumerate(texts):
@@ -2592,12 +3180,12 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
                 break
             if i % 5 == 0:
                 status(f"GGUF translating line {i + 1}/{len(texts)}...")
-            prompt = tmpl.replace("{source_text}", src_text.replace("\n", " ").strip())
+            prompt = tmpl.replace("{source_lang}", src_lang_label).replace("{source_text}", src_text.replace("\n", " ").strip())
             res = llm(
                 prompt,
                 max_tokens=160,
                 temperature=0.0,
-                stop=["\nJapanese:", "\n\n", "</s>"],
+                stop=["\nJapanese:", "\nSource:", "\n\n", "</s>"],
             )
             txt = (res.get("choices", [{}])[0].get("text") or "").strip()
             out_en.append(" ".join(txt.splitlines()).strip() or src_text)
@@ -2608,48 +3196,64 @@ def _translate_cues_with_recipe(orig_cues, detected_lang: str, device: str, tran
 
     if trans_adapter == "HF_SEQ2SEQ_MT":
         import torch
-        from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-        _evict_cached_models_for_vram(min_free_gb=3.5)
-        status(f"Loading Seq2Seq Translator ({repo_id})...")
+        model_store = globals().setdefault("_SUBCOLAB_MODEL_CACHE", {})
         is_nllb = "nllb" in repo_id.lower()
         src_flores = _nllb_flores_code(detected_lang, trans_recipe.get("sourceLangCodeDefault") or "jpn_Jpan")
         tgt_flores = trans_recipe.get("targetLangCodeDefault") or "eng_Latn"
-
-        if is_nllb:
-            tok = AutoTokenizer.from_pretrained(repo_id, src_lang=src_flores)
-        else:
-            tok = AutoTokenizer.from_pretrained(repo_id)
-
+        cache_key = ("HF_SEQ2SEQ_MT", repo_id, src_flores if is_nllb else "")
         dtype = torch.float16 if device == "cuda" else torch.float32
-        model = AutoModelForSeq2SeqLM.from_pretrained(repo_id, torch_dtype=dtype)
-        if device == "cuda":
-            model = model.to("cuda")
-        model.eval()
+
+        cached_pair = model_store.get(cache_key)
+        if cached_pair is not None:
+            _evict_cached_models_for_vram(min_free_gb=2.5, keep_keys=(cache_key,))
+            tok, model = cached_pair
+            if device == "cuda" and hasattr(model, "to"):
+                model.to("cuda")
+            status(f"Reusing warm Seq2Seq Translator ({repo_id}) from cache.")
+        else:
+            _evict_cached_models_for_vram(min_free_gb=2.8, keep_keys=(cache_key,))
+            status(f"Loading Seq2Seq Translator ({repo_id})...")
+
+            def _load_seq2seq_mt():
+                from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+                if is_nllb:
+                    loaded_tok = AutoTokenizer.from_pretrained(repo_id, src_lang=src_flores)
+                else:
+                    loaded_tok = AutoTokenizer.from_pretrained(repo_id)
+                loaded_model = AutoModelForSeq2SeqLM.from_pretrained(repo_id, torch_dtype=dtype)
+                if device == "cuda":
+                    loaded_model = loaded_model.to("cuda")
+                loaded_model.eval()
+                return loaded_tok, loaded_model
+
+            tok, model = _self_heal_ml_call(_load_seq2seq_mt, f"Seq2Seq Translator ({repo_id})")
+            model_store[cache_key] = (tok, model)
 
         out_en = []
-        batch_sz = 16
-        forced_bos = tok.convert_tokens_to_ids(tgt_flores) if is_nllb else None
-        for i in range(0, len(texts), batch_sz):
-            if abort_requested():
-                break
-            batch = [t.replace("\n", " ").strip() for t in texts[i : i + batch_sz]]
-            status(f"Seq2Seq translating {i + 1}–{i + len(batch)}/{len(texts)}...")
-            encoded = tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=256)
-            if device == "cuda":
-                encoded = {k: v.to("cuda") for k, v in encoded.items()}
-            gen_kwargs = {"max_new_tokens": 160, "num_beams": 2}
-            if forced_bos is not None and forced_bos >= 0:
-                gen_kwargs["forced_bos_token_id"] = forced_bos
-            with torch.no_grad():
-                generated = model.generate(**encoded, **gen_kwargs)
-            decoded = tok.batch_decode(generated, skip_special_tokens=True)
-            out_en.extend(d.strip() or orig for d, orig in zip(decoded, batch))
-
-        del model
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        try:
+            batch_sz = 16
+            forced_bos = tok.convert_tokens_to_ids(tgt_flores) if is_nllb else None
+            for i in range(0, len(texts), batch_sz):
+                if abort_requested():
+                    break
+                batch = [t.replace("\n", " ").strip() for t in texts[i : i + batch_sz]]
+                status(f"Seq2Seq translating {i + 1}–{i + len(batch)}/{len(texts)}...")
+                encoded = tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=256)
+                if device == "cuda":
+                    encoded = {k: v.to("cuda") for k, v in encoded.items()}
+                gen_kwargs = {"max_new_tokens": 160, "num_beams": 2}
+                if forced_bos is not None and forced_bos >= 0:
+                    gen_kwargs["forced_bos_token_id"] = forced_bos
+                with torch.no_grad():
+                    generated = model.generate(**encoded, **gen_kwargs)
+                decoded = tok.batch_decode(generated, skip_special_tokens=True)
+                out_en.extend(d.strip() or orig for d, orig in zip(decoded, batch))
+        finally:
+            _move_cached_entry_to_device(model, "cpu")
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         return out_en
 
     raise RuntimeError(f"Unsupported translator adapter: {trans_adapter}")
@@ -2662,6 +3266,8 @@ def run_modular_asr_and_translate(wav_path: str, device: str, compute_type: str,
 
     if asr_adapter == "HAAS_ASR":
         detected_lang, orig_cues = _transcribe_with_haas_asr(audio_arr, device, asr_recipe)
+    elif asr_adapter == "QWEN3_ASR":
+        detected_lang, orig_cues = _transcribe_with_qwen3_asr(audio_arr, device, asr_recipe)
     elif asr_adapter == "HF_ASR_PIPELINE":
         detected_lang, orig_cues = _transcribe_with_hf_pipeline(audio_arr, device, asr_recipe)
     else:
@@ -2803,6 +3409,10 @@ def main() -> None:
         orig_note = " + original subtitles" if EMIT_ORIGINAL else ""
         status(f"Completed {total_cues} English cues{orig_note} in {elapsed:.1f}s.")
     except Exception as exc:
+        tb_str = traceback.format_exc()
+        for tb_line in tb_str.splitlines():
+            if tb_line.strip():
+                status(f"TRACE: {tb_line}")
         status(f"ERROR: {exc}")
         raise
     finally:

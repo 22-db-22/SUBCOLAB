@@ -20,13 +20,17 @@ enum class SettingsCategoryId(
         title = "Video & Translation",
         keywords = "video resolution 480p 720p 1080p mp4 clean audio vocal boost beam search original subtitles cookies youtube",
     ),
+    DOWNLOADS(
+        title = "Downloads",
+        keywords = "downloads turbo multi stream aria2c parallel connections 4 6 8 auto resume error recovery retry",
+    ),
     AUDIO_AND_LIBRARY(
         title = "Audio & Podcast Library",
         keywords = "audio music opus m4a mp3 quality folders saf rescan podcast resume position hidden tracks",
     ),
     HIDDEN_VAULT(
         title = "Hidden Video Vault",
-        keywords = "hidden video vault pin lock unlock private 13579 hide unhide restore",
+        keywords = "hidden video vault pin lock unlock private hide unhide restore",
     ),
     LOGS_AND_DIAGNOSTICS(
         title = "Logs & Troubleshooting",
@@ -80,11 +84,16 @@ object SettingsSearchCatalog {
 
         // Video & Translation
         SettingsSearchItem("default_video_res", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Default Video Resolution", "video resolution quality 480p 720p 1080p hd mp4 download"),
-        SettingsSearchItem("clean_audio", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Clean Noisy Audio (Only works in Whisper)", "clean noisy audio afftdn loudnorm denoise whisper"),
-        SettingsSearchItem("vocal_boost", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Default Vocal Boost / Cut Music", "vocal boost cut music speech isolate song default"),
-        SettingsSearchItem("high_precision_beam", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Default High-Precision Beam Search (Only works in Whisper)", "high precision beam search 8 accuracy default whisper"),
+        SettingsSearchItem("clean_audio", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Clean Noisy Audio", "clean noisy audio afftdn loudnorm denoise colab gemini"),
+        SettingsSearchItem("vocal_boost", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Default Vocal Boost / Cut Music", "vocal boost cut music speech isolate song colab gemini"),
+        SettingsSearchItem("high_precision_beam", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Default High-Precision Beam Search (Whisper models only)", "high precision beam search 8 accuracy default whisper"),
         SettingsSearchItem("include_orig_subs", SettingsCategoryId.VIDEO_AND_TRANSLATION, "Always Include Original-Language Subtitles", "original language subtitles dual track default"),
         SettingsSearchItem("youtube_cookies", SettingsCategoryId.VIDEO_AND_TRANSLATION, "YouTube cookies.txt", "youtube cookies.txt import remove age restricted"),
+
+        // Downloads
+        SettingsSearchItem("turbo_multi_stream", SettingsCategoryId.DOWNLOADS, "Turbo Multi-Stream (Non-YouTube)", "turbo multi stream aria2c parallel fast downloads non youtube"),
+        SettingsSearchItem("non_youtube_stream_count", SettingsCategoryId.DOWNLOADS, "Non-YouTube Stream Count", "stream count parallel connections 4 6 8 aria2c"),
+        SettingsSearchItem("auto_resume_recovery", SettingsCategoryId.DOWNLOADS, "Auto-Resume & Error Recovery", "auto resume error recovery retry part network drop"),
 
         // Audio & Podcast Library
         SettingsSearchItem("audio_quality", SettingsCategoryId.AUDIO_AND_LIBRARY, "Audio Download Quality", "audio download quality opus m4a aac mp3 bitrate"),
@@ -93,8 +102,8 @@ object SettingsSearchCatalog {
         SettingsSearchItem("unhide_tracks", SettingsCategoryId.AUDIO_AND_LIBRARY, "Restore Hidden Audio Tracks", "restore unhide hidden audio songs tracks"),
 
         // Hidden Video Vault
-        SettingsSearchItem("show_hidden_videos", SettingsCategoryId.HIDDEN_VAULT, "Show Hidden Videos", "show hidden videos vault unlock lock pin 13579"),
-        SettingsSearchItem("change_vault_pin", SettingsCategoryId.HIDDEN_VAULT, "Set / Change Hidden Vault PIN", "set change hidden vault pin password reset 13579"),
+        SettingsSearchItem("show_hidden_videos", SettingsCategoryId.HIDDEN_VAULT, "Show Hidden Videos", "show hidden videos vault unlock lock pin"),
+        SettingsSearchItem("change_vault_pin", SettingsCategoryId.HIDDEN_VAULT, "Set / Change Hidden Vault PIN", "set change hidden vault pin password reset"),
         SettingsSearchItem("vault_warning", SettingsCategoryId.HIDDEN_VAULT, "Vault Private Storage Notice", "vault uninstall notice warning private filesdir unhide"),
 
         // Logs & Troubleshooting

@@ -201,6 +201,7 @@ class SubtitleEngineRouter(
             )
         }
 
+        val cleanAudio = optionsOverride?.cleanAudio ?: settings.cleanAudio
         val collectedCues = ArrayList<SubtitleCue>()
         val safeDuration = durationSec.takeIf { it > 1.0 } ?: estimateAudioDurationSec(audioFile)
         val effectiveDuration = (safeDuration - resumeFromSec).coerceAtLeast(0.0)
@@ -214,6 +215,7 @@ class SubtitleEngineRouter(
                 startSec = resumeFromSec,
                 durationSec = 0.0,
                 vocalBoost = vocalBoost,
+                cleanAudio = cleanAudio,
             )
             try {
                 currentCoroutineContext().ensureActive()
@@ -264,6 +266,7 @@ class SubtitleEngineRouter(
                 startSec = cursorSec,
                 durationSec = chunkLen,
                 vocalBoost = vocalBoost,
+                cleanAudio = cleanAudio,
             )
             val res = try {
                 currentCoroutineContext().ensureActive()
@@ -384,12 +387,14 @@ class SubtitleEngineRouter(
     ): Result<List<StructuredMusicCue>> {
         val apiKey = settingsRepo.getGeminiApiKey()
             ?: return Result.failure(IllegalStateException("No Gemini API key configured"))
+        val cleanAudio = settingsRepo.settings.value.cleanAudio
         val (compactFile, mime) = geminiClient.prepareCompactAudioForGemini(
             inputMediaFile = audioFile,
             outDir = workDir,
             tag = "gem_music_${System.currentTimeMillis()}",
             startSec = 0.0,
             durationSec = 360.0,
+            cleanAudio = cleanAudio,
         )
         return try {
             geminiClient.transcribeMusicThreeLineLyrics(

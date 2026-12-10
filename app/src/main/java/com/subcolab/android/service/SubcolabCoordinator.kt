@@ -19,6 +19,8 @@ import com.subcolab.android.media.LocalAudioExtractor
 import com.subcolab.android.media.LyricsResolver
 import com.subcolab.android.media.PlaylistInspectionResult
 import com.subcolab.android.media.ResolvedStreamInfo
+import com.subcolab.android.media.ResumableDownloadException
+import com.subcolab.android.media.SmartDownloadExecutor
 import com.subcolab.android.media.StreamExtractor
 import com.subcolab.android.media.SubtitleStrategy
 import com.subcolab.android.media.YtDlpTransferProgress
@@ -28,11 +30,13 @@ import com.subcolab.android.model.AudioMetadataOverride
 import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.BatchSubtitleState
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MediaClipSection
+import com.subcolab.android.model.MediaDeleteOutcome
 import com.subcolab.android.model.PersistedJobSession
 import com.subcolab.android.model.PreviousJobCache
 import com.subcolab.android.model.ProcessingEngine
@@ -132,6 +136,39 @@ class SubcolabCoordinator(
     private val _playerSrtRevision = MutableStateFlow(0L)
     val playerSrtRevision: StateFlow<Long> = _playerSrtRevision.asStateFlow()
 
+    private val batchQueueManager: BatchSubtitleQueueManager by lazy {
+        BatchSubtitleQueueManager(
+            appContext = appContext,
+            scope = scope,
+            settingsRepo = settingsRepo,
+            privateStateStore = privateStateStore,
+            colabClient = colabClient,
+            streamExtractor = streamExtractor,
+            subtitleEngineRouter = subtitleEngineRouter,
+            loadWorkerScript = { loadAssetText("colab_worker.py") },
+            buildWorkerEnvVars = { opts -> buildWorkerModelEnvVars(opts) },
+            extractAudioFromPack = { pack, workDir, onStatus ->
+                extractAudioFromPlayablePackSources(pack, workDir, onStatus)
+            },
+            isVaultUnlocked = { hiddenVaultManager.isVaultUnlocked.value },
+            onPrewarmedSession = { session -> onPrewarmedSession(session) },
+            onCommitPackSubtitles = { pack, itemMgr, sourceLang ->
+                commitCompletedPackSubtitles(pack = pack, mgr = itemMgr, sourceLang = sourceLang, isBatch = true)
+            },
+            onNotifyProgress = { title, body, ongoing ->
+                updateNotification(title, body, ongoing)
+            },
+            onBatchStarted = { startForegroundServiceSafe() },
+            onBatchFinished = {
+                persistSession(wasCompletedOverride = _state.value.previousJob?.subtitlesCompleted == true)
+            },
+            onLog = { msg -> appendLog(msg) },
+        )
+    }
+
+    val batchSubtitleState: StateFlow<BatchSubtitleState>
+        get() = batchQueueManager.state
+
     private val playerMirrorLock = Any()
     @Volatile
     private var isPlaybackPinned = false
@@ -190,6 +227,7 @@ class SubcolabCoordinator(
     fun hasActiveJob(): Boolean {
         val phase = _state.value.phase
         return activeJob?.isActive == true ||
+            batchQueueManager.isBatchRunning() ||
             phase in setOf(
                 JobPhase.BOOTING_GPU,
                 JobPhase.LOADING_MODEL,
@@ -536,6 +574,11 @@ class SubcolabCoordinator(
         }.getOrNull()
     }
 
+    fun importMultipleLocalVideosToLibrary(uris: List<Uri>): List<SavedPack> {
+        if (uris.isEmpty()) return emptyList()
+        return uris.mapNotNull { uri -> importLocalVideoToLibrary(uri) }
+    }
+
     suspend fun extractAudioFromVideoPack(packId: String): Result<SavedPack> = withContext(Dispatchers.IO) {
         val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId }
             ?: return@withContext Result.failure(IllegalArgumentException("Video pack not found."))
@@ -545,21 +588,11 @@ class SubcolabCoordinator(
         val cacheDir = File(appContext.cacheDir, "extract_audio_$packId").apply { mkdirs() }
         var tempAudio: File? = null
         try {
-            val extracted = when {
-                pack.isHiddenInVault && !pack.vaultVideoPath.isNullOrBlank() && File(pack.vaultVideoPath).exists() -> {
-                    LocalAudioExtractor.extractAudioFromFile(appContext, File(pack.vaultVideoPath), cacheDir)
-                }
-                !pack.mp4UriString.isNullOrBlank() && isVideoSourcePlayable(pack.mp4UriString) -> {
-                    LocalAudioExtractor.extractAudioForColab(appContext, Uri.parse(pack.mp4UriString), cacheDir).audioFile
-                }
-                !pack.internalVideoPath.isNullOrBlank() && File(pack.internalVideoPath).exists() -> {
-                    LocalAudioExtractor.extractAudioFromFile(appContext, File(pack.internalVideoPath), cacheDir)
-                }
-                pack.isLocalVideo && isVideoSourcePlayable(pack.sourceUrl) -> {
-                    LocalAudioExtractor.extractAudioForColab(appContext, Uri.parse(pack.sourceUrl), cacheDir).audioFile
-                }
-                else -> throw IllegalStateException("Local video file could not be read.")
-            }
+            val extracted = extractAudioFromPlayablePackSources(
+                pack = pack,
+                workDir = cacheDir,
+                onStatus = {},
+            ) ?: throw IllegalStateException("Local video file could not be read.")
             tempAudio = LocalAudioExtractor.assertAudioOnlyFileForColab(extracted)
             val ext = tempAudio.extension.lowercase().ifBlank { "m4a" }
             val stem = MediaStoreSaver.sanitizeFileStem(pack.displayName)
@@ -870,6 +903,70 @@ class SubcolabCoordinator(
     private fun packDir(packId: String): File =
         File(File(appContext.filesDir, "packs"), packId).apply { mkdirs() }
 
+    private fun resumableDownloadsRoot(): File =
+        File(File(appContext.filesDir, ".subcolab_data"), "resumable_downloads")
+
+    private fun resumableDownloadsDir(packId: String): File =
+        File(resumableDownloadsRoot(), packId)
+
+    private fun findResumableException(t: Throwable?): ResumableDownloadException? {
+        var cur = t
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is ResumableDownloadException) return cur
+            cur = cur.cause
+            depth++
+        }
+        return null
+    }
+
+    private fun rescuePartialDownloadForResume(
+        packId: String,
+        resumableEx: ResumableDownloadException,
+        isAudio: Boolean,
+    ): String? {
+        val rawPath = resumableEx.partialOutputPath?.takeIf { it.isNotBlank() } ?: return null
+        val srcTarget = File(rawPath)
+        val srcDir = if (srcTarget.isDirectory) srcTarget else srcTarget.parentFile ?: return null
+        if (!srcDir.exists() || !srcDir.isDirectory) return null
+
+        val destDir = resumableDownloadsDir(packId)
+        runCatching { if (destDir.exists()) destDir.deleteRecursively() }
+        destDir.mkdirs()
+
+        val stem = srcTarget.nameWithoutExtension
+        val fullName = srcTarget.name
+        var copiedAnyPartial = false
+
+        srcDir.listFiles()?.forEach { child ->
+            if (!child.isFile || child.length() <= 0L) return@forEach
+            val matches = if (isAudio) {
+                child.name.startsWith("raw_audio_track") ||
+                    TempCacheSweeper.isYtDlpOrTempPartialName(child.name)
+            } else {
+                TempCacheSweeper.isYtDlpOrTempPartialName(child.name, stem) ||
+                    child.name.startsWith("$fullName.") ||
+                    (stem.isNotBlank() && child.name.startsWith("$stem.")) ||
+                    TempCacheSweeper.isYtDlpOrTempPartialName(child.name)
+            }
+            if (matches) {
+                val dest = File(destDir, child.name)
+                runCatching {
+                    child.copyTo(dest, overwrite = true)
+                    if (dest.exists() && dest.length() > 0L) {
+                        copiedAnyPartial = true
+                    }
+                }
+            }
+        }
+        if (!copiedAnyPartial) {
+            runCatching { destDir.deleteRecursively() }
+            return null
+        }
+        AppLogger.i(TAG, "Rescued partial download (${resumableEx.lastProgressPercent}%) to ${destDir.absolutePath}")
+        return if (isAudio) destDir.absolutePath else File(destDir, srcTarget.name).absolutePath
+    }
+
     init {
         restorePersistedSession()
     }
@@ -952,14 +1049,76 @@ class SubcolabCoordinator(
     }
 
     private fun isVideoSourcePlayable(source: String): Boolean {
-        return if (source.startsWith("content://")) {
-            runCatching {
-                appContext.contentResolver.openAssetFileDescriptor(Uri.parse(source), "r")?.use { true }
+        val trimmed = source.trim()
+        if (trimmed.isBlank()) return false
+        if (trimmed.startsWith("content://", ignoreCase = true)) {
+            return runCatching {
+                appContext.contentResolver.openAssetFileDescriptor(Uri.parse(trimmed), "r")?.use { true }
                     ?: false
             }.getOrDefault(false)
-        } else {
-            !source.startsWith("http") && File(source).let { it.exists() && it.length() > 0L }
         }
+        if (trimmed.startsWith("file://", ignoreCase = true)) {
+            val filePath = runCatching { Uri.parse(trimmed).path }.getOrNull().orEmpty()
+            return filePath.isNotBlank() && File(filePath).let { it.exists() && it.length() > 0L }
+        }
+        return !trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true) &&
+            File(trimmed).let { it.exists() && it.length() > 0L }
+    }
+
+    private suspend fun extractAudioFromPlayablePackSources(
+        pack: SavedPack,
+        workDir: File,
+        onStatus: (String) -> Unit,
+    ): File? {
+        val candidates = linkedSetOf<String>()
+        if (pack.isHiddenInVault) {
+            if (!hiddenVaultManager.isVaultUnlocked.value) return null
+            pack.vaultVideoPath?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+        } else {
+            pack.mp4UriString?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+            pack.internalVideoPath?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+            if (pack.isLocalVideo) {
+                pack.sourceUrl.takeIf { it.isNotBlank() && !it.startsWith("http", ignoreCase = true) }?.let {
+                    candidates.add(it)
+                }
+                pack.originalPublicUri?.takeIf { it.isNotBlank() && !it.startsWith("http", ignoreCase = true) }?.let {
+                    candidates.add(it)
+                }
+            }
+        }
+
+        for (src in candidates) {
+            if (!isVideoSourcePlayable(src)) continue
+            val extracted = try {
+                if (src.startsWith("content://", ignoreCase = true)) {
+                    LocalAudioExtractor.extractAudioForColab(
+                        context = appContext,
+                        uri = Uri.parse(src),
+                        workDir = workDir,
+                        onStatus = onStatus,
+                    ).audioFile
+                } else {
+                    val filePath = if (src.startsWith("file://", ignoreCase = true)) {
+                        Uri.parse(src).path.orEmpty()
+                    } else {
+                        src
+                    }
+                    val f = File(filePath)
+                    if (!f.exists() || f.length() <= 0L) null
+                    else LocalAudioExtractor.extractAudioFromFile(appContext, f, workDir)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                AppLogger.w(TAG, "Audio extraction fallback failed for source=$src: ${err.message}")
+                null
+            }
+            if (extracted != null && extracted.exists() && extracted.length() > 0L) {
+                return extracted
+            }
+        }
+        return null
     }
 
     private fun persistSession(wasCompletedOverride: Boolean? = null) {
@@ -1683,6 +1842,261 @@ class SubcolabCoordinator(
         }
     }
 
+    fun resumeFailedPackDownload(packId: String) {
+        val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: return
+        val dlUrl = pack.failedDownloadUrl?.takeIf { it.isNotBlank() }
+            ?: pack.sourceUrl.takeIf { UrlUnwrapper.isValidVideoUrl(it) }
+            ?: return
+        val resumedDir = resumableDownloadsDir(packId)
+
+        AppLogger.i(
+            TAG,
+            "Resuming failed pack=${pack.effectiveFolder} isAudio=${pack.failedIsAudio} prevPct=${pack.failedProgressPercent}%",
+        )
+        startForegroundServiceSafe()
+
+        val jobToken = activeJobToken.incrementAndGet()
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            if (pack.failedIsAudio) {
+                val workDir = File(appContext.cacheDir, "resume_audio_$packId").apply { mkdirs() }
+                if (resumedDir.exists() && resumedDir.isDirectory) {
+                    resumedDir.listFiles()?.filter { it.isFile && it.length() > 0L }?.forEach { part ->
+                        runCatching { part.copyTo(File(workDir, part.name), overwrite = true) }
+                    }
+                }
+                val folder = if (pack.hasVideo) pack.effectiveFolder else ""
+                mutateState {
+                    it.copy(
+                        phase = JobPhase.SAVING_PACK,
+                        statusMessage = "Resuming audio download for ${pack.displayName}...",
+                        currentUrl = dlUrl,
+                        titleSlug = pack.titleSlug,
+                        mode = WorkflowMode.DIRECT_AUDIO_ONLY,
+                        activePackId = packId,
+                        savePackStatus = SavePackStatus.SAVING,
+                        saveProgressPercent = pack.failedProgressPercent.coerceIn(5, 85),
+                        saveStatusText = "Resuming from ${pack.failedProgressPercent.coerceAtLeast(0)}%...",
+                        downloadPercent = pack.failedProgressPercent,
+                        downloadSpeedText = null,
+                        downloadEtaText = null,
+                        errorMessage = null,
+                    )
+                }
+                updateNotification("SUBCOLAB — Resuming Audio", pack.displayName, ongoing = true)
+                try {
+                    val inspected = if (pack.thumbnailUrl.isNullOrBlank()) {
+                        runCatching {
+                            streamExtractor.inspectMediaFormats(
+                                url = dlUrl,
+                                cookiesFile = settingsRepo.cookiesFile,
+                                processId = "inspect_formats",
+                            )
+                        }.getOrNull()
+                    } else null
+                    assertJobCurrent(jobToken)
+                    val fileStem = MediaStoreSaver.sanitizeFileStem(pack.displayName)
+                    val thumbUrl = pack.thumbnailUrl ?: inspected?.thumbnailUrl
+                    val durationMs = ((inspected?.durationSec ?: 0.0) * 1000.0).toLong()
+                        .takeIf { it > 0L } ?: pack.durationMs
+                    executeDirectAudioSave(
+                        jobToken = jobToken,
+                        cleanUrl = dlUrl,
+                        packId = packId,
+                        resolvedSlug = pack.titleSlug,
+                        folder = folder,
+                        fileStem = fileStem,
+                        cleanTitle = pack.displayName,
+                        artist = pack.artist ?: inspected?.artist,
+                        album = pack.album ?: inspected?.album ?: "SUBCOLAB",
+                        uploadYear = pack.uploadYear ?: inspected?.uploadYear,
+                        durationMs = durationMs,
+                        thumbUrl = thumbUrl,
+                        inspected = inspected,
+                        availableHeights = pack.availableVideoHeights.ifEmpty { inspected?.videoHeights.orEmpty() },
+                        existingPack = pack,
+                        workDir = workDir,
+                        preferredFormatId = pack.failedFormatId ?: pack.audioFormatId,
+                        playlistGroupName = pack.playlistGroupName,
+                        playlistSourceUrl = pack.playlistSourceUrl,
+                        preserveExistingPart = true,
+                    )
+                    runCatching { resumableDirCleanup(packId) }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    handlePipelineFailure(
+                        jobToken = jobToken,
+                        t = t,
+                        fromExternalShare = false,
+                        resumableUrl = dlUrl,
+                        resumableMaxHeight = pack.failedMaxHeight,
+                        resumableIsAudio = true,
+                        resumableFormatId = pack.failedFormatId ?: pack.audioFormatId,
+                    )
+                } finally {
+                    runCatching { workDir.deleteRecursively() }
+                    if (isJobCurrent(jobToken)) {
+                        activeJob = null
+                        startNextQueuedJobIfAny(jobToken, null)
+                    }
+                }
+            } else {
+                val settings = settingsRepo.settings.value
+                val targetH = pack.failedMaxHeight.takeIf { it in 360..1080 } ?: settings.defaultVideoMaxHeight
+                val workDir = File(appContext.cacheDir, "resume_mp4_$packId").apply { mkdirs() }
+                val targetName = pack.failedOutputPath?.let { File(it).name }
+                    ?.takeIf { it.endsWith(".mp4", ignoreCase = true) }
+                    ?: "direct_video.mp4"
+                val tempMp4 = File(workDir, targetName)
+                if (resumedDir.exists() && resumedDir.isDirectory) {
+                    resumedDir.listFiles()?.filter { it.isFile && it.length() > 0L }?.forEach { part ->
+                        runCatching { part.copyTo(File(workDir, part.name), overwrite = true) }
+                    }
+                }
+                val folder = pack.effectiveFolder
+                val fileStem = MediaStoreSaver.sanitizeFileStem(pack.displayName)
+                mutateState {
+                    it.copy(
+                        phase = JobPhase.SAVING_PACK,
+                        statusMessage = "Resuming <=${targetH}p MP4 for ${pack.displayName}...",
+                        currentUrl = dlUrl,
+                        titleSlug = pack.titleSlug,
+                        mode = WorkflowMode.DIRECT_VIDEO_ONLY,
+                        activePackId = packId,
+                        savePackStatus = SavePackStatus.SAVING,
+                        saveProgressPercent = pack.failedProgressPercent.coerceIn(0, 99),
+                        saveStatusText = "Resuming from ${pack.failedProgressPercent.coerceAtLeast(0)}%...",
+                        downloadPercent = pack.failedProgressPercent,
+                        downloadSpeedText = null,
+                        downloadEtaText = null,
+                        errorMessage = null,
+                    )
+                }
+                updateNotification("SUBCOLAB — Resuming ${targetH}p Video", pack.displayName, ongoing = true)
+                try {
+                    streamExtractor.cancelProcess("save_mp4")
+                    val downloadedMp4 = streamExtractor.downloadMp4ForSave(
+                        url = dlUrl,
+                        outputMp4 = tempMp4,
+                        cookiesFile = settingsRepo.cookiesFile,
+                        maxHeight = targetH,
+                        processId = "save_mp4",
+                        turboMultiStreamEnabled = settings.turboMultiStreamEnabled,
+                        nonYoutubeStreamCount = settings.resolvedNonYoutubeStreamCount,
+                        autoResumeEnabled = settings.autoResumeEnabled,
+                        onRecoveryStatus = { reason ->
+                            if (isJobCurrent(jobToken)) {
+                                mutateState { it.copy(saveStatusText = reason) }
+                            }
+                        },
+                        onTransferProgress = { tp ->
+                            applyTransferProgress(
+                                jobToken = jobToken,
+                                prefix = "Resuming <=${targetH}p MP4",
+                                tp = tp,
+                            )
+                        },
+                    )
+                    assertJobCurrent(jobToken)
+
+                    MediaStoreSaver.deleteSavedEntry(appContext, pack.mp4UriString, pack.mp4DisplayPath)
+                    pack.internalVideoPath?.let { runCatching { File(it).delete() } }
+
+                    val savedMp4 = MediaStoreSaver.saveBinaryFile(
+                        context = appContext,
+                        sourceFile = downloadedMp4,
+                        targetFileName = "$fileStem.mp4",
+                        mimeType = "video/mp4",
+                        subfolder = folder,
+                        overwriteExisting = true,
+                    )
+                    var fallbackPath: String? = null
+                    if (savedMp4?.uriString == null) {
+                        val dest = File(packDir(packId), "video.mp4")
+                        downloadedMp4.copyTo(dest, overwrite = true)
+                        fallbackPath = dest.absolutePath
+                    }
+                    val playableVideo = savedMp4?.uriString ?: fallbackPath
+                        ?: error("Saved MP4 path unavailable.")
+                    val thumbPath = ThumbnailHelper.resolveOrCreateThumbnail(
+                        context = appContext,
+                        packId = packId,
+                        storedPath = pack.thumbnailPath,
+                        thumbnailUrl = pack.thumbnailUrl,
+                        sourceUrl = dlUrl,
+                        mp4UriString = savedMp4?.uriString,
+                        internalVideoPath = fallbackPath,
+                    )
+                    val updatedPack = pack.copy(
+                        mp4DisplayPath = savedMp4?.displayPath,
+                        mp4UriString = savedMp4?.uriString,
+                        internalVideoPath = fallbackPath,
+                        videoResolution = targetH,
+                        thumbnailPath = thumbPath ?: pack.thumbnailPath,
+                        isCancelled = false,
+                        isError = false,
+                        errorSummary = null,
+                        failedDownloadUrl = null,
+                        failedOutputPath = null,
+                        failedFormatId = null,
+                        failedProgressPercent = -1,
+                        createdAtMs = System.currentTimeMillis(),
+                    )
+                    upsertSavedPack(updatedPack)
+                    runCatching { resumableDirCleanup(packId) }
+
+                    mutateState {
+                        it.copy(
+                            phase = JobPhase.COMPLETED,
+                            statusMessage = "Saved ${targetH}p Video to Downloads/SUBCOLAB/$folder/",
+                            translationProgressText = "Phone network • ${targetH}p MP4",
+                            activePackId = null,
+                            savePackStatus = SavePackStatus.SAVED,
+                            saveProgressPercent = 100,
+                            saveStatusText = "Saved to Downloads/SUBCOLAB/$folder/",
+                            downloadPercent = -1,
+                            downloadSpeedText = null,
+                            downloadEtaText = null,
+                            bannerEventId = newBannerEventId(),
+                            playableVideoSource = playableVideo,
+                            isPlayerReady = true,
+                            isReadyPromptVisible = false,
+                        )
+                    }
+                    persistSession(wasCompletedOverride = true)
+                    updateNotification(
+                        "SUBCOLAB — ${targetH}p Video Saved",
+                        "${pack.displayName} saved to Downloads/SUBCOLAB/$folder/",
+                        ongoing = _state.value.queuedJobs.isNotEmpty(),
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    handlePipelineFailure(
+                        jobToken = jobToken,
+                        t = t,
+                        fromExternalShare = false,
+                        resumableUrl = dlUrl,
+                        resumableMaxHeight = targetH,
+                        resumableIsAudio = false,
+                    )
+                } finally {
+                    runCatching { TempCacheSweeper.cleanupPartialDownloadSiblings(tempMp4, deleteTargetToo = true) }
+                    runCatching { workDir.deleteRecursively() }
+                    if (isJobCurrent(jobToken)) {
+                        activeJob = null
+                        startNextQueuedJobIfAny(jobToken, null)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resumableDirCleanup(packId: String) {
+        runCatching { resumableDownloadsDir(packId).deleteRecursively() }
+    }
+
     fun renameSavedPack(packId: String, newRawName: String): Boolean {
         val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: return false
         val cleanStem = MediaStoreSaver.sanitizeFileStem(newRawName)
@@ -1927,6 +2341,38 @@ class SubcolabCoordinator(
         }
     }
 
+    fun startBatchSubtitleJob(
+        packIds: List<String>,
+        options: SubtitleRetranslateOptions,
+    ): Boolean {
+        if (hasActiveJob()) {
+            AppLogger.w(TAG, "Cannot start batch subtitle job while another job is active.")
+            return false
+        }
+        return batchQueueManager.startBatch(
+            savedPacks = _state.value.savedPacks,
+            requestedPackIds = packIds,
+            options = options,
+        )
+    }
+
+    fun retryFailedBatchSubtitles(): Boolean {
+        if (hasActiveJob()) return false
+        return batchQueueManager.retryFailed(_state.value.savedPacks)
+    }
+
+    fun skipCurrentBatchSubtitleItem() {
+        batchQueueManager.skipCurrent()
+    }
+
+    fun cancelBatchSubtitleJob() {
+        batchQueueManager.cancelBatch()
+    }
+
+    fun dismissBatchSubtitleState() {
+        batchQueueManager.dismissBanner()
+    }
+
     suspend fun hideVideoPackToVault(packId: String): Result<VaultHideOutcome> = withContext(Dispatchers.IO) {
         val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId }
             ?: return@withContext Result.failure(IllegalArgumentException("Video pack not found."))
@@ -2132,33 +2578,90 @@ class SubcolabCoordinator(
     }
 
     fun deletePackPermanently(packId: String) {
-        val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: return
-        AppLogger.i(TAG, "Permanently deleting pack ${pack.effectiveFolder} ($packId)")
-
         scope.launch {
-            MediaStoreSaver.deleteSavedEntry(appContext, pack.mp4UriString, pack.mp4DisplayPath)
-            MediaStoreSaver.deleteSavedEntry(appContext, pack.audioUriString, pack.audioDisplayPath)
-            MediaStoreSaver.deleteSavedEntry(appContext, pack.enSrtUriString, pack.srtDisplayPath)
-            MediaStoreSaver.deleteSavedEntry(appContext, pack.enAssUriString, null)
-            MediaStoreSaver.deleteSavedEntry(appContext, pack.enVttUriString, null)
-            MediaStoreSaver.deleteSavedEntry(appContext, pack.origSrtUriString, pack.origSrtDisplayPath)
-            MediaStoreSaver.deleteSavedEntry(appContext, pack.origAssUriString, null)
-            MediaStoreSaver.deleteSavedEntry(appContext, pack.origVttUriString, null)
-            MediaStoreSaver.deleteSubfolderIfEmpty(pack.effectiveFolder)
-
-            pack.internalVideoPath?.let { runCatching { File(it).delete() } }
-            pack.internalAudioPath?.let { runCatching { File(it).delete() } }
-            hiddenVaultManager.deleteVaultStorage(pack.vaultId, pack.vaultVideoPath)
-            ThumbnailHelper.deleteThumbnail(appContext, packId, pack.thumbnailPath)
-            runCatching { packDir(packId).deleteRecursively() }
+            deleteSavedPack(packId = packId, alsoDeleteFromDeviceStorage = true)
         }
+    }
+
+    suspend fun deleteSavedPack(
+        packId: String,
+        alsoDeleteFromDeviceStorage: Boolean,
+    ): MediaDeleteOutcome = withContext(Dispatchers.IO) {
+        val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId }
+            ?: return@withContext MediaDeleteOutcome(
+                removedFromApp = false,
+                deletedFromDeviceStorage = false,
+                message = "Item not found.",
+            )
+        AppLogger.i(TAG, "Deleting pack ${pack.effectiveFolder} ($packId) deleteDevice=$alsoDeleteFromDeviceStorage")
+
+        val pendingUris = LinkedHashSet<String>()
+        var deletedAnyDeviceFile = false
+
+        if (alsoDeleteFromDeviceStorage) {
+            fun attemptDelete(uriStr: String?, displayPath: String?, filePath: String? = null) {
+                if (uriStr.isNullOrBlank() && displayPath.isNullOrBlank() && filePath.isNullOrBlank()) return
+                val res = MediaStoreSaver.deleteEntryWithResult(
+                    context = appContext,
+                    uriString = uriStr,
+                    displayPath = displayPath,
+                    filePath = filePath,
+                )
+                if (res.deletedImmediately) deletedAnyDeviceFile = true
+                res.pendingMediaStoreUri?.toString()?.let { pendingUris.add(it) }
+            }
+
+            attemptDelete(pack.mp4UriString, pack.mp4DisplayPath)
+            val origUri = pack.originalPublicUri?.takeIf {
+                it.isNotBlank() && it != pack.mp4UriString && !pack.isHiddenInVault
+            }
+            if (origUri != null) {
+                attemptDelete(origUri, null)
+            }
+            attemptDelete(pack.audioUriString, pack.audioDisplayPath)
+            attemptDelete(pack.enSrtUriString, pack.srtDisplayPath)
+            attemptDelete(pack.enAssUriString, null)
+            attemptDelete(pack.enVttUriString, null)
+            attemptDelete(pack.origSrtUriString, pack.origSrtDisplayPath)
+            attemptDelete(pack.origAssUriString, null)
+            attemptDelete(pack.origVttUriString, null)
+            MediaStoreSaver.deleteSubfolderIfEmpty(pack.effectiveFolder)
+        } else if (pack.hasAudioTrack) {
+            // Keep device audio files untouched, but prevent AudioLibraryScanner from re-showing Music/SUBCOLAB copies
+            privateStateStore.hideAudioTrack(
+                AudioTrackItem(
+                    id = "pack:$packId",
+                    title = pack.displayName,
+                    artist = pack.artist,
+                    album = pack.album,
+                    year = pack.uploadYear,
+                    durationMs = pack.durationMs,
+                    uriString = pack.audioUriString.orEmpty(),
+                    filePath = pack.internalAudioPath ?: pack.audioDisplayPath,
+                    packId = packId,
+                ),
+            )
+        }
+
+        // Always clean app-internal copies, thumbnails, vault data & pack directory
+        pack.internalVideoPath?.let { runCatching { File(it).delete() } }
+        pack.internalAudioPath?.let { runCatching { File(it).delete() } }
+        pack.internalEnSrtPath?.let { runCatching { File(it).delete() } }
+        pack.internalOrigSrtPath?.let { runCatching { File(it).delete() } }
+        pack.internalLyricsPath?.let { runCatching { File(it).delete() } }
+        hiddenVaultManager.deleteVaultStorage(pack.vaultId, pack.vaultVideoPath)
+        ThumbnailHelper.deleteThumbnail(appContext, packId, pack.thumbnailPath)
+        runCatching { packDir(packId).deleteRecursively() }
+        resumableDirCleanup(packId)
 
         mutateState { current ->
             val removedPlayable = current.playableVideoSource != null && (
                 current.playableVideoSource == pack.mp4UriString ||
                     current.playableVideoSource == pack.internalVideoPath ||
                     current.playableVideoSource == pack.audioUriString ||
-                    current.playableVideoSource == pack.internalAudioPath
+                    current.playableVideoSource == pack.internalAudioPath ||
+                    current.playableVideoSource == pack.vaultVideoPath ||
+                    current.playableVideoSource == pack.originalPublicUri
                 )
             val removedPrev = current.previousJob?.let { prev ->
                 prev.normalizedUrl == pack.sourceUrl && prev.titleSlug == pack.titleSlug
@@ -2179,6 +2682,161 @@ class SubcolabCoordinator(
             )
         }
         persistSession()
+
+        val msg = when {
+            alsoDeleteFromDeviceStorage && pendingUris.isNotEmpty() ->
+                "Removed from SUBCOLAB; confirm system prompt to delete device file."
+            alsoDeleteFromDeviceStorage && deletedAnyDeviceFile ->
+                "Deleted \"${pack.displayName}\" from SUBCOLAB & device storage."
+            alsoDeleteFromDeviceStorage ->
+                "Removed \"${pack.displayName}\" from SUBCOLAB (device file cleanup applied)."
+            else ->
+                "Removed \"${pack.displayName}\" from SUBCOLAB (device file kept)."
+        }
+        MediaDeleteOutcome(
+            removedFromApp = true,
+            deletedFromDeviceStorage = alsoDeleteFromDeviceStorage && deletedAnyDeviceFile,
+            pendingSystemDeleteUris = pendingUris.toList(),
+            message = msg,
+        )
+    }
+
+    suspend fun deleteAudioTrack(
+        track: AudioTrackItem,
+        alsoDeleteFromDeviceStorage: Boolean,
+    ): MediaDeleteOutcome = withContext(Dispatchers.IO) {
+        val packId = track.packId?.takeIf { it.isNotBlank() }
+        if (packId != null) {
+            val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId }
+            if (pack != null && !pack.hasVideo) {
+                return@withContext deleteSavedPack(packId, alsoDeleteFromDeviceStorage)
+            }
+            if (pack != null) {
+                val pendingUris = LinkedHashSet<String>()
+                var deletedDevice = false
+                if (alsoDeleteFromDeviceStorage) {
+                    val res = MediaStoreSaver.deleteEntryWithResult(
+                        context = appContext,
+                        uriString = pack.audioUriString ?: track.uriString,
+                        displayPath = pack.audioDisplayPath,
+                        filePath = track.filePath,
+                    )
+                    deletedDevice = res.deletedImmediately
+                    res.pendingMediaStoreUri?.toString()?.let { pendingUris.add(it) }
+                } else {
+                    privateStateStore.hideAudioTrack(track)
+                }
+                pack.internalAudioPath?.let { runCatching { File(it).delete() } }
+                pack.internalLyricsPath?.let { runCatching { File(it).delete() } }
+                val packTrackId = "pack:$packId"
+                mutateState { current ->
+                    current.copy(
+                        savedPacks = current.savedPacks.map { item ->
+                            if (item.effectiveId == packId) {
+                                item.copy(
+                                    audioUriString = null,
+                                    audioDisplayPath = null,
+                                    internalAudioPath = null,
+                                    audioExt = null,
+                                    audioQualityLabel = null,
+                                    audioFormatId = null,
+                                    internalLyricsPath = null,
+                                )
+                            } else item
+                        },
+                        playlists = current.playlists.map { pl ->
+                            if (packTrackId in pl.trackIds || track.id in pl.trackIds) {
+                                pl.copy(trackIds = pl.trackIds.filterNot { it == packTrackId || it == track.id })
+                            } else pl
+                        },
+                    )
+                }
+                persistSession()
+                return@withContext MediaDeleteOutcome(
+                    removedFromApp = true,
+                    deletedFromDeviceStorage = alsoDeleteFromDeviceStorage && deletedDevice,
+                    pendingSystemDeleteUris = pendingUris.toList(),
+                    message = if (alsoDeleteFromDeviceStorage) {
+                        "Deleted audio for \"${track.title}\" (video kept)."
+                    } else {
+                        "Removed \"${track.title}\" from Audio tab (original files kept)."
+                    },
+                )
+            }
+        }
+
+        // Local / MediaStore / SAF-scanned audio or podcast track
+        val pendingUris = LinkedHashSet<String>()
+        var deletedDevice = false
+
+        // Remove from playlists
+        mutateState { current ->
+            val changed = current.playlists.any { track.id in it.trackIds }
+            if (!changed) current
+            else current.copy(
+                playlists = current.playlists.map { pl ->
+                    if (track.id in pl.trackIds) pl.copy(trackIds = pl.trackIds.filterNot { it == track.id })
+                    else pl
+                },
+            )
+        }
+        persistSession()
+
+        // Clean app-private lyrics cache for this track
+        runCatching {
+            val cacheKey = LyricsResolver.trackCacheKey(track)
+            LyricsResolver.cacheDir(appContext).listFiles()?.forEach { f ->
+                if (f.name.startsWith(cacheKey)) runCatching { f.delete() }
+            }
+        }
+
+        // Clean app-private shared copy if track was copied into sharedMediaDir
+        val sharedRoot = privateStateStore.sharedMediaDir.canonicalPath
+        val localFile = track.filePath?.let { File(it) }
+            ?: runCatching { Uri.parse(track.uriString) }.getOrNull()
+                ?.takeIf { it.scheme.equals("file", ignoreCase = true) }
+                ?.path
+                ?.let { File(it) }
+        val isAppPrivateCopy = localFile != null &&
+            runCatching { localFile.canonicalPath.startsWith(sharedRoot) }.getOrDefault(false)
+        if (isAppPrivateCopy && localFile != null && localFile.exists()) {
+            runCatching { localFile.delete() }
+        }
+
+        if (alsoDeleteFromDeviceStorage) {
+            if (!isAppPrivateCopy) {
+                val res = MediaStoreSaver.deleteEntryWithResult(
+                    context = appContext,
+                    uriString = track.uriString,
+                    displayPath = null,
+                    filePath = track.filePath,
+                )
+                deletedDevice = res.deletedImmediately
+                res.pendingMediaStoreUri?.toString()?.let { pendingUris.add(it) }
+            } else {
+                deletedDevice = true
+            }
+        } else {
+            // Keep original device storage file intact, and hide from future rescans
+            privateStateStore.hideAudioTrack(track)
+        }
+
+        val msg = when {
+            alsoDeleteFromDeviceStorage && pendingUris.isNotEmpty() ->
+                "Removed from SUBCOLAB; confirm system prompt to delete device file."
+            alsoDeleteFromDeviceStorage && deletedDevice ->
+                "Deleted \"${track.title}\" from SUBCOLAB & device storage."
+            alsoDeleteFromDeviceStorage ->
+                "Removed \"${track.title}\" from SUBCOLAB."
+            else ->
+                "Removed \"${track.title}\" from SUBCOLAB (device file kept)."
+        }
+        MediaDeleteOutcome(
+            removedFromApp = true,
+            deletedFromDeviceStorage = alsoDeleteFromDeviceStorage && deletedDevice,
+            pendingSystemDeleteUris = pendingUris.toList(),
+            message = msg,
+        )
     }
 
     fun createPlaylist(rawName: String, initialTrackIds: List<String> = emptyList()): AudioPlaylist? {
@@ -2401,6 +3059,10 @@ class SubcolabCoordinator(
     }
 
     fun cancelCurrentJob() {
+        if (batchQueueManager.isBatchRunning() && activeJob?.isActive != true) {
+            batchQueueManager.cancelBatch()
+            return
+        }
         preserveActiveJobPackAsCancelled()
         val prevModeUsesColab = _state.value.mode.usesColab || _state.value.isGpuWarm
         val cancelledToken = activeJobToken.incrementAndGet()
@@ -2483,6 +3145,7 @@ class SubcolabCoordinator(
     }
 
     fun cancelAllJobs() {
+        batchQueueManager.cancelBatch()
         preserveActiveJobPackAsCancelled()
         val prevModeUsesColab = _state.value.mode.usesColab || _state.value.isGpuWarm
         activeJobToken.incrementAndGet()
@@ -2558,6 +3221,7 @@ class SubcolabCoordinator(
         persistSession()
         scope.launch {
             toRemove.forEach { pack ->
+                resumableDirCleanup(pack.effectiveId)
                 if (!pack.hasVideo && !pack.hasAudioTrack && !pack.hasSubtitles) {
                     ThumbnailHelper.deleteThumbnail(appContext, pack.effectiveId, pack.thumbnailPath)
                     runCatching { packDir(pack.effectiveId).deleteRecursively() }
@@ -2792,6 +3456,12 @@ class SubcolabCoordinator(
         errorSummary: String,
         overridePackId: String? = null,
         overrideTitle: String? = null,
+        failedDownloadUrl: String? = null,
+        failedOutputPath: String? = null,
+        failedFormatId: String? = null,
+        failedMaxHeight: Int = 720,
+        failedIsAudio: Boolean = false,
+        failedProgressPercent: Int = -1,
     ) {
         val isLocal = mode == WorkflowMode.LOCAL_VIDEO_SUBTITLES
         if (!isLocal && !UrlUnwrapper.isValidVideoUrl(url)) return
@@ -2825,6 +3495,12 @@ class SubcolabCoordinator(
             isCancelled = false,
             isError = true,
             errorSummary = errorSummary.take(240),
+            failedDownloadUrl = failedDownloadUrl ?: existing?.failedDownloadUrl,
+            failedOutputPath = failedOutputPath ?: existing?.failedOutputPath,
+            failedFormatId = failedFormatId ?: existing?.failedFormatId,
+            failedMaxHeight = if (failedDownloadUrl != null) failedMaxHeight else (existing?.failedMaxHeight ?: 720),
+            failedIsAudio = if (failedDownloadUrl != null) failedIsAudio else (existing?.failedIsAudio ?: false),
+            failedProgressPercent = if (failedProgressPercent >= 0) failedProgressPercent else (existing?.failedProgressPercent ?: -1),
             createdAtMs = System.currentTimeMillis(),
         )
         upsertSavedPack(errPack)
@@ -2859,6 +3535,75 @@ class SubcolabCoordinator(
         titleSlug: String,
         oldPack: SavedPack?,
     ): SavedSubtitleBundle {
+        return saveSubtitlesForPack(
+            mgr = subtitleManager,
+            packId = packId,
+            folder = folder,
+            titleSlug = titleSlug,
+            oldPack = oldPack,
+            isBatch = false,
+        )
+    }
+
+    private fun saveSubtitlesForPack(
+        mgr: SubtitleManager,
+        packId: String,
+        folder: String,
+        titleSlug: String,
+        oldPack: SavedPack?,
+        isBatch: Boolean,
+    ): SavedSubtitleBundle {
+        val isVaulted = oldPack?.isHiddenInVault == true
+        val origCount = mgr.origCueCount()
+        val rawOrigLang = mgr.detectedOrigLang
+            ?.lowercase()
+            ?.takeIf { it.isNotBlank() && it != "auto" && it != "en" }
+            ?: if (origCount > 0) "orig" else null
+
+        if (isVaulted && oldPack != null) {
+            // Strict Vault confinement: NEVER write vaulted subtitles to MediaStore or public Downloads!
+            val vaultId = oldPack.vaultId?.takeIf { it.isNotBlank() } ?: packId
+            val vDir = hiddenVaultManager.vaultItemDir(vaultId)
+            val vaultEnFile = File(vDir, "sub_en.srt")
+            mgr.writeLiveSrt(vaultEnFile)
+
+            val updatedVaultMap = oldPack.vaultSubtitlePaths.toMutableMap()
+            if (vaultEnFile.exists() && vaultEnFile.length() > 0L) {
+                updatedVaultMap["en"] = vaultEnFile.absolutePath
+            }
+            val vaultOrigFile = File(vDir, "sub_orig.srt")
+            if (origCount > 0) {
+                mgr.writeOrigSrt(vaultOrigFile)
+                if (vaultOrigFile.exists() && vaultOrigFile.length() > 0L) {
+                    updatedVaultMap["orig"] = vaultOrigFile.absolutePath
+                }
+            } else {
+                if (vaultOrigFile.exists()) vaultOrigFile.delete()
+                updatedVaultMap.remove("orig")
+            }
+
+            if (!isBatch) {
+                mgr.writeLiveSrt(liveSrtFile)
+                if (origCount > 0) mgr.writeOrigSrt(liveOrigSrtFile) else if (liveOrigSrtFile.exists()) liveOrigSrtFile.delete()
+                bumpLiveSrtRevision()
+            }
+
+            return SavedSubtitleBundle(
+                enCueCount = mgr.cueCount(),
+                origCueCount = origCount,
+                detectedOrigLang = mgr.detectedOrigLang,
+                enSrt = null,
+                enAss = null,
+                enVtt = null,
+                origSrt = null,
+                origAss = null,
+                origVtt = null,
+                internalEnSrtPath = null,
+                internalOrigSrtPath = null,
+                vaultSubtitlePaths = updatedVaultMap,
+            )
+        }
+
         // Delete previous subtitle URIs only right before writing replacement files
         if (oldPack != null) {
             MediaStoreSaver.deleteSavedEntry(appContext, oldPack.enSrtUriString, oldPack.srtDisplayPath)
@@ -2871,12 +3616,14 @@ class SubcolabCoordinator(
 
         val pDir = packDir(packId)
         val internalEnFile = File(pDir, "sub_en.srt")
-        subtitleManager.writeLiveSrt(internalEnFile)
-        subtitleManager.writeLiveSrt(liveSrtFile)
+        mgr.writeLiveSrt(internalEnFile)
+        if (!isBatch) {
+            mgr.writeLiveSrt(liveSrtFile)
+        }
 
-        val enSrtContent = subtitleManager.buildSrtContent()
-        val enAssContent = subtitleManager.buildAssContent(titleSlug)
-        val enVttContent = subtitleManager.buildVttContent()
+        val enSrtContent = mgr.buildSrtContent()
+        val enAssContent = mgr.buildAssContent(titleSlug)
+        val enVttContent = mgr.buildVttContent()
 
         val savedEnSrt = MediaStoreSaver.saveTextFile(
             appContext, "${folder}.en.srt", "application/x-subrip", enSrtContent, subfolder = folder,
@@ -2888,23 +3635,19 @@ class SubcolabCoordinator(
             appContext, "${folder}.en.vtt", "text/vtt", enVttContent, subfolder = folder,
         )
 
-        val origCount = subtitleManager.origCueCount()
-        val rawOrigLang = subtitleManager.detectedOrigLang
-            ?.lowercase()
-            ?.takeIf { it.isNotBlank() && it != "auto" && it != "en" }
-            ?: if (origCount > 0) "orig" else null
-
         var savedOrigSrt: SavedMediaResult? = null
         var savedOrigAss: SavedMediaResult? = null
         var savedOrigVtt: SavedMediaResult? = null
         var internalOrigPath: String? = null
 
         if (origCount > 0) {
-            val origSrtContent = subtitleManager.buildOrigSrtContent()
+            val origSrtContent = mgr.buildOrigSrtContent()
             if (origSrtContent.isNotBlank()) {
                 val internalOrigFile = File(pDir, "sub_orig.srt")
-                subtitleManager.writeOrigSrt(internalOrigFile)
-                subtitleManager.writeOrigSrt(liveOrigSrtFile)
+                mgr.writeOrigSrt(internalOrigFile)
+                if (!isBatch) {
+                    mgr.writeOrigSrt(liveOrigSrtFile)
+                }
                 internalOrigPath = internalOrigFile.absolutePath
 
                 val code = rawOrigLang ?: "orig"
@@ -2912,23 +3655,25 @@ class SubcolabCoordinator(
                     appContext, "${folder}.${code}.srt", "application/x-subrip", origSrtContent, subfolder = folder,
                 )
                 savedOrigAss = MediaStoreSaver.saveTextFile(
-                    appContext, "${folder}.${code}.ass", "text/plain", subtitleManager.buildOrigAssContent(titleSlug), subfolder = folder,
+                    appContext, "${folder}.${code}.ass", "text/plain", mgr.buildOrigAssContent(titleSlug), subfolder = folder,
                 )
                 savedOrigVtt = MediaStoreSaver.saveTextFile(
-                    appContext, "${folder}.${code}.vtt", "text/vtt", subtitleManager.buildOrigVttContent(), subfolder = folder,
+                    appContext, "${folder}.${code}.vtt", "text/vtt", mgr.buildOrigVttContent(), subfolder = folder,
                 )
             }
         } else {
             File(pDir, "sub_orig.srt").takeIf { it.exists() }?.delete()
-            if (liveOrigSrtFile.exists()) liveOrigSrtFile.delete()
+            if (!isBatch && liveOrigSrtFile.exists()) liveOrigSrtFile.delete()
         }
 
-        bumpLiveSrtRevision()
+        if (!isBatch) {
+            bumpLiveSrtRevision()
+        }
 
         return SavedSubtitleBundle(
-            enCueCount = subtitleManager.cueCount(),
+            enCueCount = mgr.cueCount(),
             origCueCount = origCount,
-            detectedOrigLang = subtitleManager.detectedOrigLang,
+            detectedOrigLang = mgr.detectedOrigLang,
             enSrt = savedEnSrt,
             enAss = savedEnAss,
             enVtt = savedEnVtt,
@@ -2938,6 +3683,81 @@ class SubcolabCoordinator(
             internalEnSrtPath = internalEnFile.takeIf { it.exists() && it.length() > 0L }?.absolutePath,
             internalOrigSrtPath = internalOrigPath,
         )
+    }
+
+    private fun commitCompletedPackSubtitles(
+        pack: SavedPack,
+        mgr: SubtitleManager,
+        sourceLang: String,
+        isBatch: Boolean,
+    ): Int {
+        val packId = pack.effectiveId
+        val folder = pack.effectiveFolder
+        val latestPack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: pack
+        val subBundle = saveSubtitlesForPack(
+            mgr = mgr,
+            packId = packId,
+            folder = folder,
+            titleSlug = latestPack.titleSlug,
+            oldPack = latestPack,
+            isBatch = isBatch,
+        )
+        val updatedPack = applyBundleToPack(latestPack, subBundle, sourceLang)
+        upsertSavedPack(updatedPack)
+        ensurePackThumbnail(updatedPack.effectiveId)
+        persistSession(wasCompletedOverride = true)
+        return subBundle.enCueCount
+    }
+
+    private fun applyBundleToPack(
+        pack: SavedPack,
+        subBundle: SavedSubtitleBundle,
+        sourceLang: String,
+    ): SavedPack {
+        return if (pack.isHiddenInVault) {
+            pack.copy(
+                sourceLang = sourceLang,
+                detectedLang = subBundle.detectedOrigLang,
+                cueCount = subBundle.enCueCount,
+                origCueCount = subBundle.origCueCount,
+                vaultSubtitlePaths = subBundle.vaultSubtitlePaths,
+                srtDisplayPath = null,
+                enSrtUriString = null,
+                enAssUriString = null,
+                enVttUriString = null,
+                origSrtDisplayPath = null,
+                origSrtUriString = null,
+                origAssUriString = null,
+                origVttUriString = null,
+                internalEnSrtPath = null,
+                internalOrigSrtPath = null,
+                isCancelled = false,
+                isError = false,
+                errorSummary = null,
+                createdAtMs = System.currentTimeMillis(),
+            )
+        } else {
+            pack.copy(
+                sourceLang = sourceLang,
+                detectedLang = subBundle.detectedOrigLang,
+                cueCount = subBundle.enCueCount,
+                origCueCount = subBundle.origCueCount,
+                srtDisplayPath = subBundle.enSrt?.displayPath,
+                enSrtUriString = subBundle.enSrt?.uriString,
+                enAssUriString = subBundle.enAss?.uriString,
+                enVttUriString = subBundle.enVtt?.uriString,
+                origSrtDisplayPath = subBundle.origSrt?.displayPath,
+                origSrtUriString = subBundle.origSrt?.uriString,
+                origAssUriString = subBundle.origAss?.uriString,
+                origVttUriString = subBundle.origVtt?.uriString,
+                internalEnSrtPath = subBundle.internalEnSrtPath,
+                internalOrigSrtPath = subBundle.internalOrigSrtPath,
+                isCancelled = false,
+                isError = false,
+                errorSummary = null,
+                createdAtMs = System.currentTimeMillis(),
+            )
+        }
     }
 
     private data class SavedSubtitleBundle(
@@ -2952,6 +3772,7 @@ class SubcolabCoordinator(
         val origVtt: SavedMediaResult?,
         val internalEnSrtPath: String?,
         val internalOrigSrtPath: String?,
+        val vaultSubtitlePaths: Map<String, String> = emptyMap(),
     )
 
     private data class QueuedChunkUpload(
@@ -3923,6 +4744,14 @@ class SubcolabCoordinator(
                     maxHeight = maxHeight,
                     processId = "save_mp4",
                     clipSection = clipSection,
+                    turboMultiStreamEnabled = settings.turboMultiStreamEnabled,
+                    nonYoutubeStreamCount = settings.resolvedNonYoutubeStreamCount,
+                    autoResumeEnabled = settings.autoResumeEnabled,
+                    onRecoveryStatus = { reason ->
+                        if (isJobCurrent(jobToken)) {
+                            mutateState { it.copy(saveStatusText = reason) }
+                        }
+                    },
                     onTransferProgress = { tp ->
                         applyTransferProgress(
                             jobToken = jobToken,
@@ -4774,7 +5603,14 @@ class SubcolabCoordinator(
                     resolvedThumbUrl = holders.resolvedThumbUrl,
                 )
             }
-            handlePipelineFailure(jobToken, t, fromExternalShare)
+            handlePipelineFailure(
+                jobToken = jobToken,
+                t = t,
+                fromExternalShare = fromExternalShare,
+                resumableUrl = cleanUrl,
+                resumableMaxHeight = clampedHeight,
+                resumableIsAudio = false,
+            )
         } finally {
             runCatching { TempCacheSweeper.cleanupPartialDownloadSiblings(localTempMp4, deleteTargetToo = true) }
             runCatching { mp4WorkDir.deleteRecursively() }
@@ -5016,7 +5852,15 @@ class SubcolabCoordinator(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            handlePipelineFailure(jobToken, t, fromExternalShare = false)
+            handlePipelineFailure(
+                jobToken = jobToken,
+                t = t,
+                fromExternalShare = false,
+                resumableUrl = pack.sourceUrl,
+                resumableMaxHeight = pack.videoResolution,
+                resumableIsAudio = true,
+                resumableFormatId = preferredFormatId,
+            )
         } finally {
             runCatching { extractedAudioFile?.delete() }
             runCatching { localDir.deleteRecursively() }
@@ -5059,7 +5903,8 @@ class SubcolabCoordinator(
         try {
             streamExtractor.cancelProcess("save_mp4")
             val isYt = streamExtractor.isYouTubeUrl(pack.sourceUrl)
-            val useTunnel = settingsRepo.settings.value.useCustomTunnel
+            val dlSettings = settingsRepo.settings.value
+            val useTunnel = dlSettings.useCustomTunnel
             val file = try {
                 streamExtractor.downloadMp4ForSave(
                     url = pack.sourceUrl,
@@ -5067,6 +5912,14 @@ class SubcolabCoordinator(
                     cookiesFile = settingsRepo.cookiesFile,
                     maxHeight = maxHeight,
                     processId = "save_mp4",
+                    turboMultiStreamEnabled = dlSettings.turboMultiStreamEnabled,
+                    nonYoutubeStreamCount = dlSettings.resolvedNonYoutubeStreamCount,
+                    autoResumeEnabled = dlSettings.autoResumeEnabled,
+                    onRecoveryStatus = { reason ->
+                        if (isJobCurrent(jobToken)) {
+                            mutateState { it.copy(saveStatusText = reason) }
+                        }
+                    },
                     onTransferProgress = { tp ->
                         applyTransferProgress(
                             jobToken = jobToken,
@@ -5080,7 +5933,20 @@ class SubcolabCoordinator(
             } catch (phoneErr: Throwable) {
                 if (!isYt && !useTunnel) {
                     AppLogger.w(TAG, "Pack MP4 download failed on phone (${phoneErr.message}); retrying via Colab relay.")
-                    downloadMp4FromColab(jobToken, pack.sourceUrl, maxHeight, tempMp4)
+                    try {
+                        downloadMp4FromColab(jobToken, pack.sourceUrl, maxHeight, tempMp4)
+                    } catch (colabErr: Throwable) {
+                        val resEx = findResumableException(phoneErr)
+                        if (resEx != null) {
+                            throw ResumableDownloadException(
+                                partialOutputPath = resEx.partialOutputPath,
+                                lastProgressPercent = resEx.lastProgressPercent,
+                                message = colabErr.message ?: resEx.message ?: "Download failed",
+                                cause = colabErr,
+                            )
+                        }
+                        throw colabErr
+                    }
                 } else {
                     throw phoneErr
                 }
@@ -5119,8 +5985,13 @@ class SubcolabCoordinator(
                 isCancelled = false,
                 isError = false,
                 errorSummary = null,
+                failedDownloadUrl = null,
+                failedOutputPath = null,
+                failedFormatId = null,
+                failedProgressPercent = -1,
             )
             upsertSavedPack(updated)
+            resumableDirCleanup(packId)
 
             mutateState {
                 it.copy(
@@ -5146,7 +6017,14 @@ class SubcolabCoordinator(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            handlePipelineFailure(jobToken, t, fromExternalShare = false)
+            handlePipelineFailure(
+                jobToken = jobToken,
+                t = t,
+                fromExternalShare = false,
+                resumableUrl = pack.sourceUrl,
+                resumableMaxHeight = maxHeight,
+                resumableIsAudio = false,
+            )
         } finally {
             runCatching { TempCacheSweeper.cleanupPartialDownloadSiblings(tempMp4, deleteTargetToo = true) }
             runCatching { mp4WorkDir.deleteRecursively() }
@@ -5439,6 +6317,7 @@ class SubcolabCoordinator(
                     ongoing = true,
                 )
 
+                val dlSettings = settingsRepo.settings.value
                 val downloadedMp4 = streamExtractor.downloadMp4ForSave(
                     url = cleanUrl,
                     outputMp4 = tempMp4,
@@ -5446,6 +6325,14 @@ class SubcolabCoordinator(
                     maxHeight = targetH,
                     processId = "save_mp4",
                     clipSection = clipSection,
+                    turboMultiStreamEnabled = dlSettings.turboMultiStreamEnabled,
+                    nonYoutubeStreamCount = dlSettings.resolvedNonYoutubeStreamCount,
+                    autoResumeEnabled = dlSettings.autoResumeEnabled,
+                    onRecoveryStatus = { reason ->
+                        if (isJobCurrent(jobToken)) {
+                            mutateState { it.copy(saveStatusText = reason) }
+                        }
+                    },
                     onTransferProgress = { tp ->
                         applyTransferProgress(
                             jobToken = jobToken,
@@ -5539,9 +6426,14 @@ class SubcolabCoordinator(
                     isCancelled = false,
                     isError = false,
                     errorSummary = null,
+                    failedDownloadUrl = null,
+                    failedOutputPath = null,
+                    failedFormatId = null,
+                    failedProgressPercent = -1,
                     createdAtMs = System.currentTimeMillis(),
                 )
                 upsertSavedPack(updatedPack)
+                resumableDirCleanup(packId)
 
                 val subBadge = if (directSub != null) " + ${directSub.cueCount} ${directSub.langCode.uppercase()} subs" else ""
                 mutateState {
@@ -5576,7 +6468,14 @@ class SubcolabCoordinator(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            handlePipelineFailure(jobToken, t, fromExternalShare)
+            handlePipelineFailure(
+                jobToken = jobToken,
+                t = t,
+                fromExternalShare = fromExternalShare,
+                resumableUrl = cleanUrl,
+                resumableMaxHeight = videoMaxHeight.coerceIn(360, 1080),
+                resumableIsAudio = isAudioOnly,
+            )
         } finally {
             runCatching { workDir.deleteRecursively() }
             if (isJobCurrent(jobToken)) {
@@ -5685,8 +6584,10 @@ class SubcolabCoordinator(
         playlistGroupName: String? = null,
         playlistSourceUrl: String? = null,
         clipSection: MediaClipSection? = null,
+        preserveExistingPart: Boolean = false,
     ) {
-        val audioPref = settingsRepo.settings.value.audioQualityPreference
+        val dlSettings = settingsRepo.settings.value
+        val audioPref = dlSettings.audioQualityPreference
         val qualityBadge = when {
             !preferredFormatId.isNullOrBlank() -> "Format $preferredFormatId"
             audioPref == AudioQualityPreference.BEST_OPUS -> "Best Opus"
@@ -5715,6 +6616,15 @@ class SubcolabCoordinator(
             preferredFormatId = preferredFormatId,
             processId = "save_audio",
             clipSection = clipSection,
+            turboMultiStreamEnabled = dlSettings.turboMultiStreamEnabled,
+            nonYoutubeStreamCount = dlSettings.resolvedNonYoutubeStreamCount,
+            autoResumeEnabled = dlSettings.autoResumeEnabled,
+            preserveExistingPart = preserveExistingPart,
+            onRecoveryStatus = { reason ->
+                if (isJobCurrent(jobToken)) {
+                    mutateState { it.copy(saveStatusText = reason) }
+                }
+            },
             onTransferProgress = { tp ->
                 applyTransferProgress(
                     jobToken = jobToken,
@@ -5862,9 +6772,14 @@ class SubcolabCoordinator(
             isCancelled = false,
             isError = false,
             errorSummary = null,
+            failedDownloadUrl = null,
+            failedOutputPath = null,
+            failedFormatId = null,
+            failedProgressPercent = -1,
             createdAtMs = System.currentTimeMillis(),
         )
         upsertSavedPack(updatedPack)
+        resumableDirCleanup(packId)
         if (!resolvedGroupName.isNullOrBlank()) {
             ensureTrackInPlaylistGroup(
                 playlistName = resolvedGroupName,
@@ -5942,31 +6857,18 @@ class SubcolabCoordinator(
         var tempAudioFile: File? = null
 
         try {
-            // Prefer extracting audio directly from the already-downloaded or vaulted video on phone!
-            val playableLocalUri = pack.mp4UriString?.takeIf { isVideoSourcePlayable(it) }
-                ?: if (pack.isLocalVideo && !pack.isHiddenInVault) pack.sourceUrl.takeIf { isVideoSourcePlayable(it) } else null
-            val internalFile = pack.internalVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
-            val vaultFile = if (pack.isHiddenInVault && hiddenVaultManager.isVaultUnlocked.value) {
-                pack.vaultVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
-            } else null
+            // Prefer extracting audio directly from the already-downloaded, local, or vaulted video on phone!
+            tempAudioFile = extractAudioFromPlayablePackSources(
+                pack = pack,
+                workDir = localDir,
+                onStatus = { msg ->
+                    if (isJobCurrent(jobToken)) {
+                        mutateState { it.copy(statusMessage = msg, translationProgressText = msg) }
+                    }
+                },
+            )
 
-            if (playableLocalUri != null) {
-                val extracted = LocalAudioExtractor.extractAudioForColab(
-                    context = appContext,
-                    uri = Uri.parse(playableLocalUri),
-                    workDir = localDir,
-                    onStatus = { msg ->
-                        if (isJobCurrent(jobToken)) {
-                            mutateState { it.copy(statusMessage = msg, translationProgressText = msg) }
-                        }
-                    },
-                )
-                tempAudioFile = extracted.audioFile
-            } else if (internalFile != null) {
-                tempAudioFile = LocalAudioExtractor.extractAudioFromFile(appContext, internalFile, localDir)
-            } else if (vaultFile != null) {
-                tempAudioFile = LocalAudioExtractor.extractAudioFromFile(appContext, vaultFile, localDir)
-            } else if (!pack.isLocalVideo && UrlUnwrapper.isValidVideoUrl(pack.sourceUrl)) {
+            if (tempAudioFile == null && !pack.isLocalVideo && UrlUnwrapper.isValidVideoUrl(pack.sourceUrl)) {
                 val isYt = streamExtractor.isYouTubeUrl(pack.sourceUrl)
                 val settingsNow = settingsRepo.settings.value
                 val wantsGeminiHere = subtitleEngineRouter != null &&
@@ -6000,6 +6902,13 @@ class SubcolabCoordinator(
                 }
             }
 
+            if (pack.isLocalVideo && (tempAudioFile == null || !tempAudioFile.exists() || tempAudioFile.length() <= 0L)) {
+                throw IllegalStateException(
+                    "Could not read local video or extract an audio track for '${pack.displayName}'. " +
+                        "Please re-select the video file and try again.",
+                )
+            }
+
             assertJobCurrent(jobToken)
             val isYt = !pack.isLocalVideo && streamExtractor.isYouTubeUrl(pack.sourceUrl)
 
@@ -6020,26 +6929,7 @@ class SubcolabCoordinator(
             assertJobCurrent(jobToken)
             val subBundle = saveSubtitlesToDownloads(packId, folder, pack.titleSlug, pack)
 
-            val updatedPack = pack.copy(
-                sourceLang = options.sourceLang,
-                detectedLang = subBundle.detectedOrigLang,
-                cueCount = subBundle.enCueCount,
-                origCueCount = subBundle.origCueCount,
-                srtDisplayPath = subBundle.enSrt?.displayPath,
-                enSrtUriString = subBundle.enSrt?.uriString,
-                enAssUriString = subBundle.enAss?.uriString,
-                enVttUriString = subBundle.enVtt?.uriString,
-                origSrtDisplayPath = subBundle.origSrt?.displayPath,
-                origSrtUriString = subBundle.origSrt?.uriString,
-                origAssUriString = subBundle.origAss?.uriString,
-                origVttUriString = subBundle.origVtt?.uriString,
-                internalEnSrtPath = subBundle.internalEnSrtPath,
-                internalOrigSrtPath = subBundle.internalOrigSrtPath,
-                isCancelled = false,
-                isError = false,
-                errorSummary = null,
-                createdAtMs = System.currentTimeMillis(),
-            )
+            val updatedPack = applyBundleToPack(pack, subBundle, options.sourceLang)
             upsertSavedPack(updatedPack)
             ensurePackThumbnail(updatedPack.effectiveId)
 
@@ -6061,7 +6951,7 @@ class SubcolabCoordinator(
                     liveOrigSrtPath = liveOrigSrtFile.takeIf { f -> f.exists() && f.length() > 0L }?.absolutePath,
                     activePackId = null,
                     savePackStatus = SavePackStatus.SAVED,
-                    saveStatusText = "Updated in Downloads/SUBCOLAB/$folder/",
+                    saveStatusText = if (pack.isHiddenInVault) "Updated inside Hidden Vault" else "Updated in Downloads/SUBCOLAB/$folder/",
                     downloadPercent = -1,
                     downloadSpeedText = null,
                     downloadEtaText = null,
@@ -7214,6 +8104,10 @@ class SubcolabCoordinator(
         jobToken: Long,
         t: Throwable,
         fromExternalShare: Boolean,
+        resumableUrl: String? = null,
+        resumableMaxHeight: Int = 720,
+        resumableIsAudio: Boolean = false,
+        resumableFormatId: String? = null,
     ) {
         if (!isJobCurrent(jobToken)) {
             AppLogger.i(TAG, "Ignoring failure from superseded job #$jobToken (${t::class.simpleName}: ${t.message})")
@@ -7224,12 +8118,32 @@ class SubcolabCoordinator(
         val curBefore = _state.value
         val failUrl = curBefore.currentUrl.ifBlank { curBefore.previousJob?.normalizedUrl.orEmpty() }
         if (curBefore.mode == WorkflowMode.LOCAL_VIDEO_SUBTITLES || UrlUnwrapper.isValidVideoUrl(failUrl)) {
+            val resEx = findResumableException(t)
+            val resolvedPackId = curBefore.activePackId
+                ?: curBefore.savedPacks.firstOrNull {
+                    it.isLocalVideo == (curBefore.mode == WorkflowMode.LOCAL_VIDEO_SUBTITLES) && it.sourceUrl == failUrl
+                }?.effectiveId
+                ?: UUID.randomUUID().toString().take(12)
+            val rescuedPath = if (resEx != null) {
+                rescuePartialDownloadForResume(
+                    packId = resolvedPackId,
+                    resumableEx = resEx,
+                    isAudio = resumableIsAudio,
+                )
+            } else null
+
             recordErrorPack(
                 url = failUrl,
                 mode = curBefore.mode,
                 errorSummary = msg,
-                overridePackId = curBefore.activePackId,
+                overridePackId = resolvedPackId,
                 overrideTitle = curBefore.titleSlug.takeIf { it.isNotBlank() && !it.startsWith("SUBCOLAB_Media_") },
+                failedDownloadUrl = if (rescuedPath != null) (resumableUrl ?: failUrl) else null,
+                failedOutputPath = rescuedPath,
+                failedFormatId = resumableFormatId,
+                failedMaxHeight = resumableMaxHeight,
+                failedIsAudio = resumableIsAudio,
+                failedProgressPercent = resEx?.lastProgressPercent ?: -1,
             )
         }
         mutateState {

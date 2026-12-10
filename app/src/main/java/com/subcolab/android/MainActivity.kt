@@ -92,6 +92,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_OPEN_AUDIO = "com.subcolab.android.extra.OPEN_AUDIO"
         const val EXTRA_OPEN_VIDEOS = "com.subcolab.android.extra.OPEN_VIDEOS"
         const val EXTRA_HIGHLIGHT_PACK_ID = "com.subcolab.android.extra.HIGHLIGHT_PACK_ID"
+        const val EXTRA_PRESELECT_PACK_IDS = "com.subcolab.android.extra.PRESELECT_PACK_IDS"
         const val EXTRA_SWITCH_QUEUE_ID = "com.subcolab.android.extra.SWITCH_QUEUE_ID"
 
         fun createOpenPlayerIntent(context: Context): Intent {
@@ -108,12 +109,19 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        fun createOpenVideosIntent(context: Context, highlightPackId: String? = null): Intent {
+        fun createOpenVideosIntent(
+            context: Context,
+            highlightPackId: String? = null,
+            preselectPackIds: List<String> = emptyList(),
+        ): Intent {
             return Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(EXTRA_OPEN_VIDEOS, true)
                 if (!highlightPackId.isNullOrBlank()) {
                     putExtra(EXTRA_HIGHLIGHT_PACK_ID, highlightPackId)
+                }
+                if (preselectPackIds.isNotEmpty()) {
+                    putStringArrayListExtra(EXTRA_PRESELECT_PACK_IDS, ArrayList(preselectPackIds))
                 }
             }
         }
@@ -130,6 +138,7 @@ class MainActivity : ComponentActivity() {
     private var openPlayerSignal by mutableStateOf(false)
     private var openAudioTabSignal by mutableIntStateOf(0)
     private var openVideosTabSignal by mutableIntStateOf(0)
+    private var preselectVideoPackIdsSignal by mutableStateOf<List<String>>(emptyList())
     private var switchQueueIdSignal by mutableStateOf<String?>(null)
     private var isInPipMode by mutableStateOf(false)
     private var currentRoute by mutableStateOf("home")
@@ -172,6 +181,27 @@ class MainActivity : ComponentActivity() {
         }.onFailure { err ->
             viewModel.setVaultDeletePromptActive(false)
             Toast.makeText(this, "Moved to vault (original cleanup: ${err.message})", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val storageDeleteLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        viewModel.rescanAudioLibrary()
+        if (result.resultCode == RESULT_OK) {
+            Toast.makeText(this, "Deleted file from device storage.", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Removed from SUBCOLAB (device file kept).", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun launchStorageMediaStoreDelete(uris: List<Uri>) {
+        if (uris.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        runCatching {
+            val pendingIntent = MediaStore.createDeleteRequest(contentResolver, uris)
+            storageDeleteLauncher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
+        }.onFailure { err ->
+            Toast.makeText(this, "Removed from SUBCOLAB (device cleanup: ${err.message})", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -238,6 +268,7 @@ class MainActivity : ComponentActivity() {
                         val selectedLocalVideoName by viewModel.selectedLocalVideoName.collectAsState()
                         val clipDraft by viewModel.clipDraft.collectAsState()
                         val jobState by viewModel.jobState.collectAsState()
+                        val batchSubtitleState by viewModel.batchSubtitleState.collectAsState()
                         val playerJobState by viewModel.playerState.collectAsState()
                         val liveSrtRevision by viewModel.liveSrtRevision.collectAsState()
                         val playerSrtRevision by viewModel.playerSrtRevision.collectAsState()
@@ -373,6 +404,7 @@ class MainActivity : ComponentActivity() {
                                     onCancelJob = viewModel::cancelCurrentJob,
                                     onCancelAllJobs = viewModel::cancelAllJobs,
                                     onClearCancelledPacks = viewModel::clearCancelledAndErrorPacks,
+                                    onResumeFailedPack = viewModel::resumeFailedPackDownload,
                                     onStopT4Gpu = viewModel::stopT4Gpu,
                                     onOpenPlayer = {
                                         viewModel.onPlayerOpened(this@MainActivity)
@@ -393,7 +425,30 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     },
-                                    onDeleteSavedPack = viewModel::deletePackPermanently,
+                                    onDeleteSavedPack = { packId, alsoDeleteFromDeviceStorage ->
+                                        viewModel.deleteSavedPack(packId, alsoDeleteFromDeviceStorage) { outcome ->
+                                            val pending = outcome.pendingSystemDeleteUris.mapNotNull {
+                                                runCatching { Uri.parse(it) }.getOrNull()
+                                            }
+                                            if (pending.isNotEmpty()) {
+                                                launchStorageMediaStoreDelete(pending)
+                                            } else if (outcome.message.isNotBlank()) {
+                                                Toast.makeText(this@MainActivity, outcome.message, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
+                                    onDeleteAudioTrack = { track, alsoDeleteFromDeviceStorage ->
+                                        viewModel.deleteAudioTrack(track, alsoDeleteFromDeviceStorage) { outcome ->
+                                            val pending = outcome.pendingSystemDeleteUris.mapNotNull {
+                                                runCatching { Uri.parse(it) }.getOrNull()
+                                            }
+                                            if (pending.isNotEmpty()) {
+                                                launchStorageMediaStoreDelete(pending)
+                                            } else if (outcome.message.isNotBlank()) {
+                                                Toast.makeText(this@MainActivity, outcome.message, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
                                     onEnsurePackThumbnail = viewModel::ensurePackThumbnail,
                                     onOpenSettings = {
                                         currentRoute = "settings"
@@ -499,6 +554,17 @@ class MainActivity : ComponentActivity() {
                                     onUnhideVideoPackFromVault = { packId, onDone ->
                                         viewModel.unhideVideoPackFromVault(packId, onDone)
                                     },
+                                    batchSubtitleState = batchSubtitleState,
+                                    preselectVideoPackIds = preselectVideoPackIdsSignal,
+                                    onConsumePreselectVideoPackIds = { preselectVideoPackIdsSignal = emptyList() },
+                                    onImportMultipleLocalVideosToLibrary = { uris, onDone ->
+                                        viewModel.importMultipleLocalVideosToLibrary(uris, onDone)
+                                    },
+                                    onStartBatchSubtitles = viewModel::startBatchSubtitleJob,
+                                    onRetryFailedBatchSubtitles = viewModel::retryFailedBatchSubtitles,
+                                    onSkipCurrentBatchSubtitleItem = viewModel::skipCurrentBatchSubtitleItem,
+                                    onCancelBatchSubtitles = viewModel::cancelBatchSubtitleJob,
+                                    onDismissBatchSubtitleBanner = viewModel::dismissBatchSubtitleState,
                                 )
                             }
 
@@ -724,6 +790,9 @@ class MainActivity : ComponentActivity() {
         } else if (intent.getBooleanExtra(EXTRA_OPEN_VIDEOS, false)) {
             intent.getStringExtra(EXTRA_HIGHLIGHT_PACK_ID)?.takeIf { it.isNotBlank() }?.let {
                 viewModel.highlightVideoPack(it)
+            }
+            intent.getStringArrayListExtra(EXTRA_PRESELECT_PACK_IDS)?.takeIf { it.isNotEmpty() }?.let { ids ->
+                preselectVideoPackIdsSignal = ids.toList()
             }
             openVideosTabSignal++
         }

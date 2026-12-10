@@ -211,6 +211,7 @@ class GeminiClient(
         startSec: Double = 0.0,
         durationSec: Double = 0.0,
         vocalBoost: Boolean = false,
+        cleanAudio: Boolean = false,
     ): Pair<File, String> = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         outDir.mkdirs()
@@ -224,13 +225,20 @@ class GeminiClient(
                 add(String.format(Locale.US, "%.2f", durationSec))
             }
         }
-        val filterAttempts: List<List<String>> = if (vocalBoost) {
-            listOf(
+        val filterAttempts: List<List<String>> = when {
+            vocalBoost && cleanAudio -> listOf(
+                listOf("-af", "highpass=f=120,lowpass=f=7500,afftdn=nf=-25,dynaudnorm=f=150:g=15"),
+                emptyList(),
+            )
+            vocalBoost -> listOf(
                 listOf("-af", "highpass=f=120,lowpass=f=7500,afftdn=nf=-22,dynaudnorm=f=150:g=15"),
                 emptyList(),
             )
-        } else {
-            listOf(emptyList())
+            cleanAudio -> listOf(
+                listOf("-af", "highpass=f=60,afftdn=nf=-25,loudnorm=I=-16:TP=-1.5:LRA=11"),
+                emptyList(),
+            )
+            else -> listOf(emptyList())
         }
 
         // Prefer compact 16 kHz mono MP3 (24 kbps -> ~180 KB/min), fallback to AAC .m4a

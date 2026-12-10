@@ -77,10 +77,13 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -204,13 +207,15 @@ fun HomeScreen(
     onCancelJob: () -> Unit,
     onCancelAllJobs: () -> Unit = {},
     onClearCancelledPacks: () -> Unit = {},
+    onResumeFailedPack: (packId: String) -> Unit = {},
     onStopT4Gpu: () -> Unit,
     onOpenPlayer: () -> Unit,
     onRedownloadPackVideo: (packId: String, maxHeight: Int) -> Unit = { _, _ -> },
     onRenameSavedPack: (packId: String, newName: String) -> Boolean = { _, _ -> false },
     onRetranslatePackSubtitles: (packId: String, options: SubtitleRetranslateOptions) -> Unit = { _, _ -> },
     onPlaySavedPack: (packId: String) -> Unit = {},
-    onDeleteSavedPack: (packId: String) -> Unit = {},
+    onDeleteSavedPack: (packId: String, alsoDeleteFromDeviceStorage: Boolean) -> Unit = { _, _ -> },
+    onDeleteAudioTrack: (track: AudioTrackItem, alsoDeleteFromDeviceStorage: Boolean) -> Unit = { _, _ -> },
     onEnsurePackThumbnail: (packId: String) -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenDebugLogs: () -> Unit = {},
@@ -366,6 +371,7 @@ fun HomeScreen(
     var renameDialogPack by remember { mutableStateOf<SavedPack?>(null) }
     var subtitleOptionsDialogPack by remember { mutableStateOf<SavedPack?>(null) }
     var pendingHideVaultPinPack by remember { mutableStateOf<SavedPack?>(null) }
+    var deleteDialogPack by remember { mutableStateOf<SavedPack?>(null) }
 
     val localVideoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -665,6 +671,7 @@ fun HomeScreen(
                 cancelledTabIdx -> CanceledErrorTabContent(
                     packs = cancelledOrErrorPacks,
                     onClearAll = onClearCancelledPacks,
+                    onResumeFailedPack = onResumeFailedPack,
                 )
 
                 generalTabIdx -> GeneralTabContent(
@@ -676,6 +683,7 @@ fun HomeScreen(
                     jobState = jobState,
                     authState = authState,
                     settings = settings,
+                    customModels = customModels,
                     libraryPrefs = libraryPrefs,
                     lastCrashText = lastCrashText,
                     isRunning = isRunning,
@@ -781,7 +789,7 @@ fun HomeScreen(
                         onLockVault()
                         Toast.makeText(context, "Hidden Video Vault locked.", Toast.LENGTH_SHORT).show()
                     },
-                    onDeletePack = { pack -> onDeleteSavedPack(pack.effectiveId) },
+                    onDeletePack = { pack -> deleteDialogPack = pack },
                     onCancelJob = onCancelJob,
                 )
 
@@ -799,7 +807,7 @@ fun HomeScreen(
                     onAddToQueue = onAddAudioToQueue,
                     onDownloadVideoForPack = onDownloadVideoForAudioTrack,
                     onEditTrackMetadata = onEditAudioTrackMetadata,
-                    onDeletePack = onDeleteSavedPack,
+                    onDeleteTrack = onDeleteAudioTrack,
                     onCreatePlaylist = onCreatePlaylist,
                     onRenamePlaylist = onRenamePlaylist,
                     onDeletePlaylist = onDeletePlaylist,
@@ -965,6 +973,82 @@ fun HomeScreen(
                     }
                 }
                 ok
+            },
+        )
+    }
+
+    deleteDialogPack?.let { targetPack ->
+        var alsoDeleteFromStorage by remember(targetPack.effectiveId) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { deleteDialogPack = null },
+            containerColor = SubcolabColors.SurfaceDark,
+            title = { Text("Delete Video", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Remove \"${targetPack.displayName}\" from SUBCOLAB's library?",
+                        color = SubcolabColors.TextPrimary,
+                        fontSize = 13.sp,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { alsoDeleteFromStorage = !alsoDeleteFromStorage }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = alsoDeleteFromStorage,
+                            onCheckedChange = { alsoDeleteFromStorage = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = SubcolabColors.DangerRed,
+                                checkmarkColor = Color.White,
+                            ),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Also delete original file from device storage (local drive)",
+                            color = SubcolabColors.TextPrimary,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Text(
+                        text = when {
+                            alsoDeleteFromStorage && targetPack.hasSubtitles ->
+                                "Original video and external subtitle files (.srt/.ass/.vtt) will be permanently deleted from device storage."
+                            alsoDeleteFromStorage ->
+                                "Original video file will be permanently deleted from device storage."
+                            else ->
+                                "Original file on device storage will be kept."
+                        },
+                        color = if (alsoDeleteFromStorage) SubcolabColors.DangerRed else SubcolabColors.TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val id = targetPack.effectiveId
+                        val delDevice = alsoDeleteFromStorage
+                        deleteDialogPack = null
+                        onDeleteSavedPack(id, delDevice)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SubcolabColors.DangerRed,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Text("Delete", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteDialogPack = null }) {
+                    Text("Cancel", color = SubcolabColors.TextSecondary)
+                }
             },
         )
     }
@@ -1202,6 +1286,7 @@ private fun GeneralTabContent(
     jobState: JobProgressState,
     authState: AuthUiState,
     settings: AppSettings,
+    customModels: List<ColabModelRecipe> = emptyList(),
     libraryPrefs: LibraryPrefsState,
     lastCrashText: String?,
     isRunning: Boolean,
@@ -2142,6 +2227,11 @@ private fun GeneralTabContent(
                     }
                 }
 
+                val beamApplicable = AiModelCatalog.isWhisperBeamSearchApplicable(
+                    asrModelId = settings.transcribeModelId.ifBlank { settings.modelId },
+                    processingEngine = settings.processingEngine,
+                    customModels = customModels,
+                )
                 HomeAudioPreFiltersSection(
                     cleanAudio = linkCleanAudio,
                     onCleanAudioChange = { linkCleanAudio = it },
@@ -2149,6 +2239,7 @@ private fun GeneralTabContent(
                     onVocalBoostChange = { linkVocalBoost = it },
                     highPrecisionBeam = linkHighPrecisionBeam,
                     onHighPrecisionBeamChange = { linkHighPrecisionBeam = it },
+                    beamApplicable = beamApplicable,
                 )
 
                 val (_, clipError) = clipDraft.resolve()
@@ -2356,6 +2447,11 @@ private fun GeneralTabContent(
                     }
                 }
 
+                val localBeamApplicable = AiModelCatalog.isWhisperBeamSearchApplicable(
+                    asrModelId = settings.transcribeModelId.ifBlank { settings.modelId },
+                    processingEngine = settings.processingEngine,
+                    customModels = customModels,
+                )
                 HomeAudioPreFiltersSection(
                     cleanAudio = localCleanAudio,
                     onCleanAudioChange = { localCleanAudio = it },
@@ -2363,6 +2459,7 @@ private fun GeneralTabContent(
                     onVocalBoostChange = { localVocalBoost = it },
                     highPrecisionBeam = localHighPrecisionBeam,
                     onHighPrecisionBeamChange = { localHighPrecisionBeam = it },
+                    beamApplicable = localBeamApplicable,
                 )
 
                 Row(
@@ -2599,6 +2696,7 @@ private fun GeneralTabContent(
 private fun CanceledErrorTabContent(
     packs: List<SavedPack>,
     onClearAll: () -> Unit,
+    onResumeFailedPack: (packId: String) -> Unit,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -2617,7 +2715,7 @@ private fun CanceledErrorTabContent(
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Text(
-                    text = "Auto-cleared whenever yt-dlp updates, or clear manually below.",
+                    text = "Resumable partial downloads keep their .part data until resumed or cleared.",
                     color = SubcolabColors.TextSecondary,
                     fontSize = 11.sp,
                 )
@@ -2678,10 +2776,13 @@ private fun CanceledErrorTabContent(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            val pctSuffix = if (pack.hasResumableFailedDownload && pack.failedProgressPercent in 0..99) {
+                                " • ${pack.failedProgressPercent}% saved"
+                            } else ""
                             val badgeText = when {
-                                pack.isError && !pack.errorSummary.isNullOrBlank() -> "Error: ${pack.errorSummary}"
-                                pack.isError -> "Error"
-                                else -> "Canceled"
+                                pack.isError && !pack.errorSummary.isNullOrBlank() -> "Error$pctSuffix: ${pack.errorSummary}"
+                                pack.isError -> "Error$pctSuffix"
+                                else -> "Canceled$pctSuffix"
                             }
                             Surface(
                                 color = if (pack.isError) {
@@ -2702,24 +2803,53 @@ private fun CanceledErrorTabContent(
                                 )
                             }
                         }
-                        if (pack.sourceUrl.isNotBlank()) {
-                            OutlinedButton(
-                                onClick = {
-                                    clipboard.setText(AnnotatedString(pack.sourceUrl))
-                                    android.widget.Toast.makeText(context, "Link copied", android.widget.Toast.LENGTH_SHORT).show()
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.65f)),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.ContentCopy,
-                                    contentDescription = null,
-                                    tint = SubcolabColors.GpuCyan,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Copy Link", color = SubcolabColors.GpuCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (pack.hasResumableFailedDownload) {
+                                Button(
+                                    onClick = { onResumeFailedPack(pack.effectiveId) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = SubcolabColors.SagePrimary,
+                                        contentColor = SubcolabColors.TextPrimary,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    val resumeLabel = if (pack.failedProgressPercent in 0..99) {
+                                        "Resume (${pack.failedProgressPercent}%)"
+                                    } else {
+                                        "Resume"
+                                    }
+                                    Text(resumeLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            if (pack.sourceUrl.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(pack.sourceUrl))
+                                        android.widget.Toast.makeText(context, "Link copied", android.widget.Toast.LENGTH_SHORT).show()
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.65f)),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCopy,
+                                        contentDescription = null,
+                                        tint = SubcolabColors.GpuCyan,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Copy Link", color = SubcolabColors.GpuCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
                             }
                         }
                     }
@@ -3662,15 +3792,18 @@ private fun SubtitleOptionsDialog(
                     }
                 }
 
+                val dialogBeamApplicable = AiModelCatalog.isFasterWhisperAdapter(transcribeModelId, customModels)
                 // Audio / Accuracy Toggles
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { cleanAudio = !cleanAudio },
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Clean Audio (Only works in Whisper)", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
-                        Text("Noise reduction + loudness boost on Colab Whisper", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
+                        Text("Clean Audio", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
+                        Text("Noise reduction + loudness boost (Colab models & Gemini)", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
                     }
                     Switch(
                         checked = cleanAudio,
@@ -3680,13 +3813,15 @@ private fun SubtitleOptionsDialog(
                 }
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { vocalBoost = !vocalBoost },
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Vocal Boost / Cut Music", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
-                        Text("Isolates voice frequencies over BGM (runs on-device for Gemini)", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
+                        Text("Isolates voice frequencies over BGM (Colab models & Gemini)", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
                     }
                     Switch(
                         checked = vocalBoost,
@@ -3696,16 +3831,31 @@ private fun SubtitleOptionsDialog(
                 }
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (dialogBeamApplicable) Modifier.clickable { highPrecisionBeam = !highPrecisionBeam } else Modifier),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("High-Precision Beam Search (Only works in Whisper)", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
-                        Text("Beam width 8 + higher patience on Colab Whisper", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
+                        Text(
+                            text = "High-Precision Beam Search (Whisper models only)",
+                            fontSize = 13.sp,
+                            color = if (dialogBeamApplicable) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary,
+                        )
+                        Text(
+                            text = if (dialogBeamApplicable) {
+                                "Beam width 8 + higher patience on Colab Whisper"
+                            } else {
+                                "Disabled — ${activeAsrRecipe?.displayName ?: transcribeModelId} is not Whisper"
+                            },
+                            fontSize = 11.sp,
+                            color = SubcolabColors.TextSecondary,
+                        )
                     }
                     Switch(
                         checked = highPrecisionBeam,
+                        enabled = dialogBeamApplicable,
                         onCheckedChange = { highPrecisionBeam = it },
                         colors = SwitchDefaults.colors(checkedTrackColor = SubcolabColors.SubtitleYellow),
                     )
@@ -3800,7 +3950,7 @@ private fun CreateVaultPinBeforeHideDialog(
                     Text("Set Hidden Video Vault PIN", style = MaterialTheme.typography.titleMedium)
                 }
                 Text(
-                    text = "Create a 4–8 digit PIN before hiding \"$videoTitle\". Master recovery PIN 13579 always works.",
+                    text = "Create a 4–8 digit PIN before hiding \"$videoTitle\".",
                     fontSize = 12.sp,
                     color = SubcolabColors.TextSecondary,
                 )
@@ -3861,6 +4011,7 @@ private fun HomeAudioPreFiltersSection(
     onVocalBoostChange: (Boolean) -> Unit,
     highPrecisionBeam: Boolean,
     onHighPrecisionBeamChange: (Boolean) -> Unit,
+    beamApplicable: Boolean = true,
 ) {
     Surface(
         color = SubcolabColors.SurfaceElevated,
@@ -3873,8 +4024,8 @@ private fun HomeAudioPreFiltersSection(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             HomePreFilterToggleRow(
-                title = "Clean Audio (Only works in Whisper)",
-                subtitle = "Noise reduction + loudness boost for Colab Whisper",
+                title = "Clean Audio",
+                subtitle = "Noise reduction + loudness boost (Colab models & Gemini)",
                 checked = cleanAudio,
                 activeColor = SubcolabColors.GpuCyan,
                 onCheckedChange = onCleanAudioChange,
@@ -3882,17 +4033,22 @@ private fun HomeAudioPreFiltersSection(
             HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.35f))
             HomePreFilterToggleRow(
                 title = "Vocal Boost / Cut Music",
-                subtitle = "Isolates voice over BGM (runs on-device for Gemini)",
+                subtitle = "Isolates voice over BGM (Colab models & Gemini)",
                 checked = vocalBoost,
                 activeColor = SubcolabColors.GpuCyan,
                 onCheckedChange = onVocalBoostChange,
             )
             HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.35f))
             HomePreFilterToggleRow(
-                title = "High-Precision Beam Search (Only works in Whisper)",
-                subtitle = "Beam width 8 + higher patience on Colab Whisper",
+                title = "High-Precision Beam Search (Whisper models only)",
+                subtitle = if (beamApplicable) {
+                    "Beam width 8 + higher patience on Colab Whisper"
+                } else {
+                    "Disabled — active model in Settings is not Whisper"
+                },
                 checked = highPrecisionBeam,
                 activeColor = SubcolabColors.SubtitleYellow,
+                enabled = beamApplicable,
                 onCheckedChange = onHighPrecisionBeamChange,
             )
         }
@@ -3905,12 +4061,13 @@ private fun HomePreFilterToggleRow(
     subtitle: String,
     checked: Boolean,
     activeColor: Color,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .then(if (enabled) Modifier.clickable { onCheckedChange(!checked) } else Modifier)
             .padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -3924,7 +4081,7 @@ private fun HomePreFilterToggleRow(
                 text = title,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
-                color = SubcolabColors.TextPrimary,
+                color = if (enabled) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary,
             )
             Text(
                 text = subtitle,
@@ -3935,6 +4092,7 @@ private fun HomePreFilterToggleRow(
         }
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(checkedTrackColor = activeColor),
         )

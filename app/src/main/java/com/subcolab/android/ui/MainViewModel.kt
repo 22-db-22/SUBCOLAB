@@ -19,6 +19,7 @@ import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.BatchSubtitleState
 import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.GeminiRegistryCache
 import com.subcolab.android.model.JobPhase
@@ -28,6 +29,7 @@ import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MediaClipDraftState
 import com.subcolab.android.model.MediaClipSection
+import com.subcolab.android.model.MediaDeleteOutcome
 import com.subcolab.android.model.ModelRole
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.ProcessingEngine
@@ -75,6 +77,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val jobState: StateFlow<JobProgressState> = coordinator.state
     val playerState: StateFlow<JobProgressState> = coordinator.playerState
+    val batchSubtitleState: StateFlow<BatchSubtitleState> = coordinator.batchSubtitleState
     val liveSrtRevision: StateFlow<Long> = coordinator.liveSrtRevision
     val playerSrtRevision: StateFlow<Long> = coordinator.playerSrtRevision
     val musicState: StateFlow<MusicPlaybackState> = musicController.state
@@ -304,6 +307,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun importMultipleLocalVideosToLibrary(uris: List<Uri>, onComplete: (List<SavedPack>) -> Unit = {}) {
+        viewModelScope.launch {
+            val packs = withContext(Dispatchers.IO) {
+                coordinator.importMultipleLocalVideosToLibrary(uris)
+            }
+            packs.firstOrNull()?.let { _highlightedVideoPackId.value = it.effectiveId }
+            onComplete(packs)
+        }
+    }
+
     fun extractAudioFromVideoPack(packId: String, onComplete: (Result<SavedPack>) -> Unit = {}) {
         viewModelScope.launch {
             val res = coordinator.extractAudioFromVideoPack(packId)
@@ -360,6 +373,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         coordinator.redownloadPackAudio(packId, formatId)
     }
 
+    fun resumeFailedPackDownload(packId: String) {
+        coordinator.resumeFailedPackDownload(packId)
+    }
+
     fun renameSavedPack(packId: String, newName: String): Boolean {
         val ok = coordinator.renameSavedPack(packId, newName)
         if (ok) {
@@ -393,6 +410,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         coordinator.retranslatePackSubtitles(packId, options)
     }
 
+    fun startBatchSubtitleJob(packIds: List<String>, options: SubtitleRetranslateOptions): Boolean {
+        return coordinator.startBatchSubtitleJob(packIds, options)
+    }
+
+    fun retryFailedBatchSubtitles(): Boolean {
+        return coordinator.retryFailedBatchSubtitles()
+    }
+
+    fun skipCurrentBatchSubtitleItem() {
+        coordinator.skipCurrentBatchSubtitleItem()
+    }
+
+    fun cancelBatchSubtitleJob() {
+        coordinator.cancelBatchSubtitleJob()
+    }
+
+    fun dismissBatchSubtitleState() {
+        coordinator.dismissBatchSubtitleState()
+    }
+
     fun openSavedPackInPlayer(packId: String): Boolean {
         return coordinator.openSavedPackInPlayer(packId)
     }
@@ -402,7 +439,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deletePackPermanently(packId: String) {
-        coordinator.deletePackPermanently(packId)
+        deleteSavedPack(packId = packId, alsoDeleteFromDeviceStorage = true)
+    }
+
+    fun deleteSavedPack(
+        packId: String,
+        alsoDeleteFromDeviceStorage: Boolean,
+        onComplete: (MediaDeleteOutcome) -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            val outcome = coordinator.deleteSavedPack(
+                packId = packId,
+                alsoDeleteFromDeviceStorage = alsoDeleteFromDeviceStorage,
+            )
+            if (outcome.removedFromApp) {
+                musicController.removeTrackMatching(packId = packId)
+                rescanAudioLibrary()
+            }
+            onComplete(outcome)
+        }
+    }
+
+    fun deleteAudioTrack(
+        track: AudioTrackItem,
+        alsoDeleteFromDeviceStorage: Boolean,
+        onComplete: (MediaDeleteOutcome) -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            val outcome = coordinator.deleteAudioTrack(
+                track = track,
+                alsoDeleteFromDeviceStorage = alsoDeleteFromDeviceStorage,
+            )
+            if (outcome.removedFromApp) {
+                musicController.removeTrackMatching(
+                    trackId = track.id,
+                    packId = track.packId,
+                    uriString = track.uriString,
+                )
+                rescanAudioLibrary()
+            }
+            onComplete(outcome)
+        }
     }
 
     // ---- Audio Music Player & Queue & Playlists ----

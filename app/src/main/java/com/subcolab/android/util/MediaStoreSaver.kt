@@ -611,22 +611,87 @@ object MediaStoreSaver {
         }
     }
 
+    data class DeviceDeleteAttempt(
+        val deletedImmediately: Boolean,
+        val pendingMediaStoreUri: Uri? = null,
+    )
+
     fun deleteSavedEntry(context: Context, uriString: String?, displayPath: String? = null) {
+        deleteEntryWithResult(context = context, uriString = uriString, displayPath = displayPath, filePath = null)
+    }
+
+    fun deleteEntryWithResult(
+        context: Context,
+        uriString: String?,
+        displayPath: String? = null,
+        filePath: String? = null,
+    ): DeviceDeleteAttempt {
+        var deletedAny = false
+        var pendingMediaStore: Uri? = null
+
+        if (!filePath.isNullOrBlank()) {
+            val f = File(filePath)
+            if (f.exists() && runCatching { f.delete() }.getOrDefault(false)) {
+                deletedAny = true
+                runCatching { MediaScannerConnection.scanFile(context, arrayOf(f.absolutePath), null, null) }
+            }
+        }
+
         if (!uriString.isNullOrBlank()) {
-            runCatching {
-                val uri = Uri.parse(uriString)
-                when (uri.scheme) {
-                    "content" -> context.contentResolver.delete(uri, null, null)
-                    "file" -> uri.path?.let { File(it).delete() }
-                    else -> Unit
+            val uri = runCatching { Uri.parse(uriString) }.getOrNull()
+            when (uri?.scheme?.lowercase()) {
+                "file" -> {
+                    val f = uri.path?.let { File(it) }
+                    if (f != null && f.exists() && runCatching { f.delete() }.getOrDefault(false)) {
+                        deletedAny = true
+                        runCatching { MediaScannerConnection.scanFile(context, arrayOf(f.absolutePath), null, null) }
+                    }
+                }
+                "content" -> {
+                    val isDoc = runCatching { DocumentsContract.isDocumentUri(context, uri) }.getOrDefault(false)
+                    val deletedDirect = if (isDoc) {
+                        runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false) ||
+                            runCatching { context.contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)
+                    } else {
+                        runCatching { context.contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)
+                    }
+                    if (deletedDirect) {
+                        deletedAny = true
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        uri.authority.equals("media", ignoreCase = true)
+                    ) {
+                        val stillExists = runCatching {
+                            context.contentResolver.query(
+                                uri,
+                                arrayOf(MediaStore.MediaColumns._ID),
+                                null,
+                                null,
+                                null,
+                            )?.use { it.count > 0 } ?: false
+                        }.getOrDefault(false)
+                        if (stillExists) {
+                            pendingMediaStore = uri
+                        }
+                    }
                 }
             }
         }
+
         if (!displayPath.isNullOrBlank() && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             runCatching {
-                resolveLegacyPublicFile(displayPath)?.takeIf { it.exists() }?.delete()
+                resolveLegacyPublicFile(displayPath)?.takeIf { it.exists() }?.let { legacyFile ->
+                    if (legacyFile.delete()) {
+                        deletedAny = true
+                        MediaScannerConnection.scanFile(context, arrayOf(legacyFile.absolutePath), null, null)
+                    }
+                }
             }
         }
+
+        return DeviceDeleteAttempt(
+            deletedImmediately = deletedAny,
+            pendingMediaStoreUri = pendingMediaStore,
+        )
     }
 
     fun deleteSubfolderIfEmpty(subfolder: String) {

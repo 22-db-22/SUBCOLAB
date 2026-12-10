@@ -124,12 +124,25 @@ object HuggingFaceModelResolver {
         val hasCTranslateBin = lowerFiles.any { it == "model.bin" || it.endsWith("/model.bin") } &&
             (lowerRepo.contains("faster-whisper") || lowerRepo.contains("whisper") || lowerFiles.any { it.contains("vocabulary") })
 
+        val isKoreanModel = (lowerRepo.contains("qwen3_asr_1.7b_ko") ||
+            lowerRepo.contains("-ko") || lowerRepo.contains("_ko") ||
+            lowerRepo.contains("korean") || ("ko" in lowerTags && "multilingual" !in lowerTags && lowerTags.size <= 5))
+
+        val isQwen3Asr = lowerRepo.contains("qwen3-asr") ||
+            lowerRepo.contains("qwen3_asr") ||
+            lowerConfig.contains("qwen3asr") ||
+            lowerConfig.contains("qwen3_asr")
+
+        val isHyMt = lowerRepo.contains("hy-mt") ||
+            lowerRepo.contains("hy_mt") ||
+            lowerRepo.contains("hymt")
+
         val inferredRole = when {
             lowerTag == "automatic-speech-recognition" -> ModelRole.TRANSCRIBE
             hasCTranslateBin -> ModelRole.TRANSCRIBE
-            lowerRepo.contains("haas") || lowerRepo.contains("whisper") || lowerRepo.contains("asr") -> ModelRole.TRANSCRIBE
+            isQwen3Asr || lowerRepo.contains("haas") || lowerRepo.contains("whisper") || lowerRepo.contains("asr") -> ModelRole.TRANSCRIBE
             lowerTag == "translation" -> ModelRole.TRANSLATE
-            preferredGguf != null || lowerRepo.contains("translate") || lowerRepo.contains("opus-mt") ||
+            preferredGguf != null || isHyMt || lowerRepo.contains("translate") || lowerRepo.contains("opus-mt") ||
                 lowerRepo.contains("nllb") || lowerRepo.contains("sugoi") || lowerRepo.contains("cat-translate") -> ModelRole.TRANSLATE
             else -> preferredRole
         }
@@ -142,11 +155,13 @@ object HuggingFaceModelResolver {
         val uncensored = !(lowerRepo.contains("gemini") || lowerRepo.contains("openai") || lowerRepo.contains("gpt-"))
 
         val adapterType = when {
+            inferredRole == ModelRole.TRANSCRIBE && isQwen3Asr -> ModelAdapterType.QWEN3_ASR
             inferredRole == ModelRole.TRANSCRIBE && lowerRepo.contains("haas") -> ModelAdapterType.HAAS_ASR
             inferredRole == ModelRole.TRANSCRIBE && (hasCTranslateBin || lowerRepo.contains("faster-whisper") || "ctranslate2" in lowerTags) ->
                 ModelAdapterType.FASTER_WHISPER
             inferredRole == ModelRole.TRANSCRIBE -> ModelAdapterType.HF_ASR_PIPELINE
             preferredGguf != null || lowerRepo.contains("gguf") -> ModelAdapterType.LLAMA_CPP_GGUF
+            isHyMt -> ModelAdapterType.HY_MT3
             lowerRepo.contains("cat-translate") -> ModelAdapterType.CAT_TRANSLATE
             lowerTag == "translation" || lowerRepo.contains("nllb") || lowerRepo.contains("opus-mt") ||
                 lowerRepo.contains("marian") || lowerConfig.contains("nllb") || lowerConfig.contains("marian") ->
@@ -156,13 +171,24 @@ object HuggingFaceModelResolver {
 
         val isAsrOnly = inferredRole == ModelRole.TRANSCRIBE && (
             adapterType == ModelAdapterType.HAAS_ASR ||
+                adapterType == ModelAdapterType.QWEN3_ASR ||
                 (adapterType == ModelAdapterType.HF_ASR_PIPELINE && !lowerReadme.contains("translate task")) ||
-                (isJapaneseOnly && lowerRepo.contains("ja"))
+                (isJapaneseOnly && lowerRepo.contains("ja")) ||
+                isKoreanModel
             )
+
+        val preferredTranslatorId = when {
+            inferredRole != ModelRole.TRANSCRIBE || !isAsrOnly -> null
+            isJapaneseOnly -> AiModelCatalog.CAT_TRANSLATE_3_3B_ID
+            isKoreanModel || adapterType == ModelAdapterType.QWEN3_ASR -> AiModelCatalog.HY_MT3_1_8B_ID
+            else -> null
+        }
 
         val langsLabel = when {
             isJapaneseOnly && inferredRole == ModelRole.TRANSLATE -> "Japanese → English"
             isJapaneseOnly -> "Japanese Only"
+            isKoreanModel && inferredRole == ModelRole.TRANSLATE -> "Korean → English"
+            isKoreanModel -> "Korean + Noisy TV/Dialects"
             lowerRepo.contains("nllb") -> "Multilingual (200 Languages)"
             else -> "Multilingual"
         }
@@ -170,7 +196,9 @@ object HuggingFaceModelResolver {
         val vramNote = when (adapterType) {
             ModelAdapterType.FASTER_WHISPER -> "~2.5–3.2 GB VRAM (T4)"
             ModelAdapterType.HAAS_ASR -> "float32 ~2.5 GB VRAM (T4)"
+            ModelAdapterType.QWEN3_ASR -> "float16 ~4.0 GB VRAM (T4)"
             ModelAdapterType.HF_ASR_PIPELINE -> "~2.8 GB VRAM (T4)"
+            ModelAdapterType.HY_MT3 -> "~3.8 GB VRAM (fp16)"
             ModelAdapterType.LLAMA_CPP_GGUF -> if (lowerRepo.contains("14b")) "~9.5 GB VRAM (T4 offload guard)" else "~4–7 GB VRAM (GGUF)"
             ModelAdapterType.CAT_TRANSLATE -> if (lowerRepo.contains("1.4b")) "~3.2 GB VRAM (fp16)" else "~6.8 GB VRAM (fp16)"
             ModelAdapterType.HF_SEQ2SEQ_MT -> "~1.2–2.2 GB VRAM"
@@ -181,8 +209,10 @@ object HuggingFaceModelResolver {
         val pipPackages = when (adapterType) {
             ModelAdapterType.FASTER_WHISPER -> listOf("faster-whisper", "ctranslate2")
             ModelAdapterType.HAAS_ASR -> listOf("haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git")
+            ModelAdapterType.QWEN3_ASR -> listOf("qwen-asr", "transformers", "accelerate", "hf_transfer")
             ModelAdapterType.LLAMA_CPP_GGUF -> listOf("llama-cpp-python", "huggingface_hub")
             ModelAdapterType.HF_SEQ2SEQ_MT -> listOf("transformers", "sentencepiece", "sacremoses")
+            ModelAdapterType.HY_MT3 -> listOf("transformers", "accelerate", "sentencepiece")
             ModelAdapterType.HF_ASR_PIPELINE, ModelAdapterType.CAT_TRANSLATE, ModelAdapterType.HF_CAUSAL_MT ->
                 listOf("transformers", "accelerate")
             else -> emptyList()
@@ -190,12 +220,15 @@ object HuggingFaceModelResolver {
 
         val promptTemplate = when (adapterType) {
             ModelAdapterType.CAT_TRANSLATE -> "Translate the following Japanese text into English.\n\n{source_text}"
+            ModelAdapterType.HY_MT3 -> "Translate the following {source_lang} subtitle line into natural spoken English. Preserve slang, interjections, and conversational tone without commentary.\n\n{context_block}Line:\n{source_text}"
             ModelAdapterType.HF_CAUSAL_MT -> "Translate into natural English:\n\n{source_text}"
             else -> ""
         }
 
         val promptNotes = when (adapterType) {
             ModelAdapterType.CAT_TRANSLATE -> "Plain text prompt ONLY (no chat template or system prompt)."
+            ModelAdapterType.HY_MT3 -> "Context-aware TV/variety show translator (passes 1–2 prior cue lines)."
+            ModelAdapterType.QWEN3_ASR -> "Qwen3-ASR speech-to-text with VAD chunking + optional forced alignment."
             ModelAdapterType.LLAMA_CPP_GGUF -> "GGUF quant ${preferredGguf ?: "*Q4_K_M*.gguf"} with T4 VRAM guard."
             ModelAdapterType.HAAS_ASR -> "Requires float32 and a separate Japanese Translator."
             else -> if (meta.pipelineTag != null) "HF pipeline: ${meta.pipelineTag}" else "Resolved from HF repo metadata"
@@ -211,14 +244,24 @@ object HuggingFaceModelResolver {
             languagesLabel = langsLabel,
             isJapaneseOnly = isJapaneseOnly,
             asrOnlyRequiresTranslator = isAsrOnly,
-            speedNote = if (adapterType == ModelAdapterType.HAAS_ASR) "Fast JA ASR" else "Custom HF",
+            preferredTranslatorId = preferredTranslatorId,
+            speedNote = when (adapterType) {
+                ModelAdapterType.HAAS_ASR -> "Fast JA ASR"
+                ModelAdapterType.QWEN3_ASR -> "Noisy TV / Variety ASR"
+                ModelAdapterType.HY_MT3 -> "TV Dialogue MT"
+                else -> "Custom HF"
+            },
             vramNote = vramNote,
             ggufFilename = preferredGguf ?: if (adapterType == ModelAdapterType.LLAMA_CPP_GGUF) "*Q4_K_M*.gguf" else null,
             torchDtype = if (adapterType == ModelAdapterType.HAAS_ASR) "float32" else "float16",
             pipPackages = pipPackages,
             promptTemplate = promptTemplate,
             promptFormatNotes = promptNotes,
-            sourceLangCodeDefault = if (isJapaneseOnly) "jpn_Jpan" else "auto",
+            sourceLangCodeDefault = when {
+                isJapaneseOnly -> "jpn_Jpan"
+                isKoreanModel -> "kor_Hang"
+                else -> "auto"
+            },
             targetLangCodeDefault = "eng_Latn",
             isBuiltIn = false,
             isFallbackProtected = false,
@@ -295,7 +338,7 @@ object HuggingFaceModelResolver {
 
             Determine:
             1) role: TRANSCRIBE or TRANSLATE
-            2) adapterType: one of FASTER_WHISPER, HAAS_ASR, HF_ASR_PIPELINE, CAT_TRANSLATE, LLAMA_CPP_GGUF, HF_SEQ2SEQ_MT, HF_CAUSAL_MT
+            2) adapterType: one of FASTER_WHISPER, HAAS_ASR, QWEN3_ASR, HF_ASR_PIPELINE, CAT_TRANSLATE, HY_MT3, LLAMA_CPP_GGUF, HF_SEQ2SEQ_MT, HF_CAUSAL_MT
             3) displayName, languagesLabel, isJapaneseOnly, asrOnlyRequiresTranslator, uncensored
             4) ggufFilename (if GGUF, prefer Q4_K_M filename), torchDtype ("float32" or "float16")
             5) pipPackages (comma separated), promptTemplate (use {source_text} if CausalLM), promptFormatNotes, speedNote, vramNote

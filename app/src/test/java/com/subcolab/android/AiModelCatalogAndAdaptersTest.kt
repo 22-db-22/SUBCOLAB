@@ -164,4 +164,53 @@ class AiModelCatalogAndAdaptersTest {
         assertTrue("show_hidden_videos" in vaultKeys)
         assertTrue("change_vault_pin" in vaultKeys)
     }
+
+    @Test
+    fun `isWhisperBeamSearchApplicable gates strictly on Faster-Whisper and non-Gemini-only engine`() {
+        assertTrue(
+            AiModelCatalog.isWhisperBeamSearchApplicable(
+                asrModelId = AiModelCatalog.DEFAULT_ASR_ID,
+                processingEngine = ProcessingEngine.AUTO_GEMINI_THEN_COLAB,
+            ),
+        )
+        assertTrue(
+            AiModelCatalog.isWhisperBeamSearchApplicable(
+                asrModelId = "large-v3-turbo",
+                processingEngine = ProcessingEngine.COLAB_ONLY,
+            ),
+        )
+        assertFalse(
+            AiModelCatalog.isWhisperBeamSearchApplicable(
+                asrModelId = AiModelCatalog.DEFAULT_ASR_ID,
+                processingEngine = ProcessingEngine.GEMINI_ONLY,
+            ),
+        )
+        assertFalse(
+            AiModelCatalog.isWhisperBeamSearchApplicable(
+                asrModelId = AiModelCatalog.HAAS_JA_ASR_ID,
+                processingEngine = ProcessingEngine.COLAB_ONLY,
+            ),
+        )
+        assertFalse(
+            AiModelCatalog.isWhisperBeamSearchApplicable(
+                asrModelId = AiModelCatalog.GEMINI_AUDIO_ASR_ID,
+                processingEngine = ProcessingEngine.AUTO_GEMINI_THEN_COLAB,
+            ),
+        )
+
+        val customHfAsr = ColabModelRecipe(
+            id = "openai/whisper-large-v3-hf",
+            repoId = "openai/whisper-large-v3",
+            displayName = "HF Whisper",
+            role = ModelRole.TRANSCRIBE,
+            adapterType = ModelAdapterType.HF_ASR_PIPELINE,
+        )
+        assertFalse(
+            AiModelCatalog.isWhisperBeamSearchApplicable(
+                asrModelId = customHfAsr.id,
+                processingEngine = ProcessingEngine.COLAB_ONLY,
+                customModels = listOf(customHfAsr),
+            ),
+        )
+    }
 }

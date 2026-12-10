@@ -118,6 +118,29 @@ class ColabClient(
             override fun lookup(hostname: String): List<InetAddress> =
                 Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
         }
+
+        fun validateWorkerEnvForExecution(envVars: Map<String, String>) {
+            if (envVars.isEmpty()) return
+            val isWorkerRun = envVars.containsKey("SUBCOLAB_VIDEO_URL") ||
+                envVars.containsKey("SUBCOLAB_LOCAL_AUDIO") ||
+                envVars.containsKey("SUBCOLAB_DOWNLOAD_MP4_ONLY")
+            if (!isWorkerRun) return
+
+            val videoUrl = envVars["SUBCOLAB_VIDEO_URL"]?.trim().orEmpty()
+            val localAudio = envVars["SUBCOLAB_LOCAL_AUDIO"]?.trim().orEmpty()
+            val downloadMp4Only = envVars["SUBCOLAB_DOWNLOAD_MP4_ONLY"]?.equals("True", ignoreCase = true) == true
+            val streamingQueue = envVars["SUBCOLAB_STREAMING_QUEUE"]?.equals("True", ignoreCase = true) == true
+            val colabChunkStream = envVars["SUBCOLAB_COLAB_CHUNK_STREAM"]?.equals("True", ignoreCase = true) == true
+
+            if (downloadMp4Only && videoUrl.isBlank()) {
+                throw IllegalStateException("Cannot export MP4 on Colab: SUBCOLAB_VIDEO_URL is blank.")
+            }
+            if (!downloadMp4Only && !streamingQueue && !colabChunkStream && videoUrl.isBlank() && localAudio.isBlank()) {
+                throw IllegalStateException(
+                    "Cannot start Colab worker without a video URL or extracted audio source.",
+                )
+            }
+        }
     }
 
     private val warmMutex = Mutex()
@@ -1028,6 +1051,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         onBeforeExecute: (suspend (ColabRuntimeSession) -> Unit)? = null,
         onOutputLine: (String) -> Unit,
     ) {
+        validateWorkerEnvForExecution(envVars)
         val maxRetries = 2
         var lastError: Throwable? = null
         var retriedSameFreshSession = false
@@ -1086,6 +1110,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         envVars: Map<String, String>,
         onOutputLine: (String) -> Unit,
     ) = withContext(Dispatchers.IO) {
+        validateWorkerEnvForExecution(envVars)
         val kernelId = ensureKernel(session)
         val jupyterSessionId = session.sessionId ?: UUID.randomUUID().toString().also { session.sessionId = it }
 
@@ -1289,6 +1314,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         onOutputLine: (String) -> Unit,
     ) = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
+        validateWorkerEnvForExecution(envVars)
         val base = tunnelBaseUrl.trimEnd('/')
         val payload = buildJsonObject {
             put("script", workerScript)

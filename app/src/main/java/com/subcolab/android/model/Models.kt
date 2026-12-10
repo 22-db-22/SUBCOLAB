@@ -257,10 +257,12 @@ enum class ModelRole(val label: String) {
 enum class ModelAdapterType(val label: String) {
     FASTER_WHISPER("Faster-Whisper (CTranslate2)"),
     HAAS_ASR("Haas-ASR (Japanese Fast ASR)"),
+    QWEN3_ASR("Qwen3-ASR (Korean / Multilingual)"),
     HF_ASR_PIPELINE("HuggingFace ASR Pipeline"),
     GEMINI_AUDIO_DIRECT("Gemini API (Audio Direct)"),
     BUILT_IN_TRANSLATE("Built-in (ASR Native Translate)"),
     CAT_TRANSLATE("CAT-Translate (Japanese CausalLM)"),
+    HY_MT3("Hy-MT3 (TV / Dialogue MT)"),
     LLAMA_CPP_GGUF("llama.cpp GGUF"),
     HF_SEQ2SEQ_MT("HuggingFace Seq2Seq Translation"),
     HF_CAUSAL_MT("HuggingFace CausalLM Translation"),
@@ -278,6 +280,7 @@ data class ColabModelRecipe(
     val languagesLabel: String = "Multilingual",
     val isJapaneseOnly: Boolean = false,
     val asrOnlyRequiresTranslator: Boolean = false,
+    val preferredTranslatorId: String? = null,
     val speedNote: String = "",
     val vramNote: String = "",
     val ggufFilename: String? = null,
@@ -296,12 +299,17 @@ object AiModelCatalog {
     const val DEFAULT_ASR_ID = "Systran/faster-whisper-large-v3"
     const val TURBO_ASR_ID = "Systran/faster-whisper-large-v3-turbo"
     const val HAAS_JA_ASR_ID = "third-intelligence/Haas-ja-v1.0"
+    const val QWEN3_ASR_KO_ID = "TeamUNIVA/qwen3_asr_1.7b_ko"
+    const val QWEN3_ASR_1_7B_ID = "Qwen/Qwen3-ASR-1.7B"
+    const val THAKI_KO_DIALECTS_ID = "ThakiCloud/Thaki-ASR-KO-Dialects-v1"
     const val GEMINI_AUDIO_ASR_ID = "gemini-audio-direct"
 
     const val DEFAULT_TRANSLATE_ID = "built-in"
     const val BUILT_IN_TRANSLATE_ID = DEFAULT_TRANSLATE_ID
     const val CAT_TRANSLATE_3_3B_ID = "cyberagent/CAT-Translate-3.3b"
     const val CAT_TRANSLATE_1_4B_ID = "cyberagent/CAT-Translate-1.4b"
+    const val HY_MT3_1_8B_ID = "tencent/Hy-MT3-1.8B"
+    const val HY_MT3_7B_GGUF_ID = "tencent/Hy-MT3-7B-GGUF"
     const val SUGOI_14B_GGUF_ID = "sugoitoolkit/Sugoi-14B-Ultra-GGUF"
     const val NLLB_600M_ID = "facebook/nllb-200-distilled-600M"
     const val OPUS_JA_EN_ID = "Helsinki-NLP/opus-mt-ja-en"
@@ -343,11 +351,65 @@ object AiModelCatalog {
             languagesLabel = "Japanese Only",
             isJapaneseOnly = true,
             asrOnlyRequiresTranslator = true,
+            preferredTranslatorId = CAT_TRANSLATE_3_3B_ID,
             speedNote = "~15x Faster",
             vramNote = "float32 ~2.5 GB VRAM",
             torchDtype = "float32",
             pipPackages = listOf("haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git"),
             promptFormatNotes = "ASR Only — requires a Japanese Translator (auto-pairs CAT-Translate-3.3b)",
+            isBuiltIn = true,
+        ),
+        ColabModelRecipe(
+            id = QWEN3_ASR_KO_ID,
+            repoId = QWEN3_ASR_KO_ID,
+            displayName = "Qwen3-ASR 1.7B Korean (Variety / Noisy TV)",
+            role = ModelRole.TRANSCRIBE,
+            adapterType = ModelAdapterType.QWEN3_ASR,
+            uncensored = true,
+            languagesLabel = "Korean + Noisy TV/Variety",
+            asrOnlyRequiresTranslator = true,
+            preferredTranslatorId = HY_MT3_1_8B_ID,
+            speedNote = "Best for Noisy Korean TV",
+            vramNote = "float16 ~4.0 GB VRAM",
+            torchDtype = "float16",
+            pipPackages = listOf("qwen-asr", "transformers", "accelerate", "hf_transfer"),
+            promptFormatNotes = "ASR Only — handles overlapping variety banter & BGM; auto-pairs Hy-MT3-1.8B.",
+            sourceLangCodeDefault = "kor_Hang",
+            isBuiltIn = true,
+        ),
+        ColabModelRecipe(
+            id = QWEN3_ASR_1_7B_ID,
+            repoId = QWEN3_ASR_1_7B_ID,
+            displayName = "Qwen3-ASR 1.7B Multilingual",
+            role = ModelRole.TRANSCRIBE,
+            adapterType = ModelAdapterType.QWEN3_ASR,
+            uncensored = true,
+            languagesLabel = "Multilingual (KR / ZH / JA / EN)",
+            asrOnlyRequiresTranslator = true,
+            preferredTranslatorId = HY_MT3_1_8B_ID,
+            speedNote = "Best for Noisy TV/Variety",
+            vramNote = "float16 ~4.0 GB VRAM",
+            torchDtype = "float16",
+            pipPackages = listOf("qwen-asr", "transformers", "accelerate", "hf_transfer"),
+            promptFormatNotes = "ASR Only — strong noise tolerance + optional forced alignment; auto-pairs Hy-MT3-1.8B.",
+            isBuiltIn = true,
+        ),
+        ColabModelRecipe(
+            id = THAKI_KO_DIALECTS_ID,
+            repoId = THAKI_KO_DIALECTS_ID,
+            displayName = "Thaki-ASR Korean Dialects v1",
+            role = ModelRole.TRANSCRIBE,
+            adapterType = ModelAdapterType.HF_ASR_PIPELINE,
+            uncensored = true,
+            languagesLabel = "Korean + Regional Dialects",
+            asrOnlyRequiresTranslator = true,
+            preferredTranslatorId = HY_MT3_1_8B_ID,
+            speedNote = "Korean Dialects / Heavy Accents",
+            vramNote = "float16 ~3.1 GB VRAM",
+            torchDtype = "float16",
+            pipPackages = listOf("transformers", "accelerate"),
+            promptFormatNotes = "ASR Only — tuned for heavy regional Korean accents; auto-pairs Hy-MT3-1.8B.",
+            sourceLangCodeDefault = "kor_Hang",
             isBuiltIn = true,
         ),
         ColabModelRecipe(
@@ -411,6 +473,39 @@ object AiModelCatalog {
             pipPackages = listOf("transformers", "accelerate"),
             promptTemplate = "Translate the following Japanese text into English.\n\n{source_text}",
             promptFormatNotes = "Plain text prompt ONLY (no chat template or system prompt).",
+            isBuiltIn = true,
+        ),
+        ColabModelRecipe(
+            id = HY_MT3_1_8B_ID,
+            repoId = HY_MT3_1_8B_ID,
+            displayName = "Hy-MT3 1.8B (Korean/Asian TV MT)",
+            role = ModelRole.TRANSLATE,
+            adapterType = ModelAdapterType.HY_MT3,
+            uncensored = true,
+            languagesLabel = "Korean / Asian TV → English",
+            speedNote = "Recommended Korean TV / Slang",
+            vramNote = "~3.8 GB VRAM (fp16)",
+            torchDtype = "float16",
+            pipPackages = listOf("transformers", "accelerate", "sentencepiece"),
+            promptTemplate = "Translate the following {source_lang} subtitle line into natural spoken English. Preserve slang, interjections, and conversational tone without commentary.\n\n{context_block}Line:\n{source_text}",
+            promptFormatNotes = "Passes 1–2 prior cue context lines for accurate variety show & drama dialogue.",
+            isBuiltIn = true,
+            isFallbackProtected = true,
+        ),
+        ColabModelRecipe(
+            id = HY_MT3_7B_GGUF_ID,
+            repoId = HY_MT3_7B_GGUF_ID,
+            displayName = "Hy-MT3 7B (GGUF Q4_K_M)",
+            role = ModelRole.TRANSLATE,
+            adapterType = ModelAdapterType.LLAMA_CPP_GGUF,
+            uncensored = true,
+            languagesLabel = "Korean / Asian TV → English",
+            speedNote = "High-Nuance Variety / Drama",
+            vramNote = "~5.2 GB VRAM (T4 offload guard)",
+            ggufFilename = "*Q4_K_M*.gguf",
+            pipPackages = listOf("llama-cpp-python", "huggingface_hub"),
+            promptTemplate = "Translate the following {source_lang} line into natural English cleanly without commentary.\n\nSource: {source_text}\nEnglish:",
+            promptFormatNotes = "Offloads ASR model if free T4 VRAM < 10.5 GB before loading GGUF.",
             isBuiltIn = true,
         ),
         ColabModelRecipe(
@@ -479,6 +574,7 @@ object AiModelCatalog {
         DEFAULT_ASR_ID.lowercase(),
         DEFAULT_TRANSLATE_ID.lowercase(),
         CAT_TRANSLATE_3_3B_ID.lowercase(),
+        HY_MT3_1_8B_ID.lowercase(),
         NLLB_600M_ID.lowercase(),
     )
 
@@ -547,6 +643,15 @@ object AiModelCatalog {
         return recipe == null || recipe.adapterType == ModelAdapterType.FASTER_WHISPER
     }
 
+    fun isWhisperBeamSearchApplicable(
+        asrModelId: String,
+        processingEngine: ProcessingEngine = ProcessingEngine.AUTO_GEMINI_THEN_COLAB,
+        customModels: List<ColabModelRecipe> = emptyList(),
+    ): Boolean {
+        if (processingEngine == ProcessingEngine.GEMINI_ONLY) return false
+        return isFasterWhisperAdapter(asrModelId, customModels)
+    }
+
     fun resolveEffectiveTranslateModelId(
         asrModelId: String,
         requestedTranslateModelId: String,
@@ -559,7 +664,8 @@ object AiModelCatalog {
             return GEMINI_TEXT_TRANSLATE_ID
         }
         if (asrRecipe?.asrOnlyRequiresTranslator == true && normTrans == BUILT_IN_TRANSLATE_ID) {
-            return if (asrRecipe.isJapaneseOnly) CAT_TRANSLATE_3_3B_ID else NLLB_600M_ID
+            return asrRecipe.preferredTranslatorId
+                ?: if (asrRecipe.isJapaneseOnly) CAT_TRANSLATE_3_3B_ID else NLLB_600M_ID
         }
         return normTrans
     }
@@ -979,6 +1085,12 @@ data class SavedPack(
     val originalPublicUri: String? = null,
     val originalDisplayName: String? = null,
     val originalMimeType: String? = null,
+    val failedDownloadUrl: String? = null,
+    val failedOutputPath: String? = null,
+    val failedFormatId: String? = null,
+    val failedMaxHeight: Int = 720,
+    val failedIsAudio: Boolean = false,
+    val failedProgressPercent: Int = -1,
 ) {
     val effectiveId: String
         get() = id.ifBlank { "${folderName.ifBlank { titleSlug }}_$createdAtMs" }
@@ -1013,6 +1125,11 @@ data class SavedPack(
             ?: internalOrigSrtPath?.takeIf { it.isNotBlank() }
             ?: vaultSubtitlePaths["en"]?.takeIf { it.isNotBlank() }
             ?: vaultSubtitlePaths["orig"]?.takeIf { it.isNotBlank() }
+
+    val hasResumableFailedDownload: Boolean
+        get() = (isCancelled || isError) &&
+            !failedDownloadUrl.isNullOrBlank() &&
+            !failedOutputPath.isNullOrBlank()
 }
 
 @Serializable
@@ -1058,6 +1175,13 @@ data class AudioTrackItem(
     val hasLyrics: Boolean
         get() = !lyricsPath.isNullOrBlank()
 }
+
+data class MediaDeleteOutcome(
+    val removedFromApp: Boolean,
+    val deletedFromDeviceStorage: Boolean,
+    val pendingSystemDeleteUris: List<String> = emptyList(),
+    val message: String = "",
+)
 
 data class AudioScanStatus(
     val isScanning: Boolean = false,
@@ -1341,6 +1465,50 @@ data class VideoChunkInfo(
     val endSec: Double,
 )
 
+enum class BatchItemStatus(val label: String) {
+    QUEUED("Queued"),
+    EXTRACTING_AUDIO("Preparing Audio"),
+    TRANSLATING("Translating"),
+    COMPLETED("Done"),
+    FAILED("Failed"),
+    SKIPPED("Skipped"),
+}
+
+data class BatchSubtitleItem(
+    val packId: String,
+    val title: String,
+    val status: BatchItemStatus = BatchItemStatus.QUEUED,
+    val progressText: String? = null,
+    val errorMessage: String? = null,
+    val cueCount: Int = 0,
+    val isHiddenInVault: Boolean = false,
+)
+
+data class BatchSubtitleState(
+    val isRunning: Boolean = false,
+    val isCancelled: Boolean = false,
+    val items: List<BatchSubtitleItem> = emptyList(),
+    val currentPrepPackId: String? = null,
+    val currentPrepStatus: String? = null,
+    val currentGpuPackId: String? = null,
+    val currentGpuStatus: String? = null,
+    val options: SubtitleRetranslateOptions = SubtitleRetranslateOptions(),
+    val startedAtMs: Long = 0L,
+) {
+    val totalCount: Int get() = items.size
+    val completedCount: Int get() = items.count { it.status == BatchItemStatus.COMPLETED }
+    val failedCount: Int get() = items.count { it.status == BatchItemStatus.FAILED }
+    val skippedCount: Int get() = items.count { it.status == BatchItemStatus.SKIPPED }
+    val doneCount: Int
+        get() = items.count {
+            it.status == BatchItemStatus.COMPLETED ||
+                it.status == BatchItemStatus.FAILED ||
+                it.status == BatchItemStatus.SKIPPED
+        }
+    val hasVisibleBanner: Boolean
+        get() = isRunning || items.isNotEmpty()
+}
+
 data class JobProgressState(
     val phase: JobPhase = JobPhase.IDLE,
     val statusMessage: String = "Ready",
@@ -1448,7 +1616,17 @@ data class AppSettings(
     val translateModelId: String = AiModelCatalog.DEFAULT_TRANSLATE_ID,
     val allowCloudFallbackForLocalModels: Boolean = false,
     val strictUncensoredLocal: Boolean = false,
+    val turboMultiStreamEnabled: Boolean = false,
+    val nonYoutubeStreamCount: Int = 8,
+    val autoResumeEnabled: Boolean = true,
 ) {
     val resolvedPreferColabThresholdMin: Int
         get() = preferColabThresholdMin.coerceIn(1, 1440)
+
+    val resolvedNonYoutubeStreamCount: Int
+        get() = when (nonYoutubeStreamCount) {
+            4 -> 4
+            6 -> 6
+            else -> 8
+        }
 }

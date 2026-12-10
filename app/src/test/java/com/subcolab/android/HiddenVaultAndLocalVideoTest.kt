@@ -1,11 +1,15 @@
 package com.subcolab.android
 
+import com.subcolab.android.colab.ColabClient
 import com.subcolab.android.model.SavedPack
+import com.subcolab.android.model.SettingsCategoryId
+import com.subcolab.android.model.SettingsSearchCatalog
 import com.subcolab.android.vault.VaultPathSecurity
 import com.subcolab.android.vault.VaultPinCrypto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -97,5 +101,60 @@ class HiddenVaultAndLocalVideoTest {
         assertEquals(listOf("p_norm"), lockedVisible.map { it.effectiveId })
         assertEquals(listOf("p_norm", "p_hidden"), unlockedVisible.map { it.effectiveId })
         assertNotEquals(lockedVisible.size, unlockedVisible.size)
+    }
+
+    @Test
+    fun `SettingsSearchCatalog never exposes Master PIN string in titles or keywords`() {
+        for (cat in SettingsCategoryId.entries) {
+            assertFalse(cat.title.contains("13579"))
+            assertFalse(cat.keywords.contains("13579"))
+        }
+        for (item in SettingsSearchCatalog.items) {
+            assertFalse(item.title.contains("13579"))
+            assertFalse(item.keywords.contains("13579"))
+        }
+        assertTrue(SettingsSearchCatalog.visibleCategories("13579").isEmpty())
+    }
+
+    @Test
+    fun `ColabClient validateWorkerEnvForExecution blocks empty video URL without local audio`() {
+        // Prefetch launcher scripts pass emptyMap() and remain allowed
+        ColabClient.validateWorkerEnvForExecution(emptyMap())
+
+        // Valid remote URL, local audio, streaming queue, and colab chunk stream pass
+        ColabClient.validateWorkerEnvForExecution(
+            mapOf("SUBCOLAB_VIDEO_URL" to "https://example.com/v.mp4", "SUBCOLAB_LOCAL_AUDIO" to ""),
+        )
+        ColabClient.validateWorkerEnvForExecution(
+            mapOf("SUBCOLAB_VIDEO_URL" to "", "SUBCOLAB_LOCAL_AUDIO" to "/content/audio.m4a"),
+        )
+        ColabClient.validateWorkerEnvForExecution(
+            mapOf("SUBCOLAB_VIDEO_URL" to "", "SUBCOLAB_LOCAL_AUDIO" to "", "SUBCOLAB_STREAMING_QUEUE" to "True"),
+        )
+        ColabClient.validateWorkerEnvForExecution(
+            mapOf("SUBCOLAB_VIDEO_URL" to "", "SUBCOLAB_LOCAL_AUDIO" to "", "SUBCOLAB_COLAB_CHUNK_STREAM" to "True"),
+        )
+
+        // Blank URL + blank local audio throws before booting Colab GPU
+        assertThrows(IllegalStateException::class.java) {
+            ColabClient.validateWorkerEnvForExecution(
+                mapOf(
+                    "SUBCOLAB_VIDEO_URL" to "",
+                    "SUBCOLAB_LOCAL_AUDIO" to "",
+                    "SUBCOLAB_STREAMING_QUEUE" to "False",
+                    "SUBCOLAB_DOWNLOAD_MP4_ONLY" to "False",
+                ),
+            )
+        }
+
+        // MP4 export without URL throws immediately
+        assertThrows(IllegalStateException::class.java) {
+            ColabClient.validateWorkerEnvForExecution(
+                mapOf(
+                    "SUBCOLAB_VIDEO_URL" to "",
+                    "SUBCOLAB_DOWNLOAD_MP4_ONLY" to "True",
+                ),
+            )
+        }
     }
 }

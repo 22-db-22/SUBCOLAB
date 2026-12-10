@@ -118,6 +118,44 @@ object TempCacheSweeper {
     }
 
     /**
+     * Deletes only `.aria2` control sidecars near [targetFile] while preserving `.part` / partial
+     * payload bytes so native `yt-dlp --continue` can step down and resume without losing progress.
+     */
+    fun cleanupAria2ControlOnly(targetFile: File): Int {
+        var deleted = 0
+        val parent = targetFile.parentFile ?: return 0
+        if (!parent.isDirectory) return 0
+        val stem = targetFile.nameWithoutExtension
+        val fullName = targetFile.name
+        parent.listFiles()?.forEach { sibling ->
+            if (sibling.isFile && sibling.name.endsWith(".aria2", ignoreCase = true)) {
+                val matchesTarget = sibling.name.startsWith(fullName, ignoreCase = true) ||
+                    (stem.isNotBlank() && sibling.name.startsWith(stem, ignoreCase = true))
+                if (matchesTarget && runCatching { sibling.delete() }.getOrDefault(false)) {
+                    deleted++
+                }
+            }
+        }
+        return deleted
+    }
+
+    fun findResumablePartBytes(targetFile: File): Long {
+        val directPart = File("${targetFile.absolutePath}.part")
+        if (directPart.exists() && directPart.isFile && directPart.length() > 0L) {
+            return directPart.length()
+        }
+        val parent = targetFile.parentFile ?: return 0L
+        if (!parent.isDirectory) return 0L
+        val stem = targetFile.nameWithoutExtension
+        val fullName = targetFile.name
+        return parent.listFiles()?.filter { sibling ->
+            sibling.isFile &&
+                (sibling.name.equals("$fullName.part", ignoreCase = true) ||
+                    (stem.isNotBlank() && sibling.name.startsWith("$stem.", ignoreCase = true) && sibling.name.endsWith(".part", ignoreCase = true)))
+        }?.sumOf { it.length().coerceAtLeast(0L) } ?: 0L
+    }
+
+    /**
      * Deletes orphaned temporary files in [dir] (typically `yt-dlp` audio download workDir)
      * matching known prefixes or `.part`/`.ytdl`/`.temp`/`.aria2` markers.
      */

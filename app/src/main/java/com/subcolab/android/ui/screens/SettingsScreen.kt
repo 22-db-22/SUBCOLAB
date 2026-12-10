@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Cookie
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
@@ -551,6 +552,7 @@ fun SettingsScreen(
                                 ) {
                                     VideoAndTranslationSectionContent(
                                         settings = settings,
+                                        customModels = customModels,
                                         visibleKeys = visibleKeys,
                                         cookiesStatusMsg = cookiesStatusMsg,
                                         onSetCleanAudio = onSetCleanAudio,
@@ -560,6 +562,23 @@ fun SettingsScreen(
                                             onClearCookies()
                                             cookiesStatusMsg = "Removed cookies.txt"
                                         },
+                                    )
+                                }
+                            }
+
+                            SettingsCategoryId.DOWNLOADS -> {
+                                CollapsibleSettingsCategoryCard(
+                                    title = category.title,
+                                    summary = "Turbo ${if (settings.turboMultiStreamEnabled) "${settings.resolvedNonYoutubeStreamCount}x (Non-YT)" else "OFF"} • Auto-Resume ${if (settings.autoResumeEnabled) "ON" else "OFF"}",
+                                    icon = Icons.Default.Download,
+                                    accentColor = SubcolabColors.GpuCyan,
+                                    expanded = isExpanded,
+                                    onToggleExpand = toggleCategory,
+                                ) {
+                                    DownloadsSectionContent(
+                                        settings = settings,
+                                        visibleKeys = visibleKeys,
+                                        onUpdateSettings = onUpdateSettings,
                                     )
                                 }
                             }
@@ -612,7 +631,7 @@ fun SettingsScreen(
                                     summary = buildString {
                                         append(if (isVaultUnlocked) "Unlocked" else "Locked")
                                         append(" • ")
-                                        append(if (hasPin) "Custom PIN set" else "No custom PIN (Master 13579 active)")
+                                        append(if (hasPin) "Custom PIN set" else "No custom PIN set")
                                     },
                                     icon = if (isVaultUnlocked) Icons.Default.LockOpen else Icons.Default.Lock,
                                     accentColor = if (isVaultUnlocked) SubcolabColors.SubtitleYellow else SubcolabColors.GpuCyan,
@@ -1871,6 +1890,7 @@ private fun DisplayAndSubtitlesSectionContent(
 @Composable
 private fun VideoAndTranslationSectionContent(
     settings: AppSettings,
+    customModels: List<ColabModelRecipe>,
     visibleKeys: Set<String>,
     cookiesStatusMsg: String?,
     onSetCleanAudio: (Boolean) -> Unit,
@@ -1922,8 +1942,8 @@ private fun VideoAndTranslationSectionContent(
 
     if ("clean_audio" in visibleKeys) {
         SettingsToggleRow(
-            title = "Clean Noisy Audio (Only works in Whisper)",
-            subtitle = "Default OFF for fast ~15-25s start. Runs afftdn + loudnorm on Colab Whisper for noisy mic recordings.",
+            title = "Clean Noisy Audio",
+            subtitle = "Default OFF for fast ~15-25s start. Runs afftdn noise reduction + loudnorm across Colab local models and on-device before Gemini upload.",
             checked = settings.cleanAudio,
             activeTrackColor = SubcolabColors.SagePrimary,
             onCheckedChange = onSetCleanAudio,
@@ -1933,7 +1953,7 @@ private fun VideoAndTranslationSectionContent(
     if ("vocal_boost" in visibleKeys) {
         SettingsToggleRow(
             title = "Default Vocal Boost / Cut Music",
-            subtitle = "Default OFF. Isolates spoken dialogue & vocals over BGM (works in Colab & on-device Gemini).",
+            subtitle = "Default OFF. Isolates spoken dialogue & vocals over BGM across Colab local models (Whisper, Haas, custom) and on-device for Gemini.",
             checked = settings.defaultVocalBoost,
             activeTrackColor = SubcolabColors.GpuCyan,
             onCheckedChange = { enabled -> onUpdateSettings { it.copy(defaultVocalBoost = enabled) } },
@@ -1941,11 +1961,23 @@ private fun VideoAndTranslationSectionContent(
     }
 
     if ("high_precision_beam" in visibleKeys) {
+        val activeAsrId = settings.transcribeModelId.ifBlank { settings.modelId }
+        val beamApplicable = AiModelCatalog.isWhisperBeamSearchApplicable(
+            asrModelId = activeAsrId,
+            processingEngine = settings.processingEngine,
+            customModels = customModels,
+        )
+        val activeAsrName = AiModelCatalog.findRecipe(activeAsrId, customModels)?.displayName ?: activeAsrId
         SettingsToggleRow(
-            title = "Default High-Precision Beam Search (Only works in Whisper)",
-            subtitle = "Default OFF (Beam 5). Enables Colab Whisper Beam Width 8 for higher transcription accuracy.",
+            title = "Default High-Precision Beam Search (Whisper models only)",
+            subtitle = if (beamApplicable) {
+                "Default OFF (Beam 5). Enables Faster-Whisper Beam Width 8 + patience on Colab GPU."
+            } else {
+                "Disabled — active model ($activeAsrName / ${settings.processingEngine.label}) is not Whisper."
+            },
             checked = settings.defaultHighPrecisionBeam,
             activeTrackColor = SubcolabColors.SubtitleYellow,
+            enabled = beamApplicable,
             onCheckedChange = { enabled -> onUpdateSettings { it.copy(defaultHighPrecisionBeam = enabled) } },
         )
     }
@@ -1998,6 +2030,84 @@ private fun VideoAndTranslationSectionContent(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DownloadsSectionContent(
+    settings: AppSettings,
+    visibleKeys: Set<String>,
+    onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
+) {
+    if ("turbo_multi_stream" in visibleKeys) {
+        SettingsToggleRow(
+            title = "Turbo Multi-Stream (Non-YouTube)",
+            subtitle = "Uses up to 8 parallel streams on supported non-YouTube sites for fast large downloads; automatically steps down and resumes if a site rejects parallel connections. YouTube stays protected against 403/429 bans.",
+            checked = settings.turboMultiStreamEnabled,
+            activeTrackColor = SubcolabColors.GpuCyan,
+            onCheckedChange = { enabled ->
+                onUpdateSettings { it.copy(turboMultiStreamEnabled = enabled) }
+            },
+        )
+    }
+
+    if ("non_youtube_stream_count" in visibleKeys) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Non-YouTube Stream Count (Hard Cap: 8)",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SubcolabColors.TextPrimary,
+            )
+            Text(
+                text = if (settings.turboMultiStreamEnabled) {
+                    "Parallel connections for supported non-YouTube sites (aria2c HTTP / native HLS fragments)."
+                } else {
+                    "Enable Turbo Multi-Stream above to apply parallel connections (default: 8)."
+                },
+                color = SubcolabColors.TextSecondary,
+                fontSize = 11.sp,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(4, 6, 8).forEach { count ->
+                    val selected = settings.resolvedNonYoutubeStreamCount == count
+                    FilterChip(
+                        selected = selected,
+                        enabled = settings.turboMultiStreamEnabled,
+                        onClick = { onUpdateSettings { it.copy(nonYoutubeStreamCount = count) } },
+                        label = {
+                            Text(
+                                text = if (count == 8) "8 (Default)" else "$count",
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 12.sp,
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = SubcolabColors.GpuCyanDark,
+                            selectedLabelColor = SubcolabColors.GpuCyan,
+                            containerColor = SubcolabColors.SurfaceElevated,
+                            labelColor = SubcolabColors.TextPrimary,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    if ("auto_resume_recovery" in visibleKeys) {
+        SettingsToggleRow(
+            title = "Auto-Resume & Error Recovery",
+            subtitle = "Default ON. Automatically diagnoses failures (step-down parallel -> native -> single stream, refresh expired URLs, wait for network reconnection, or clean restart on HTTP 416) while preserving partial .part progress.",
+            checked = settings.autoResumeEnabled,
+            activeTrackColor = SubcolabColors.SagePrimary,
+            onCheckedChange = { enabled ->
+                onUpdateSettings { it.copy(autoResumeEnabled = enabled) }
+            },
+        )
     }
 }
 
@@ -2295,12 +2405,13 @@ private fun SettingsToggleRow(
     subtitle: String,
     checked: Boolean,
     activeTrackColor: Color,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .then(if (enabled) Modifier.clickable { onCheckedChange(!checked) } else Modifier)
             .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -2309,7 +2420,7 @@ private fun SettingsToggleRow(
                 text = title,
                 fontWeight = FontWeight.Medium,
                 fontSize = 13.sp,
-                color = SubcolabColors.TextPrimary,
+                color = if (enabled) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary,
             )
             Text(
                 text = subtitle,
@@ -2320,6 +2431,7 @@ private fun SettingsToggleRow(
         }
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
@@ -2405,7 +2517,7 @@ private fun HiddenVideoVaultSectionContent(
             subtitle = if (isVaultUnlocked) {
                 "Vault UNLOCKED — hidden videos appear in Videos tab until you lock the vault or leave SUBCOLAB."
             } else {
-                "Default OFF. Enter your Vault PIN (or Master PIN 13579) to reveal hidden videos in the Videos tab."
+                "Default OFF. Enter your Vault PIN to reveal hidden videos in the Videos tab."
             },
             checked = isVaultUnlocked,
             activeTrackColor = SubcolabColors.SubtitleYellow,
@@ -2423,9 +2535,9 @@ private fun HiddenVideoVaultSectionContent(
             )
             Text(
                 text = if (hasCustomPin) {
-                    "PIN is stored with salted SHA-256 in EncryptedSharedPreferences. Master recovery PIN 13579 always works if you forget it."
+                    "PIN is stored with salted SHA-256 in EncryptedSharedPreferences."
                 } else {
-                    "Set a 4–8 digit PIN for Hidden Video Vault. Master PIN 13579 is always available as backup."
+                    "Set a 4–8 digit PIN to protect your Hidden Video Vault."
                 },
                 color = SubcolabColors.TextSecondary,
                 fontSize = 11.sp,
@@ -2612,9 +2724,9 @@ private fun VaultPinUnlockOrSetupDialog(
                 }
                 Text(
                     text = if (hasCustomPin) {
-                        "Enter your Vault PIN (4–8 digits). Master recovery PIN 13579 always works."
+                        "Enter your Vault PIN (4–8 digits)."
                     } else {
-                        "Set a 4–8 digit Vault PIN to unlock hidden videos (or enter Master PIN 13579 directly)."
+                        "Set a 4–8 digit Vault PIN to unlock hidden videos."
                     },
                     fontSize = 12.sp,
                     color = SubcolabColors.TextSecondary,
@@ -2651,9 +2763,9 @@ private fun VaultPinUnlockOrSetupDialog(
                     Spacer(modifier = Modifier.width(8.dp))
                     Button(
                         onClick = {
-                            if (hasCustomPin || (pinInput == VaultPinCrypto.MASTER_PIN && confirmInput.isEmpty())) {
+                            if (hasCustomPin || (confirmInput.isEmpty() && VaultPinCrypto.verifyPinAgainstRecord(pinInput, null, null))) {
                                 if (!onUnlockWithPin(pinInput)) {
-                                    errorMsg = "Incorrect PIN. Try again or use Master PIN 13579."
+                                    errorMsg = "Incorrect PIN. Please try again."
                                 }
                             } else {
                                 when {
@@ -2704,7 +2816,7 @@ private fun VaultPinChangeDialog(
                 )
                 if (hasCustomPin) {
                     Text(
-                        text = "Verify your current PIN or Master PIN 13579.",
+                        text = "Verify your current PIN.",
                         fontSize = 12.sp,
                         color = SubcolabColors.TextSecondary,
                     )
@@ -2715,7 +2827,7 @@ private fun VaultPinChangeDialog(
                             errorMsg = null
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Current PIN (or Master 13579)") },
+                        label = { Text("Current PIN") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
@@ -2907,10 +3019,16 @@ private fun AddCustomHuggingFaceModelDialog(
                     }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         val relevantAdapters = if (roleState == ModelRole.TRANSCRIBE) {
-                            listOf(ModelAdapterType.FASTER_WHISPER, ModelAdapterType.HAAS_ASR, ModelAdapterType.HF_ASR_PIPELINE)
+                            listOf(
+                                ModelAdapterType.FASTER_WHISPER,
+                                ModelAdapterType.HAAS_ASR,
+                                ModelAdapterType.QWEN3_ASR,
+                                ModelAdapterType.HF_ASR_PIPELINE,
+                            )
                         } else {
                             listOf(
                                 ModelAdapterType.CAT_TRANSLATE,
+                                ModelAdapterType.HY_MT3,
                                 ModelAdapterType.LLAMA_CPP_GGUF,
                                 ModelAdapterType.HF_SEQ2SEQ_MT,
                                 ModelAdapterType.HF_CAUSAL_MT,
@@ -2941,7 +3059,7 @@ private fun AddCustomHuggingFaceModelDialog(
                     if (roleState == ModelRole.TRANSCRIBE) {
                         SettingsToggleRow(
                             title = "ASR Only (Requires Translator)",
-                            subtitle = "Pairs automatically with CAT-Translate-3.3b (JA) or NLLB-200",
+                            subtitle = "Pairs automatically with CAT-Translate (JA), Hy-MT3 (KO/Qwen3), or NLLB-200",
                             checked = asrOnlyState,
                             activeTrackColor = SubcolabColors.SubtitleYellow,
                             onCheckedChange = { asrOnlyState = it },
@@ -2977,7 +3095,10 @@ private fun AddCustomHuggingFaceModelDialog(
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text("Pip Dependencies (comma separated)") },
                     )
-                    if (adapterState == ModelAdapterType.CAT_TRANSLATE || adapterState == ModelAdapterType.HF_CAUSAL_MT) {
+                    if (adapterState == ModelAdapterType.CAT_TRANSLATE ||
+                        adapterState == ModelAdapterType.HY_MT3 ||
+                        adapterState == ModelAdapterType.HF_CAUSAL_MT
+                    ) {
                         OutlinedTextField(
                             value = promptTemplateInput,
                             onValueChange = { promptTemplateInput = it },

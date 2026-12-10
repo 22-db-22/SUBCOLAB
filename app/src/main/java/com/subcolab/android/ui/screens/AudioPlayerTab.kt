@@ -182,7 +182,7 @@ fun AudioPlayerTabContent(
     onAddToQueue: (AudioTrackItem) -> Unit,
     onDownloadVideoForPack: (String?) -> String?,
     onEditTrackMetadata: (track: AudioTrackItem, title: String, artist: String?, album: String?, year: String?, renameFile: Boolean) -> Boolean = { _, _, _, _, _, _ -> false },
-    onDeletePack: (String) -> Unit,
+    onDeleteTrack: (AudioTrackItem, Boolean) -> Unit,
     onCreatePlaylist: (String, List<String>) -> AudioPlaylist?,
     onRenamePlaylist: (String, String) -> Boolean,
     onDeletePlaylist: (String) -> Unit,
@@ -221,6 +221,7 @@ fun AudioPlayerTabContent(
     var addSongsTargetPlaylist by remember { mutableStateOf<AudioPlaylist?>(null) }
     var lyricsDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
     var metadataDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
+    var deleteTargetTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
 
     val musicTracks = remember(audioTracks) { audioTracks.filter { !it.isPodcast } }
     val podcastTracks = remember(audioTracks) { audioTracks.filter { it.isPodcast } }
@@ -775,7 +776,7 @@ fun AudioPlayerTabContent(
                                     }
                                 },
                                 onEditMetadata = { metadataDialogTrack = track },
-                                onDelete = { track.packId?.let { onDeletePack(it) } },
+                                onDelete = { deleteTargetTrack = track },
                             )
                         }
                         item { Spacer(modifier = Modifier.height(76.dp)) }
@@ -983,6 +984,85 @@ fun AudioPlayerTabContent(
                     Toast.makeText(context, "Title cannot be blank", Toast.LENGTH_SHORT).show()
                 }
                 if (ok) metadataDialogTrack = null
+            },
+        )
+    }
+
+    // Two-Tier Delete Confirmation Dialog for Audio & Podcasts (app-only vs device storage)
+    deleteTargetTrack?.let { targetTrack ->
+        var alsoDeleteFromStorage by remember(targetTrack.id) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { deleteTargetTrack = null },
+            containerColor = SubcolabColors.SurfaceDark,
+            title = {
+                Text(
+                    text = if (targetTrack.isPodcast) "Delete Podcast" else "Delete Audio",
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Remove \"${targetTrack.title}\" from SUBCOLAB's library?",
+                        color = SubcolabColors.TextPrimary,
+                        fontSize = 13.sp,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { alsoDeleteFromStorage = !alsoDeleteFromStorage }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = alsoDeleteFromStorage,
+                            onCheckedChange = { alsoDeleteFromStorage = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = SubcolabColors.DangerRed,
+                                checkmarkColor = Color.White,
+                            ),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Also delete original file from device storage (local drive)",
+                            color = SubcolabColors.TextPrimary,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Text(
+                        text = if (alsoDeleteFromStorage) {
+                            "Original audio file will be permanently deleted from device storage."
+                        } else {
+                            "Original file on device storage will be kept."
+                        },
+                        color = if (alsoDeleteFromStorage) SubcolabColors.DangerRed else SubcolabColors.TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val target = targetTrack
+                        val delDevice = alsoDeleteFromStorage
+                        deleteTargetTrack = null
+                        onDeleteTrack(target, delDevice)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SubcolabColors.DangerRed,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Text("Delete", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTargetTrack = null }) {
+                    Text("Cancel", color = SubcolabColors.TextSecondary)
+                }
             },
         )
     }
@@ -1435,17 +1515,15 @@ private fun CompactAudioTrackRow(
                                 onEditMetadata()
                             },
                         )
-                        if (track.packId != null) {
-                            DropdownMenuItem(
-                                text = { Text("Delete Permanently", color = SubcolabColors.DangerRed) },
-                                leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed) },
-                                enabled = canModifyTrack,
-                                onClick = {
-                                    menuExpanded = false
-                                    onDelete()
-                                },
-                            )
-                        }
+                        DropdownMenuItem(
+                            text = { Text("Delete", color = SubcolabColors.DangerRed) },
+                            leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed) },
+                            enabled = canModifyTrack,
+                            onClick = {
+                                menuExpanded = false
+                                onDelete()
+                            },
+                        )
                     }
                 }
             }
