@@ -753,7 +753,7 @@ class BatchSubtitleQueueManager(
                 )
                 compact = LocalAudioExtractor.extractAudioFromFile(appContext, downloaded, relayDir)
                 LocalAudioExtractor.assertAudioOnlyFileForColab(compact)
-                val remotePath = "/content/subcolab_batch_${packId.take(8)}_${compact.name}"
+                val remotePath = buildSafeRemoteBatchAudioPath(packId, compact)
                 try {
                     executeColabPassForBatchItem(
                         packId = packId,
@@ -838,16 +838,14 @@ class BatchSubtitleQueueManager(
             return botBlocked
         }
 
-        // Reuse already-warm activeSession so Jupyter Python kernel preserves _SUBCOLAB_MODEL_CACHE!
-        val initialRuntime = colabClient.activeSession
-            ?: colabClient.ensureWarmT4Runtime { msg -> updateItemProgress(packId, msg) }
+        val initialRuntime = colabClient.ensureWarmT4Runtime { msg -> updateItemProgress(packId, msg) }
         onPrewarmedSession(initialRuntime)
         var lastUsedSession = initialRuntime
 
         if (uploadLocalAudio && localAudioFile != null) {
             LocalAudioExtractor.assertAudioOnlyFileForColab(localAudioFile)
             val remoteLocalPath = remoteLocalPathOverride
-                ?: "/content/subcolab_batch_${packId.take(8)}_${localAudioFile.name}"
+                ?: buildSafeRemoteBatchAudioPath(packId, localAudioFile)
             val kb = localAudioFile.length() / 1024
             try {
                 colabClient.executeWorkerWithAutoRecover(
@@ -885,6 +883,12 @@ class BatchSubtitleQueueManager(
             onOutputLine = { line -> handleLine(line) },
         )
         return botBlocked
+    }
+
+    private fun buildSafeRemoteBatchAudioPath(packId: String, audioFile: File): String {
+        val safePack = packId.replace(Regex("[^A-Za-z0-9_-]"), "").take(12).ifBlank { "item" }
+        val safeExt = audioFile.extension.lowercase().replace(Regex("[^a-z0-9]"), "").ifBlank { "m4a" }
+        return "/content/subcolab_batch_${safePack}_${System.currentTimeMillis()}.$safeExt"
     }
 
     private fun updateItemProgress(packId: String, msg: String) {

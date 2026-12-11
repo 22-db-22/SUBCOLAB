@@ -782,25 +782,40 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         abortHttpClient.executeCancellable(postReq).close()
     }
 
+    private fun encodeJupyterPathSegments(cleanPath: String): String =
+        cleanPath.trim('/').split('/')
+            .filter { it.isNotEmpty() }
+            .joinToString("/") { seg -> URLEncoder.encode(seg, "UTF-8").replace("+", "%20") }
+
     suspend fun ensureDirectory(
         session: ColabRuntimeSession,
         remoteDirPath: String,
     ) = withContext(Dispatchers.IO) {
-        val cleanPath = remoteDirPath.trim('/').ifBlank { return@withContext }
-        val url = "${session.proxyUrl}/api/contents/$cleanPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
-        val payload = buildJsonObject {
-            put("type", "directory")
-        }.toString()
-        val req = Request.Builder()
-            .url(url)
-            .put(payload.toRequestBody(JSON_MEDIA))
-            .header("Accept", "application/json")
-            .header(AGENT_HEADER, AGENT_VALUE)
-            .header(PROXY_TOKEN_HEADER, session.proxyToken)
-            .build()
-        controlHttpClient.executeCancellable(req).use { resp ->
-            if (!resp.isSuccessful && resp.code != 409) {
-                AppLogger.w(TAG, "ensureDirectory($remoteDirPath) returned ${resp.code}")
+        val segments = remoteDirPath.trim('/').split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return@withContext
+        val prefix = StringBuilder()
+        for (seg in segments) {
+            if (prefix.isNotEmpty()) prefix.append('/')
+            prefix.append(seg)
+            val curPath = prefix.toString()
+            val encodedPath = encodeJupyterPathSegments(curPath)
+            val url = "${session.proxyUrl}/api/contents/$encodedPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
+            val payload = buildJsonObject {
+                put("type", "directory")
+            }.toString()
+            val req = Request.Builder()
+                .url(url)
+                .put(payload.toRequestBody(JSON_MEDIA))
+                .header("Accept", "application/json")
+                .header(AGENT_HEADER, AGENT_VALUE)
+                .header(PROXY_TOKEN_HEADER, session.proxyToken)
+                .build()
+            runCatching {
+                controlHttpClient.executeCancellable(req).use { resp ->
+                    if (!resp.isSuccessful && resp.code != 409) {
+                        AppLogger.w(TAG, "ensureDirectory($curPath) returned ${resp.code}")
+                    }
+                }
             }
         }
     }
@@ -817,13 +832,18 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         bytes: ByteArray,
         remotePath: String,
     ) = withContext(Dispatchers.IO) {
-        val cleanPath = remotePath.trimStart('/')
-        val url = "${session.proxyUrl}/api/contents/$cleanPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
+        val cleanPath = remotePath.trim('/')
+        val encodedPath = encodeJupyterPathSegments(cleanPath)
+        val url = "${session.proxyUrl}/api/contents/$encodedPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
         val filename = cleanPath.substringAfterLast('/')
+        val parentDir = cleanPath.substringBeforeLast('/', "")
+        if (parentDir.contains('/')) {
+            ensureDirectory(session, parentDir)
+        }
 
         val chunkSize = 4 * 1024 * 1024
         if (bytes.size <= chunkSize) {
-            putContentChunk(client, session, url, remotePath, filename, bytes, chunk = 1)
+            putContentChunk(client, session, url, cleanPath, filename, bytes, chunk = 1)
         } else {
             var offset = 0
             var chunkNum = 1
@@ -835,7 +855,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                     client = client,
                     session = session,
                     url = url,
-                    remotePath = remotePath,
+                    remotePath = cleanPath,
                     filename = filename,
                     slice = slice,
                     chunk = if (isLast) -1 else chunkNum,
@@ -918,11 +938,12 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         destFile: File,
         onProgress: ((Int) -> Unit)? = null,
     ): File = withContext(Dispatchers.IO) {
-        val cleanPath = remotePath.trimStart('/')
+        val cleanPath = remotePath.trim('/')
+        val encodedPath = encodeJupyterPathSegments(cleanPath)
         destFile.parentFile?.mkdirs()
         if (destFile.exists()) destFile.delete()
 
-        val filesUrl = "${session.proxyUrl}/files/$cleanPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
+        val filesUrl = "${session.proxyUrl}/files/$encodedPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
         val filesReq = Request.Builder()
             .url(filesUrl)
             .get()
@@ -971,7 +992,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         }
 
         if (destFile.exists()) destFile.delete()
-        val contentsUrl = "${session.proxyUrl}/api/contents/$cleanPath?type=file&format=base64&content=1&authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
+        val contentsUrl = "${session.proxyUrl}/api/contents/$encodedPath?type=file&format=base64&content=1&authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
         val contentsReq = Request.Builder()
             .url(contentsUrl)
             .get()
@@ -1001,8 +1022,9 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         session: ColabRuntimeSession,
         remotePath: String,
     ) = withContext(Dispatchers.IO) {
-        val cleanPath = remotePath.trimStart('/')
-        val url = "${session.proxyUrl}/api/contents/$cleanPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
+        val cleanPath = remotePath.trim('/')
+        val encodedPath = encodeJupyterPathSegments(cleanPath)
+        val url = "${session.proxyUrl}/api/contents/$encodedPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
         val req = Request.Builder()
             .url(url)
             .delete()

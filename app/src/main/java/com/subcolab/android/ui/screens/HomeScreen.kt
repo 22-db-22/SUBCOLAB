@@ -210,8 +210,6 @@ fun HomeScreen(
     onPickLocalVideo: (Uri) -> Unit,
     onClearLocalVideo: () -> Unit,
     onStartLocalVideoJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
-    onRunPrevious: () -> Unit,
-    onResumePrevious: () -> Unit = {},
     onPrepareNewLink: () -> Unit,
     onCancelJob: () -> Unit,
     onCancelAllJobs: () -> Unit = {},
@@ -881,8 +879,6 @@ fun HomeScreen(
                     onPickLocalVideo = { localVideoPicker.launch(arrayOf("video/*", "audio/*")) },
                     onClearLocalVideo = onClearLocalVideo,
                     onStartLocalVideoJob = onStartLocalVideoJob,
-                    onRunPrevious = onRunPrevious,
-                    onResumePrevious = onResumePrevious,
                     onPrepareNewLink = onPrepareNewLink,
                     onCancelJob = onCancelJob,
                     onCancelAllJobs = onCancelAllJobs,
@@ -1578,8 +1574,6 @@ private fun GeneralTabContent(
     onPickLocalVideo: () -> Unit,
     onClearLocalVideo: () -> Unit,
     onStartLocalVideoJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
-    onRunPrevious: () -> Unit,
-    onResumePrevious: () -> Unit,
     onPrepareNewLink: () -> Unit,
     onCancelJob: () -> Unit,
     onCancelAllJobs: () -> Unit,
@@ -1601,7 +1595,6 @@ private fun GeneralTabContent(
     var overlayBannerDismissed by remember { mutableStateOf(false) }
     var quickTipsExpanded by remember { mutableStateOf(true) }
     var fallbackDismissedKey by remember { mutableStateOf<String?>(null) }
-    var previousCardDismissed by remember { mutableStateOf(false) }
     var visibleQueuedCount by remember { mutableIntStateOf(QueuePaginationHelpers.PAGE_SIZE) }
     var linkCleanAudio by remember(settings.cleanAudio) { mutableStateOf(settings.cleanAudio) }
     var linkVocalBoost by remember(settings.defaultVocalBoost) { mutableStateOf(settings.defaultVocalBoost) }
@@ -1630,11 +1623,6 @@ private fun GeneralTabContent(
         } else {
             fallbackDismissedKey = currentBannerKey
         }
-    }
-
-    // Automatically re-show Previous Pack / Warm Session card when a new previous job is recorded or GPU warms up
-    LaunchedEffect(jobState.previousJob, jobState.isGpuWarm) {
-        previousCardDismissed = false
     }
 
     Column(
@@ -2810,170 +2798,76 @@ private fun GeneralTabContent(
             }
         }
 
-        // Warm Session / Previous Pack Reuse Card (swipe-to-dismiss when GPU is NOT warm)
-        if ((jobState.isGpuWarm || jobState.previousJob != null) && (jobState.isGpuWarm || !previousCardDismissed)) {
-            val warmSessionCardContent: @Composable () -> Unit = {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
-                    border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.4f)),
-                    shape = RoundedCornerShape(18.dp),
+        // Warm T4 GPU Session Card
+        if (jobState.isGpuWarm) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+                border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.4f)),
+                shape = RoundedCornerShape(18.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = if (jobState.isGpuWarm) "Warm T4 Session" else "Previous Pack Ready",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = SubcolabColors.GpuCyan,
-                            )
-                            Text(
-                                text = if (jobState.isGpuWarm) {
-                                    "Whisper ${settings.modelId} weights stay cached in Colab VRAM for instant next jobs."
-                                } else {
-                                    "Previous job cached for instant replay"
-                                },
-                                fontSize = 12.sp,
-                                color = SubcolabColors.TextSecondary,
-                            )
-                        }
-
-                        val prev = jobState.previousJob
-                        val resumeSec = jobState.resumableFromSec
-                        val canResumeFromCheckpoint = prev != null &&
-                            resumeSec >= 10.0 &&
-                            !prev.subtitlesCompleted &&
-                            prev.mode != WorkflowMode.LOCAL_VIDEO_SUBTITLES
-                        if (canResumeFromCheckpoint) {
-                            val totalR = resumeSec.toInt().coerceAtLeast(0)
-                            val resumeLabel = String.format(java.util.Locale.US, "%02d:%02d", totalR / 60, totalR % 60)
-                            Button(
-                                onClick = onResumePrevious,
-                                enabled = !isRunning,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = SubcolabColors.SagePrimary,
-                                    contentColor = Color.White,
-                                ),
-                            ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "Resume from $resumeLabel (${jobState.cueCount} cues kept)",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            if (prev != null) {
-                                OutlinedButton(
-                                    onClick = onRunPrevious,
-                                    enabled = !isRunning,
-                                    modifier = Modifier.weight(1f),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.7f)),
-                                ) {
-                                    Icon(
-                                        Icons.Default.Replay,
-                                        contentDescription = null,
-                                        tint = SubcolabColors.SubtitleYellow,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text(
-                                        text = if (canResumeFromCheckpoint) "Restart" else "Run Previous",
-                                        color = SubcolabColors.SubtitleYellow,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-
-                            OutlinedButton(
-                                onClick = onPrepareNewLink,
-                                enabled = !isRunning,
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.7f)),
-                            ) {
-                                Icon(
-                                    Icons.Default.AddLink,
-                                    contentDescription = null,
-                                    tint = SubcolabColors.GpuCyan,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    text = "New Video",
-                                    color = SubcolabColors.GpuCyan,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-
-                        if (jobState.isGpuWarm) {
-                            OutlinedButton(
-                                onClick = onStopT4Gpu,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.6f)),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                            ) {
-                                Icon(
-                                    Icons.Default.StopCircle,
-                                    contentDescription = null,
-                                    tint = SubcolabColors.DangerRed,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Stop T4 GPU Runtime",
-                                    color = SubcolabColors.DangerRed,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 13.sp,
-                                )
-                            }
-                        }
-
-                        jobState.previousJob?.let { prevItem ->
-                            val cacheNote = buildList {
-                                if (prevItem.subtitlesCompleted) add("Subtitles cached")
-                                else if (canResumeFromCheckpoint) add("Checkpoint ${jobState.cueCount} cues")
-                                if (!prevItem.savedMp4Uri.isNullOrBlank() || !prevItem.savedMp4Path.isNullOrBlank()) add("MP4 cached")
-                            }.joinToString(" • ")
-                            if (cacheNote.isNotEmpty()) {
-                                Text(
-                                    text = "Smart Cache: $cacheNote",
-                                    fontSize = 11.sp,
-                                    color = SubcolabColors.SuccessGreen,
-                                )
-                            }
-                        }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Warm T4 Session",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = SubcolabColors.GpuCyan,
+                        )
+                        Text(
+                            text = "Whisper ${settings.modelId} weights stay cached in Colab VRAM for instant next jobs.",
+                            fontSize = 12.sp,
+                            color = SubcolabColors.TextSecondary,
+                        )
                     }
-                }
-            }
 
-            if (jobState.isGpuWarm) {
-                warmSessionCardContent()
-            } else {
-                SwipeDismissibleBanner(onDismiss = { previousCardDismissed = true }) {
-                    warmSessionCardContent()
+                    OutlinedButton(
+                        onClick = onPrepareNewLink,
+                        enabled = !isRunning,
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.7f)),
+                    ) {
+                        Icon(
+                            Icons.Default.AddLink,
+                            contentDescription = null,
+                            tint = SubcolabColors.GpuCyan,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "New Video",
+                            color = SubcolabColors.GpuCyan,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onStopT4Gpu,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.6f)),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.StopCircle,
+                            contentDescription = null,
+                            tint = SubcolabColors.DangerRed,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Stop T4 GPU Runtime",
+                            color = SubcolabColors.DangerRed,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                        )
+                    }
                 }
             }
         }
@@ -4563,34 +4457,36 @@ private fun SubtitleOptionsDialog(
                     }
                 }
 
-                // Dual Translate Model Picker
-                Text("Translate Model", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                if (activeAsrRecipe?.asrOnlyRequiresTranslator == true &&
-                    translateModelId == AiModelCatalog.BUILT_IN_TRANSLATE_ID
-                ) {
-                    Text(
-                        text = "Auto-paired for ${activeAsrRecipe.displayName}: ${effectiveTranslateRecipe?.displayName ?: effectiveTranslateId}",
-                        fontSize = 11.sp,
-                        color = SubcolabColors.GpuCyan,
-                    )
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    translateRecipes.forEach { recipe ->
-                        val badge = buildList {
-                            if (recipe.version.isNotBlank()) add("v${recipe.version.removePrefix("v")}")
-                            if (recipe.speedNote.isNotBlank()) add(recipe.speedNote)
-                            if (!recipe.uncensored) add("CENSORED")
-                        }.joinToString(" • ")
-                        FilterChip(
-                            selected = translateModelId.equals(recipe.id, ignoreCase = true),
-                            onClick = { translateModelId = recipe.id },
-                            label = {
-                                Text(
-                                    text = if (badge.isNotEmpty()) "${recipe.displayName} ($badge)" else recipe.displayName,
-                                    fontSize = 11.sp,
-                                )
-                            },
+                // Dual Translate Model Picker (shown only when user has added custom Translate models)
+                if (AiModelCatalog.hasCustomTranslateModels(customModels)) {
+                    Text("Translate Model", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    if (activeAsrRecipe?.asrOnlyRequiresTranslator == true &&
+                        translateModelId == AiModelCatalog.BUILT_IN_TRANSLATE_ID
+                    ) {
+                        Text(
+                            text = "Auto-paired for ${activeAsrRecipe.displayName}: ${effectiveTranslateRecipe?.displayName ?: effectiveTranslateId}",
+                            fontSize = 11.sp,
+                            color = SubcolabColors.GpuCyan,
                         )
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        translateRecipes.forEach { recipe ->
+                            val badge = buildList {
+                                if (recipe.version.isNotBlank()) add("v${recipe.version.removePrefix("v")}")
+                                if (recipe.speedNote.isNotBlank()) add(recipe.speedNote)
+                                if (!recipe.uncensored) add("CENSORED")
+                            }.joinToString(" • ")
+                            FilterChip(
+                                selected = translateModelId.equals(recipe.id, ignoreCase = true),
+                                onClick = { translateModelId = recipe.id },
+                                label = {
+                                    Text(
+                                        text = if (badge.isNotEmpty()) "${recipe.displayName} ($badge)" else recipe.displayName,
+                                        fontSize = 11.sp,
+                                    )
+                                },
+                            )
+                        }
                     }
                 }
 

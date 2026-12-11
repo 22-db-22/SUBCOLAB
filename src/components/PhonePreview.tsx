@@ -14,7 +14,6 @@ import {
   Pause,
   Pencil,
   Play,
-  RotateCcw,
   Search,
   Settings,
   Share2,
@@ -117,7 +116,6 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
   const [isGpuWarm, setIsGpuWarm] = useState(false);
   const [statusLine, setStatusLine] = useState('Ready');
   const [completedChunks, setCompletedChunks] = useState<ChunkRange[]>([]);
-  const [hasPreviousCache, setHasPreviousCache] = useState(false);
   const [queueToast, setQueueToast] = useState<string | null>(null);
   const [jobSeq, setJobSeq] = useState(1);
 
@@ -332,7 +330,6 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
       );
     });
     run(3200, () => {
-      setHasPreviousCache(true);
       setStatusLine(
         activeJob.mode === 'WATCH_NOW'
           ? `${activeJob.title} complete (5 cues saved)`
@@ -1999,32 +1996,14 @@ export function PhonePreview({ isDark = false }: { isDark?: boolean }) {
                       Stop T4 GPU
                     </button>
                   </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleStartOrQueue(selectedMode, shareOptions)}
-                      className="inline-flex items-center justify-center gap-1 rounded-xl border border-[#2E7D5B]/50 bg-[#DCEFE5]/50 py-1.5 text-[11px] font-semibold text-[#2E7D5B]"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      Run Previous
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setHasPreviousCache(false);
-                        setRawUrl('');
-                      }}
-                      className="inline-flex items-center justify-center gap-1 rounded-xl border border-[#5B9BD5]/50 bg-[#DDF0FB]/60 py-1.5 text-[11px] font-semibold text-[#2B6CB0]"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                      New Link
-                    </button>
-                  </div>
-                  {hasPreviousCache && (
-                    <p className="text-[10px] font-medium text-[#16A34A]">
-                      Smart Cache: Subtitles + MP4 cached
-                    </p>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setRawUrl('')}
+                    className="inline-flex w-full items-center justify-center gap-1 rounded-xl border border-[#5B9BD5]/50 bg-[#DDF0FB]/60 py-1.5 text-[11px] font-semibold text-[#2B6CB0]"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    New Link
+                  </button>
                 </div>
               )}
 

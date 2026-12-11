@@ -65,7 +65,6 @@ object SettingsSearchCatalog {
         SettingsSearchItem("race_colab_warm", SettingsCategoryId.API_AND_ENGINE, "Race When Colab Warm", "race warm experimental parallel t4 gpu"),
         SettingsSearchItem("gemini_catalog", SettingsCategoryId.API_AND_ENGINE, "Gemini Weekly Model Catalog", "gemini model catalog weekly auto sync refresh cooldown"),
         SettingsSearchItem("transcribe_model", SettingsCategoryId.API_AND_ENGINE, "Transcribe (ASR) Model", "whisper transcribe asr model faster-whisper large-v3 large v3 turbo gemini audio uncensored t4 gpu"),
-        SettingsSearchItem("translate_model", SettingsCategoryId.API_AND_ENGINE, "Translate Model", "translate model built-in gemini text uncensored"),
         SettingsSearchItem("uncensored_routing", SettingsCategoryId.API_AND_ENGINE, "Uncensored Local & Cloud Fallback", "uncensored strict local cloud fallback gemini route"),
         SettingsSearchItem("add_custom_hf_model", SettingsCategoryId.API_AND_ENGINE, "Custom Models, Cache & Updates", "huggingface hf github custom model add url repo gguf pipeline clear cache remove loaded update runtime packages"),
         SettingsSearchItem("colab_account", SettingsCategoryId.API_AND_ENGINE, "Google Colab Account", "colab google account sign in sign out oauth client loopback"),

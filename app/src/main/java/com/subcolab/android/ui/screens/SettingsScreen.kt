@@ -1414,7 +1414,7 @@ private fun ApiAndEngineSectionContent(
         }
     }
 
-    if ("translate_model" in visibleKeys) {
+    if (AiModelCatalog.hasCustomTranslateModels(customModels) && "translate_model" in visibleKeys) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
                 text = "Translate Model",
@@ -3140,14 +3140,10 @@ private fun AddCustomHuggingFaceModelDialog(
                             listOf(
                                 ModelAdapterType.FASTER_WHISPER,
                                 ModelAdapterType.WHISPER_JAV,
-                                ModelAdapterType.HAAS_ASR,
-                                ModelAdapterType.QWEN3_ASR,
                                 ModelAdapterType.HF_ASR_PIPELINE,
                             )
                         } else {
                             listOf(
-                                ModelAdapterType.CAT_TRANSLATE,
-                                ModelAdapterType.HY_MT3,
                                 ModelAdapterType.LLAMA_CPP_GGUF,
                                 ModelAdapterType.HF_SEQ2SEQ_MT,
                                 ModelAdapterType.HF_CAUSAL_MT,
@@ -3214,10 +3210,7 @@ private fun AddCustomHuggingFaceModelDialog(
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text("Pip Dependencies (comma separated)") },
                     )
-                    if (adapterState == ModelAdapterType.CAT_TRANSLATE ||
-                        adapterState == ModelAdapterType.HY_MT3 ||
-                        adapterState == ModelAdapterType.HF_CAUSAL_MT
-                    ) {
+                    if (adapterState == ModelAdapterType.HF_CAUSAL_MT) {
                         OutlinedTextField(
                             value = promptTemplateInput,
                             onValueChange = { promptTemplateInput = it },

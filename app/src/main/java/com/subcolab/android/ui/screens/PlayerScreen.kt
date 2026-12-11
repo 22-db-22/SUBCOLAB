@@ -175,20 +175,19 @@ fun PlayerScreen(
         maxOf(playerState.durationSec, jobState.totalDurationSec, 0.0),
     )
 
-    // Apply true immersive sticky fullscreen (landscape + hidden status/navigation bars)
+    // Always keep video playback in horizontal (landscape) orientation; fullscreen toggles system bars only
     LaunchedEffect(isFullscreen, isInPictureInPicture) {
         val window = activity?.window ?: return@LaunchedEffect
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val insetsController = WindowCompat.getInsetsController(window, view)
         insetsController.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        if (isFullscreen && !isInPictureInPicture) {
+        if (!isInPictureInPicture) {
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        if (isFullscreen && !isInPictureInPicture) {
             insetsController.hide(WindowInsetsCompat.Type.systemBars())
         } else {
-            if (!isInPictureInPicture) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            }
             insetsController.show(WindowInsetsCompat.Type.systemBars())
         }
     }
@@ -385,10 +384,32 @@ fun PlayerScreen(
                 SurfaceView(ctx).apply {
                     keepScreenOn = true
                     holder.addCallback(object : SurfaceHolder.Callback {
+                        private var deferredAttachRunnable: Runnable? = null
+
+                        private fun attachNowIfValid(holder: SurfaceHolder, w: Int, h: Int) {
+                            deferredAttachRunnable?.let { removeCallbacks(it) }
+                            deferredAttachRunnable = null
+                            if (holder.surface?.isValid == true && w > 0 && h > 0) {
+                                controller.attachSurface(holder.surface, w, h)
+                            }
+                        }
+
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             val w = if (width > 0) width else holder.surfaceFrame.width()
                             val h = if (height > 0) height else holder.surfaceFrame.height()
-                            controller.attachSurface(holder.surface, w, h)
+                            // Wait briefly for landscape rotation (w > h) before initializing VO
+                            // so libmpv never tears/recreates GL textures during portrait -> landscape transition.
+                            if (w > 0 && h > 0 && w >= h) {
+                                attachNowIfValid(holder, w, h)
+                            } else {
+                                val fallback = Runnable {
+                                    val fw = if (width > 0) width else holder.surfaceFrame.width()
+                                    val fh = if (height > 0) height else holder.surfaceFrame.height()
+                                    attachNowIfValid(holder, fw, fh)
+                                }
+                                deferredAttachRunnable = fallback
+                                postDelayed(fallback, 350L)
+                            }
                         }
 
                         override fun surfaceChanged(
@@ -397,10 +418,16 @@ fun PlayerScreen(
                             width: Int,
                             height: Int,
                         ) {
-                            controller.updateSurfaceSize(width, height)
+                            if (width > 0 && height > 0 && width >= height && deferredAttachRunnable != null) {
+                                attachNowIfValid(holder, width, height)
+                            } else {
+                                controller.updateSurfaceSize(width, height)
+                            }
                         }
 
                         override fun surfaceDestroyed(holder: SurfaceHolder) {
+                            deferredAttachRunnable?.let { removeCallbacks(it) }
+                            deferredAttachRunnable = null
                             controller.detachSurface()
                         }
                     })

@@ -861,7 +861,9 @@ private fun ShareOverlayCard(
                             }
                         }
 
-                        if (!AiModelCatalog.isGeminiAsr(transcribeModelId, customModels)) {
+                        if (AiModelCatalog.hasCustomTranslateModels(customModels) &&
+                            !AiModelCatalog.isGeminiAsr(transcribeModelId, customModels)
+                        ) {
                             Text(
                                 text = "Translate Model",
                                 color = SubcolabColors.TextPrimary,

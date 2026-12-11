@@ -3,6 +3,7 @@ package com.subcolab.android.data
 import android.content.Context
 import com.subcolab.android.model.AudioMetadataOverride
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.GeminiModelCooldown
 import com.subcolab.android.model.GeminiRegistryCache
 import com.subcolab.android.model.LibraryPrefsState
@@ -13,6 +14,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.File
 
 /**
@@ -412,13 +415,20 @@ class AppPrivateStateStore(private val context: Context) {
     private val _customModels = MutableStateFlow(loadCustomModels())
     val customModels: StateFlow<List<com.subcolab.android.model.ColabModelRecipe>> = _customModels.asStateFlow()
 
-    private fun loadCustomModels(): List<com.subcolab.android.model.ColabModelRecipe> {
+    private fun loadCustomModels(): List<ColabModelRecipe> {
         return synchronized(lock) {
             runCatching {
                 if (!customModelsFile.exists()) return@runCatching emptyList()
-                json.decodeFromString<List<com.subcolab.android.model.ColabModelRecipe>>(
-                    customModelsFile.readText(Charsets.UTF_8),
-                )
+                val raw = customModelsFile.readText(Charsets.UTF_8)
+                if (raw.isBlank()) return@runCatching emptyList()
+                val arr = json.parseToJsonElement(raw) as? JsonArray ?: return@runCatching emptyList()
+                arr.mapNotNull { elem ->
+                    runCatching { json.decodeFromJsonElement<ColabModelRecipe>(elem) }
+                        .onFailure { err ->
+                            AppLogger.w(TAG, "Skipped obsolete/invalid custom model entry: ${err.message}")
+                        }
+                        .getOrNull()
+                }
             }.onFailure { err ->
                 AppLogger.w(TAG, "Failed loading custom model recipes: ${err.message}")
             }.getOrDefault(emptyList())

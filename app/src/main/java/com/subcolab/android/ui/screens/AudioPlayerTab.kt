@@ -246,15 +246,23 @@ fun AudioPlayerTabContent(
         AudioLibraryHelpers.groupTracksByArtist(musicTracks)
     }
 
-    val selectedPlaylist = playlists.firstOrNull { it.id == selectedPlaylistId }
-    if (selectedPlaylistId != null && selectedPlaylist == null) {
-        selectedPlaylistId = null
+    val selectedPlaylist = remember(playlists, selectedPlaylistId) {
+        playlists.firstOrNull { it.id == selectedPlaylistId }
     }
-    if (selectedFolderKey != null && folderBuckets.none { it.first == selectedFolderKey }) {
-        selectedFolderKey = null
+    LaunchedEffect(playlists, selectedPlaylist) {
+        if (selectedPlaylistId != null && selectedPlaylist == null) {
+            selectedPlaylistId = null
+        }
     }
-    if (selectedArtistKey != null && artistBuckets.none { it.first == selectedArtistKey }) {
-        selectedArtistKey = null
+    LaunchedEffect(folderBuckets, selectedFolderKey) {
+        if (selectedFolderKey != null && folderBuckets.none { it.first == selectedFolderKey }) {
+            selectedFolderKey = null
+        }
+    }
+    LaunchedEffect(artistBuckets, selectedArtistKey) {
+        if (selectedArtistKey != null && artistBuckets.none { it.first == selectedArtistKey }) {
+            selectedArtistKey = null
+        }
     }
 
     val q = searchQuery.trim()

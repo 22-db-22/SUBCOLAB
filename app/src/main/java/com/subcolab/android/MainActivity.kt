@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
@@ -70,6 +71,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.WorkflowMode
@@ -270,6 +272,19 @@ class MainActivity : ComponentActivity() {
                         StartupLoadingScreen()
                     } else {
                         val navController = rememberNavController()
+                        val navBackStackEntry by navController.currentBackStackEntryAsState()
+                        val navRoute = navBackStackEntry?.destination?.route ?: "home"
+                        LaunchedEffect(navRoute) {
+                            currentRoute = navRoute
+                        }
+                        val navigateToPlayer: () -> Unit = {
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            if (navController.currentDestination?.route != "player") {
+                                navController.navigate("player") {
+                                    launchSingleTop = true
+                                }
+                            }
+                        }
                         val urlInput by viewModel.urlInput.collectAsState()
                         val selectedLang by viewModel.selectedLang.collectAsState()
                         val selectedLocalVideoUri by viewModel.selectedLocalVideoUri.collectAsState()
@@ -302,12 +317,7 @@ class MainActivity : ComponentActivity() {
                             val queueId = switchQueueIdSignal ?: return@LaunchedEffect
                             switchQueueIdSignal = null
                             if (viewModel.switchToQueuedOffer(this@MainActivity, queueId)) {
-                                if (currentRoute != "player" && navController.currentDestination?.route != "player") {
-                                    currentRoute = "player"
-                                    navController.navigate("player") {
-                                        launchSingleTop = true
-                                    }
-                                }
+                                navigateToPlayer()
                             }
                         }
 
@@ -316,12 +326,7 @@ class MainActivity : ComponentActivity() {
                             if (openPlayerSignal && hasPlayableMedia) {
                                 openPlayerSignal = false
                                 viewModel.onPlayerOpened(this@MainActivity)
-                                if (currentRoute != "player" && navController.currentDestination?.route != "player") {
-                                    currentRoute = "player"
-                                    navController.navigate("player") {
-                                        launchSingleTop = true
-                                    }
-                                }
+                                navigateToPlayer()
                             }
                         }
 
@@ -353,21 +358,17 @@ class MainActivity : ComponentActivity() {
                                 jobState.mode == WorkflowMode.WATCH_NOW &&
                                 hasPlayableMedia &&
                                 jobState.cueCount > 0 &&
-                                currentRoute == "home" &&
+                                navRoute == "home" &&
                                 autoOpenedJobKey != activeKey
                             ) {
                                 autoOpenedJobKey = activeKey
                                 viewModel.onPlayerOpened(this@MainActivity)
-                                currentRoute = "player"
-                                navController.navigate("player") {
-                                    launchSingleTop = true
-                                }
+                                navigateToPlayer()
                             }
                         }
 
                         NavHost(navController = navController, startDestination = "home") {
                             composable("home") {
-                                currentRoute = "home"
                                 HomeScreen(
                                     urlInput = urlInput,
                                     selectedLang = selectedLang,
@@ -406,8 +407,6 @@ class MainActivity : ComponentActivity() {
                                             highPrecisionBeam = highPrecisionBeam,
                                         )
                                     },
-                                    onRunPrevious = viewModel::runPrevious,
-                                    onResumePrevious = viewModel::resumePreviousJob,
                                     onPrepareNewLink = viewModel::prepareNewLink,
                                     onCancelJob = viewModel::cancelCurrentJob,
                                     onCancelAllJobs = viewModel::cancelAllJobs,
@@ -416,21 +415,16 @@ class MainActivity : ComponentActivity() {
                                     onStopT4Gpu = viewModel::stopT4Gpu,
                                     onOpenPlayer = {
                                         viewModel.onPlayerOpened(this@MainActivity)
-                                        if (currentRoute != "player" && navController.currentDestination?.route != "player") {
-                                            currentRoute = "player"
-                                            navController.navigate("player") { launchSingleTop = true }
-                                        }
+                                        navigateToPlayer()
                                     },
                                     onRedownloadPackVideo = viewModel::redownloadPackVideo,
                                     onRenameSavedPack = viewModel::renameSavedPack,
                                     onRetranslatePackSubtitles = viewModel::retranslatePackSubtitles,
                                     onPlaySavedPack = { packId ->
                                         if (viewModel.openSavedPackInPlayer(packId)) {
-                                            viewModel.onPlayerOpened(this@MainActivity, preservePinnedSelection = true)
-                                            if (currentRoute != "player" && navController.currentDestination?.route != "player") {
-                                                currentRoute = "player"
-                                                navController.navigate("player") { launchSingleTop = true }
-                                            }
+                                            viewModel.dismissReadyPrompt()
+                                            SubcolabForegroundService.cancelReadyNotification(this@MainActivity)
+                                            navigateToPlayer()
                                         }
                                     },
                                     onDeleteSavedPack = { packId, alsoDeleteFromDeviceStorage ->
@@ -459,7 +453,6 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onEnsurePackThumbnail = viewModel::ensurePackThumbnail,
                                     onOpenSettings = {
-                                        currentRoute = "settings"
                                         navController.navigate("settings") { launchSingleTop = true }
                                     },
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
@@ -469,10 +462,7 @@ class MainActivity : ComponentActivity() {
                                     onRemoveQueuedJob = viewModel::removeQueuedJob,
                                     onSwitchToQueuedOffer = { queueId ->
                                         if (viewModel.switchToQueuedOffer(this@MainActivity, queueId)) {
-                                            if (currentRoute != "player" && navController.currentDestination?.route != "player") {
-                                                currentRoute = "player"
-                                                navController.navigate("player") { launchSingleTop = true }
-                                            }
+                                            navigateToPlayer()
                                         }
                                     },
                                     onCancelQueuedOffer = { queueId ->
@@ -587,7 +577,6 @@ class MainActivity : ComponentActivity() {
                             }
 
                             composable("player") {
-                                currentRoute = "player"
                                 PlayerScreen(
                                     jobState = playerJobState,
                                     liveSrtRevision = playerSrtRevision,
@@ -616,14 +605,12 @@ class MainActivity : ComponentActivity() {
                                     },
                                     globalKeepScreenAwake = keepScreenAwake,
                                     onBack = {
-                                        currentRoute = "home"
                                         navController.popBackStack()
                                     },
                                 )
                             }
 
                             composable("settings") {
-                                currentRoute = "settings"
                                 SettingsScreen(
                                     authState = authState,
                                     settings = settings,
@@ -681,7 +668,6 @@ class MainActivity : ComponentActivity() {
                                     onClearCachedColabModels = viewModel::clearCachedColabModels,
                                     onCheckAndUpdateModels = viewModel::checkAndUpdateAllModels,
                                     onBack = {
-                                        currentRoute = "home"
                                         navController.popBackStack()
                                     },
                                 )
@@ -691,7 +677,7 @@ class MainActivity : ComponentActivity() {
                         // In-app Ready to Watch prompt (Watch Now / Later) when user remained in SUBCOLAB
                         if (jobState.isReadyPromptVisible &&
                             hasPlayableMedia &&
-                            currentRoute != "player"
+                            navRoute != "player"
                         ) {
                             val isStreamingLive = jobState.isLiveStreaming || (jobState.playableChunks.isNotEmpty() && jobState.playableVideoSource == null)
                             AlertDialog(
@@ -726,10 +712,7 @@ class MainActivity : ComponentActivity() {
                                     Button(
                                         onClick = {
                                             viewModel.onPlayerOpened(this@MainActivity)
-                                            if (currentRoute != "player" && navController.currentDestination?.route != "player") {
-                                                currentRoute = "player"
-                                                navController.navigate("player") { launchSingleTop = true }
-                                            }
+                                            navigateToPlayer()
                                         },
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = SubcolabColors.SagePrimary,

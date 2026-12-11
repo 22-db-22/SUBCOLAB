@@ -39,12 +39,13 @@ class AiModelCatalogAndAdaptersTest {
         assertFalse("qwen3-asr-ko" in defaultTranscribeIds)
         assertFalse("thaki-ko" in defaultTranscribeIds)
 
-        // Built-in translate list keeps only Built-In Native + Gemini Text Translate
+        // Built-in translate list keeps internal presets while UI picker hides until user adds a custom translator
         val defaultTranslateIds = AiModelCatalog.translateModels().map { it.id }
         assertEquals(
             listOf(AiModelCatalog.DEFAULT_TRANSLATE_ID, AiModelCatalog.GEMINI_TEXT_TRANSLATE_ID),
             defaultTranslateIds,
         )
+        assertFalse(AiModelCatalog.hasCustomTranslateModels())
 
         // Faster-Whisper models carry version metadata
         val largeV3 = AiModelCatalog.findRecipe(AiModelCatalog.DEFAULT_ASR_ID)!!
@@ -62,6 +63,7 @@ class AiModelCatalogAndAdaptersTest {
             isFallbackProtected = false,
         )
         assertTrue(AiModelCatalog.canDeleteCustomModel("custom/my-translator", listOf(customRecipe)))
+        assertTrue(AiModelCatalog.hasCustomTranslateModels(listOf(customRecipe)))
         assertFalse(AiModelCatalog.canDeleteCustomModel(AiModelCatalog.DEFAULT_ASR_ID, listOf(customRecipe)))
         assertFalse(AiModelCatalog.canDeleteCustomModel(AiModelCatalog.TURBO_ASR_ID, listOf(customRecipe)))
         assertFalse(AiModelCatalog.canDeleteCustomModel(AiModelCatalog.GEMINI_TEXT_TRANSLATE_ID, listOf(customRecipe)))
@@ -144,8 +146,8 @@ class AiModelCatalogAndAdaptersTest {
     @Test
     fun `HuggingFaceModelResolver parses URLs and infers adapters accurately`() {
         assertEquals(
-            "third-intelligence/Haas-ja-v1.0",
-            AiModelCatalog.parseHuggingFaceRepoId("https://huggingface.co/third-intelligence/Haas-ja-v1.0?tab=files"),
+            "kotoba-tech/kotoba-whisper-v2.0-faster",
+            AiModelCatalog.parseHuggingFaceRepoId("https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-faster?tab=files"),
         )
         assertEquals(
             "sugoitoolkit/Sugoi-14B-Ultra-GGUF",
@@ -349,7 +351,7 @@ class AiModelCatalogAndAdaptersTest {
             AiModelCatalog.findRecipe("meizhong986/WhisperJAV", listOf(lockedLegacy), includeWhisperJav = true)?.adapterType,
         )
 
-        // Custom .nemo HuggingFace model resolves to NeMo/Haas adapter automatically and requires a translator
+        // Custom .nemo HuggingFace model resolves cleanly under HF_ASR_PIPELINE and requires a translator
         val nemoModel = HuggingFaceModelResolver.inferRecipeFromHfMetadata(
             meta = HfFetchedMetadata(
                 repoId = "nvidia/parakeet-tdt-0.6b-v2",
@@ -361,7 +363,8 @@ class AiModelCatalogAndAdaptersTest {
             ),
             preferredRole = ModelRole.TRANSCRIBE,
         )
-        assertEquals(ModelAdapterType.HAAS_ASR, nemoModel.adapterType)
+        assertEquals(ModelAdapterType.HF_ASR_PIPELINE, nemoModel.adapterType)
         assertTrue(nemoModel.asrOnlyRequiresTranslator)
+        assertEquals("float32", nemoModel.torchDtype)
     }
 }

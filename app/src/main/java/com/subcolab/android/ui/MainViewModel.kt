@@ -965,14 +965,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         audioRescanSignal.value++
     }
 
-    fun runPrevious() {
-        coordinator.runPreviousJob()
-    }
-
-    fun resumePreviousJob() {
-        coordinator.resumePreviousJob()
-    }
-
     suspend fun retryPlayback(): Pair<String, String?>? {
         return coordinator.retryPlayerStream()
     }
@@ -1003,12 +995,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         coordinator.dismissReadyPrompt()
     }
 
-    fun onPlayerOpened(context: Context, preservePinnedSelection: Boolean = false) {
-        if (preservePinnedSelection) {
-            coordinator.dismissReadyPrompt()
-        } else {
-            coordinator.focusActiveJobInPlayer()
-        }
+    fun onPlayerOpened(context: Context) {
+        coordinator.focusActiveJobInPlayer()
         SubcolabForegroundService.cancelReadyNotification(context)
     }
 

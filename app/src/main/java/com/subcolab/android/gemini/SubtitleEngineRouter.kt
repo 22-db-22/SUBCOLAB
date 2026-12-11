@@ -58,7 +58,8 @@ class SubtitleEngineRouter(
             val isUncensoredPair = AiModelCatalog.isUncensoredLocalPair(asrModelId, translateModelId, customModels)
             if (!isUncensoredPair) return false
             return settings.strictUncensoredLocal ||
-                !asrModelId.equals(AiModelCatalog.DEFAULT_ASR_ID, ignoreCase = true) ||
+                (!asrModelId.equals(AiModelCatalog.DEFAULT_ASR_ID, ignoreCase = true) &&
+                    !asrModelId.equals(AiModelCatalog.TURBO_ASR_ID, ignoreCase = true)) ||
                 !translateModelId.equals(AiModelCatalog.DEFAULT_TRANSLATE_ID, ignoreCase = true)
         }
 

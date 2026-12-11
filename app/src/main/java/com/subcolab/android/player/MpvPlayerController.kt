@@ -370,9 +370,8 @@ class MpvPlayerController(private val context: Context) {
             setOpt("vd-lavc-dr", "no")
             setOpt("opengl-pbo", "no")
             setOpt("scale", "spline36")
-            setOpt("cscale", "bicubic")
+            setOpt("cscale", "spline36")
             setOpt("dscale", "mitchell")
-            setOpt("correct-downscaling", "yes")
             setOpt("sws-fast", "no")
             setOpt("ao", "audiotrack,opensles")
             setOpt("audio-buffer", "0.4")
@@ -425,8 +424,6 @@ class MpvPlayerController(private val context: Context) {
             if (!isCreated || activeController !== this) return
             AppLogger.w(TAG, "Triggering safe video output recovery after: $reason")
             runCatching {
-                MPVLib.setPropertyString("hwdec", "no")
-                MPVLib.setPropertyString("gpu-dumb-mode", "yes")
                 val surf = pendingSurface
                 if (isSurfaceAttached && surf != null && surf.isValid) {
                     MPVLib.setPropertyString("vo", "null")

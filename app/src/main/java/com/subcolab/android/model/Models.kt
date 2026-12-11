@@ -257,13 +257,9 @@ enum class ModelRole(val label: String) {
 enum class ModelAdapterType(val label: String) {
     FASTER_WHISPER("Faster-Whisper (CTranslate2)"),
     WHISPER_JAV("WhisperJAV (Noisy Japanese ASR)"),
-    HAAS_ASR("Haas-ASR (Japanese Fast ASR)"),
-    QWEN3_ASR("Qwen3-ASR (Korean / Multilingual)"),
     HF_ASR_PIPELINE("HuggingFace ASR Pipeline"),
     GEMINI_AUDIO_DIRECT("Gemini API (Audio Direct)"),
     BUILT_IN_TRANSLATE("Built-in (ASR Native Translate)"),
-    CAT_TRANSLATE("CAT-Translate (Japanese CausalLM)"),
-    HY_MT3("Hy-MT3 (TV / Dialogue MT)"),
     LLAMA_CPP_GGUF("llama.cpp GGUF"),
     HF_SEQ2SEQ_MT("HuggingFace Seq2Seq Translation"),
     HF_CAUSAL_MT("HuggingFace CausalLM Translation"),
@@ -522,6 +518,16 @@ object AiModelCatalog {
                 it.repoId.lowercase() !in builtInIds
         }
         return builtInTranslateModels + extra
+    }
+
+    fun hasCustomTranslateModels(customModels: List<ColabModelRecipe> = emptyList()): Boolean {
+        val builtInIds = builtInTranslateModels.flatMap { listOf(it.id.lowercase(), it.repoId.lowercase()) }.toSet()
+        return customModels.any {
+            it.role == ModelRole.TRANSLATE &&
+                !it.isBuiltIn &&
+                it.id.lowercase() !in builtInIds &&
+                it.repoId.lowercase() !in builtInIds
+        }
     }
 
     fun toWorkerFasterWhisperArg(asrModelId: String): String {
@@ -917,21 +923,6 @@ data class ReadyQueuedOffer(
     val playableAudioSource: String? = null,
     val enSrtPath: String? = null,
     val origSrtPath: String? = null,
-)
-
-@Serializable
-data class PreviousJobCache(
-    val rawUrl: String,
-    val normalizedUrl: String,
-    val sourceLang: String,
-    val mode: WorkflowMode = WorkflowMode.DOWNLOAD_AND_TRANSLATE,
-    val titleSlug: String,
-    val subtitlesCompleted: Boolean = false,
-    val savedMp4Uri: String? = null,
-    val savedMp4Path: String? = null,
-    val savedSrtPath: String? = null,
-    val localVideoUri: String? = null,
-    val resumeFromSec: Double = 0.0,
 )
 
 @Serializable
@@ -1345,7 +1336,6 @@ data class PersistedJobSession(
     val liveOrigSrtPath: String? = null,
     val playableVideoSource: String? = null,
     val selectedLocalVideoName: String? = null,
-    val previousJob: PreviousJobCache? = null,
     val savedPacks: List<SavedPack> = emptyList(),
     val playlists: List<AudioPlaylist> = emptyList(),
     val wasCompleted: Boolean = false,
@@ -1445,7 +1435,6 @@ data class JobProgressState(
     val saveProgressPercent: Int = 0,
     val saveStatusText: String? = null,
     val errorMessage: String? = null,
-    val previousJob: PreviousJobCache? = null,
     val savedPacks: List<SavedPack> = emptyList(),
     val playlists: List<AudioPlaylist> = emptyList(),
     val logTail: List<String> = emptyList(),
@@ -1468,7 +1457,6 @@ data class JobProgressState(
         get() = maxOf(
             resumeFromSec,
             completedChunks.maxOfOrNull { it.endSec } ?: 0.0,
-            previousJob?.resumeFromSec ?: 0.0,
         )
 }
 
