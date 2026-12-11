@@ -39,6 +39,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -46,16 +47,20 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Cookie
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -107,19 +112,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.subcolab.android.colab.AuthUiState
+import com.subcolab.android.model.AiModelCatalog
 import com.subcolab.android.model.AppSettings
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.AudioScanStatus
+import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.GeminiModelTier
 import com.subcolab.android.model.GeminiRegistryCache
+import com.subcolab.android.model.ModelAdapterType
+import com.subcolab.android.model.ModelRole
 import com.subcolab.android.model.ProcessingEngine
 import com.subcolab.android.model.SettingsCategoryId
 import com.subcolab.android.model.SettingsSearchCatalog
 import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.ThemeMode
 import com.subcolab.android.model.WhisperLanguages
-import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.ui.theme.SubcolabColors
+import com.subcolab.android.vault.VaultPinCrypto
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -167,6 +176,25 @@ fun SettingsScreen(
     onRestoreQuickTipsAndBanners: () -> Unit = {},
     onOpenDebugLogs: () -> Unit = {},
     onCopyAllLogs: () -> String = { "" },
+    customModels: List<ColabModelRecipe> = emptyList(),
+    isVaultUnlocked: Boolean = false,
+    hasCustomVaultPin: () -> Boolean = { false },
+    onUnlockVaultWithPin: (String) -> Boolean = { false },
+    onSetupVaultPinAndUnlock: (String) -> Boolean = { false },
+    onChangeVaultPin: (String, String) -> Boolean = { _, _ -> false },
+    onLockVault: () -> Unit = {},
+    onSetTranscribeModel: (String) -> Unit = {},
+    onSetTranslateModel: (String) -> Unit = {},
+    onSetAllowCloudFallbackForLocalModels: (Boolean) -> Unit = {},
+    onSetStrictUncensoredLocal: (Boolean) -> Unit = {},
+    onResolveHuggingFaceModel: (String, ModelRole, (Result<ColabModelRecipe>) -> Unit) -> Unit = { _, _, cb ->
+        cb(Result.failure(UnsupportedOperationException()))
+    },
+    onSaveCustomModelRecipe: (ColabModelRecipe, Boolean) -> Unit = { _, _ -> },
+    onDeleteCustomModelRecipe: (String) -> Boolean = { false },
+    onClearAllCustomModels: ((Boolean, String) -> Unit) -> Unit = { cb -> cb(true, "") },
+    onClearCachedColabModels: ((Boolean, String) -> Unit) -> Unit = { cb -> cb(true, "") },
+    onCheckAndUpdateModels: ((Boolean, String) -> Unit) -> Unit = { cb -> cb(true, "") },
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -178,17 +206,23 @@ fun SettingsScreen(
     var searchQuery by remember { mutableStateOf("") }
     var expandedCategories by remember { mutableStateOf(emptySet<SettingsCategoryId>()) }
     var showLanguagePicker by remember { mutableStateOf(false) }
+    var showVaultPinUnlockDialog by remember { mutableStateOf(false) }
+    var showVaultPinChangeDialog by remember { mutableStateOf(false) }
+    var showAddCustomModelDialog by remember { mutableStateOf(false) }
 
     var manualCodeInput by remember { mutableStateOf("") }
     var cookiesStatusMsg by remember { mutableStateOf<String?>(null) }
     var audioFolderStatusMsg by remember { mutableStateOf<String?>(null) }
     var restoreTipsMsg by remember { mutableStateOf<String?>(null) }
     var restoreHiddenMsg by remember { mutableStateOf<String?>(null) }
+    var vaultStatusMsg by remember { mutableStateOf<String?>(null) }
 
     var geminiKeyInput by remember { mutableStateOf("") }
     var showGeminiKeyPlaintext by remember { mutableStateOf(false) }
     var isRefreshingModels by remember { mutableStateOf(false) }
     var geminiStatusMsg by remember { mutableStateOf<String?>(null) }
+    var isModelMaintenanceBusy by remember { mutableStateOf(false) }
+    var modelMaintenanceStatusMsg by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(audioScanStatus.isScanning, audioScanStatus.message) {
         if (!audioScanStatus.isScanning && !audioScanStatus.message.isNullOrBlank()) {
@@ -402,6 +436,7 @@ fun SettingsScreen(
                                     ApiAndEngineSectionContent(
                                         authState = authState,
                                         settings = settings,
+                                        customModels = customModels,
                                         geminiRegistry = geminiRegistry,
                                         visibleKeys = visibleKeys,
                                         geminiKeyInput = geminiKeyInput,
@@ -444,7 +479,38 @@ fun SettingsScreen(
                                                 geminiStatusMsg = msg
                                             }
                                         },
-                                        onSetModelId = onSetModelId,
+                                        onSetTranscribeModel = { id ->
+                                            onSetTranscribeModel(id)
+                                            onSetModelId(AiModelCatalog.toWorkerFasterWhisperArg(id))
+                                        },
+                                        onSetTranslateModel = onSetTranslateModel,
+                                        onSetAllowCloudFallbackForLocalModels = onSetAllowCloudFallbackForLocalModels,
+                                        onSetStrictUncensoredLocal = onSetStrictUncensoredLocal,
+                                        onOpenAddCustomModel = { showAddCustomModelDialog = true },
+                                        onDeleteCustomModel = onDeleteCustomModelRecipe,
+                                        isModelMaintenanceBusy = isModelMaintenanceBusy,
+                                        modelMaintenanceStatusMsg = modelMaintenanceStatusMsg,
+                                        onClearCachedColabModels = {
+                                            isModelMaintenanceBusy = true
+                                            modelMaintenanceStatusMsg = "Clearing loaded Colab models & disk cache..."
+                                            onClearCachedColabModels { _, msg ->
+                                                isModelMaintenanceBusy = false
+                                                modelMaintenanceStatusMsg = msg
+                                            }
+                                        },
+                                        onClearAllCustomModels = {
+                                            onClearAllCustomModels { _, msg ->
+                                                modelMaintenanceStatusMsg = msg
+                                            }
+                                        },
+                                        onCheckAndUpdateModels = {
+                                            isModelMaintenanceBusy = true
+                                            modelMaintenanceStatusMsg = "Checking & updating models, metadata, and Colab packages..."
+                                            onCheckAndUpdateModels { _, msg ->
+                                                isModelMaintenanceBusy = false
+                                                modelMaintenanceStatusMsg = msg
+                                            }
+                                        },
                                         onSignInLoopback = onSignInLoopback,
                                         onLaunchCopyPasteAuth = onLaunchCopyPasteAuth,
                                         onCompleteCopyPasteAuth = onCompleteCopyPasteAuth,
@@ -514,6 +580,7 @@ fun SettingsScreen(
                                 ) {
                                     VideoAndTranslationSectionContent(
                                         settings = settings,
+                                        customModels = customModels,
                                         visibleKeys = visibleKeys,
                                         cookiesStatusMsg = cookiesStatusMsg,
                                         onSetCleanAudio = onSetCleanAudio,
@@ -523,6 +590,23 @@ fun SettingsScreen(
                                             onClearCookies()
                                             cookiesStatusMsg = "Removed cookies.txt"
                                         },
+                                    )
+                                }
+                            }
+
+                            SettingsCategoryId.DOWNLOADS -> {
+                                CollapsibleSettingsCategoryCard(
+                                    title = category.title,
+                                    summary = "Turbo ${if (settings.turboMultiStreamEnabled) "${settings.resolvedNonYoutubeStreamCount}x (Non-YT)" else "OFF"} • Auto-Resume ${if (settings.autoResumeEnabled) "ON" else "OFF"}",
+                                    icon = Icons.Default.Download,
+                                    accentColor = SubcolabColors.GpuCyan,
+                                    expanded = isExpanded,
+                                    onToggleExpand = toggleCategory,
+                                ) {
+                                    DownloadsSectionContent(
+                                        settings = settings,
+                                        visibleKeys = visibleKeys,
+                                        onUpdateSettings = onUpdateSettings,
                                     )
                                 }
                             }
@@ -564,6 +648,38 @@ fun SettingsScreen(
                                                 "No hidden tracks found."
                                             }
                                         },
+                                    )
+                                }
+                            }
+
+                            SettingsCategoryId.HIDDEN_VAULT -> {
+                                val hasPin = hasCustomVaultPin()
+                                CollapsibleSettingsCategoryCard(
+                                    title = category.title,
+                                    summary = buildString {
+                                        append(if (isVaultUnlocked) "Unlocked" else "Locked")
+                                        append(" • ")
+                                        append(if (hasPin) "Custom PIN set" else "No custom PIN set")
+                                    },
+                                    icon = if (isVaultUnlocked) Icons.Default.LockOpen else Icons.Default.Lock,
+                                    accentColor = if (isVaultUnlocked) SubcolabColors.SubtitleYellow else SubcolabColors.GpuCyan,
+                                    expanded = isExpanded,
+                                    onToggleExpand = toggleCategory,
+                                ) {
+                                    HiddenVideoVaultSectionContent(
+                                        isVaultUnlocked = isVaultUnlocked,
+                                        hasCustomPin = hasPin,
+                                        vaultStatusMsg = vaultStatusMsg,
+                                        visibleKeys = visibleKeys,
+                                        onToggleShowHiddenVideos = { wantUnlocked ->
+                                            if (wantUnlocked) {
+                                                showVaultPinUnlockDialog = true
+                                            } else {
+                                                onLockVault()
+                                                vaultStatusMsg = "Hidden Video Vault locked."
+                                            }
+                                        },
+                                        onOpenChangePin = { showVaultPinChangeDialog = true },
                                     )
                                 }
                             }
@@ -625,6 +741,63 @@ fun SettingsScreen(
                 showLanguagePicker = false
             },
             onDismiss = { showLanguagePicker = false },
+        )
+    }
+
+    if (showVaultPinUnlockDialog) {
+        VaultPinUnlockOrSetupDialog(
+            hasCustomPin = hasCustomVaultPin(),
+            onUnlockWithPin = { pin ->
+                val ok = onUnlockVaultWithPin(pin)
+                if (ok) {
+                    vaultStatusMsg = "Hidden Video Vault unlocked in Videos tab."
+                    showVaultPinUnlockDialog = false
+                }
+                ok
+            },
+            onSetupPinAndUnlock = { newPin ->
+                val ok = onSetupVaultPinAndUnlock(newPin)
+                if (ok) {
+                    vaultStatusMsg = "Hidden Vault PIN saved & unlocked."
+                    showVaultPinUnlockDialog = false
+                }
+                ok
+            },
+            onDismiss = { showVaultPinUnlockDialog = false },
+        )
+    }
+
+    if (showVaultPinChangeDialog) {
+        VaultPinChangeDialog(
+            hasCustomPin = hasCustomVaultPin(),
+            onSetupNewPin = { newPin ->
+                val ok = onSetupVaultPinAndUnlock(newPin)
+                if (ok) {
+                    vaultStatusMsg = "Hidden Vault PIN created."
+                    showVaultPinChangeDialog = false
+                }
+                ok
+            },
+            onChangeExistingPin = { currentOrMaster, newPin ->
+                val ok = onChangeVaultPin(currentOrMaster, newPin)
+                if (ok) {
+                    vaultStatusMsg = "Hidden Vault PIN updated."
+                    showVaultPinChangeDialog = false
+                }
+                ok
+            },
+            onDismiss = { showVaultPinChangeDialog = false },
+        )
+    }
+
+    if (showAddCustomModelDialog) {
+        AddCustomHuggingFaceModelDialog(
+            onResolveHuggingFaceModel = onResolveHuggingFaceModel,
+            onSaveRecipe = { recipe, setAsDefault ->
+                onSaveCustomModelRecipe(recipe, setAsDefault)
+                showAddCustomModelDialog = false
+            },
+            onDismiss = { showAddCustomModelDialog = false },
         )
     }
 }
@@ -833,6 +1006,7 @@ private fun GeneralSettingsSectionContent(
 private fun ApiAndEngineSectionContent(
     authState: AuthUiState,
     settings: AppSettings,
+    customModels: List<ColabModelRecipe>,
     geminiRegistry: GeminiRegistryCache,
     visibleKeys: Set<String>,
     geminiKeyInput: String,
@@ -858,7 +1032,17 @@ private fun ApiAndEngineSectionContent(
     onSetPreferColabThresholdMin: (Int) -> Unit,
     onSetRaceWhenColabWarm: (Boolean) -> Unit,
     onRefreshModelsNow: () -> Unit,
-    onSetModelId: (String) -> Unit,
+    onSetTranscribeModel: (String) -> Unit,
+    onSetTranslateModel: (String) -> Unit,
+    onSetAllowCloudFallbackForLocalModels: (Boolean) -> Unit,
+    onSetStrictUncensoredLocal: (Boolean) -> Unit,
+    onOpenAddCustomModel: () -> Unit,
+    onDeleteCustomModel: (String) -> Boolean,
+    isModelMaintenanceBusy: Boolean = false,
+    modelMaintenanceStatusMsg: String? = null,
+    onClearCachedColabModels: () -> Unit = {},
+    onClearAllCustomModels: () -> Unit = {},
+    onCheckAndUpdateModels: () -> Unit = {},
     onSignInLoopback: () -> Unit,
     onLaunchCopyPasteAuth: () -> Unit,
     onCompleteCopyPasteAuth: (String) -> Unit,
@@ -1179,29 +1363,195 @@ private fun ApiAndEngineSectionContent(
         }
     }
 
-    if ("whisper_model" in visibleKeys) {
-        val activeModelId = WhisperModels.normalize(settings.modelId)
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    val allTranscribeModels = remember(customModels, settings.whisperJavUnlocked, settings.whisperJavVersion) {
+        AiModelCatalog.transcribeModels(
+            customModels,
+            includeWhisperJav = settings.whisperJavUnlocked,
+            whisperJavVersion = settings.whisperJavVersion,
+        )
+    }
+    val allTranslateModels = remember(customModels) { AiModelCatalog.translateModels(customModels) }
+    val activeAsrId = AiModelCatalog.normalizeAsrModelId(
+        settings.transcribeModelId,
+        customModels,
+        includeWhisperJav = settings.whisperJavUnlocked,
+    )
+    val activeAsrRecipe = AiModelCatalog.findRecipe(
+        activeAsrId,
+        customModels,
+        includeWhisperJav = settings.whisperJavUnlocked,
+        whisperJavVersion = settings.whisperJavVersion,
+    )
+    val activeTransId = AiModelCatalog.normalizeTranslateModelId(settings.translateModelId, customModels)
+    val effectiveTransId = AiModelCatalog.resolveEffectiveTranslateModelId(activeAsrId, activeTransId, customModels)
+    val effectiveTransRecipe = AiModelCatalog.findRecipe(effectiveTransId, customModels)
+
+    if ("transcribe_model" in visibleKeys) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = "faster-whisper Model (T4 GPU)",
+                text = "Transcribe (ASR) Model",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = SubcolabColors.TextPrimary,
             )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                WhisperModels.allowed.forEach { (id, label) ->
-                    FilterChip(
-                        selected = activeModelId == id,
-                        onClick = { onSetModelId(id) },
-                        label = { Text(label, fontSize = 12.sp) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = SubcolabColors.GpuCyanDark,
-                            selectedLabelColor = SubcolabColors.GpuCyan,
-                            containerColor = SubcolabColors.SurfaceElevated,
-                            labelColor = SubcolabColors.TextPrimary,
-                        ),
+            Text(
+                text = "Select speech-to-text engine. Uncensored local models keep audio & text inside your Colab T4 session.",
+                color = SubcolabColors.TextSecondary,
+                fontSize = 11.sp,
+            )
+            allTranscribeModels.forEach { recipe ->
+                val selected = activeAsrId.equals(recipe.id, ignoreCase = true)
+                val deletable = AiModelCatalog.canDeleteCustomModel(recipe.id, customModels)
+                ModelRecipeSelectionCard(
+                    recipe = recipe,
+                    selected = selected,
+                    deletable = deletable,
+                    autoPairedNote = null,
+                    onClick = { onSetTranscribeModel(recipe.id) },
+                    onDelete = { onDeleteCustomModel(recipe.id) },
+                )
+            }
+        }
+    }
+
+    if (AiModelCatalog.hasCustomTranslateModels(customModels) && "translate_model" in visibleKeys) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "Translate Model",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SubcolabColors.TextPrimary,
+            )
+            val pairingNotice = if (activeAsrRecipe?.asrOnlyRequiresTranslator == true &&
+                activeTransId == AiModelCatalog.BUILT_IN_TRANSLATE_ID
+            ) {
+                "Auto-paired for ${activeAsrRecipe.displayName}: ${effectiveTransRecipe?.displayName ?: effectiveTransId}"
+            } else {
+                "Pairs with your Transcribe model (or select Hybrid: Local ASR + Gemini Translate)."
+            }
+            Text(
+                text = pairingNotice,
+                color = if (activeAsrRecipe?.asrOnlyRequiresTranslator == true) SubcolabColors.GpuCyan else SubcolabColors.TextSecondary,
+                fontSize = 11.sp,
+            )
+            allTranslateModels.forEach { recipe ->
+                val selected = activeTransId.equals(recipe.id, ignoreCase = true)
+                val deletable = AiModelCatalog.canDeleteCustomModel(recipe.id, customModels)
+                val autoNote = if (recipe.id == AiModelCatalog.BUILT_IN_TRANSLATE_ID &&
+                    activeAsrRecipe?.asrOnlyRequiresTranslator == true
+                ) {
+                    "Auto-selects ${effectiveTransRecipe?.displayName ?: effectiveTransId}"
+                } else null
+                ModelRecipeSelectionCard(
+                    recipe = recipe,
+                    selected = selected,
+                    deletable = deletable,
+                    autoPairedNote = autoNote,
+                    onClick = { onSetTranslateModel(recipe.id) },
+                    onDelete = { onDeleteCustomModel(recipe.id) },
+                )
+            }
+        }
+    }
+
+    if ("uncensored_routing" in visibleKeys) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Default.Shield, contentDescription = null, tint = SubcolabColors.SuccessGreen, modifier = Modifier.size(16.dp))
+                Text(
+                    text = "Uncensored Local & Fallback Policy",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SubcolabColors.TextPrimary,
+                )
+            }
+            SettingsToggleRow(
+                title = "Allow cloud fallback for uncensored local models",
+                subtitle = "Default OFF. Strictly blocks Gemini API & Google Translate GTX whenever an Uncensored Local Transcribe + Translate pair is active.",
+                checked = settings.allowCloudFallbackForLocalModels,
+                activeTrackColor = SubcolabColors.SubtitleYellow,
+                onCheckedChange = onSetAllowCloudFallbackForLocalModels,
+            )
+            SettingsToggleRow(
+                title = "Force Strict Local Mode (Faster-Whisper Included)",
+                subtitle = "Keeps default Faster-Whisper Large v3 purely on Colab T4 without Gemini pre-routing.",
+                checked = settings.strictUncensoredLocal,
+                activeTrackColor = SubcolabColors.SuccessGreen,
+                onCheckedChange = onSetStrictUncensoredLocal,
+            )
+        }
+    }
+
+    if ("add_custom_hf_model" in visibleKeys) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "Custom Models, Cache & Updates (${customModels.size} saved)",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SubcolabColors.TextPrimary,
+            )
+            Text(
+                text = "Add any Hugging Face or GitHub ASR/translator repo URL. You can also update saved models & Colab ML libraries or wipe previously loaded Colab model caches.",
+                color = SubcolabColors.TextSecondary,
+                fontSize = 11.sp,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onOpenAddCustomModel,
+                    enabled = !isModelMaintenanceBusy,
+                    border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.75f)),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, tint = SubcolabColors.GpuCyan, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("+ Add Custom Model", color = SubcolabColors.GpuCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = onCheckAndUpdateModels,
+                    enabled = !isModelMaintenanceBusy,
+                    border = BorderStroke(1.dp, SubcolabColors.SagePrimary.copy(alpha = 0.8f)),
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, tint = SubcolabColors.SagePrimary, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = if (isModelMaintenanceBusy) "Updating..." else "Update Models & Runtime",
+                        color = SubcolabColors.SagePrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
                     )
                 }
+                OutlinedButton(
+                    onClick = onClearCachedColabModels,
+                    enabled = !isModelMaintenanceBusy,
+                    border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.75f)),
+                ) {
+                    Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = SubcolabColors.SubtitleYellow, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text("Clear Loaded Colab Cache", color = SubcolabColors.SubtitleYellow, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                }
+                if (customModels.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = onClearAllCustomModels,
+                        enabled = !isModelMaintenanceBusy,
+                        border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.65f)),
+                    ) {
+                        Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = SubcolabColors.DangerRed, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Remove All Custom Models", color = SubcolabColors.DangerRed, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    }
+                }
+            }
+            if (!modelMaintenanceStatusMsg.isNullOrBlank()) {
+                Text(
+                    text = modelMaintenanceStatusMsg,
+                    color = SubcolabColors.SkyTextStrong,
+                    fontSize = 11.sp,
+                )
             }
         }
     }
@@ -1635,6 +1985,7 @@ private fun DisplayAndSubtitlesSectionContent(
 @Composable
 private fun VideoAndTranslationSectionContent(
     settings: AppSettings,
+    customModels: List<ColabModelRecipe>,
     visibleKeys: Set<String>,
     cookiesStatusMsg: String?,
     onSetCleanAudio: (Boolean) -> Unit,
@@ -1686,8 +2037,8 @@ private fun VideoAndTranslationSectionContent(
 
     if ("clean_audio" in visibleKeys) {
         SettingsToggleRow(
-            title = "Clean Noisy Audio (Only works in Whisper)",
-            subtitle = "Default OFF for fast ~15-25s start. Runs afftdn + loudnorm on Colab Whisper for noisy mic recordings.",
+            title = "Clean Noisy Audio",
+            subtitle = "Default OFF for fast ~15-25s start. Runs afftdn noise reduction + loudnorm across Colab local models and on-device before Gemini upload.",
             checked = settings.cleanAudio,
             activeTrackColor = SubcolabColors.SagePrimary,
             onCheckedChange = onSetCleanAudio,
@@ -1697,7 +2048,7 @@ private fun VideoAndTranslationSectionContent(
     if ("vocal_boost" in visibleKeys) {
         SettingsToggleRow(
             title = "Default Vocal Boost / Cut Music",
-            subtitle = "Default OFF. Isolates spoken dialogue & vocals over BGM (works in Colab & on-device Gemini).",
+            subtitle = "Default OFF. Isolates spoken dialogue & vocals over BGM across Colab local models (Whisper, custom) and on-device for Gemini.",
             checked = settings.defaultVocalBoost,
             activeTrackColor = SubcolabColors.GpuCyan,
             onCheckedChange = { enabled -> onUpdateSettings { it.copy(defaultVocalBoost = enabled) } },
@@ -1705,11 +2056,28 @@ private fun VideoAndTranslationSectionContent(
     }
 
     if ("high_precision_beam" in visibleKeys) {
+        val activeAsrId = settings.transcribeModelId.ifBlank { settings.modelId }
+        val beamApplicable = AiModelCatalog.isWhisperBeamSearchApplicable(
+            asrModelId = activeAsrId,
+            processingEngine = settings.processingEngine,
+            customModels = customModels,
+        )
+        val activeAsrName = AiModelCatalog.findRecipe(
+            activeAsrId,
+            customModels,
+            includeWhisperJav = settings.whisperJavUnlocked,
+            whisperJavVersion = settings.whisperJavVersion,
+        )?.displayName ?: activeAsrId
         SettingsToggleRow(
-            title = "Default High-Precision Beam Search (Only works in Whisper)",
-            subtitle = "Default OFF (Beam 5). Enables Colab Whisper Beam Width 8 for higher transcription accuracy.",
+            title = "Default High-Precision Beam Search (Whisper models only)",
+            subtitle = if (beamApplicable) {
+                "Default OFF (Beam 5). Enables Faster-Whisper Beam Width 8 + patience on Colab GPU."
+            } else {
+                "Disabled — active model ($activeAsrName / ${settings.processingEngine.label}) is not Whisper."
+            },
             checked = settings.defaultHighPrecisionBeam,
             activeTrackColor = SubcolabColors.SubtitleYellow,
+            enabled = beamApplicable,
             onCheckedChange = { enabled -> onUpdateSettings { it.copy(defaultHighPrecisionBeam = enabled) } },
         )
     }
@@ -1762,6 +2130,84 @@ private fun VideoAndTranslationSectionContent(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DownloadsSectionContent(
+    settings: AppSettings,
+    visibleKeys: Set<String>,
+    onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
+) {
+    if ("turbo_multi_stream" in visibleKeys) {
+        SettingsToggleRow(
+            title = "Turbo Multi-Stream (Non-YouTube)",
+            subtitle = "Uses up to 8 parallel streams on supported non-YouTube sites for fast large downloads; automatically steps down and resumes if a site rejects parallel connections. YouTube stays protected against 403/429 bans.",
+            checked = settings.turboMultiStreamEnabled,
+            activeTrackColor = SubcolabColors.GpuCyan,
+            onCheckedChange = { enabled ->
+                onUpdateSettings { it.copy(turboMultiStreamEnabled = enabled) }
+            },
+        )
+    }
+
+    if ("non_youtube_stream_count" in visibleKeys) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Non-YouTube Stream Count (Hard Cap: 8)",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SubcolabColors.TextPrimary,
+            )
+            Text(
+                text = if (settings.turboMultiStreamEnabled) {
+                    "Parallel connections for supported non-YouTube sites (aria2c HTTP / native HLS fragments)."
+                } else {
+                    "Enable Turbo Multi-Stream above to apply parallel connections (default: 8)."
+                },
+                color = SubcolabColors.TextSecondary,
+                fontSize = 11.sp,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(4, 6, 8).forEach { count ->
+                    val selected = settings.resolvedNonYoutubeStreamCount == count
+                    FilterChip(
+                        selected = selected,
+                        enabled = settings.turboMultiStreamEnabled,
+                        onClick = { onUpdateSettings { it.copy(nonYoutubeStreamCount = count) } },
+                        label = {
+                            Text(
+                                text = if (count == 8) "8 (Default)" else "$count",
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 12.sp,
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = SubcolabColors.GpuCyanDark,
+                            selectedLabelColor = SubcolabColors.GpuCyan,
+                            containerColor = SubcolabColors.SurfaceElevated,
+                            labelColor = SubcolabColors.TextPrimary,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    if ("auto_resume_recovery" in visibleKeys) {
+        SettingsToggleRow(
+            title = "Auto-Resume & Error Recovery",
+            subtitle = "Default ON. Automatically diagnoses failures (step-down parallel -> native -> single stream, refresh expired URLs, wait for network reconnection, or clean restart on HTTP 416) while preserving partial .part progress.",
+            checked = settings.autoResumeEnabled,
+            activeTrackColor = SubcolabColors.SagePrimary,
+            onCheckedChange = { enabled ->
+                onUpdateSettings { it.copy(autoResumeEnabled = enabled) }
+            },
+        )
     }
 }
 
@@ -2059,12 +2505,13 @@ private fun SettingsToggleRow(
     subtitle: String,
     checked: Boolean,
     activeTrackColor: Color,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .then(if (enabled) Modifier.clickable { onCheckedChange(!checked) } else Modifier)
             .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -2073,7 +2520,7 @@ private fun SettingsToggleRow(
                 text = title,
                 fontWeight = FontWeight.Medium,
                 fontSize = 13.sp,
-                color = SubcolabColors.TextPrimary,
+                color = if (enabled) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary,
             )
             Text(
                 text = subtitle,
@@ -2084,6 +2531,7 @@ private fun SettingsToggleRow(
         }
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
@@ -2147,6 +2595,672 @@ private fun SettingsLanguagePickerDialog(
                             Text(lang.code, color = SubcolabColors.GpuCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                         HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.4f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HiddenVideoVaultSectionContent(
+    isVaultUnlocked: Boolean,
+    hasCustomPin: Boolean,
+    vaultStatusMsg: String?,
+    visibleKeys: Set<String>,
+    onToggleShowHiddenVideos: (Boolean) -> Unit,
+    onOpenChangePin: () -> Unit,
+) {
+    if ("show_hidden_videos" in visibleKeys) {
+        SettingsToggleRow(
+            title = "Show Hidden Videos",
+            subtitle = if (isVaultUnlocked) {
+                "Vault UNLOCKED — hidden videos appear in Videos tab until you lock the vault or leave SUBCOLAB."
+            } else {
+                "Default OFF. Enter your Vault PIN to reveal hidden videos in the Videos tab."
+            },
+            checked = isVaultUnlocked,
+            activeTrackColor = SubcolabColors.SubtitleYellow,
+            onCheckedChange = onToggleShowHiddenVideos,
+        )
+    }
+
+    if ("change_vault_pin" in visibleKeys) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = if (hasCustomPin) "Vault PIN Security" else "Set Vault PIN",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SubcolabColors.TextPrimary,
+            )
+            Text(
+                text = if (hasCustomPin) {
+                    "PIN is stored with salted SHA-256 in EncryptedSharedPreferences."
+                } else {
+                    "Set a 4–8 digit PIN to protect your Hidden Video Vault."
+                },
+                color = SubcolabColors.TextSecondary,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+            )
+            vaultStatusMsg?.let { msg ->
+                Text(text = msg, color = SubcolabColors.SuccessGreen, fontSize = 11.sp)
+            }
+            OutlinedButton(
+                onClick = onOpenChangePin,
+                border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.7f)),
+            ) {
+                Icon(Icons.Default.Key, contentDescription = null, tint = SubcolabColors.GpuCyan, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (hasCustomPin) "Set / Change Hidden Vault PIN" else "Create Hidden Vault PIN",
+                    color = SubcolabColors.GpuCyan,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+    }
+
+    if ("vault_warning" in visibleKeys) {
+        Surface(
+            color = SubcolabColors.SubtitleYellowDark.copy(alpha = 0.55f),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = "Uninstall Notice: Hidden videos live inside SUBCOLAB's private storage (.subcolab_vault) and are removed from public galleries & Audio tabs. Unhide (Restore) any videos before uninstalling SUBCOLAB or they will be deleted with app data.",
+                color = SubcolabColors.TextPrimary,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                modifier = Modifier.padding(12.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ModelRecipeSelectionCard(
+    recipe: ColabModelRecipe,
+    selected: Boolean,
+    deletable: Boolean,
+    autoPairedNote: String?,
+    onClick: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        color = if (selected) SubcolabColors.GpuCyanDark.copy(alpha = 0.35f) else SubcolabColors.SurfaceElevated,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(
+            1.dp,
+            if (selected) SubcolabColors.GpuCyan else SubcolabColors.BorderSubtle.copy(alpha = 0.55f),
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = recipe.displayName,
+                        color = if (selected) SubcolabColors.GpuCyan else SubcolabColors.TextPrimary,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                    )
+                    if (recipe.repoId.isNotBlank() && recipe.repoId != recipe.displayName) {
+                        Text(
+                            text = recipe.repoId,
+                            color = SubcolabColors.TextSecondary,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (deletable) {
+                    IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteOutline,
+                            contentDescription = "Delete custom model",
+                            tint = SubcolabColors.DangerRed,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                ModelBadgePill(
+                    text = if (recipe.uncensored) "Uncensored" else "CENSORED",
+                    color = if (recipe.uncensored) SubcolabColors.SuccessGreen else SubcolabColors.DangerRed,
+                )
+                if (recipe.version.isNotBlank()) {
+                    ModelBadgePill(
+                        text = "v${recipe.version.removePrefix("v")}",
+                        color = SubcolabColors.SagePrimary,
+                    )
+                }
+                if (recipe.speedNote.isNotBlank()) {
+                    ModelBadgePill(text = recipe.speedNote, color = SubcolabColors.SubtitleYellow)
+                }
+                if (recipe.isJapaneseOnly) {
+                    ModelBadgePill(text = "Japanese Only", color = SubcolabColors.GpuCyan)
+                } else {
+                    ModelBadgePill(text = recipe.languagesLabel, color = SubcolabColors.SkyTextStrong)
+                }
+                if (recipe.asrOnlyRequiresTranslator) {
+                    ModelBadgePill(text = "ASR Only — requires Translator", color = SubcolabColors.SubtitleYellow)
+                }
+                if (recipe.vramNote.isNotBlank()) {
+                    ModelBadgePill(text = recipe.vramNote, color = SubcolabColors.TextSecondary)
+                }
+            }
+
+            autoPairedNote?.let { note ->
+                Text(text = note, color = SubcolabColors.GpuCyan, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+            }
+            if (recipe.promptFormatNotes.isNotBlank()) {
+                Text(
+                    text = recipe.promptFormatNotes,
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelBadgePill(text: String, color: Color) {
+    Surface(
+        color = color.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(6.dp),
+        border = BorderStroke(0.5.dp, color.copy(alpha = 0.45f)),
+    ) {
+        Text(
+            text = text,
+            color = color,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}
+
+@Composable
+private fun VaultPinUnlockOrSetupDialog(
+    hasCustomPin: Boolean,
+    onUnlockWithPin: (String) -> Boolean,
+    onSetupPinAndUnlock: (String) -> Boolean,
+    onDismiss: () -> Unit,
+) {
+    var pinInput by remember { mutableStateOf("") }
+    var confirmInput by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = SubcolabColors.SurfaceDark,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Default.Lock, contentDescription = null, tint = SubcolabColors.SubtitleYellow)
+                    Text(
+                        text = if (hasCustomPin) "Unlock Hidden Video Vault" else "Create Hidden Vault PIN",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                }
+                Text(
+                    text = if (hasCustomPin) {
+                        "Enter your Vault PIN (4–8 digits)."
+                    } else {
+                        "Set a 4–8 digit Vault PIN to unlock hidden videos."
+                    },
+                    fontSize = 12.sp,
+                    color = SubcolabColors.TextSecondary,
+                )
+                OutlinedTextField(
+                    value = pinInput,
+                    onValueChange = {
+                        pinInput = it.filter(Char::isDigit).take(8)
+                        errorMsg = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(if (hasCustomPin) "Vault PIN" else "New PIN (4–8 digits)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                )
+                if (!hasCustomPin) {
+                    OutlinedTextField(
+                        value = confirmInput,
+                        onValueChange = {
+                            confirmInput = it.filter(Char::isDigit).take(8)
+                            errorMsg = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Confirm PIN") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    )
+                }
+                errorMsg?.let { Text(it, color = SubcolabColors.DangerRed, fontSize = 12.sp) }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) { Text("Cancel", color = SubcolabColors.TextSecondary) }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            if (hasCustomPin || (confirmInput.isEmpty() && VaultPinCrypto.verifyPinAgainstRecord(pinInput, null, null))) {
+                                if (!onUnlockWithPin(pinInput)) {
+                                    errorMsg = "Incorrect PIN. Please try again."
+                                }
+                            } else {
+                                when {
+                                    !VaultPinCrypto.isValidPinFormat(pinInput) -> errorMsg = "PIN must be 4–8 digits."
+                                    pinInput != confirmInput -> errorMsg = "PINs do not match."
+                                    !onSetupPinAndUnlock(pinInput) -> errorMsg = "Could not save PIN."
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SubcolabColors.SubtitleYellow,
+                            contentColor = SubcolabColors.Obsidian,
+                        ),
+                    ) {
+                        Text(if (hasCustomPin) "Unlock" else "Save & Unlock", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultPinChangeDialog(
+    hasCustomPin: Boolean,
+    onSetupNewPin: (String) -> Boolean,
+    onChangeExistingPin: (String, String) -> Boolean,
+    onDismiss: () -> Unit,
+) {
+    var currentPin by remember { mutableStateOf("") }
+    var newPin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = SubcolabColors.SurfaceDark,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = if (hasCustomPin) "Change Hidden Vault PIN" else "Create Hidden Vault PIN",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                if (hasCustomPin) {
+                    Text(
+                        text = "Verify your current PIN.",
+                        fontSize = 12.sp,
+                        color = SubcolabColors.TextSecondary,
+                    )
+                    OutlinedTextField(
+                        value = currentPin,
+                        onValueChange = {
+                            currentPin = it.filter(Char::isDigit).take(8)
+                            errorMsg = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Current PIN") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    )
+                }
+                OutlinedTextField(
+                    value = newPin,
+                    onValueChange = {
+                        newPin = it.filter(Char::isDigit).take(8)
+                        errorMsg = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("New PIN (4–8 digits)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                )
+                OutlinedTextField(
+                    value = confirmPin,
+                    onValueChange = {
+                        confirmPin = it.filter(Char::isDigit).take(8)
+                        errorMsg = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Confirm New PIN") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                )
+                errorMsg?.let { Text(it, color = SubcolabColors.DangerRed, fontSize = 12.sp) }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) { Text("Cancel", color = SubcolabColors.TextSecondary) }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            when {
+                                !VaultPinCrypto.isValidPinFormat(newPin) -> errorMsg = "New PIN must be 4–8 digits."
+                                newPin != confirmPin -> errorMsg = "New PINs do not match."
+                                hasCustomPin -> {
+                                    if (!onChangeExistingPin(currentPin, newPin)) {
+                                        errorMsg = "Current/Master PIN incorrect."
+                                    }
+                                }
+                                else -> {
+                                    if (!onSetupNewPin(newPin)) errorMsg = "Could not save PIN."
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SubcolabColors.GpuCyan,
+                            contentColor = SubcolabColors.Obsidian,
+                        ),
+                    ) {
+                        Text("Save PIN", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AddCustomHuggingFaceModelDialog(
+    onResolveHuggingFaceModel: (String, ModelRole, (Result<ColabModelRecipe>) -> Unit) -> Unit,
+    onSaveRecipe: (ColabModelRecipe, Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var repoUrlInput by remember { mutableStateOf("") }
+    var preferredRole by remember { mutableStateOf(ModelRole.TRANSLATE) }
+    var isResolving by remember { mutableStateOf(false) }
+    var resolveError by remember { mutableStateOf<String?>(null) }
+
+    var resolvedRecipe by remember { mutableStateOf<ColabModelRecipe?>(null) }
+    var displayNameInput by remember { mutableStateOf("") }
+    var roleState by remember { mutableStateOf(ModelRole.TRANSLATE) }
+    var adapterState by remember { mutableStateOf(ModelAdapterType.HF_CAUSAL_MT) }
+    var languagesInput by remember { mutableStateOf("") }
+    var isJapaneseOnlyState by remember { mutableStateOf(false) }
+    var asrOnlyState by remember { mutableStateOf(false) }
+    var uncensoredState by remember { mutableStateOf(true) }
+    var ggufInput by remember { mutableStateOf("") }
+    var dtypeInput by remember { mutableStateOf("float16") }
+    var pipInput by remember { mutableStateOf("") }
+    var promptTemplateInput by remember { mutableStateOf("") }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = SubcolabColors.SurfaceDark,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 620.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Add Custom Hugging Face Model",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    text = "Enter a Hugging Face or GitHub repo URL or `owner/repo`. Resolves pipeline, GGUF quants, dtype, and Colab worker adapter automatically.",
+                    fontSize = 11.sp,
+                    color = SubcolabColors.TextSecondary,
+                )
+                OutlinedTextField(
+                    value = repoUrlInput,
+                    onValueChange = {
+                        repoUrlInput = it
+                        resolveError = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("HF / GitHub Repo or URL") },
+                    placeholder = { Text("https://huggingface.co/owner/model-name") },
+                    singleLine = true,
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ModelRole.entries.forEach { role ->
+                        FilterChip(
+                            selected = preferredRole == role,
+                            onClick = { preferredRole = role },
+                            label = { Text(role.label, fontSize = 11.sp) },
+                        )
+                    }
+                }
+                Button(
+                    onClick = {
+                        isResolving = true
+                        resolveError = null
+                        onResolveHuggingFaceModel(repoUrlInput, preferredRole) { result ->
+                            isResolving = false
+                            result.onSuccess { r ->
+                                resolvedRecipe = r
+                                displayNameInput = r.displayName
+                                roleState = r.role
+                                adapterState = r.adapterType
+                                languagesInput = r.languagesLabel
+                                isJapaneseOnlyState = r.isJapaneseOnly
+                                asrOnlyState = r.asrOnlyRequiresTranslator
+                                uncensoredState = r.uncensored
+                                ggufInput = r.ggufFilename.orEmpty()
+                                dtypeInput = r.torchDtype
+                                pipInput = r.pipPackages.joinToString(", ")
+                                promptTemplateInput = r.promptTemplate
+                            }.onFailure { err ->
+                                resolveError = err.message ?: "Failed to resolve Hugging Face repository."
+                            }
+                        }
+                    },
+                    enabled = repoUrlInput.isNotBlank() && !isResolving,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SubcolabColors.GpuCyan,
+                        contentColor = SubcolabColors.Obsidian,
+                    ),
+                ) {
+                    if (isResolving) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = SubcolabColors.Obsidian)
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Text(if (isResolving) "Resolving..." else "Resolve Model Info", fontWeight = FontWeight.Bold)
+                }
+
+                resolveError?.let { Text(it, color = SubcolabColors.DangerRed, fontSize = 12.sp) }
+
+                resolvedRecipe?.let { base ->
+                    HorizontalDivider(color = SubcolabColors.BorderSubtle)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Editable Model Info Card", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = SubcolabColors.SubtitleYellow)
+                        if (base.version.isNotBlank()) {
+                            ModelBadgePill(
+                                text = "v${base.version.removePrefix("v")}",
+                                color = SubcolabColors.SagePrimary,
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = displayNameInput,
+                        onValueChange = { displayNameInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Display Name") },
+                        singleLine = true,
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ModelRole.entries.forEach { r ->
+                            FilterChip(
+                                selected = roleState == r,
+                                onClick = { roleState = r },
+                                label = { Text(r.label, fontSize = 11.sp) },
+                            )
+                        }
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val relevantAdapters = if (roleState == ModelRole.TRANSCRIBE) {
+                            listOf(
+                                ModelAdapterType.FASTER_WHISPER,
+                                ModelAdapterType.WHISPER_JAV,
+                                ModelAdapterType.HF_ASR_PIPELINE,
+                            )
+                        } else {
+                            listOf(
+                                ModelAdapterType.LLAMA_CPP_GGUF,
+                                ModelAdapterType.HF_SEQ2SEQ_MT,
+                                ModelAdapterType.HF_CAUSAL_MT,
+                            )
+                        }
+                        relevantAdapters.forEach { ad ->
+                            FilterChip(
+                                selected = adapterState == ad,
+                                onClick = { adapterState = ad },
+                                label = { Text(ad.label, fontSize = 10.sp) },
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = languagesInput,
+                        onValueChange = { languagesInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Languages Label") },
+                        singleLine = true,
+                    )
+                    SettingsToggleRow(
+                        title = "Japanese Only",
+                        subtitle = "Marks model specialized for Japanese audio/text",
+                        checked = isJapaneseOnlyState,
+                        activeTrackColor = SubcolabColors.GpuCyan,
+                        onCheckedChange = { isJapaneseOnlyState = it },
+                    )
+                    if (roleState == ModelRole.TRANSCRIBE) {
+                        SettingsToggleRow(
+                            title = "ASR Only (Requires Translator)",
+                            subtitle = "Pairs automatically with Gemini Text Translate (or a custom translator)",
+                            checked = asrOnlyState,
+                            activeTrackColor = SubcolabColors.SubtitleYellow,
+                            onCheckedChange = { asrOnlyState = it },
+                        )
+                    }
+                    SettingsToggleRow(
+                        title = "Uncensored Local Model",
+                        subtitle = "Runs privately in Colab without cloud content filters",
+                        checked = uncensoredState,
+                        activeTrackColor = SubcolabColors.SuccessGreen,
+                        onCheckedChange = { uncensoredState = it },
+                    )
+                    if (adapterState == ModelAdapterType.LLAMA_CPP_GGUF) {
+                        OutlinedTextField(
+                            value = ggufInput,
+                            onValueChange = { ggufInput = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("GGUF File Pattern") },
+                            placeholder = { Text("*Q4_K_M*.gguf") },
+                            singleLine = true,
+                        )
+                    }
+                    OutlinedTextField(
+                        value = dtypeInput,
+                        onValueChange = { dtypeInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("torch_dtype (float16 / float32)") },
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = pipInput,
+                        onValueChange = { pipInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Pip Dependencies (comma separated)") },
+                    )
+                    if (adapterState == ModelAdapterType.HF_CAUSAL_MT) {
+                        OutlinedTextField(
+                            value = promptTemplateInput,
+                            onValueChange = { promptTemplateInput = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Prompt Template ({source_text})") },
+                        )
+                    }
+
+                    val buildFinalRecipe = {
+                        base.copy(
+                            displayName = displayNameInput.trim().ifBlank { base.displayName },
+                            role = roleState,
+                            adapterType = adapterState,
+                            languagesLabel = languagesInput.trim().ifBlank { base.languagesLabel },
+                            isJapaneseOnly = isJapaneseOnlyState,
+                            asrOnlyRequiresTranslator = asrOnlyState,
+                            uncensored = uncensoredState,
+                            ggufFilename = ggufInput.trim().takeIf { it.isNotEmpty() },
+                            torchDtype = dtypeInput.trim().ifBlank { "float16" },
+                            pipPackages = pipInput.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+                            promptTemplate = promptTemplateInput,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { onSaveRecipe(buildFinalRecipe(), false) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Save", fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = { onSaveRecipe(buildFinalRecipe(), true) },
+                            modifier = Modifier.weight(1.4f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SubcolabColors.SagePrimary,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Text("Save & Set Default", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Close", color = SubcolabColors.TextSecondary)
                     }
                 }
             }

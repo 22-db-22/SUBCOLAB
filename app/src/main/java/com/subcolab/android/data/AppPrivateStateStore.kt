@@ -3,6 +3,7 @@ package com.subcolab.android.data
 import android.content.Context
 import com.subcolab.android.model.AudioMetadataOverride
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.GeminiModelCooldown
 import com.subcolab.android.model.GeminiRegistryCache
 import com.subcolab.android.model.LibraryPrefsState
@@ -13,6 +14,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.File
 
 /**
@@ -403,6 +406,80 @@ class AppPrivateStateStore(private val context: Context) {
             val cleaned = cur.cooldowns.filterValues { it.expiresAtMs > now }.toMutableMap()
             if (cooldown == null) cleaned.remove(modelId) else cleaned[modelId] = cooldown
             cur.copy(cooldowns = cleaned)
+        }
+    }
+
+    private val customModelsFile: File
+        get() = File(privateRootDir, "custom_model_recipes.json")
+
+    private val _customModels = MutableStateFlow(loadCustomModels())
+    val customModels: StateFlow<List<com.subcolab.android.model.ColabModelRecipe>> = _customModels.asStateFlow()
+
+    private fun loadCustomModels(): List<ColabModelRecipe> {
+        return synchronized(lock) {
+            runCatching {
+                if (!customModelsFile.exists()) return@runCatching emptyList()
+                val raw = customModelsFile.readText(Charsets.UTF_8)
+                if (raw.isBlank()) return@runCatching emptyList()
+                val arr = json.parseToJsonElement(raw) as? JsonArray ?: return@runCatching emptyList()
+                arr.mapNotNull { elem ->
+                    runCatching { json.decodeFromJsonElement<ColabModelRecipe>(elem) }
+                        .onFailure { err ->
+                            AppLogger.w(TAG, "Skipped obsolete/invalid custom model entry: ${err.message}")
+                        }
+                        .getOrNull()
+                }
+            }.onFailure { err ->
+                AppLogger.w(TAG, "Failed loading custom model recipes: ${err.message}")
+            }.getOrDefault(emptyList())
+        }
+    }
+
+    private fun saveCustomModels(list: List<com.subcolab.android.model.ColabModelRecipe>) {
+        _customModels.value = list
+        runCatching {
+            privateRootDir.mkdirs()
+            val tmp = File(privateRootDir, "custom_model_recipes.json.tmp")
+            tmp.writeText(json.encodeToString(list), Charsets.UTF_8)
+            if (!tmp.renameTo(customModelsFile)) {
+                tmp.copyTo(customModelsFile, overwrite = true)
+                tmp.delete()
+            }
+        }.onFailure { err ->
+            AppLogger.w(TAG, "Failed saving custom model recipes: ${err.message}")
+        }
+    }
+
+    fun upsertCustomModelRecipe(recipe: com.subcolab.android.model.ColabModelRecipe) {
+        val clean = recipe.copy(isBuiltIn = false, isFallbackProtected = false)
+        synchronized(lock) {
+            val filtered = _customModels.value.filterNot {
+                it.id.equals(clean.id, ignoreCase = true) ||
+                    (it.repoId.equals(clean.repoId, ignoreCase = true) && it.role == clean.role)
+            }
+            saveCustomModels(filtered + clean)
+        }
+    }
+
+    fun deleteCustomModelRecipe(modelId: String): Boolean {
+        val current = _customModels.value
+        if (!com.subcolab.android.model.AiModelCatalog.canDeleteCustomModel(modelId, current)) {
+            return false
+        }
+        synchronized(lock) {
+            val next = _customModels.value.filterNot { it.id.equals(modelId, ignoreCase = true) }
+            if (next.size == _customModels.value.size) return false
+            saveCustomModels(next)
+            return true
+        }
+    }
+
+    fun clearAllCustomModelRecipes(): Int {
+        synchronized(lock) {
+            val count = _customModels.value.size
+            if (count == 0) return 0
+            saveCustomModels(emptyList())
+            return count
         }
     }
 }

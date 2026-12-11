@@ -5,8 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.util.Base64
 import androidx.browser.customtabs.CustomTabsIntent
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
+import com.subcolab.android.data.SafeEncryptedPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -86,18 +85,8 @@ class ColabAuthManager(
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    private val prefs by lazy {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context,
-            PREFS_NAME,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }
+    @Volatile
+    private var inMemorySessionTokens: StoredOAuthTokens? = null
 
     private val _authState = MutableStateFlow(loadInitialAuthState())
     val authState: StateFlow<AuthUiState> = _authState.asStateFlow()
@@ -121,7 +110,7 @@ class ColabAuthManager(
     }
 
     private fun loadInitialAuthState(): AuthUiState {
-        val tokens = loadTokens()
+        val tokens = runCatching { loadTokens() }.getOrNull()
         return AuthUiState(
             isSignedIn = tokens != null,
             userEmail = tokens?.userEmail,
@@ -129,12 +118,17 @@ class ColabAuthManager(
     }
 
     private fun loadTokens(): StoredOAuthTokens? {
-        val raw = prefs.getString(KEY_TOKENS, null) ?: return null
+        val raw = SafeEncryptedPrefs.readString(context, PREFS_NAME, KEY_TOKENS)
+            ?: return inMemorySessionTokens
         return runCatching { json.decodeFromString<StoredOAuthTokens>(raw) }.getOrNull()
+            ?: inMemorySessionTokens
     }
 
     private fun saveTokens(tokens: StoredOAuthTokens) {
-        prefs.edit().putString(KEY_TOKENS, json.encodeToString(tokens)).apply()
+        inMemorySessionTokens = tokens
+        runCatching { json.encodeToString(tokens) }.onSuccess { encoded ->
+            SafeEncryptedPrefs.putString(context, PREFS_NAME, KEY_TOKENS, encoded)
+        }
         _authState.value = AuthUiState(
             isSignedIn = true,
             userEmail = tokens.userEmail,
@@ -142,7 +136,8 @@ class ColabAuthManager(
     }
 
     fun signOut() {
-        prefs.edit().remove(KEY_TOKENS).apply()
+        inMemorySessionTokens = null
+        SafeEncryptedPrefs.remove(context, PREFS_NAME, KEY_TOKENS)
         pendingManualVerifier = null
         _authState.value = AuthUiState(isSignedIn = false)
     }

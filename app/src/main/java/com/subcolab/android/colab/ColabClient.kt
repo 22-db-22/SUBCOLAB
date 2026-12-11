@@ -118,6 +118,29 @@ class ColabClient(
             override fun lookup(hostname: String): List<InetAddress> =
                 Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
         }
+
+        fun validateWorkerEnvForExecution(envVars: Map<String, String>) {
+            if (envVars.isEmpty()) return
+            val isWorkerRun = envVars.containsKey("SUBCOLAB_VIDEO_URL") ||
+                envVars.containsKey("SUBCOLAB_LOCAL_AUDIO") ||
+                envVars.containsKey("SUBCOLAB_DOWNLOAD_MP4_ONLY")
+            if (!isWorkerRun) return
+
+            val videoUrl = envVars["SUBCOLAB_VIDEO_URL"]?.trim().orEmpty()
+            val localAudio = envVars["SUBCOLAB_LOCAL_AUDIO"]?.trim().orEmpty()
+            val downloadMp4Only = envVars["SUBCOLAB_DOWNLOAD_MP4_ONLY"]?.equals("True", ignoreCase = true) == true
+            val streamingQueue = envVars["SUBCOLAB_STREAMING_QUEUE"]?.equals("True", ignoreCase = true) == true
+            val colabChunkStream = envVars["SUBCOLAB_COLAB_CHUNK_STREAM"]?.equals("True", ignoreCase = true) == true
+
+            if (downloadMp4Only && videoUrl.isBlank()) {
+                throw IllegalStateException("Cannot export MP4 on Colab: SUBCOLAB_VIDEO_URL is blank.")
+            }
+            if (!downloadMp4Only && !streamingQueue && !colabChunkStream && videoUrl.isBlank() && localAudio.isBlank()) {
+                throw IllegalStateException(
+                    "Cannot start Colab worker without a video URL or extracted audio source.",
+                )
+            }
+        }
     }
 
     private val warmMutex = Mutex()
@@ -256,7 +279,11 @@ class ColabClient(
     }
 
     private suspend fun prefetchModelAsync(session: ColabRuntimeSession, modelId: String) {
-        val cleanModel = modelId.trim().ifBlank { "large-v3" }
+        if (!com.subcolab.android.model.AiModelCatalog.isFasterWhisperAdapter(modelId)) {
+            AppLogger.i(TAG, "Skipping faster-whisper prefetch for non-Whisper ASR adapter: $modelId")
+            return
+        }
+        val cleanModel = com.subcolab.android.model.AiModelCatalog.toWorkerFasterWhisperArg(modelId)
         val key = "${session.endpoint}|$cleanModel"
         if (lastPrefetchedModelKey == key) return
         lastPrefetchedModelKey = key
@@ -755,25 +782,40 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         abortHttpClient.executeCancellable(postReq).close()
     }
 
+    private fun encodeJupyterPathSegments(cleanPath: String): String =
+        cleanPath.trim('/').split('/')
+            .filter { it.isNotEmpty() }
+            .joinToString("/") { seg -> URLEncoder.encode(seg, "UTF-8").replace("+", "%20") }
+
     suspend fun ensureDirectory(
         session: ColabRuntimeSession,
         remoteDirPath: String,
     ) = withContext(Dispatchers.IO) {
-        val cleanPath = remoteDirPath.trim('/').ifBlank { return@withContext }
-        val url = "${session.proxyUrl}/api/contents/$cleanPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
-        val payload = buildJsonObject {
-            put("type", "directory")
-        }.toString()
-        val req = Request.Builder()
-            .url(url)
-            .put(payload.toRequestBody(JSON_MEDIA))
-            .header("Accept", "application/json")
-            .header(AGENT_HEADER, AGENT_VALUE)
-            .header(PROXY_TOKEN_HEADER, session.proxyToken)
-            .build()
-        controlHttpClient.executeCancellable(req).use { resp ->
-            if (!resp.isSuccessful && resp.code != 409) {
-                AppLogger.w(TAG, "ensureDirectory($remoteDirPath) returned ${resp.code}")
+        val segments = remoteDirPath.trim('/').split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return@withContext
+        val prefix = StringBuilder()
+        for (seg in segments) {
+            if (prefix.isNotEmpty()) prefix.append('/')
+            prefix.append(seg)
+            val curPath = prefix.toString()
+            val encodedPath = encodeJupyterPathSegments(curPath)
+            val url = "${session.proxyUrl}/api/contents/$encodedPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
+            val payload = buildJsonObject {
+                put("type", "directory")
+            }.toString()
+            val req = Request.Builder()
+                .url(url)
+                .put(payload.toRequestBody(JSON_MEDIA))
+                .header("Accept", "application/json")
+                .header(AGENT_HEADER, AGENT_VALUE)
+                .header(PROXY_TOKEN_HEADER, session.proxyToken)
+                .build()
+            runCatching {
+                controlHttpClient.executeCancellable(req).use { resp ->
+                    if (!resp.isSuccessful && resp.code != 409) {
+                        AppLogger.w(TAG, "ensureDirectory($curPath) returned ${resp.code}")
+                    }
+                }
             }
         }
     }
@@ -790,13 +832,18 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         bytes: ByteArray,
         remotePath: String,
     ) = withContext(Dispatchers.IO) {
-        val cleanPath = remotePath.trimStart('/')
-        val url = "${session.proxyUrl}/api/contents/$cleanPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
+        val cleanPath = remotePath.trim('/')
+        val encodedPath = encodeJupyterPathSegments(cleanPath)
+        val url = "${session.proxyUrl}/api/contents/$encodedPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
         val filename = cleanPath.substringAfterLast('/')
+        val parentDir = cleanPath.substringBeforeLast('/', "")
+        if (parentDir.contains('/')) {
+            ensureDirectory(session, parentDir)
+        }
 
         val chunkSize = 4 * 1024 * 1024
         if (bytes.size <= chunkSize) {
-            putContentChunk(client, url, session.proxyToken, remotePath, filename, bytes, chunk = 1)
+            putContentChunk(client, session, url, cleanPath, filename, bytes, chunk = 1)
         } else {
             var offset = 0
             var chunkNum = 1
@@ -806,9 +853,9 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                 val isLast = end >= bytes.size
                 putContentChunk(
                     client = client,
+                    session = session,
                     url = url,
-                    proxyToken = session.proxyToken,
-                    remotePath = remotePath,
+                    remotePath = cleanPath,
                     filename = filename,
                     slice = slice,
                     chunk = if (isLast) -1 else chunkNum,
@@ -833,8 +880,8 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
 
     private suspend fun putContentChunk(
         client: OkHttpClient,
+        session: ColabRuntimeSession,
         url: String,
-        proxyToken: String,
         remotePath: String,
         filename: String,
         slice: ByteArray,
@@ -855,12 +902,32 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
             .put(payload.toRequestBody(JSON_MEDIA))
             .header("Accept", "application/json")
             .header(AGENT_HEADER, AGENT_VALUE)
-            .header(PROXY_TOKEN_HEADER, proxyToken)
+            .header(PROXY_TOKEN_HEADER, session.proxyToken)
             .build()
 
-        client.executeCancellable(req).use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("Colab file upload failed ($remotePath, ${resp.code}): ${resp.body?.string()}")
+        val resp = try {
+            client.executeCancellable(req)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ioe: IOException) {
+            if (activeSession?.endpoint == session.endpoint || activeSession?.proxyUrl == session.proxyUrl) {
+                activeSession = null
+            }
+            throw ColabConnectionLostException("Colab file upload connection lost ($remotePath): ${ioe.message}", ioe)
+        }
+
+        resp.use { r ->
+            if (!r.isSuccessful) {
+                val bodyPreview = r.body?.string().orEmpty().take(300)
+                if (r.code == 404 || r.code == 410 || r.code == 502 || r.code == 503 || r.code == 504) {
+                    if (activeSession?.endpoint == session.endpoint || activeSession?.proxyUrl == session.proxyUrl) {
+                        activeSession = null
+                    }
+                    throw ColabConnectionLostException(
+                        "Colab file upload proxy unavailable ($remotePath, ${r.code}): $bodyPreview",
+                    )
+                }
+                throw IllegalStateException("Colab file upload failed ($remotePath, ${r.code}): $bodyPreview")
             }
         }
     }
@@ -871,11 +938,12 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         destFile: File,
         onProgress: ((Int) -> Unit)? = null,
     ): File = withContext(Dispatchers.IO) {
-        val cleanPath = remotePath.trimStart('/')
+        val cleanPath = remotePath.trim('/')
+        val encodedPath = encodeJupyterPathSegments(cleanPath)
         destFile.parentFile?.mkdirs()
         if (destFile.exists()) destFile.delete()
 
-        val filesUrl = "${session.proxyUrl}/files/$cleanPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
+        val filesUrl = "${session.proxyUrl}/files/$encodedPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
         val filesReq = Request.Builder()
             .url(filesUrl)
             .get()
@@ -924,7 +992,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         }
 
         if (destFile.exists()) destFile.delete()
-        val contentsUrl = "${session.proxyUrl}/api/contents/$cleanPath?type=file&format=base64&content=1&authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
+        val contentsUrl = "${session.proxyUrl}/api/contents/$encodedPath?type=file&format=base64&content=1&authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
         val contentsReq = Request.Builder()
             .url(contentsUrl)
             .get()
@@ -954,8 +1022,9 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         session: ColabRuntimeSession,
         remotePath: String,
     ) = withContext(Dispatchers.IO) {
-        val cleanPath = remotePath.trimStart('/')
-        val url = "${session.proxyUrl}/api/contents/$cleanPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
+        val cleanPath = remotePath.trim('/')
+        val encodedPath = encodeJupyterPathSegments(cleanPath)
+        val url = "${session.proxyUrl}/api/contents/$encodedPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
         val req = Request.Builder()
             .url(url)
             .delete()
@@ -1024,6 +1093,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         onBeforeExecute: (suspend (ColabRuntimeSession) -> Unit)? = null,
         onOutputLine: (String) -> Unit,
     ) {
+        validateWorkerEnvForExecution(envVars)
         val maxRetries = 2
         var lastError: Throwable? = null
         var retriedSameFreshSession = false
@@ -1068,6 +1138,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                 if (attempt < maxRetries) {
                     currentCoroutineContext().ensureActive()
                     onStatus("Colab runtime connection lost (${e.message}) — allocating fresh T4 (retry ${attempt + 1}/$maxRetries)...")
+                    runCatching { unassign(session.endpoint) }
                     runCatching { unassignActiveRuntime() }
                     delay(1_500L)
                 }
@@ -1082,6 +1153,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         envVars: Map<String, String>,
         onOutputLine: (String) -> Unit,
     ) = withContext(Dispatchers.IO) {
+        validateWorkerEnvForExecution(envVars)
         val kernelId = ensureKernel(session)
         val jupyterSessionId = session.sessionId ?: UUID.randomUUID().toString().also { session.sessionId = it }
 
@@ -1285,6 +1357,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         onOutputLine: (String) -> Unit,
     ) = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
+        validateWorkerEnvForExecution(envVars)
         val base = tunnelBaseUrl.trimEnd('/')
         val payload = buildJsonObject {
             put("script", workerScript)
@@ -1373,9 +1446,119 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         }
     }
 
+    suspend fun clearColabModelCaches(
+        onStatus: (String) -> Unit = {},
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val session = activeSession
+            ?: return@withContext Result.success("Colab T4 is not currently connected — no active VRAM/disk models to clear.")
+        onStatus("Clearing loaded VRAM/RAM models & Colab disk cache...")
+        val script = """
+            import gc, os, shutil
+            _cleared_mem = 0
+            _store = globals().get('_SUBCOLAB_MODEL_CACHE')
+            if isinstance(_store, dict):
+                _cleared_mem = len(_store)
+                _store.clear()
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    torch.cuda.ipc_collect()
+            except Exception:
+                pass
+            _paths = [
+                '/content/whisper_models',
+                os.path.expanduser('~/.cache/huggingface/hub'),
+                os.path.expanduser('~/.cache/huggingface/xet'),
+                os.path.expanduser('~/.cache/torch/hub'),
+                os.path.expanduser('~/.cache/nemo'),
+            ]
+            _freed_bytes = 0
+            for _p in _paths:
+                if os.path.isdir(_p):
+                    for _root, _, _files in os.walk(_p):
+                        for _f in _files:
+                            try:
+                                _freed_bytes += os.path.getsize(os.path.join(_root, _f))
+                            except OSError:
+                                pass
+                    shutil.rmtree(_p, ignore_errors=True)
+            print(f'@@SUBCOLAB_CACHE_CLEARED@@ {_cleared_mem} {_freed_bytes / (1024.0 * 1024.0):.1f}', flush=True)
+        """.trimIndent()
+        var summary = "Cleared loaded Colab models and disk cache."
+        return@withContext runCatching {
+            executeOnRuntime(
+                session = session,
+                workerScript = script,
+                envVars = emptyMap(),
+                onOutputLine = { line ->
+                    if (line.startsWith("@@SUBCOLAB_CACHE_CLEARED@@")) {
+                        val parts = line.removePrefix("@@SUBCOLAB_CACHE_CLEARED@@").trim().split(" ")
+                        val memCount = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                        val mbFreed = parts.getOrNull(1) ?: "0.0"
+                        summary = "Cleared $memCount warm model(s) from memory & freed $mbFreed MB of Colab disk cache."
+                    }
+                },
+            )
+            AppLogger.i(TAG, summary)
+            summary
+        }
+    }
+
+    suspend fun upgradeColabRuntimePackages(
+        onStatus: (String) -> Unit = {},
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val session = activeSession
+            ?: return@withContext Result.success("Colab runtime not active — latest ML packages will install automatically on next run.")
+        onStatus("Updating Colab ML libraries (faster-whisper, transformers, hf_transfer, yt-dlp)...")
+        val script = """
+            import importlib, os, shutil, subprocess, sys
+            _pkgs = ['faster-whisper', 'ctranslate2', 'transformers', 'huggingface_hub', 'hf_transfer', 'accelerate', 'yt-dlp']
+            _uv = shutil.which('uv')
+            if _uv:
+                _cmd = [_uv, 'pip', 'install', '--system', '-q', '--upgrade'] + _pkgs
+            else:
+                _cmd = [sys.executable, '-m', 'pip', 'install', '-q', '--upgrade'] + _pkgs
+            _res = subprocess.run(_cmd, capture_output=True, text=True)
+            _store = globals().get('_SUBCOLAB_MODEL_CACHE')
+            if isinstance(_store, dict):
+                _store.clear()
+            importlib.invalidate_caches()
+            print(f'@@SUBCOLAB_UPGRADE_DONE@@ {_res.returncode}', flush=True)
+        """.trimIndent()
+        var exitCode = 0
+        return@withContext runCatching {
+            executeOnRuntime(
+                session = session,
+                workerScript = script,
+                envVars = emptyMap(),
+                onOutputLine = { line ->
+                    if (line.startsWith("@@SUBCOLAB_UPGRADE_DONE@@")) {
+                        exitCode = line.removePrefix("@@SUBCOLAB_UPGRADE_DONE@@").trim().toIntOrNull() ?: 0
+                    }
+                },
+            )
+            if (exitCode == 0) {
+                "Updated Colab ML packages (faster-whisper, transformers, hf_transfer, yt-dlp)."
+            } else {
+                "Colab package update completed with partial warnings (code $exitCode)."
+            }
+        }
+    }
+
     private fun buildPythonPrelude(envVars: Map<String, String>): String {
         val sb = StringBuilder()
         sb.append("import os, sys, warnings\n")
+        sb.append("os.environ['USE_TF'] = '0'\n")
+        sb.append("os.environ['USE_FLAX'] = '0'\n")
+        sb.append("os.environ['USE_JAX'] = '0'\n")
+        sb.append("os.environ['USE_TORCH'] = '1'\n")
+        sb.append("os.environ['TRANSFORMERS_NO_TF'] = '1'\n")
+        sb.append("os.environ['TRANSFORMERS_NO_FLAX'] = '1'\n")
+        sb.append("os.environ['HF_HUB_ENABLE_HF_TRANSFER'] = '1'\n")
+        sb.append("os.environ['HF_HUB_ENABLE_HF_XET'] = '1'\n")
+        sb.append("os.environ['HF_HUB_DOWNLOAD_TIMEOUT'] = '60'\n")
         sb.append("sys.argv = ['colab_worker.py']\n")
         sb.append("__name__ = '__main__'\n")
         sb.append("warnings.filterwarnings('ignore', message='To exit: use')\n")

@@ -211,6 +211,7 @@ class GeminiClient(
         startSec: Double = 0.0,
         durationSec: Double = 0.0,
         vocalBoost: Boolean = false,
+        cleanAudio: Boolean = false,
     ): Pair<File, String> = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         outDir.mkdirs()
@@ -224,13 +225,20 @@ class GeminiClient(
                 add(String.format(Locale.US, "%.2f", durationSec))
             }
         }
-        val filterAttempts: List<List<String>> = if (vocalBoost) {
-            listOf(
+        val filterAttempts: List<List<String>> = when {
+            vocalBoost && cleanAudio -> listOf(
+                listOf("-af", "highpass=f=120,lowpass=f=7500,afftdn=nf=-25,dynaudnorm=f=150:g=15"),
+                emptyList(),
+            )
+            vocalBoost -> listOf(
                 listOf("-af", "highpass=f=120,lowpass=f=7500,afftdn=nf=-22,dynaudnorm=f=150:g=15"),
                 emptyList(),
             )
-        } else {
-            listOf(emptyList())
+            cleanAudio -> listOf(
+                listOf("-af", "highpass=f=60,afftdn=nf=-25,loudnorm=I=-16:TP=-1.5:LRA=11"),
+                emptyList(),
+            )
+            else -> listOf(emptyList())
         }
 
         // Prefer compact 16 kHz mono MP3 (24 kbps -> ~180 KB/min), fallback to AAC .m4a
@@ -530,6 +538,91 @@ class GeminiClient(
             out[idx] = en to tr
         }
         return out
+    }
+
+    /**
+     * Translates already-timed original-language SubtitleCues into English using Gemini text translation,
+     * preserving exact timestamps for Hybrid Local ASR + Gemini Translate mode.
+     */
+    suspend fun translateSubtitleCuesTextOnly(
+        apiKey: String,
+        qualityMode: SubtitleQualityMode,
+        cues: List<SubtitleCue>,
+        sourceLangHint: String,
+        onStatus: (String) -> Unit = {},
+    ): Result<List<SubtitleCue>> {
+        if (cues.isEmpty()) return Result.success(emptyList())
+        val translatedTexts = LinkedHashMap<Int, String>(cues.size)
+        val batchSize = 45
+        var start = 0
+        while (start < cues.size) {
+            currentCoroutineContext().ensureActive()
+            val end = minOf(cues.size, start + batchSize)
+            val rows = (start until end).joinToString("\n") { idx ->
+                "$idx|${cues[idx].text.replace("\n", " ").trim()}"
+            }
+            val langLabel = sourceLangHint.ifBlank { "auto-detected language" }
+            val prompt = """
+                Translate these video subtitle lines from $langLabel into natural, fluent English.
+                Keep each line concise and readable as a subtitle. Preserve slang, tone, and speaker intent.
+                Input rows (`idx|text`):
+                $rows
+
+                Return JSON `lines` with ONE entry for EVERY `idx`:
+                - `idx`: exact integer index from input
+                - `english`: English translation
+            """.trimIndent()
+
+            val schema = buildJsonObject {
+                put("type", "OBJECT")
+                putJsonObject("properties") {
+                    putJsonObject("lines") {
+                        put("type", "ARRAY")
+                        putJsonObject("items") {
+                            put("type", "OBJECT")
+                            putJsonObject("properties") {
+                                putJsonObject("idx") { put("type", "INTEGER") }
+                                putJsonObject("english") { put("type", "STRING") }
+                            }
+                            put("required", JsonArray(listOf(JsonPrimitive("idx"), JsonPrimitive("english"))))
+                        }
+                    }
+                }
+                put("required", JsonArray(listOf(JsonPrimitive("lines"))))
+            }
+
+            val batchResult = executeCascade(
+                apiKey = apiKey,
+                qualityMode = qualityMode,
+                promptText = prompt,
+                audioBase64 = null,
+                audioMimeType = null,
+                responseSchema = schema,
+                onStatus = { st -> onStatus("Gemini Translate (${start + 1}–$end): $st") },
+            ) { modelText ->
+                val cleaned = stripJsonFence(modelText)
+                val root = json.parseToJsonElement(cleaned).jsonObject
+                val arr = root["lines"]?.jsonArray ?: throw IllegalStateException("Missing lines array")
+                val out = LinkedHashMap<Int, String>(arr.size)
+                for (el in arr) {
+                    val obj = el.jsonObject
+                    val idx = obj["idx"]?.jsonPrimitive?.intOrNull ?: continue
+                    val en = obj["english"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    out[idx] = en
+                }
+                out
+            }
+            if (batchResult.isFailure) {
+                return Result.failure(batchResult.exceptionOrNull()!!)
+            }
+            translatedTexts.putAll(batchResult.getOrThrow())
+            start = end
+        }
+        val mapped = cues.mapIndexed { idx, cue ->
+            val enText = translatedTexts[idx]?.takeIf { it.isNotBlank() } ?: cue.text
+            cue.copy(index = idx + 1, text = enText)
+        }
+        return Result.success(mapped)
     }
 
     private suspend fun <T> executeCascade(

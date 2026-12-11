@@ -495,6 +495,38 @@ class MusicPlaybackController(
         }
     }
 
+    fun removeTrackMatching(
+        trackId: String? = null,
+        packId: String? = null,
+        uriString: String? = null,
+    ) {
+        if (trackId.isNullOrBlank() && packId.isNullOrBlank() && uriString.isNullOrBlank()) return
+        val cur = _state.value
+        if (cur.queue.isEmpty() && cur.currentTrack == null) return
+        fun matches(tr: AudioTrackItem): Boolean {
+            if (!trackId.isNullOrBlank() && tr.id == trackId) return true
+            if (!packId.isNullOrBlank() && tr.packId == packId) return true
+            if (!uriString.isNullOrBlank() && tr.uriString == uriString) return true
+            return false
+        }
+        val remaining = cur.queue.filterNot(::matches)
+        val currentRemoved = cur.currentTrack?.let(::matches) == true
+        if (currentRemoved) {
+            if (remaining.isEmpty()) {
+                stopAndClear()
+            } else {
+                val nextIdx = cur.currentIndex.coerceIn(0, remaining.lastIndex)
+                val nextTr = remaining[nextIdx]
+                _state.update { it.copy(queue = remaining, currentIndex = nextIdx, currentTrack = nextTr) }
+                loadAndStartTrack(nextTr)
+            }
+        } else if (remaining.size != cur.queue.size) {
+            val newIdx = cur.currentTrack?.let { ct -> remaining.indexOfFirst { it.id == ct.id } } ?: -1
+            _state.update { it.copy(queue = remaining, currentIndex = newIdx) }
+            notifyService()
+        }
+    }
+
     fun stopAndClear() {
         persistCurrentPodcastPositionSnapshot()
         stopTicker()

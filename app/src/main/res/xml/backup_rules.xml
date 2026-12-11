@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" path="subcolab_colab_auth_encrypted.xml" />
+    <exclude domain="sharedpref" path="subcolab_gemini_encrypted.xml" />
+    <exclude domain="sharedpref" path="subcolab_vault_pin_encrypted.xml" />
+    <exclude domain="file" path=".subcolab_vault" />
+</full-backup-content>

@@ -7,6 +7,7 @@ import com.subcolab.android.model.MediaClipSection
 import com.subcolab.android.model.SubtitleCue
 import com.subcolab.android.model.VideoChunkInfo
 import com.subcolab.android.util.AppLogger
+import com.subcolab.android.util.TempCacheSweeper
 import com.subcolab.android.util.ThumbnailHelper
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -193,6 +194,15 @@ class StreamExtractor(private val appContext: Context? = null) {
             etaInSeconds: Long,
             line: String,
         ): YtDlpTransferProgress {
+            val itemMatch = YTDLP_ITEM_REGEX.find(line)
+            val itemIndex = itemMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val itemTotal = itemMatch?.groupValues?.getOrNull(2)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            SmartDownloadExecutor.parseAria2ProgressLine(line)?.let { aria ->
+                return aria.copy(
+                    itemIndex = itemIndex,
+                    itemTotal = itemTotal,
+                )
+            }
             val pctFromLine = YTDLP_PERCENT_REGEX.find(line)?.groupValues?.getOrNull(1)?.toFloatOrNull()
             val resolvedPct = when {
                 progress in 0f..100f -> progress.toInt()
@@ -204,9 +214,6 @@ class StreamExtractor(private val appContext: Context? = null) {
             val etaFromLine = YTDLP_ETA_REGEX.find(line)?.groupValues?.getOrNull(1)?.trim()
             val eta = etaFromLine?.takeIf { it.isNotBlank() && it != "Unknown" }
                 ?: formatEtaSeconds(etaInSeconds)
-            val itemMatch = YTDLP_ITEM_REGEX.find(line)
-            val itemIndex = itemMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-            val itemTotal = itemMatch?.groupValues?.getOrNull(2)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
             return YtDlpTransferProgress(
                 percent = resolvedPct.coerceIn(0, 100),
                 etaText = eta,
@@ -1084,7 +1091,7 @@ class StreamExtractor(private val appContext: Context? = null) {
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
         val h = maxHeight.coerceIn(360, 1080)
         val isYt = isYouTubeUrl(url)
-        val primaryFmt = "bestvideo[height<=$h][vcodec^=avc1]+bestaudio[acodec^=mp4a]/" +
+        val primaryFmt = "bestvideo[height<=$h][vcodec!^=av01]+bestaudio/" +
             "bestvideo[height<=$h]+bestaudio/" +
             "best[height<=$h][vcodec!=none][acodec!=none]/18/best"
         val attempts = if (isYt) {
@@ -1726,6 +1733,7 @@ class StreamExtractor(private val appContext: Context? = null) {
 
         val emittedFiles = HashSet<String>()
         val chunks = ArrayList<VideoChunkInfo>()
+        var downloadSucceeded = false
 
         try {
             while (proc.isAlive) {
@@ -1764,6 +1772,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             }
             onProgress(100f, "All ${chunks.size} video chunks downloaded")
             AppLogger.i(TAG, "Chunked download complete: ${chunks.size} chunks")
+            downloadSucceeded = true
             chunks
         } finally {
             unregisterNativeProcess(processId, proc)
@@ -1772,6 +1781,12 @@ class StreamExtractor(private val appContext: Context? = null) {
             }
             drainJob.cancel()
             localProxy.close()
+            if (!downloadSucceeded) {
+                runCatching { segmentsCsv.delete() }
+                workDir.listFiles()?.filter { it.name.startsWith("chunk_") }?.forEach {
+                    runCatching { it.delete() }
+                }
+            }
         }
     }
 
@@ -1869,6 +1884,7 @@ class StreamExtractor(private val appContext: Context? = null) {
 
         val emittedFiles = HashSet<String>()
         val chunks = ArrayList<VideoChunkInfo>()
+        var streamSucceeded = false
 
         try {
             while (proc.isAlive) {
@@ -1907,6 +1923,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             }
             onProgress(100f, "All ${chunks.size} audio chunks queued for Whisper")
             AppLogger.i(TAG, "Audio-only chunk stream complete: ${chunks.size} chunks (${segSec}s adaptive)")
+            streamSucceeded = true
             chunks
         } finally {
             unregisterNativeProcess(processId, proc)
@@ -1915,6 +1932,12 @@ class StreamExtractor(private val appContext: Context? = null) {
             }
             drainJob.cancel()
             ownedProxy?.close()
+            if (!streamSucceeded) {
+                runCatching { segmentsCsv.delete() }
+                workDir.listFiles()?.filter { it.name.startsWith("audio_") && it.name.endsWith(".aac") }?.forEach {
+                    runCatching { it.delete() }
+                }
+            }
         }
     }
 
@@ -2094,16 +2117,19 @@ class StreamExtractor(private val appContext: Context? = null) {
             currentCoroutineContext().ensureActive()
             val result = runCatching {
                 val outTemplate = File(destDir, "subcolab_relay_audio.%(ext)s").absolutePath
+                val plan = SmartDownloadExecutor.buildInitialPlan(
+                    url = url,
+                    turboMultiStreamEnabled = false,
+                    nonYoutubeStreamCount = SmartDownloadExecutor.YOUTUBE_MAX_FRAGMENTS,
+                    forceIpv4 = attempt.forceIpv4,
+                    desktopUa = attempt.desktopUa,
+                )
                 val req = YoutubeDLRequest(url).apply {
                     addOption("--no-playlist")
                     addOption("--no-warnings")
-                    addOption("--force-overwrites")
                     addOption("--newline")
                     addOption("--socket-timeout", "15")
-                    addOption("--retries", "2")
-                    addOption("--fragment-retries", "2")
-                    addOption("--concurrent-fragments", "4")
-                    if (attempt.forceIpv4) addOption("--force-ipv4")
+                    SmartDownloadExecutor.applyPlanToYtDlpRequest(this, plan)
                     if (!isYt) addOption("--geo-bypass")
                     if (attempt.desktopUa) addOption("--user-agent", DESKTOP_USER_AGENT)
                     if (sectionArg != null) addOption("--download-sections", sectionArg)
@@ -2116,9 +2142,12 @@ class StreamExtractor(private val appContext: Context? = null) {
                 }
                 executeYtDlpCancellable(req, processId)
                 destDir.listFiles()?.firstOrNull {
-                    it.name.startsWith("subcolab_relay_audio.") && it.length() > 0
+                    it.name.startsWith("subcolab_relay_audio.") &&
+                        !TempCacheSweeper.isYtDlpOrTempPartialName(it.name) &&
+                        it.length() > 0
                 } ?: throw IllegalStateException("Relayed audio file not found after yt-dlp finished.")
             }.onFailure { err ->
+                TempCacheSweeper.cleanupDownloadWorkDirPartials(destDir, listOf("subcolab_relay_"))
                 if (err is CancellationException) throw err
                 AppLogger.w(TAG, "Audio relay (${attempt.client}, sel=${attempt.fmt.take(18)}) failed: ${err.message}")
             }
@@ -2126,6 +2155,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             currentCoroutineContext().ensureActive()
             lastError = result.exceptionOrNull()
         }
+        TempCacheSweeper.cleanupDownloadWorkDirPartials(destDir, listOf("subcolab_relay_"))
         throw lastError ?: IllegalStateException("Phone audio relay download failed.")
     }
 
@@ -2267,6 +2297,7 @@ class StreamExtractor(private val appContext: Context? = null) {
                     outputMp4
                 }
             }.onFailure { err ->
+                runCatching { outputMp4.delete() }
                 if (err is CancellationException) throw err
                 AppLogger.w(TAG, "Proxied MP4 section attempt (client=${resolved.clientUsed}) failed: ${err.message}")
             }
@@ -2412,6 +2443,8 @@ class StreamExtractor(private val appContext: Context? = null) {
                     aacFallbackTarget
                 }
             }.onFailure { err ->
+                runCatching { copyTarget.delete() }
+                runCatching { aacFallbackTarget.delete() }
                 if (err is CancellationException) throw err
                 AppLogger.w(TAG, "Proxied audio section attempt failed: ${err.message}")
             }
@@ -2432,6 +2465,10 @@ class StreamExtractor(private val appContext: Context? = null) {
         maxHeight: Int = 720,
         processId: String = "save_mp4",
         clipSection: MediaClipSection? = null,
+        turboMultiStreamEnabled: Boolean = false,
+        nonYoutubeStreamCount: Int = SmartDownloadExecutor.MAX_NON_YT_STREAMS,
+        autoResumeEnabled: Boolean = true,
+        onRecoveryStatus: ((String) -> Unit)? = null,
         onTransferProgress: ((YtDlpTransferProgress) -> Unit)? = null,
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): File = withContext(Dispatchers.IO) {
@@ -2472,76 +2509,166 @@ class StreamExtractor(private val appContext: Context? = null) {
         val isYt = isYouTubeUrl(url)
         val clients = if (isYt) FAST_CLIENTS else listOf("default")
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
-        var lastError: Throwable? = null
-
-        // Prefer progressive/unified on default when DASH 403s, while attempting requested height first
         val formatFallbacks = listOf(
-            "bestvideo[height<=$h][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=$h]+bestaudio/best[height<=$h][vcodec!=none][acodec!=none]",
+            "bestvideo[height<=$h][vcodec!^=av01]+bestaudio/bestvideo[height<=$h]+bestaudio/best[height<=$h][vcodec!=none][acodec!=none]",
             "best[height<=$h][vcodec!=none][acodec!=none]/18/best/worst",
         )
 
-        val attempts = buildList {
-            if (isYt) {
-                for (fmt in formatFallbacks) {
-                    for (client in clients) {
-                        add(DownloadAttempt(forceIpv4 = true, client = client, fmt = fmt, desktopUa = false))
-                    }
-                }
-                add(DownloadAttempt(forceIpv4 = false, client = "default", fmt = formatFallbacks.last(), desktopUa = false))
-            } else {
-                add(DownloadAttempt(forceIpv4 = true, client = "default", fmt = formatFallbacks[0], desktopUa = false))
-                add(DownloadAttempt(forceIpv4 = false, client = "default", fmt = formatFallbacks.last(), desktopUa = true))
-            }
-        }
+        var currentPlan = SmartDownloadExecutor.buildInitialPlan(
+            url = url,
+            turboMultiStreamEnabled = turboMultiStreamEnabled,
+            nonYoutubeStreamCount = nonYoutubeStreamCount,
+            forceIpv4 = true,
+            desktopUa = false,
+        )
+        var clientIdx = 0
+        var fmtIdx = 0
+        var lastError: Throwable? = null
+        var lastPercent = -1
 
-        for (attempt in attempts) {
+        while (true) {
             currentCoroutineContext().ensureActive()
-            if (outputMp4.exists()) outputMp4.delete()
-            AppLogger.i(TAG, "Starting MP4 download client=${attempt.client} maxH=$h ipv4=${attempt.forceIpv4} ua=${attempt.desktopUa} section=${sectionArg ?: "full"}")
+            val client = clients[clientIdx.coerceIn(0, clients.lastIndex)]
+            val fmt = formatFallbacks[fmtIdx.coerceIn(0, formatFallbacks.lastIndex)]
+
+            if (currentPlan.waitForConnectivityBeforeRun) {
+                SmartDownloadExecutor.waitForConnectivityAndBackoff(
+                    context = appContext,
+                    attemptNumber = currentPlan.attemptNumber,
+                    onStatus = onRecoveryStatus,
+                )
+            }
+            SmartDownloadExecutor.prepareTargetFilesForPlan(outputMp4, currentPlan)
+
+            val recentLines = ArrayList<String>(16)
+            AppLogger.i(
+                TAG,
+                "Starting MP4 download attempt=${currentPlan.attemptNumber}/${SmartDownloadExecutor.MAX_ATTEMPTS} " +
+                    "mode=${currentPlan.downloaderMode} N=${currentPlan.streamCount} continue=${currentPlan.useContinue} " +
+                    "client=$client maxH=$h ipv4=${currentPlan.forceIpv4} ua=${currentPlan.desktopUa} section=${sectionArg ?: "full"}",
+            )
+
             val result = runCatching {
                 val req = YoutubeDLRequest(url).apply {
                     addOption("--no-playlist")
                     addOption("--no-warnings")
-                    addOption("--force-overwrites")
-                    addOption("--no-part")
                     addOption("--newline")
                     addOption("--progress-delta", "2")
-                    addOption("--concurrent-fragments", "4")
                     addOption("--socket-timeout", "15")
-                    addOption("--retries", "3")
-                    addOption("--fragment-retries", "3")
-                    if (attempt.forceIpv4) addOption("--force-ipv4")
+                    SmartDownloadExecutor.applyPlanToYtDlpRequest(this, currentPlan)
                     if (!isYt) addOption("--geo-bypass")
-                    if (attempt.desktopUa) addOption("--user-agent", DESKTOP_USER_AGENT)
+                    if (currentPlan.desktopUa) addOption("--user-agent", DESKTOP_USER_AGENT)
                     if (sectionArg != null) addOption("--download-sections", sectionArg)
-                    addOption("-f", attempt.fmt)
+                    addOption("-f", fmt)
                     addOption("--merge-output-format", "mp4")
                     addOption("-o", outputMp4.absolutePath)
-                    if (attempt.client != "default") {
-                        addOption("--extractor-args", "youtube:player_client=${attempt.client}")
+                    if (client != "default") {
+                        addOption("--extractor-args", "youtube:player_client=$client")
                     }
                     if (cookiesArg != null) addOption("--cookies", cookiesArg)
                 }
                 executeYtDlpCancellable(req, processId) { progress, etaInSeconds, line ->
+                    if (line.isNotBlank()) {
+                        synchronized(recentLines) {
+                            recentLines.add(line)
+                            if (recentLines.size > 16) recentLines.removeAt(0)
+                        }
+                    }
+                    val tp = parseYtDlpTransferProgress(progress, etaInSeconds, line)
+                    if (tp.percent in 0..100) {
+                        lastPercent = maxOf(lastPercent, tp.percent)
+                    }
                     onProgress(progress, line)
-                    onTransferProgress?.invoke(parseYtDlpTransferProgress(progress, etaInSeconds, line))
+                    onTransferProgress?.invoke(tp)
                 }
                 if (!outputMp4.exists() || outputMp4.length() == 0L) {
                     throw IllegalStateException("Merged MP4 output file was empty.")
                 }
                 outputMp4
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
-                AppLogger.w(TAG, "MP4 download (${attempt.client}, ipv4=${attempt.forceIpv4}, ua=${attempt.desktopUa}) failed: ${err.message}")
             }
+
             if (result.isSuccess) {
+                TempCacheSweeper.cleanupPartialDownloadSiblings(outputMp4, deleteTargetToo = false)
                 val file = result.getOrThrow()
-                AppLogger.i(TAG, "MP4 download complete (${file.length() / (1024 * 1024)} MB, client=${attempt.client}, ipv4=${attempt.forceIpv4})")
+                AppLogger.i(
+                    TAG,
+                    "MP4 download complete (${file.length() / (1024 * 1024)} MB, attempt=${currentPlan.attemptNumber}, mode=${currentPlan.downloaderMode}, client=$client)",
+                )
                 return@withContext file
             }
+
+            val err = result.exceptionOrNull()!!
+            if (err is CancellationException) throw err
             currentCoroutineContext().ensureActive()
-            lastError = result.exceptionOrNull()
+            lastError = err
+
+            val errSummary = buildString {
+                append(err.message.orEmpty())
+                val tail = synchronized(recentLines) { recentLines.joinToString("\n") }
+                if (tail.isNotBlank()) {
+                    append('\n')
+                    append(tail)
+                }
+            }
+            AppLogger.w(TAG, "MP4 attempt ${currentPlan.attemptNumber} ($client, ${currentPlan.downloaderMode}) failed: ${err.message}")
+
+            val partBytes = TempCacheSweeper.findResumablePartBytes(outputMp4)
+            val hadBytes = partBytes > 0L || lastPercent > 0 || (outputMp4.exists() && outputMp4.length() > 0L)
+            val diagnosis = SmartDownloadExecutor.classifyDownloadError(
+                errorText = errSummary,
+                hadDownloadedBytes = hadBytes,
+                usedAria2OrParallel = currentPlan.downloaderMode == SmartDownloaderMode.ARIA2C_MULTI ||
+                    currentPlan.streamCount > 2,
+            )
+
+            if (diagnosis == DownloadErrorDiagnosis.FATAL_NO_RETRY) {
+                TempCacheSweeper.cleanupPartialDownloadSiblings(outputMp4, deleteTargetToo = true)
+                throw err
+            }
+
+            if (!autoResumeEnabled) {
+                // Keep .part when manually resumable via Canceled / Error tab
+                if (partBytes > 0L) {
+                    throw ResumableDownloadException(
+                        partialOutputPath = outputMp4.absolutePath,
+                        lastProgressPercent = lastPercent,
+                        message = err.message ?: "Download interrupted",
+                        cause = err,
+                    )
+                }
+                TempCacheSweeper.cleanupPartialDownloadSiblings(outputMp4, deleteTargetToo = true)
+                throw err
+            }
+
+            val nextPlan = SmartDownloadExecutor.planNextRecoveryStep(currentPlan, diagnosis)
+            if (nextPlan == null) {
+                if (partBytes > 0L) {
+                    throw ResumableDownloadException(
+                        partialOutputPath = outputMp4.absolutePath,
+                        lastProgressPercent = lastPercent,
+                        message = err.message ?: "Download failed after ${SmartDownloadExecutor.MAX_ATTEMPTS} attempts",
+                        cause = err,
+                    )
+                }
+                TempCacheSweeper.cleanupPartialDownloadSiblings(outputMp4, deleteTargetToo = true)
+                throw lastError ?: IllegalStateException("Failed to download <=${h}p MP4.")
+            }
+
+            if (isYt && (diagnosis == DownloadErrorDiagnosis.EXPIRED_SIGNED_URL || partBytes == 0L)) {
+                clientIdx = (clientIdx + 1) % clients.size
+                if (clientIdx == 0 && fmtIdx < formatFallbacks.lastIndex) {
+                    fmtIdx++
+                }
+            } else if (!isYt && errSummary.contains("requested format is not available", ignoreCase = true) && fmtIdx < formatFallbacks.lastIndex) {
+                fmtIdx++
+            }
+            nextPlan.diagnosisReason?.let { reason ->
+                AppLogger.i(TAG, "[Auto-Resume] $reason (next attempt=${nextPlan.attemptNumber}/${SmartDownloadExecutor.MAX_ATTEMPTS})")
+                onRecoveryStatus?.invoke(reason)
+            }
+            currentPlan = nextPlan
         }
+        TempCacheSweeper.cleanupPartialDownloadSiblings(outputMp4, deleteTargetToo = true)
         throw lastError ?: IllegalStateException("Failed to download <=${h}p MP4.")
     }
 
@@ -2693,12 +2820,19 @@ class StreamExtractor(private val appContext: Context? = null) {
         preferredFormatId: String? = null,
         processId: String = "save_audio",
         clipSection: MediaClipSection? = null,
+        turboMultiStreamEnabled: Boolean = false,
+        nonYoutubeStreamCount: Int = SmartDownloadExecutor.MAX_NON_YT_STREAMS,
+        autoResumeEnabled: Boolean = true,
+        preserveExistingPart: Boolean = false,
+        onRecoveryStatus: ((String) -> Unit)? = null,
         onTransferProgress: ((YtDlpTransferProgress) -> Unit)? = null,
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): File = withContext(Dispatchers.IO) {
         waitForAnyPendingUpdate()
         outputDir.mkdirs()
-        outputDir.listFiles()?.filter { it.name.startsWith("raw_audio_") }?.forEach { it.delete() }
+        if (!preserveExistingPart) {
+            outputDir.listFiles()?.filter { it.name.startsWith("raw_audio_") }?.forEach { it.delete() }
+        }
 
         if (clipSection != null && clipSection.hasBounds && !clipSection.isValid) {
             throw IllegalArgumentException("Invalid clip section range: ${clipSection.displaySummary()}")
@@ -2740,72 +2874,163 @@ class StreamExtractor(private val appContext: Context? = null) {
         val isYt = isYouTubeUrl(url)
         val clients = if (isYt) FAST_CLIENTS else listOf("default")
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
-        var lastError: Throwable? = null
-
         val selectors = if (!preferredFormatId.isNullOrBlank()) {
             listOf(preferredFormatId.trim(), autoSelector)
         } else {
             listOf(autoSelector, "bestaudio/best")
         }
 
-        val attempts = buildList {
-            for (sel in selectors) {
-                for (client in clients) {
-                    add(DownloadAttempt(forceIpv4 = true, client = client, fmt = sel, desktopUa = false))
-                }
-            }
-            if (!isYt) {
-                add(DownloadAttempt(forceIpv4 = false, client = "default", fmt = autoSelector, desktopUa = true))
-            }
-        }
+        val probeFile = File(outputDir, "raw_audio_track.audio")
+        var currentPlan = SmartDownloadExecutor.buildInitialPlan(
+            url = url,
+            turboMultiStreamEnabled = turboMultiStreamEnabled,
+            nonYoutubeStreamCount = nonYoutubeStreamCount,
+            forceIpv4 = true,
+            desktopUa = false,
+        )
+        var clientIdx = 0
+        var selIdx = 0
+        var lastError: Throwable? = null
+        var lastPercent = -1
 
-        for (attempt in attempts) {
+        while (true) {
             currentCoroutineContext().ensureActive()
-            outputDir.listFiles()?.filter { it.name.startsWith("raw_audio_") }?.forEach { it.delete() }
-            AppLogger.i(TAG, "Downloading audio track client=${attempt.client} pref=${qualityPreference.name} fmt=${attempt.fmt.take(40)} ipv4=${attempt.forceIpv4} section=${sectionArg ?: "full"}")
+            val client = clients[clientIdx.coerceIn(0, clients.lastIndex)]
+            val fmt = selectors[selIdx.coerceIn(0, selectors.lastIndex)]
+
+            if (currentPlan.waitForConnectivityBeforeRun) {
+                SmartDownloadExecutor.waitForConnectivityAndBackoff(
+                    context = appContext,
+                    attemptNumber = currentPlan.attemptNumber,
+                    onStatus = onRecoveryStatus,
+                )
+            }
+            SmartDownloadExecutor.prepareTargetFilesForPlan(probeFile, currentPlan)
+
+            val recentLines = ArrayList<String>(16)
+            AppLogger.i(
+                TAG,
+                "Downloading audio track attempt=${currentPlan.attemptNumber}/${SmartDownloadExecutor.MAX_ATTEMPTS} " +
+                    "mode=${currentPlan.downloaderMode} N=${currentPlan.streamCount} client=$client pref=${qualityPreference.name}",
+            )
+
             val result = runCatching {
                 val outTemplate = File(outputDir, "raw_audio_track.%(ext)s").absolutePath
                 val req = YoutubeDLRequest(url).apply {
                     addOption("--no-playlist")
                     addOption("--no-warnings")
-                    addOption("--force-overwrites")
-                    addOption("--no-part")
                     addOption("--newline")
                     addOption("--progress-delta", "2")
-                    addOption("--concurrent-fragments", "4")
                     addOption("--socket-timeout", "15")
-                    addOption("--retries", "3")
-                    addOption("--fragment-retries", "3")
-                    if (attempt.forceIpv4) addOption("--force-ipv4")
+                    SmartDownloadExecutor.applyPlanToYtDlpRequest(this, currentPlan)
                     if (!isYt) addOption("--geo-bypass")
-                    if (attempt.desktopUa) addOption("--user-agent", DESKTOP_USER_AGENT)
+                    if (currentPlan.desktopUa) addOption("--user-agent", DESKTOP_USER_AGENT)
                     if (sectionArg != null) addOption("--download-sections", sectionArg)
-                    addOption("-f", attempt.fmt)
+                    addOption("-f", fmt)
                     addOption("-o", outTemplate)
-                    if (attempt.client != "default") {
-                        addOption("--extractor-args", "youtube:player_client=${attempt.client}")
+                    if (client != "default") {
+                        addOption("--extractor-args", "youtube:player_client=$client")
                     }
                     if (cookiesArg != null) addOption("--cookies", cookiesArg)
                 }
                 executeYtDlpCancellable(req, processId) { progress, etaInSeconds, line ->
+                    if (line.isNotBlank()) {
+                        synchronized(recentLines) {
+                            recentLines.add(line)
+                            if (recentLines.size > 16) recentLines.removeAt(0)
+                        }
+                    }
+                    val tp = parseYtDlpTransferProgress(progress, etaInSeconds, line)
+                    if (tp.percent in 0..100) {
+                        lastPercent = maxOf(lastPercent, tp.percent)
+                    }
                     onProgress(progress, line)
-                    onTransferProgress?.invoke(parseYtDlpTransferProgress(progress, etaInSeconds, line))
+                    onTransferProgress?.invoke(tp)
                 }
                 outputDir.listFiles()?.firstOrNull {
-                    it.name.startsWith("raw_audio_track.") && it.length() > 0L
+                    it.name.startsWith("raw_audio_track.") &&
+                        !TempCacheSweeper.isYtDlpOrTempPartialName(it.name) &&
+                        it.length() > 0L
                 } ?: throw IllegalStateException("Audio download output missing.")
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
-                AppLogger.w(TAG, "Audio track download (${attempt.client}, fmt=${attempt.fmt.take(24)}) failed: ${err.message}")
             }
+
             if (result.isSuccess) {
                 val file = result.getOrThrow()
                 AppLogger.i(TAG, "Raw audio track downloaded: ${file.name} (${file.length() / 1024} KB)")
                 return@withContext file
             }
+
+            val err = result.exceptionOrNull()!!
+            if (err is CancellationException) throw err
             currentCoroutineContext().ensureActive()
-            lastError = result.exceptionOrNull()
+            lastError = err
+
+            val errSummary = buildString {
+                append(err.message.orEmpty())
+                val tail = synchronized(recentLines) { recentLines.joinToString("\n") }
+                if (tail.isNotBlank()) {
+                    append('\n')
+                    append(tail)
+                }
+            }
+            AppLogger.w(TAG, "Audio attempt ${currentPlan.attemptNumber} ($client, ${currentPlan.downloaderMode}) failed: ${err.message}")
+
+            val partBytes = TempCacheSweeper.findResumablePartBytes(probeFile)
+            val hadBytes = partBytes > 0L || lastPercent > 0
+            val diagnosis = SmartDownloadExecutor.classifyDownloadError(
+                errorText = errSummary,
+                hadDownloadedBytes = hadBytes,
+                usedAria2OrParallel = currentPlan.downloaderMode == SmartDownloaderMode.ARIA2C_MULTI ||
+                    currentPlan.streamCount > 2,
+            )
+
+            if (diagnosis == DownloadErrorDiagnosis.FATAL_NO_RETRY) {
+                TempCacheSweeper.cleanupDownloadWorkDirPartials(outputDir, listOf("raw_audio_"))
+                throw err
+            }
+
+            if (!autoResumeEnabled) {
+                if (partBytes > 0L) {
+                    throw ResumableDownloadException(
+                        partialOutputPath = outputDir.absolutePath,
+                        lastProgressPercent = lastPercent,
+                        message = err.message ?: "Audio download interrupted",
+                        cause = err,
+                    )
+                }
+                TempCacheSweeper.cleanupDownloadWorkDirPartials(outputDir, listOf("raw_audio_"))
+                throw err
+            }
+
+            val nextPlan = SmartDownloadExecutor.planNextRecoveryStep(currentPlan, diagnosis)
+            if (nextPlan == null) {
+                if (partBytes > 0L) {
+                    throw ResumableDownloadException(
+                        partialOutputPath = outputDir.absolutePath,
+                        lastProgressPercent = lastPercent,
+                        message = err.message ?: "Audio download failed after ${SmartDownloadExecutor.MAX_ATTEMPTS} attempts",
+                        cause = err,
+                    )
+                }
+                TempCacheSweeper.cleanupDownloadWorkDirPartials(outputDir, listOf("raw_audio_"))
+                throw lastError ?: IllegalStateException("Failed to download audio track on phone network.")
+            }
+
+            if (isYt && (diagnosis == DownloadErrorDiagnosis.EXPIRED_SIGNED_URL || partBytes == 0L)) {
+                clientIdx = (clientIdx + 1) % clients.size
+                if (clientIdx == 0 && selIdx < selectors.lastIndex) {
+                    selIdx++
+                }
+            } else if (!isYt && errSummary.contains("requested format is not available", ignoreCase = true) && selIdx < selectors.lastIndex) {
+                selIdx++
+            }
+            nextPlan.diagnosisReason?.let { reason ->
+                AppLogger.i(TAG, "[Auto-Resume Audio] $reason (next attempt=${nextPlan.attemptNumber}/${SmartDownloadExecutor.MAX_ATTEMPTS})")
+                onRecoveryStatus?.invoke(reason)
+            }
+            currentPlan = nextPlan
         }
+        TempCacheSweeper.cleanupDownloadWorkDirPartials(outputDir, listOf("raw_audio_"))
         throw lastError ?: IllegalStateException("Failed to download audio track on phone network.")
     }
 

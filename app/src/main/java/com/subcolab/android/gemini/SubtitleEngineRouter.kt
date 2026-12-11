@@ -3,12 +3,15 @@ package com.subcolab.android.gemini
 import com.subcolab.android.colab.ColabClient
 import com.subcolab.android.data.SettingsRepository
 import com.subcolab.android.media.LocalAudioExtractor
+import com.subcolab.android.model.AiModelCatalog
 import com.subcolab.android.model.AppSettings
+import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.ProcessingEngine
 import com.subcolab.android.model.StructuredMusicCue
 import com.subcolab.android.model.StructuredVideoCue
 import com.subcolab.android.model.SubtitleCue
 import com.subcolab.android.model.SubtitleQualityMode
+import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.util.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
@@ -29,7 +32,7 @@ sealed class VideoEngineOutcome {
 }
 
 /**
- * Single router deciding Gemini API vs Colab Whisper vs Warm Race vs Long-Video Colab routing
+ * Single router deciding Gemini API vs Colab T4 local ASR/Translate vs Warm Race vs Long-Video Colab routing
  * across Watch Now, Download + Translate, Local Video, Retranslate, and Get Lyrics.
  */
 class SubtitleEngineRouter(
@@ -43,11 +46,68 @@ class SubtitleEngineRouter(
         const val SINGLE_CALL_MAX_SEC = 300.0        // <= 5 min -> single Gemini call
         const val MACRO_CHUNK_SEC = 150.0            // 2.5 min per Gemini macro-chunk
 
+        fun isStrictUncensoredLocalBlockingGemini(
+            settings: AppSettings,
+            asrModelId: String,
+            translateModelId: String,
+            customModels: List<ColabModelRecipe> = emptyList(),
+        ): Boolean {
+            if (settings.processingEngine == ProcessingEngine.GEMINI_ONLY) return false
+            if (settings.allowCloudFallbackForLocalModels) return false
+            if (settings.processingEngine == ProcessingEngine.COLAB_ONLY) return true
+            val isUncensoredPair = AiModelCatalog.isUncensoredLocalPair(asrModelId, translateModelId, customModels)
+            if (!isUncensoredPair) return false
+            return settings.strictUncensoredLocal ||
+                (!asrModelId.equals(AiModelCatalog.DEFAULT_ASR_ID, ignoreCase = true) &&
+                    !asrModelId.equals(AiModelCatalog.TURBO_ASR_ID, ignoreCase = true)) ||
+                !translateModelId.equals(AiModelCatalog.DEFAULT_TRANSLATE_ID, ignoreCase = true)
+        }
+
         fun shouldUseGeminiForSettings(
             settings: AppSettings,
             apiKey: String?,
             durationSec: Double,
+        ): Boolean = shouldUseGeminiForSettings(
+            settings = settings,
+            apiKey = apiKey,
+            durationSec = durationSec,
+            customModels = emptyList(),
+            optionsOverride = null,
+        )
+
+        fun shouldUseGeminiForSettings(
+            settings: AppSettings,
+            apiKey: String?,
+            durationSec: Double,
+            customModels: List<ColabModelRecipe> = emptyList(),
+            optionsOverride: SubtitleRetranslateOptions? = null,
         ): Boolean {
+            val asrId = optionsOverride?.effectiveTranscribeModelId(customModels, includeWhisperJav = settings.whisperJavUnlocked)
+                ?: settings.transcribeModelId.ifBlank {
+                    AiModelCatalog.normalizeAsrModelId(
+                        settings.modelId,
+                        customModels,
+                        includeWhisperJav = settings.whisperJavUnlocked,
+                    )
+                }
+            val transId = AiModelCatalog.resolveEffectiveTranslateModelId(
+                asrModelId = asrId,
+                requestedTranslateModelId = optionsOverride?.translateModelId ?: settings.translateModelId,
+                customModels = customModels,
+            )
+
+            // Explicit hybrid: local ASR + Gemini text translation -> do NOT use Gemini audio direct; run local ASR in Colab first.
+            if (!AiModelCatalog.isGeminiAsr(asrId, customModels) &&
+                AiModelCatalog.isGeminiTranslate(transId, customModels) &&
+                settings.processingEngine != ProcessingEngine.GEMINI_ONLY
+            ) {
+                return false
+            }
+
+            if (isStrictUncensoredLocalBlockingGemini(settings, asrId, transId, customModels)) {
+                return false
+            }
+
             if (settings.processingEngine == ProcessingEngine.COLAB_ONLY) return false
             if (apiKey.isNullOrBlank()) return false
             val thresholdSec = settings.resolvedPreferColabThresholdMin * 60.0
@@ -63,7 +123,12 @@ class SubtitleEngineRouter(
             settings: AppSettings,
             apiKey: String?,
             hasWarmColabSession: Boolean,
+            customModels: List<ColabModelRecipe> = emptyList(),
+            optionsOverride: SubtitleRetranslateOptions? = null,
         ): Boolean {
+            if (!shouldUseGeminiForSettings(settings, apiKey, durationSec = 60.0, customModels = customModels, optionsOverride = optionsOverride)) {
+                return false
+            }
             return settings.processingEngine == ProcessingEngine.AUTO_GEMINI_THEN_COLAB &&
                 settings.raceWhenColabWarm &&
                 hasWarmColabSession &&
@@ -73,7 +138,7 @@ class SubtitleEngineRouter(
 
     /**
      * Runs Gemini on an extracted/local audio file for a video (single call <=5 min, or 2.5 min macro-chunks >5 min).
-     * Never wakes Colab on its own; returns FallbackToColab when AUTO mode cascades or long-video toggle triggers.
+     * Never wakes Colab on its own; returns FallbackToColab when AUTO mode cascades, uncensored local models are active, or long-video toggle triggers.
      */
     suspend fun tryTranslateVideoAudioWithGemini(
         audioFile: File,
@@ -84,6 +149,8 @@ class SubtitleEngineRouter(
         videoTitleHint: String?,
         resumeFromSec: Double = 0.0,
         vocalBoost: Boolean = false,
+        customModels: List<ColabModelRecipe> = emptyList(),
+        optionsOverride: SubtitleRetranslateOptions? = null,
         onPartialCues: suspend (List<SubtitleCue>) -> Unit,
         onStatus: (String) -> Unit,
     ): VideoEngineOutcome {
@@ -91,12 +158,47 @@ class SubtitleEngineRouter(
         val settings = settingsRepo.settings.value
         val apiKey = settingsRepo.getGeminiApiKey()
 
+        val asrId = optionsOverride?.effectiveTranscribeModelId(customModels, includeWhisperJav = settings.whisperJavUnlocked)
+            ?: settings.transcribeModelId.ifBlank {
+                AiModelCatalog.normalizeAsrModelId(
+                    settings.modelId,
+                    customModels,
+                    includeWhisperJav = settings.whisperJavUnlocked,
+                )
+            }
+        val transId = AiModelCatalog.resolveEffectiveTranslateModelId(
+            asrModelId = asrId,
+            requestedTranslateModelId = optionsOverride?.translateModelId ?: settings.translateModelId,
+            customModels = customModels,
+        )
+
+        if (!AiModelCatalog.isGeminiAsr(asrId, customModels) &&
+            AiModelCatalog.isGeminiTranslate(transId, customModels) &&
+            settings.processingEngine != ProcessingEngine.GEMINI_ONLY
+        ) {
+            return VideoEngineOutcome.FallbackToColab(
+                emptyList(),
+                resumeFromSec,
+                "Running local $asrId ASR in Colab before Gemini text translation",
+            )
+        }
+
+        if (isStrictUncensoredLocalBlockingGemini(settings, asrId, transId, customModels)) {
+            return VideoEngineOutcome.FallbackToColab(
+                emptyList(),
+                resumeFromSec,
+                "Strict Uncensored Local Mode ($asrId + $transId) — Gemini bypassed",
+            )
+        }
+
         if (settings.processingEngine == ProcessingEngine.COLAB_ONLY) {
-            return VideoEngineOutcome.FallbackToColab(emptyList(), resumeFromSec, "Processing Engine set to Colab Whisper Only")
+            return VideoEngineOutcome.FallbackToColab(emptyList(), resumeFromSec, "Processing Engine set to Colab Only")
         }
         if (apiKey.isNullOrBlank()) {
-            if (settings.processingEngine == ProcessingEngine.GEMINI_ONLY) {
-                throw IllegalStateException("Gemini API Only is selected, but no Google AI Studio API key is configured in Settings.")
+            if (settings.processingEngine == ProcessingEngine.GEMINI_ONLY ||
+                AiModelCatalog.isGeminiAsr(asrId, customModels)
+            ) {
+                throw IllegalStateException("Gemini API model selected, but no Google AI Studio API key is configured in Settings.")
             }
             return VideoEngineOutcome.FallbackToColab(emptyList(), resumeFromSec, "No Gemini API key configured")
         }
@@ -112,6 +214,7 @@ class SubtitleEngineRouter(
             )
         }
 
+        val cleanAudio = optionsOverride?.cleanAudio ?: settings.cleanAudio
         val collectedCues = ArrayList<SubtitleCue>()
         val safeDuration = durationSec.takeIf { it > 1.0 } ?: estimateAudioDurationSec(audioFile)
         val effectiveDuration = (safeDuration - resumeFromSec).coerceAtLeast(0.0)
@@ -125,6 +228,7 @@ class SubtitleEngineRouter(
                 startSec = resumeFromSec,
                 durationSec = 0.0,
                 vocalBoost = vocalBoost,
+                cleanAudio = cleanAudio,
             )
             try {
                 currentCoroutineContext().ensureActive()
@@ -175,6 +279,7 @@ class SubtitleEngineRouter(
                 startSec = cursorSec,
                 durationSec = chunkLen,
                 vocalBoost = vocalBoost,
+                cleanAudio = cleanAudio,
             )
             val res = try {
                 currentCoroutineContext().ensureActive()
@@ -295,12 +400,14 @@ class SubtitleEngineRouter(
     ): Result<List<StructuredMusicCue>> {
         val apiKey = settingsRepo.getGeminiApiKey()
             ?: return Result.failure(IllegalStateException("No Gemini API key configured"))
+        val cleanAudio = settingsRepo.settings.value.cleanAudio
         val (compactFile, mime) = geminiClient.prepareCompactAudioForGemini(
             inputMediaFile = audioFile,
             outDir = workDir,
             tag = "gem_music_${System.currentTimeMillis()}",
             startSec = 0.0,
             durationSec = 360.0,
+            cleanAudio = cleanAudio,
         )
         return try {
             geminiClient.transcribeMusicThreeLineLyrics(
@@ -347,6 +454,23 @@ class SubtitleEngineRouter(
             qualityMode = qualityMode,
             trackTitle = trackTitle,
             lines = lines,
+            onStatus = onStatus,
+        )
+    }
+
+    suspend fun tryTranslateCuesTextOnly(
+        cues: List<SubtitleCue>,
+        qualityMode: SubtitleQualityMode,
+        sourceLangHint: String? = null,
+        onStatus: (String) -> Unit = {},
+    ): Result<List<SubtitleCue>> {
+        val apiKey = settingsRepo.getGeminiApiKey()
+            ?: return Result.failure(IllegalStateException("No Gemini API key configured"))
+        return geminiClient.translateSubtitleCuesTextOnly(
+            apiKey = apiKey,
+            qualityMode = qualityMode,
+            cues = cues,
+            sourceLangHint = sourceLangHint.orEmpty(),
             onStatus = onStatus,
         )
     }

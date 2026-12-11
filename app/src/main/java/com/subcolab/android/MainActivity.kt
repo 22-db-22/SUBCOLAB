@@ -4,16 +4,21 @@ import android.Manifest
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.util.Rational
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.Crossfade
@@ -66,6 +71,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.WorkflowMode
@@ -79,12 +85,19 @@ import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.ui.theme.SubcolabTheme
 import com.subcolab.android.ui.theme.isSubcolabDarkTheme
 
+import com.subcolab.android.vault.VaultOriginalDeleteResult
+
 class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_OPEN_PLAYER = "com.subcolab.android.extra.OPEN_PLAYER"
         const val EXTRA_OPEN_AUDIO = "com.subcolab.android.extra.OPEN_AUDIO"
+        const val EXTRA_OPEN_VIDEOS = "com.subcolab.android.extra.OPEN_VIDEOS"
+        const val EXTRA_HIGHLIGHT_PACK_ID = "com.subcolab.android.extra.HIGHLIGHT_PACK_ID"
+        const val EXTRA_PRESELECT_PACK_IDS = "com.subcolab.android.extra.PRESELECT_PACK_IDS"
         const val EXTRA_SWITCH_QUEUE_ID = "com.subcolab.android.extra.SWITCH_QUEUE_ID"
+        const val EXTRA_REQUEST_VIDEO_PERMISSION = "com.subcolab.android.extra.REQUEST_VIDEO_PERMISSION"
+        const val EXTRA_PROMPT_IN_APP_PICKER_NAME = "com.subcolab.android.extra.PROMPT_IN_APP_PICKER_NAME"
 
         fun createOpenPlayerIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
@@ -100,6 +113,31 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        fun createOpenVideosIntent(
+            context: Context,
+            highlightPackId: String? = null,
+            preselectPackIds: List<String> = emptyList(),
+            requestVideoPermission: Boolean = false,
+            promptInAppPickerName: String? = null,
+        ): Intent {
+            return Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_VIDEOS, true)
+                if (!highlightPackId.isNullOrBlank()) {
+                    putExtra(EXTRA_HIGHLIGHT_PACK_ID, highlightPackId)
+                }
+                if (preselectPackIds.isNotEmpty()) {
+                    putStringArrayListExtra(EXTRA_PRESELECT_PACK_IDS, ArrayList(preselectPackIds))
+                }
+                if (requestVideoPermission) {
+                    putExtra(EXTRA_REQUEST_VIDEO_PERMISSION, true)
+                }
+                if (!promptInAppPickerName.isNullOrBlank()) {
+                    putExtra(EXTRA_PROMPT_IN_APP_PICKER_NAME, promptInAppPickerName)
+                }
+            }
+        }
+
         fun createSwitchToQueuedIntent(context: Context, queueId: String): Intent {
             return Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -111,21 +149,98 @@ class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
     private var openPlayerSignal by mutableStateOf(false)
     private var openAudioTabSignal by mutableIntStateOf(0)
+    private var openVideosTabSignal by mutableIntStateOf(0)
+    private var preselectVideoPackIdsSignal by mutableStateOf<List<String>>(emptyList())
+    private var promptInAppPickerNameSignal by mutableStateOf<String?>(null)
     private var switchQueueIdSignal by mutableStateOf<String?>(null)
     private var isInPipMode by mutableStateOf(false)
     private var currentRoute by mutableStateOf("home")
     private var isAudioTabSelectedInHome by mutableStateOf(false)
     private var hasRequestedAudioPermission by mutableStateOf(false)
 
-    private val notificationPermissionLauncher = registerForActivityResult(
+    private val startupPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        val videoPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_VIDEO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (results[videoPerm] == true) {
+            viewModel.refreshLocalMediaPacksAfterPermissionGrant()
+        }
+        val audioPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (results[audioPerm] == true) {
+            viewModel.rescanAudioLibrary()
+        }
+    }
+
+    private val videoPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
-    ) { /* Best-effort runtime permission on Android 13+ */ }
+    ) { granted ->
+        if (granted) {
+            viewModel.refreshLocalMediaPacksAfterPermissionGrant()
+            Toast.makeText(this, "Video storage access enabled.", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private val audioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
             viewModel.rescanAudioLibrary()
+        }
+    }
+
+    private val vaultDeleteLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        viewModel.setVaultDeletePromptActive(false)
+        if (result.resultCode == RESULT_OK) {
+            Toast.makeText(this, "Original media removed & hidden safely in vault.", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(
+                this,
+                "Saved inside vault, but original file removal was skipped by system.",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    private fun launchVaultMediaStoreDelete(uris: List<Uri>) {
+        if (uris.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        viewModel.setVaultDeletePromptActive(true)
+        runCatching {
+            val pendingIntent = MediaStore.createDeleteRequest(contentResolver, uris)
+            vaultDeleteLauncher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
+        }.onFailure { err ->
+            viewModel.setVaultDeletePromptActive(false)
+            Toast.makeText(this, "Moved to vault (original cleanup: ${err.message})", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val storageDeleteLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        viewModel.rescanAudioLibrary()
+        if (result.resultCode == RESULT_OK) {
+            Toast.makeText(this, "Deleted file from device storage.", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Removed from SUBCOLAB (device file kept).", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun launchStorageMediaStoreDelete(uris: List<Uri>) {
+        if (uris.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        runCatching {
+            val pendingIntent = MediaStore.createDeleteRequest(contentResolver, uris)
+            storageDeleteLauncher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
+        }.onFailure { err ->
+            Toast.makeText(this, "Removed from SUBCOLAB (device cleanup: ${err.message})", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -141,18 +256,27 @@ class MainActivity : ComponentActivity() {
                 darkScrim = android.graphics.Color.TRANSPARENT,
             ),
         )
-        requestNotificationPermissionIfNeeded()
-        handleIncomingIntent(intent)
+        val launchVideoPermFromIntent = intent?.getBooleanExtra(EXTRA_REQUEST_VIDEO_PERMISSION, false) == true
+        runCatching { requestStartupPermissionsIfNeeded(includeVideo = true) }
+        runCatching { handleIncomingIntent(intent, allowPermissionLaunch = !launchVideoPermFromIntent) }
 
         val app = application as SubcolabApp
 
         setContent {
             val settings by viewModel.settings.collectAsState()
+            val keepScreenAwake by viewModel.keepScreenAwake.collectAsState()
             val enginesReady by app.enginesReady.collectAsState()
             val isDarkTheme = isSubcolabDarkTheme(settings.themeMode)
 
             SubcolabTheme(themeMode = settings.themeMode) {
                 val rootView = LocalView.current
+                LaunchedEffect(keepScreenAwake, currentRoute) {
+                    if (keepScreenAwake || currentRoute == "player") {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
                 LaunchedEffect(currentRoute, isAudioTabSelectedInHome) {
                     val onAudioTab = currentRoute == "home" && isAudioTabSelectedInHome
                     SubcolabApp.setAudioTabSelected(onAudioTab)
@@ -186,12 +310,26 @@ class MainActivity : ComponentActivity() {
                         StartupLoadingScreen()
                     } else {
                         val navController = rememberNavController()
+                        val navBackStackEntry by navController.currentBackStackEntryAsState()
+                        val navRoute = navBackStackEntry?.destination?.route ?: "home"
+                        LaunchedEffect(navRoute) {
+                            currentRoute = navRoute
+                        }
+                        val navigateToPlayer: () -> Unit = {
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            if (navController.currentDestination?.route != "player") {
+                                navController.navigate("player") {
+                                    launchSingleTop = true
+                                }
+                            }
+                        }
                         val urlInput by viewModel.urlInput.collectAsState()
                         val selectedLang by viewModel.selectedLang.collectAsState()
                         val selectedLocalVideoUri by viewModel.selectedLocalVideoUri.collectAsState()
                         val selectedLocalVideoName by viewModel.selectedLocalVideoName.collectAsState()
                         val clipDraft by viewModel.clipDraft.collectAsState()
                         val jobState by viewModel.jobState.collectAsState()
+                        val batchSubtitleState by viewModel.batchSubtitleState.collectAsState()
                         val playerJobState by viewModel.playerState.collectAsState()
                         val liveSrtRevision by viewModel.liveSrtRevision.collectAsState()
                         val playerSrtRevision by viewModel.playerSrtRevision.collectAsState()
@@ -200,6 +338,9 @@ class MainActivity : ComponentActivity() {
                         val audioScanStatus by viewModel.audioScanStatus.collectAsState()
                         val trackLyricsStates by viewModel.trackLyricsStates.collectAsState()
                         val libraryPrefs by viewModel.libraryPrefs.collectAsState()
+                        val customModels by viewModel.customModels.collectAsState()
+                        val isVaultUnlocked by viewModel.isVaultUnlocked.collectAsState()
+                        val highlightedVideoPackId by viewModel.highlightedVideoPackId.collectAsState()
                         val geminiRegistry by viewModel.geminiRegistry.collectAsState()
                         val authState by viewModel.authState.collectAsState()
                         val lastCrashText by viewModel.lastCrashText.collectAsState()
@@ -214,12 +355,7 @@ class MainActivity : ComponentActivity() {
                             val queueId = switchQueueIdSignal ?: return@LaunchedEffect
                             switchQueueIdSignal = null
                             if (viewModel.switchToQueuedOffer(this@MainActivity, queueId)) {
-                                if (currentRoute != "player" && navController.currentDestination?.route != "player") {
-                                    currentRoute = "player"
-                                    navController.navigate("player") {
-                                        launchSingleTop = true
-                                    }
-                                }
+                                navigateToPlayer()
                             }
                         }
 
@@ -228,12 +364,7 @@ class MainActivity : ComponentActivity() {
                             if (openPlayerSignal && hasPlayableMedia) {
                                 openPlayerSignal = false
                                 viewModel.onPlayerOpened(this@MainActivity)
-                                if (currentRoute != "player" && navController.currentDestination?.route != "player") {
-                                    currentRoute = "player"
-                                    navController.navigate("player") {
-                                        launchSingleTop = true
-                                    }
-                                }
+                                navigateToPlayer()
                             }
                         }
 
@@ -265,21 +396,17 @@ class MainActivity : ComponentActivity() {
                                 jobState.mode == WorkflowMode.WATCH_NOW &&
                                 hasPlayableMedia &&
                                 jobState.cueCount > 0 &&
-                                currentRoute == "home" &&
+                                navRoute == "home" &&
                                 autoOpenedJobKey != activeKey
                             ) {
                                 autoOpenedJobKey = activeKey
                                 viewModel.onPlayerOpened(this@MainActivity)
-                                currentRoute = "player"
-                                navController.navigate("player") {
-                                    launchSingleTop = true
-                                }
+                                navigateToPlayer()
                             }
                         }
 
                         NavHost(navController = navController, startDestination = "home") {
                             composable("home") {
-                                currentRoute = "home"
                                 HomeScreen(
                                     urlInput = urlInput,
                                     selectedLang = selectedLang,
@@ -318,36 +445,59 @@ class MainActivity : ComponentActivity() {
                                             highPrecisionBeam = highPrecisionBeam,
                                         )
                                     },
-                                    onRunPrevious = viewModel::runPrevious,
-                                    onResumePrevious = viewModel::resumePreviousJob,
                                     onPrepareNewLink = viewModel::prepareNewLink,
                                     onCancelJob = viewModel::cancelCurrentJob,
                                     onCancelAllJobs = viewModel::cancelAllJobs,
                                     onClearCancelledPacks = viewModel::clearCancelledAndErrorPacks,
+                                    onResumeFailedPack = viewModel::resumeFailedPackDownload,
                                     onStopT4Gpu = viewModel::stopT4Gpu,
                                     onOpenPlayer = {
                                         viewModel.onPlayerOpened(this@MainActivity)
-                                        if (currentRoute != "player" && navController.currentDestination?.route != "player") {
-                                            currentRoute = "player"
-                                            navController.navigate("player") { launchSingleTop = true }
-                                        }
+                                        navigateToPlayer()
                                     },
                                     onRedownloadPackVideo = viewModel::redownloadPackVideo,
                                     onRenameSavedPack = viewModel::renameSavedPack,
                                     onRetranslatePackSubtitles = viewModel::retranslatePackSubtitles,
                                     onPlaySavedPack = { packId ->
                                         if (viewModel.openSavedPackInPlayer(packId)) {
-                                            viewModel.onPlayerOpened(this@MainActivity)
-                                            if (currentRoute != "player" && navController.currentDestination?.route != "player") {
-                                                currentRoute = "player"
-                                                navController.navigate("player") { launchSingleTop = true }
+                                            viewModel.dismissReadyPrompt()
+                                            SubcolabForegroundService.cancelReadyNotification(this@MainActivity)
+                                            navigateToPlayer()
+                                        } else if (viewModel.isPackMissingVideoPermission(packId)) {
+                                            requestVideoPermissionIfNeeded()
+                                        } else {
+                                            val target = viewModel.jobState.value.savedPacks.firstOrNull { it.effectiveId == packId }
+                                            if (target?.isLocalVideo == true) {
+                                                promptInAppPickerNameSignal = target.displayName
                                             }
                                         }
                                     },
-                                    onDeleteSavedPack = viewModel::deletePackPermanently,
+                                    onDeleteSavedPack = { packId, alsoDeleteFromDeviceStorage ->
+                                        viewModel.deleteSavedPack(packId, alsoDeleteFromDeviceStorage) { outcome ->
+                                            val pending = outcome.pendingSystemDeleteUris.mapNotNull {
+                                                runCatching { Uri.parse(it) }.getOrNull()
+                                            }
+                                            if (pending.isNotEmpty()) {
+                                                launchStorageMediaStoreDelete(pending)
+                                            } else if (outcome.message.isNotBlank()) {
+                                                Toast.makeText(this@MainActivity, outcome.message, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
+                                    onDeleteAudioTrack = { track, alsoDeleteFromDeviceStorage ->
+                                        viewModel.deleteAudioTrack(track, alsoDeleteFromDeviceStorage) { outcome ->
+                                            val pending = outcome.pendingSystemDeleteUris.mapNotNull {
+                                                runCatching { Uri.parse(it) }.getOrNull()
+                                            }
+                                            if (pending.isNotEmpty()) {
+                                                launchStorageMediaStoreDelete(pending)
+                                            } else if (outcome.message.isNotBlank()) {
+                                                Toast.makeText(this@MainActivity, outcome.message, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
                                     onEnsurePackThumbnail = viewModel::ensurePackThumbnail,
                                     onOpenSettings = {
-                                        currentRoute = "settings"
                                         navController.navigate("settings") { launchSingleTop = true }
                                     },
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
@@ -357,10 +507,7 @@ class MainActivity : ComponentActivity() {
                                     onRemoveQueuedJob = viewModel::removeQueuedJob,
                                     onSwitchToQueuedOffer = { queueId ->
                                         if (viewModel.switchToQueuedOffer(this@MainActivity, queueId)) {
-                                            if (currentRoute != "player" && navController.currentDestination?.route != "player") {
-                                                currentRoute = "player"
-                                                navController.navigate("player") { launchSingleTop = true }
-                                            }
+                                            navigateToPlayer()
                                         }
                                     },
                                     onCancelQueuedOffer = { queueId ->
@@ -422,11 +569,62 @@ class MainActivity : ComponentActivity() {
                                     onRemoveTrackFromPodcasts = viewModel::removeTrackFromPodcasts,
                                     onHideAudioTrack = viewModel::hideAudioTrack,
                                     onEditAudioTrackMetadata = viewModel::editAudioTrackMetadata,
+                                    customModels = customModels,
+                                    isVaultUnlocked = isVaultUnlocked,
+                                    highlightedVideoPackId = highlightedVideoPackId,
+                                    openVideosTabSignal = openVideosTabSignal,
+                                    hasCustomVaultPin = viewModel::hasCustomVaultPin,
+                                    onUnlockVaultWithPin = viewModel::unlockVaultWithPin,
+                                    onSetupVaultPinAndUnlock = viewModel::setupVaultPinAndUnlock,
+                                    onLockVault = viewModel::lockVault,
+                                    onImportLocalVideoToLibrary = { uri, onDone ->
+                                        viewModel.importLocalVideoToLibrary(uri, onDone)
+                                    },
+                                    onExtractAudioFromVideoPack = { packId, onDone ->
+                                        viewModel.extractAudioFromVideoPack(packId, onDone)
+                                    },
+                                    onHideVideoPackToVault = { packId, onDone ->
+                                        viewModel.hideVideoPackToVault(packId) { res ->
+                                            res.onSuccess { outcome ->
+                                                val del = outcome.deleteResult
+                                                if (del is VaultOriginalDeleteResult.NeedsSystemDeletePermission) {
+                                                    launchVaultMediaStoreDelete(del.mediaStoreUris)
+                                                }
+                                            }
+                                            onDone(res)
+                                        }
+                                    },
+                                    onUnhideVideoPackFromVault = { packId, onDone ->
+                                        viewModel.unhideVideoPackFromVault(packId, onDone)
+                                    },
+                                    batchSubtitleState = batchSubtitleState,
+                                    preselectVideoPackIds = preselectVideoPackIdsSignal,
+                                    onConsumePreselectVideoPackIds = { preselectVideoPackIdsSignal = emptyList() },
+                                    promptInAppPickerName = promptInAppPickerNameSignal,
+                                    onConsumePromptInAppPicker = { promptInAppPickerNameSignal = null },
+                                    onRequestVideoPermission = { requestVideoPermissionIfNeeded() },
+                                    onImportMultipleLocalVideosToLibrary = { uris, onDone ->
+                                        viewModel.importMultipleLocalVideosToLibrary(uris, onDone)
+                                    },
+                                    onStartBatchSubtitles = viewModel::startBatchSubtitleJob,
+                                    onRetryFailedBatchSubtitles = viewModel::retryFailedBatchSubtitles,
+                                    onSkipCurrentBatchSubtitleItem = viewModel::skipCurrentBatchSubtitleItem,
+                                    onCancelBatchSubtitles = viewModel::cancelBatchSubtitleJob,
+                                    onDismissBatchSubtitleBanner = viewModel::dismissBatchSubtitleState,
+                                    keepScreenAwake = keepScreenAwake,
+                                    onToggleKeepScreenAwake = {
+                                        viewModel.toggleKeepScreenAwake()
+                                        val nowOn = viewModel.keepScreenAwake.value
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            if (nowOn) "WakeLock ON — Screen will stay awake" else "WakeLock OFF — Normal screen timeout",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    },
                                 )
                             }
 
                             composable("player") {
-                                currentRoute = "player"
                                 PlayerScreen(
                                     jobState = playerJobState,
                                     liveSrtRevision = playerSrtRevision,
@@ -453,15 +651,14 @@ class MainActivity : ComponentActivity() {
                                     onCancelQueuedOffer = { queueId ->
                                         viewModel.cancelQueuedOffer(this@MainActivity, queueId)
                                     },
+                                    globalKeepScreenAwake = keepScreenAwake,
                                     onBack = {
-                                        currentRoute = "home"
                                         navController.popBackStack()
                                     },
                                 )
                             }
 
                             composable("settings") {
-                                currentRoute = "settings"
                                 SettingsScreen(
                                     authState = authState,
                                     settings = settings,
@@ -501,8 +698,24 @@ class MainActivity : ComponentActivity() {
                                     onRestoreQuickTipsAndBanners = viewModel::restoreQuickTipsAndBanners,
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
                                     onCopyAllLogs = viewModel::buildFullLogReport,
+                                    customModels = customModels,
+                                    isVaultUnlocked = isVaultUnlocked,
+                                    hasCustomVaultPin = viewModel::hasCustomVaultPin,
+                                    onUnlockVaultWithPin = viewModel::unlockVaultWithPin,
+                                    onSetupVaultPinAndUnlock = viewModel::setupVaultPinAndUnlock,
+                                    onChangeVaultPin = viewModel::changeVaultPin,
+                                    onLockVault = viewModel::lockVault,
+                                    onSetTranscribeModel = viewModel::setTranscribeModel,
+                                    onSetTranslateModel = viewModel::setTranslateModel,
+                                    onSetAllowCloudFallbackForLocalModels = viewModel::setAllowCloudFallbackForLocalModels,
+                                    onSetStrictUncensoredLocal = viewModel::setStrictUncensoredLocal,
+                                    onResolveHuggingFaceModel = viewModel::resolveHuggingFaceModel,
+                                    onSaveCustomModelRecipe = viewModel::saveCustomModelRecipe,
+                                    onDeleteCustomModelRecipe = viewModel::deleteCustomModelRecipe,
+                                    onClearAllCustomModels = viewModel::clearAllCustomModels,
+                                    onClearCachedColabModels = viewModel::clearCachedColabModels,
+                                    onCheckAndUpdateModels = viewModel::checkAndUpdateAllModels,
                                     onBack = {
-                                        currentRoute = "home"
                                         navController.popBackStack()
                                     },
                                 )
@@ -512,7 +725,7 @@ class MainActivity : ComponentActivity() {
                         // In-app Ready to Watch prompt (Watch Now / Later) when user remained in SUBCOLAB
                         if (jobState.isReadyPromptVisible &&
                             hasPlayableMedia &&
-                            currentRoute != "player"
+                            navRoute != "player"
                         ) {
                             val isStreamingLive = jobState.isLiveStreaming || (jobState.playableChunks.isNotEmpty() && jobState.playableVideoSource == null)
                             AlertDialog(
@@ -547,10 +760,7 @@ class MainActivity : ComponentActivity() {
                                     Button(
                                         onClick = {
                                             viewModel.onPlayerOpened(this@MainActivity)
-                                            if (currentRoute != "player" && navController.currentDestination?.route != "player") {
-                                                currentRoute = "player"
-                                                navController.navigate("player") { launchSingleTop = true }
-                                            }
+                                            navigateToPlayer()
                                         },
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = SubcolabColors.SagePrimary,
@@ -621,7 +831,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleIncomingIntent(intent: Intent?) {
+    private fun handleIncomingIntent(intent: Intent?, allowPermissionLaunch: Boolean = true) {
         if (intent == null) return
         val switchQueueId = intent.getStringExtra(EXTRA_SWITCH_QUEUE_ID)
         if (!switchQueueId.isNullOrBlank()) {
@@ -630,18 +840,60 @@ class MainActivity : ComponentActivity() {
             openPlayerSignal = true
         } else if (intent.getBooleanExtra(EXTRA_OPEN_AUDIO, false)) {
             openAudioTabSignal++
+        } else if (intent.getBooleanExtra(EXTRA_OPEN_VIDEOS, false)) {
+            intent.getStringExtra(EXTRA_HIGHLIGHT_PACK_ID)?.takeIf { it.isNotBlank() }?.let {
+                viewModel.highlightVideoPack(it)
+            }
+            intent.getStringArrayListExtra(EXTRA_PRESELECT_PACK_IDS)?.takeIf { it.isNotEmpty() }?.let { ids ->
+                preselectVideoPackIdsSignal = ids.toList()
+            }
+            intent.getStringExtra(EXTRA_PROMPT_IN_APP_PICKER_NAME)?.takeIf { it.isNotBlank() }?.let { name ->
+                promptInAppPickerNameSignal = name
+            }
+            if (allowPermissionLaunch && intent.getBooleanExtra(EXTRA_REQUEST_VIDEO_PERMISSION, false)) {
+                requestVideoPermissionIfNeeded()
+            }
+            openVideosTabSignal++
         }
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
+    private fun requestStartupPermissionsIfNeeded(includeVideo: Boolean = true) {
+        val missing = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                missing += Manifest.permission.POST_NOTIFICATIONS
             }
+            if (includeVideo &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                missing += Manifest.permission.READ_MEDIA_VIDEO
+            }
+        } else if (includeVideo) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                missing += Manifest.permission.READ_EXTERNAL_STORAGE
+            }
+        }
+        if (missing.isNotEmpty()) {
+            startupPermissionsLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    private fun requestVideoPermissionIfNeeded() {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_VIDEO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        val granted = ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            videoPermissionLauncher.launch(perm)
+        } else {
+            viewModel.refreshLocalMediaPacksAfterPermissionGrant()
         }
     }
 

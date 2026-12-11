@@ -250,6 +250,76 @@ object MediaStoreSaver {
         }
     }
 
+    fun saveMovieFile(
+        context: Context,
+        sourceFile: File,
+        targetFileName: String,
+        mimeType: String = "video/mp4",
+        subfolder: String = "",
+        overwriteExisting: Boolean = false,
+    ): SavedMediaResult? {
+        if (!sourceFile.exists() || sourceFile.length() == 0L) return null
+        val cleanSub = cleanSubfolder(subfolder)
+        val moviesRoot = "Movies/$ROOT_FOLDER_NAME"
+        val relPath = if (cleanSub.isBlank()) moviesRoot else "$moviesRoot/$cleanSub"
+        val displayPath = if (cleanSub.isBlank()) {
+            "Movies/$ROOT_FOLDER_NAME/$targetFileName"
+        } else {
+            "Movies/$ROOT_FOLDER_NAME/$cleanSub/$targetFileName"
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val finalFileName = if (overwriteExisting) {
+                targetFileName
+            } else {
+                findAvailableMediaStoreFileName(resolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, relPath, targetFileName)
+            }
+            val finalDisplay = if (cleanSub.isBlank()) {
+                "Movies/$ROOT_FOLDER_NAME/$finalFileName"
+            } else {
+                "Movies/$ROOT_FOLDER_NAME/$cleanSub/$finalFileName"
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, finalFileName)
+                put(MediaStore.Video.Media.MIME_TYPE, mimeType.ifBlank { "video/mp4" })
+                put(MediaStore.Video.Media.RELATIVE_PATH, relPath)
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    sourceFile.inputStream().use { input ->
+                        input.copyTo(out, bufferSize = 64 * 1024)
+                    }
+                } ?: throw IllegalStateException("Failed to open Movies output stream for $finalFileName")
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                }
+                resolver.update(uri, doneValues, null, null)
+                SavedMediaResult(finalDisplay, uri.toString())
+            } catch (t: Throwable) {
+                resolver.delete(uri, null, null)
+                throw t
+            }
+        } else {
+            val baseDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                ROOT_FOLDER_NAME,
+            )
+            val targetDir = if (cleanSub.isNotBlank()) File(baseDir, cleanSub) else baseDir
+            targetDir.mkdirs()
+            val out = if (overwriteExisting) File(targetDir, targetFileName) else resolveUniqueLegacyFile(targetDir, targetFileName)
+            sourceFile.copyTo(out, overwrite = true)
+            MediaScannerConnection.scanFile(context, arrayOf(out.absolutePath), arrayOf(mimeType.ifBlank { "video/mp4" }), null)
+            val finalDisplay = if (cleanSub.isBlank()) {
+                "Movies/$ROOT_FOLDER_NAME/${out.name}"
+            } else {
+                "Movies/$ROOT_FOLDER_NAME/$cleanSub/${out.name}"
+            }
+            SavedMediaResult(finalDisplay, Uri.fromFile(out).toString())
+        }
+    }
+
     fun saveAudioFile(
         context: Context,
         sourceFile: File,
@@ -541,22 +611,132 @@ object MediaStoreSaver {
         }
     }
 
+    data class DeviceDeleteAttempt(
+        val deletedImmediately: Boolean,
+        val pendingMediaStoreUri: Uri? = null,
+    )
+
     fun deleteSavedEntry(context: Context, uriString: String?, displayPath: String? = null) {
+        deleteEntryWithResult(context = context, uriString = uriString, displayPath = displayPath, filePath = null)
+    }
+
+    fun deleteEntryWithResult(
+        context: Context,
+        uriString: String?,
+        displayPath: String? = null,
+        filePath: String? = null,
+    ): DeviceDeleteAttempt {
+        var deletedAny = false
+        var pendingMediaStore: Uri? = null
+
+        if (!filePath.isNullOrBlank()) {
+            val f = File(filePath)
+            if (f.exists() && runCatching { f.delete() }.getOrDefault(false)) {
+                deletedAny = true
+                runCatching { MediaScannerConnection.scanFile(context, arrayOf(f.absolutePath), null, null) }
+            }
+        }
+
         if (!uriString.isNullOrBlank()) {
-            runCatching {
-                val uri = Uri.parse(uriString)
-                when (uri.scheme) {
-                    "content" -> context.contentResolver.delete(uri, null, null)
-                    "file" -> uri.path?.let { File(it).delete() }
-                    else -> Unit
+            val uri = runCatching { Uri.parse(uriString) }.getOrNull()
+            when (uri?.scheme?.lowercase()) {
+                "file" -> {
+                    val f = uri.path?.let { File(it) }
+                    if (f != null && f.exists() && runCatching { f.delete() }.getOrDefault(false)) {
+                        deletedAny = true
+                        runCatching { MediaScannerConnection.scanFile(context, arrayOf(f.absolutePath), null, null) }
+                    }
+                }
+                "content" -> {
+                    val isDoc = runCatching { DocumentsContract.isDocumentUri(context, uri) }.getOrDefault(false)
+                    val deletedDirect = if (isDoc) {
+                        runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false) ||
+                            runCatching { context.contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)
+                    } else {
+                        runCatching { context.contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)
+                    }
+                    if (deletedDirect) {
+                        deletedAny = true
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        uri.authority.equals("media", ignoreCase = true)
+                    ) {
+                        val stillExists = runCatching {
+                            context.contentResolver.query(
+                                uri,
+                                arrayOf(MediaStore.MediaColumns._ID),
+                                null,
+                                null,
+                                null,
+                            )?.use { it.count > 0 } ?: false
+                        }.getOrDefault(false)
+                        if (stillExists) {
+                            pendingMediaStore = uri
+                        }
+                    }
                 }
             }
         }
+
         if (!displayPath.isNullOrBlank() && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             runCatching {
-                resolveLegacyPublicFile(displayPath)?.takeIf { it.exists() }?.delete()
+                resolveLegacyPublicFile(displayPath)?.takeIf { it.exists() }?.let { legacyFile ->
+                    if (legacyFile.delete()) {
+                        deletedAny = true
+                        MediaScannerConnection.scanFile(context, arrayOf(legacyFile.absolutePath), null, null)
+                    }
+                }
             }
         }
+
+        return DeviceDeleteAttempt(
+            deletedImmediately = deletedAny,
+            pendingMediaStoreUri = pendingMediaStore,
+        )
+    }
+
+    fun listDownloadsSubfolderEntries(context: Context, subfolder: String): List<Pair<Uri, String>> {
+        val cleanSub = cleanSubfolder(subfolder)
+        if (cleanSub.isBlank()) return emptyList()
+        val results = mutableListOf<Pair<Uri, String>>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relPath = resolveRelativePath(cleanSub)
+            runCatching {
+                context.contentResolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME),
+                    "${MediaStore.Downloads.RELATIVE_PATH} = ? OR ${MediaStore.Downloads.RELATIVE_PATH} = ?",
+                    arrayOf(relPath, "$relPath/"),
+                    null,
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+                    val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads.DISPLAY_NAME)
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(idCol)
+                        val name = cursor.getString(nameCol).orEmpty()
+                        if (name.isNotBlank()) {
+                            val itemUri = android.content.ContentUris.withAppendedId(
+                                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                id,
+                            )
+                            results.add(itemUri to name)
+                        }
+                    }
+                }
+            }
+        } else {
+            runCatching {
+                val dir = File(
+                    File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), ROOT_FOLDER_NAME),
+                    cleanSub,
+                )
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.length() > 0L) {
+                        results.add(Uri.fromFile(f) to f.name)
+                    }
+                }
+            }
+        }
+        return results
     }
 
     fun deleteSubfolderIfEmpty(subfolder: String) {
