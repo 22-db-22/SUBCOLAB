@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="subcolab_colab_auth_encrypted.xml" />
+        <exclude domain="sharedpref" path="subcolab_gemini_encrypted.xml" />
+        <exclude domain="sharedpref" path="subcolab_vault_pin_encrypted.xml" />
+        <exclude domain="file" path=".subcolab_vault" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="subcolab_colab_auth_encrypted.xml" />
+        <exclude domain="sharedpref" path="subcolab_gemini_encrypted.xml" />
+        <exclude domain="sharedpref" path="subcolab_vault_pin_encrypted.xml" />
+        <exclude domain="file" path=".subcolab_vault" />
+    </device-transfer>
+</data-extraction-rules>

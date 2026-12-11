@@ -2,8 +2,7 @@ package com.subcolab.android.vault
 
 import android.content.Context
 import android.util.Base64
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
+import com.subcolab.android.data.SafeEncryptedPrefs
 import com.subcolab.android.util.AppLogger
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -67,33 +66,16 @@ class VaultPinStore(private val context: Context) {
         private const val KEY_PIN_SALT = "vault_pin_salt_b64"
     }
 
-    private val prefs by lazy {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context,
-            PREFS_NAME,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }
-
     fun hasCustomPin(): Boolean {
-        return runCatching {
-            val h = prefs.getString(KEY_PIN_HASH, null)
-            val s = prefs.getString(KEY_PIN_SALT, null)
-            !h.isNullOrBlank() && !s.isNullOrBlank()
-        }.getOrDefault(false)
+        val (h, s) = SafeEncryptedPrefs.readStringPair(context, PREFS_NAME, KEY_PIN_HASH, KEY_PIN_SALT)
+        return !h.isNullOrBlank() && !s.isNullOrBlank()
     }
 
     fun verifyPin(inputPin: String): Boolean {
         val trimmed = inputPin.trim()
         if (trimmed.isEmpty()) return false
         val record = runCatching {
-            val hStr = prefs.getString(KEY_PIN_HASH, null)
-            val sStr = prefs.getString(KEY_PIN_SALT, null)
+            val (hStr, sStr) = SafeEncryptedPrefs.readStringPair(context, PREFS_NAME, KEY_PIN_HASH, KEY_PIN_SALT)
             if (hStr.isNullOrBlank() || sStr.isNullOrBlank()) {
                 null to null
             } else {
@@ -116,11 +98,14 @@ class VaultPinStore(private val context: Context) {
         return runCatching {
             val salt = VaultPinCrypto.generateSaltBytes()
             val hash = VaultPinCrypto.hashPinWithSalt(trimmed, salt)
-            prefs.edit()
-                .putString(KEY_PIN_SALT, Base64.encodeToString(salt, Base64.NO_WRAP))
-                .putString(KEY_PIN_HASH, Base64.encodeToString(hash, Base64.NO_WRAP))
-                .apply()
-            true
+            SafeEncryptedPrefs.putStringPair(
+                context = context,
+                prefsName = PREFS_NAME,
+                firstKey = KEY_PIN_SALT,
+                firstValue = Base64.encodeToString(salt, Base64.NO_WRAP),
+                secondKey = KEY_PIN_HASH,
+                secondValue = Base64.encodeToString(hash, Base64.NO_WRAP),
+            )
         }.onFailure { err ->
             AppLogger.e(TAG, "Failed storing encrypted vault PIN", err)
         }.getOrDefault(false)

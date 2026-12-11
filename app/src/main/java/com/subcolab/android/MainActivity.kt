@@ -217,8 +217,8 @@ class MainActivity : ComponentActivity() {
                 darkScrim = android.graphics.Color.TRANSPARENT,
             ),
         )
-        requestNotificationPermissionIfNeeded()
-        handleIncomingIntent(intent)
+        runCatching { requestNotificationPermissionIfNeeded() }
+        runCatching { handleIncomingIntent(intent) }
 
         val app = application as SubcolabApp
 

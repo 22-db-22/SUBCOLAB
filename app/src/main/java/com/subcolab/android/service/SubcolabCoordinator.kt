@@ -2801,7 +2801,7 @@ class SubcolabCoordinator(
                 ?.let { File(it) }
         val isAppPrivateCopy = localFile != null &&
             runCatching { localFile.canonicalPath.startsWith(sharedRoot) }.getOrDefault(false)
-        if (isAppPrivateCopy && localFile != null && localFile.exists()) {
+        if (isAppPrivateCopy && localFile.exists()) {
             runCatching { localFile.delete() }
         }
 
@@ -3563,14 +3563,13 @@ class SubcolabCoordinator(
         oldPack: SavedPack?,
         isBatch: Boolean,
     ): SavedSubtitleBundle {
-        val isVaulted = oldPack?.isHiddenInVault == true
         val origCount = mgr.origCueCount()
         val rawOrigLang = mgr.detectedOrigLang
             ?.lowercase()
             ?.takeIf { it.isNotBlank() && it != "auto" && it != "en" }
             ?: if (origCount > 0) "orig" else null
 
-        if (isVaulted && oldPack != null) {
+        if (oldPack != null && oldPack.isHiddenInVault) {
             // Strict Vault confinement: NEVER write vaulted subtitles to MediaStore or public Downloads!
             val vaultId = oldPack.vaultId?.takeIf { it.isNotBlank() } ?: packId
             val vDir = hiddenVaultManager.vaultItemDir(vaultId)

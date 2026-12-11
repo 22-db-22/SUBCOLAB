@@ -133,7 +133,9 @@ class SubcolabApp : Application() {
             override fun onActivityDestroyed(activity: Activity) = Unit
         })
 
-        createNotificationChannels()
+        runCatching { createNotificationChannels() }.onFailure { err ->
+            AppLogger.w(TAG, "Notification channel setup skipped: ${err.message}")
+        }
 
         settingsRepository = SettingsRepository(this)
         privateStateStore = AppPrivateStateStore(this)
