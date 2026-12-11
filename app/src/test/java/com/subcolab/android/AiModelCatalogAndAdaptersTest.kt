@@ -367,4 +367,39 @@ class AiModelCatalogAndAdaptersTest {
         assertTrue(nemoModel.asrOnlyRequiresTranslator)
         assertEquals("float32", nemoModel.torchDtype)
     }
+
+    @Test
+    fun `SettingsRepository normalizeAppSettings resets deprecated models safely and honors WhisperJAV unlock`() {
+        val defaultNormalized = com.subcolab.android.data.SettingsRepository.normalizeAppSettings(AppSettings())
+        assertEquals(AiModelCatalog.DEFAULT_ASR_ID, defaultNormalized.transcribeModelId)
+        assertEquals(AiModelCatalog.DEFAULT_TRANSLATE_ID, defaultNormalized.translateModelId)
+        assertEquals("large-v3", defaultNormalized.modelId)
+
+        val deprecatedMigrated = com.subcolab.android.data.SettingsRepository.normalizeAppSettings(
+            AppSettings(
+                transcribeModelId = "teamuniva/qwen3_asr_1.7b_ko",
+                translateModelId = "cyberagent/cat-translate-3.3b",
+                whisperJavVersion = "v1.10.03",
+            ),
+        )
+        assertEquals(AiModelCatalog.DEFAULT_ASR_ID, deprecatedMigrated.transcribeModelId)
+        assertEquals(AiModelCatalog.DEFAULT_TRANSLATE_ID, deprecatedMigrated.translateModelId)
+        assertEquals("1.10.03", deprecatedMigrated.whisperJavVersion)
+
+        val lockedWjav = com.subcolab.android.data.SettingsRepository.normalizeAppSettings(
+            AppSettings(
+                transcribeModelId = AiModelCatalog.WHISPER_JAV_ID,
+                whisperJavUnlocked = false,
+            ),
+        )
+        assertEquals(AiModelCatalog.DEFAULT_ASR_ID, lockedWjav.transcribeModelId)
+
+        val unlockedWjav = com.subcolab.android.data.SettingsRepository.normalizeAppSettings(
+            AppSettings(
+                transcribeModelId = AiModelCatalog.WHISPER_JAV_ID,
+                whisperJavUnlocked = true,
+            ),
+        )
+        assertEquals(AiModelCatalog.WHISPER_JAV_ID, unlockedWjav.transcribeModelId)
+    }
 }
