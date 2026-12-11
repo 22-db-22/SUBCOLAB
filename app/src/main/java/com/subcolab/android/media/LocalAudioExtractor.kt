@@ -2,6 +2,7 @@ package com.subcolab.android.media
 
 import android.content.Context
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -12,8 +13,13 @@ import android.webkit.MimeTypeMap
 import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.util.AppLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -136,7 +142,12 @@ object LocalAudioExtractor {
         )
     }
 
-    fun stageUriToPrivateMediaFile(context: Context, uri: Uri, destDir: File): File {
+    fun stageUriToPrivateMediaFile(
+        context: Context,
+        uri: Uri,
+        destDir: File,
+        defaultExt: String = "m4a",
+    ): File {
         destDir.mkdirs()
         AppPrivateStateStore.ensureNomedia(destDir)
         val rawName = resolveDisplayName(context, uri)
@@ -145,7 +156,7 @@ object LocalAudioExtractor {
             rawName.substring(dotIdx + 1).all { it.isLetterOrDigit() }
         val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
         val fallbackExt = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.lowercase()
-            ?.takeIf { it.isNotBlank() } ?: "m4a"
+            ?.takeIf { it.isNotBlank() } ?: defaultExt
         val rawBase = if (hasValidExt) rawName.substring(0, dotIdx) else rawName
         val ext = if (hasValidExt) rawName.substring(dotIdx + 1).lowercase() else fallbackExt
         val safeBase = rawBase.trim()
@@ -153,7 +164,7 @@ object LocalAudioExtractor {
             .replace(Regex("\\s+"), " ")
             .trim('.', '_', ' ')
             .take(80)
-            .ifBlank { "Shared_Audio" }
+            .ifBlank { if (defaultExt == "mp4") "Shared_Video" else "Shared_Audio" }
         val shortHash = MessageDigest.getInstance("SHA-256")
             .digest(uri.toString().toByteArray(Charsets.UTF_8))
             .take(4)
@@ -164,7 +175,14 @@ object LocalAudioExtractor {
         }
         val partFile = File(destDir, ".staging_${UUID.randomUUID().toString().take(8)}.tmp")
         try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
+            val stream = runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()
+                ?: runCatching {
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.createInputStream()
+                }.getOrNull()
+                ?: uri.path?.takeIf { uri.scheme.equals("file", ignoreCase = true) }?.let { path ->
+                    runCatching { File(path).takeIf { it.exists() && it.isFile }?.inputStream() }.getOrNull()
+                }
+            stream?.use { input ->
                 partFile.outputStream().use { out ->
                     input.copyTo(out, bufferSize = 64 * 1024)
                 }
@@ -393,12 +411,22 @@ object LocalAudioExtractor {
         val slug = buildTitleSlug(displayName)
         onStatus("Inspecting audio track in $displayName...")
 
+        // Direct file:// URIs on readable storage can pass straight into libffmpeg without copying
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val filePath = uri.path.orEmpty()
+            val directFile = if (filePath.isNotBlank()) File(filePath) else null
+            if (directFile != null && directFile.exists() && directFile.isFile && directFile.length() > 0L) {
+                val extracted = extractAudioFromFile(context, directFile, workDir)
+                return ExtractedLocalAudio(extracted, displayName, slug)
+            }
+        }
+
         val fastMuxed = try {
             tryFastMuxFromUri(context, uri, workDir)
         } catch (ce: CancellationException) {
             throw ce
         } catch (err: Throwable) {
-            AppLogger.w(TAG, "Fast MediaMuxer audio copy failed (will try ffmpeg fallback)", err)
+            AppLogger.w(TAG, "Fast MediaMuxer audio copy failed (will try zero-copy fallback)", err)
             null
         }
 
@@ -445,65 +473,316 @@ object LocalAudioExtractor {
             fastMuxed.delete()
         }
 
+        // Zero-copy Path B: in-place MediaExtractor + MediaCodec PCM->AAC transcode directly from URI
         currentCoroutineContext().ensureActive()
-        onStatus("Compressing audio track for fast upload...")
-        val tempVideo = File(workDir, "subcolab_local_src.bin")
-        val ffmpegOut = File(workDir, "subcolab_local_audio.m4a")
-        var producedFinalAudio: File? = null
-        try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                tempVideo.outputStream().use { output ->
-                    input.copyTo(output, bufferSize = 64 * 1024)
-                }
-            } ?: throw IllegalStateException("Cannot read selected video file.")
-
-            currentCoroutineContext().ensureActive()
-            val ffmpegOk = try {
-                val code = StreamExtractor.runFfmpegCancellable(
+        onStatus("Extracting speech audio in-place...")
+        val codecAudio = try {
+            tryTranscodeAudioInPlaceFromUri(context, uri, workDir)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            AppLogger.w(TAG, "In-place MediaCodec audio transcode failed (trying ffmpeg pipe): ${err.message}")
+            null
+        }
+        if (codecAudio != null && codecAudio.exists() && codecAudio.length() > 0L && isAudioOnlyMediaFile(codecAudio)) {
+            if (codecAudio.length() <= MAX_FAST_MUX_BYTES) {
+                AppLogger.i(TAG, "Extracted in-place MediaCodec audio (${codecAudio.length() / 1024} KB)")
+                return ExtractedLocalAudio(codecAudio, displayName, slug)
+            }
+            val compactOut = File(workDir, "subcolab_local_audio_compact.m4a")
+            val shrunk = runCatching {
+                StreamExtractor.runFfmpegCancellable(
                     context,
                     listOf(
                         "-nostdin", "-y",
-                        "-err_detect", "ignore_err",
-                        "-i", tempVideo.absolutePath,
+                        "-i", codecAudio.absolutePath,
                         "-vn", "-sn", "-dn",
-                        "-af", "aresample=async=1:first_pts=0",
                         "-ac", "1", "-ar", "16000",
                         "-c:a", "aac", "-b:a", "24k",
-                        ffmpegOut.absolutePath,
+                        compactOut.absolutePath,
                     ),
-                )
-                code == 0 && ffmpegOut.exists() && ffmpegOut.length() > 0L
-            } catch (ce: CancellationException) {
-                runCatching { ffmpegOut.delete() }
-                throw ce
-            } catch (_: Throwable) {
-                false
+                ) == 0 && compactOut.exists() && compactOut.length() > 0L && isAudioOnlyMediaFile(compactOut)
+            }.getOrDefault(false)
+            if (shrunk) {
+                codecAudio.delete()
+                return ExtractedLocalAudio(compactOut, displayName, slug)
             }
-            if (ffmpegOk && isAudioOnlyMediaFile(ffmpegOut)) {
-                runCatching { tempVideo.delete() }
-                producedFinalAudio = ffmpegOut
-                AppLogger.i(TAG, "Extracted compressed mono AAC via libffmpeg.so (${ffmpegOut.length() / 1024} KB)")
-                return ExtractedLocalAudio(ffmpegOut, displayName, slug)
+            compactOut.delete()
+            if (codecAudio.length() <= 45L * 1024L * 1024L) {
+                return ExtractedLocalAudio(codecAudio, displayName, slug)
             }
-            runCatching { ffmpegOut.delete() }
+            codecAudio.delete()
+        } else {
+            codecAudio?.delete()
+        }
 
-            currentCoroutineContext().ensureActive()
-            val secondMux = runCatching { tryFastMuxFromUri(context, uri, workDir) }.getOrNull()
-            if (secondMux != null &&
-                secondMux.exists() &&
-                secondMux.length() in 1L..(45L * 1024L * 1024L) &&
-                isAudioOnlyMediaFile(secondMux)
-            ) {
-                runCatching { tempVideo.delete() }
-                producedFinalAudio = secondMux
-                return ExtractedLocalAudio(secondMux, displayName, slug)
+        // Zero-copy Path C: stream input bytes over stdin pipe:0 into libffmpeg.so (no video written to disk)
+        currentCoroutineContext().ensureActive()
+        onStatus("Streaming audio extraction in-place...")
+        val pipedAudio = tryStreamFfmpegFromUriPipe(context, uri, workDir)
+        if (pipedAudio != null && pipedAudio.exists() && pipedAudio.length() > 0L && isAudioOnlyMediaFile(pipedAudio)) {
+            AppLogger.i(TAG, "Extracted compressed mono AAC via zero-copy ffmpeg pipe (${pipedAudio.length() / 1024} KB)")
+            return ExtractedLocalAudio(pipedAudio, displayName, slug)
+        }
+        pipedAudio?.delete()
+
+        throw IllegalStateException(
+            "Could not extract audio track from $displayName in place. Ensure video storage permission is granted or pick the file via SUBCOLAB's in-app picker.",
+        )
+    }
+
+    private suspend fun tryStreamFfmpegFromUriPipe(
+        context: Context,
+        uri: Uri,
+        workDir: File,
+    ): File? = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
+        val outFile = File(workDir, "subcolab_local_audio.m4a")
+        if (outFile.exists()) outFile.delete()
+        val proc = try {
+            StreamExtractor.startFfmpegProcess(
+                context,
+                listOf(
+                    "-y",
+                    "-err_detect", "ignore_err",
+                    "-i", "pipe:0",
+                    "-vn", "-sn", "-dn",
+                    "-af", "aresample=async=1:first_pts=0",
+                    "-ac", "1", "-ar", "16000",
+                    "-c:a", "aac", "-b:a", "24k",
+                    outFile.absolutePath,
+                ),
+            )
+        } catch (t: Throwable) {
+            AppLogger.w(TAG, "Failed to start pipe ffmpeg process: ${t.message}")
+            return@withContext null
+        }
+
+        val job = currentCoroutineContext()[Job]
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { proc.destroyForcibly() }
             }
-            runCatching { secondMux?.delete() }
-            throw IllegalStateException("Could not extract audio track from $displayName (raw video upload blocked).")
+        }
+        try {
+            val pipeSucceeded = coroutineScope {
+                val writerJob = launch(Dispatchers.IO) {
+                    runCatching {
+                        val input = context.contentResolver.openInputStream(uri)
+                            ?: context.contentResolver.openAssetFileDescriptor(uri, "r")?.createInputStream()
+                        input?.use { src ->
+                            proc.outputStream.use { stdin ->
+                                src.copyTo(stdin, bufferSize = 64 * 1024)
+                                stdin.flush()
+                            }
+                        } ?: run {
+                            runCatching { proc.outputStream.close() }
+                        }
+                    }.onFailure {
+                        runCatching { proc.outputStream.close() }
+                    }
+                }
+                val logDrain = launch(Dispatchers.IO) {
+                    runCatching { proc.inputStream.bufferedReader().readText() }
+                }
+                val code = proc.waitFor()
+                writerJob.join()
+                logDrain.join()
+                currentCoroutineContext().ensureActive()
+                code == 0 && outFile.exists() && outFile.length() > 0L
+            }
+            if (!pipeSucceeded) {
+                runCatching { outFile.delete() }
+            }
+            outFile.takeIf { pipeSucceeded && it.exists() && it.length() > 0L }
+        } catch (ce: CancellationException) {
+            runCatching { outFile.delete() }
+            throw ce
+        } catch (_: Throwable) {
+            runCatching { outFile.delete() }
+            null
         } finally {
-            runCatching { tempVideo.delete() }
-            if (producedFinalAudio == null) {
-                runCatching { ffmpegOut.delete() }
+            cancelHandle?.dispose()
+            if (proc.isAlive) {
+                runCatching { proc.destroyForcibly() }
+            }
+        }
+    }
+
+    private suspend fun tryTranscodeAudioInPlaceFromUri(
+        context: Context,
+        uri: Uri,
+        workDir: File,
+    ): File? = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
+        val outFile = File(workDir, "subcolab_local_audio.m4a")
+        if (outFile.exists()) outFile.delete()
+
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        var encoder: MediaCodec? = null
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        var success = false
+
+        try {
+            extractor.setDataSource(context, uri, null)
+            var audioTrackIdx = -1
+            var inFormat: MediaFormat? = null
+            var inMime = ""
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val m = fmt.getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
+                if (m.startsWith("audio/")) {
+                    audioTrackIdx = i
+                    inFormat = fmt
+                    inMime = m
+                    break
+                }
+            }
+            if (audioTrackIdx < 0 || inFormat == null) return@withContext null
+            extractor.selectTrack(audioTrackIdx)
+
+            val inSampleRate = runCatching { inFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(44100)
+                .coerceIn(8000, 48000)
+            val inChannels = runCatching { inFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(1)
+                .coerceIn(1, 2)
+
+            decoder = MediaCodec.createDecoderByType(inMime)
+            decoder.configure(inFormat, null, null, 0)
+            decoder.start()
+
+            val encFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, inSampleRate, inChannels).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 48_000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
+            }
+            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            encoder.start()
+
+            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var muxTrackIdx = -1
+            val decInfo = MediaCodec.BufferInfo()
+            val encInfo = MediaCodec.BufferInfo()
+
+            var extractorDone = false
+            var decoderDone = false
+            var encoderDone = false
+            val pcmQueue = ArrayDeque<Pair<ByteArray, Long>>()
+
+            while (!encoderDone) {
+                currentCoroutineContext().ensureActive()
+
+                if (!extractorDone) {
+                    val inIdx = decoder.dequeueInputBuffer(5_000L)
+                    if (inIdx >= 0) {
+                        val buf = decoder.getInputBuffer(inIdx)
+                        val sampleSize = if (buf != null) extractor.readSampleData(buf, 0) else -1
+                        if (sampleSize < 0) {
+                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            extractorDone = true
+                        } else {
+                            val pts = extractor.sampleTime.coerceAtLeast(0L)
+                            decoder.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                if (!decoderDone) {
+                    val outIdx = decoder.dequeueOutputBuffer(decInfo, 5_000L)
+                    if (outIdx >= 0) {
+                        val outBuf = decoder.getOutputBuffer(outIdx)
+                        if (outBuf != null && decInfo.size > 0) {
+                            val chunk = ByteArray(decInfo.size)
+                            outBuf.position(decInfo.offset)
+                            outBuf.limit(decInfo.offset + decInfo.size)
+                            outBuf.get(chunk)
+                            pcmQueue.addLast(chunk to decInfo.presentationTimeUs.coerceAtLeast(0L))
+                        }
+                        val eos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        decoder.releaseOutputBuffer(outIdx, false)
+                        if (eos) decoderDone = true
+                    }
+                }
+
+                while (pcmQueue.isNotEmpty() || decoderDone) {
+                    val encInIdx = encoder.dequeueInputBuffer(5_000L)
+                    if (encInIdx < 0) break
+                    val encBuf = encoder.getInputBuffer(encInIdx) ?: break
+                    encBuf.clear()
+                    if (pcmQueue.isNotEmpty()) {
+                        val (bytes, pts) = pcmQueue.first()
+                        val capacity = encBuf.remaining()
+                        if (bytes.size <= capacity) {
+                            pcmQueue.removeFirst()
+                            encBuf.put(bytes)
+                            encoder.queueInputBuffer(encInIdx, 0, bytes.size, pts, 0)
+                        } else {
+                            val slice = bytes.copyOfRange(0, capacity)
+                            val rem = bytes.copyOfRange(capacity, bytes.size)
+                            pcmQueue.removeFirst()
+                            pcmQueue.addFirst(rem to pts)
+                            encBuf.put(slice)
+                            encoder.queueInputBuffer(encInIdx, 0, slice.size, pts, 0)
+                        }
+                    } else if (decoderDone) {
+                        encoder.queueInputBuffer(encInIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        break
+                    }
+                }
+
+                var drain = true
+                while (drain) {
+                    val encOutIdx = encoder.dequeueOutputBuffer(encInfo, 5_000L)
+                    when {
+                        encOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            if (!muxerStarted) {
+                                muxTrackIdx = muxer.addTrack(encoder.outputFormat)
+                                muxer.start()
+                                muxerStarted = true
+                            }
+                        }
+                        encOutIdx >= 0 -> {
+                            val outBuf = encoder.getOutputBuffer(encOutIdx)
+                            if (outBuf != null && encInfo.size > 0 &&
+                                (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
+                                muxerStarted && muxTrackIdx >= 0
+                            ) {
+                                outBuf.position(encInfo.offset)
+                                outBuf.limit(encInfo.offset + encInfo.size)
+                                muxer.writeSampleData(muxTrackIdx, outBuf, encInfo)
+                            }
+                            val eos = (encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            encoder.releaseOutputBuffer(encOutIdx, false)
+                            if (eos) {
+                                encoderDone = true
+                                drain = false
+                            }
+                        }
+                        else -> drain = false
+                    }
+                }
+            }
+            success = muxerStarted && outFile.exists() && outFile.length() > 0L
+            outFile.takeIf { success }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
+            runCatching { encoder?.stop() }
+            runCatching { encoder?.release() }
+            if (muxerStarted) {
+                runCatching { muxer?.stop() }
+            }
+            runCatching { muxer?.release() }
+            runCatching { extractor.release() }
+            if (!success) {
+                runCatching { outFile.delete() }
             }
         }
     }

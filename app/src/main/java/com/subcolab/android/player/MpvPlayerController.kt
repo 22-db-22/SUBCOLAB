@@ -675,45 +675,26 @@ class MpvPlayerController(private val context: Context) {
         _uiState.update { it.copy(isFileLoaded = false, error = null) }
 
         if (videoSource.startsWith("content://")) {
+            val parsedUri = Uri.parse(videoSource)
             val pfd = runCatching {
-                context.contentResolver.openFileDescriptor(Uri.parse(videoSource), "r")
+                context.contentResolver.openFileDescriptor(parsedUri, "r")
+            }.getOrNull() ?: runCatching {
+                context.contentResolver.openAssetFileDescriptor(parsedUri, "r")?.parcelFileDescriptor
             }.getOrNull()
 
-            if (pfd != null && pfd.statSize > 0L) {
+            if (pfd != null) {
                 activePfd = pfd
                 val fdTarget = "fd://${pfd.fd}"
                 loadedPlaybackTarget = fdTarget
-                AppLogger.i(TAG, "Opening seekable content URI via $fdTarget (size=${pfd.statSize})")
+                AppLogger.i(TAG, "Opening content URI in-place via $fdTarget (size=${pfd.statSize})")
                 loadTargetInMpvLocked(fdTarget)
             } else {
-                runCatching { pfd?.close() }
-                AppLogger.i(TAG, "Staging streamed content URI to cacheDir before opening in libmpv...")
-                ioScope.launch {
-                    val staged = File(context.cacheDir, "subcolab_local_play.mp4")
-                    val stagedOk = runCatching {
-                        context.contentResolver.openInputStream(Uri.parse(videoSource))?.use { input ->
-                            staged.outputStream().use { out ->
-                                input.copyTo(out, bufferSize = 64 * 1024)
-                            }
-                        }
-                        staged.exists() && staged.length() > 0L
-                    }.getOrDefault(false)
-
-                    synchronized(mpvLock) {
-                        if (!isCreated || activeController !== this@MpvPlayerController) return@synchronized
-                        if (loadedVideoSource != videoSource) return@synchronized
-                        if (!stagedOk) {
-                            _uiState.update {
-                                it.copy(
-                                    isFileLoaded = false,
-                                    error = "Cannot read selected device video.",
-                                )
-                            }
-                            return@synchronized
-                        }
-                        loadedPlaybackTarget = staged.absolutePath
-                        loadTargetInMpvLocked(staged.absolutePath)
-                    }
+                AppLogger.w(TAG, "Cannot open content URI in-place for playback: ${videoSource.take(80)}")
+                _uiState.update {
+                    it.copy(
+                        isFileLoaded = false,
+                        error = "Cannot read this video in place. Grant video storage permission or pick the file via SUBCOLAB's in-app picker.",
+                    )
                 }
             }
         } else {

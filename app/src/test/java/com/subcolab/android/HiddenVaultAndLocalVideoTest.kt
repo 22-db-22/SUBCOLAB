@@ -157,4 +157,81 @@ class HiddenVaultAndLocalVideoTest {
             )
         }
     }
+
+    @Test
+    fun `SubcolabCoordinator resolveZeroCopyLocalVideoPolicy enforces zero-copy in-place resolution`() {
+        // MediaStore content:// URI with storage permission stays in place
+        assertEquals(
+            com.subcolab.android.service.ZeroCopyLocalVideoResolution.KEEP_MEDIASTORE_IN_PLACE,
+            com.subcolab.android.service.SubcolabCoordinator.resolveZeroCopyLocalVideoPolicy(
+                uriScheme = "content",
+                uriAuthority = "media",
+                persistOk = false,
+                hasCanonicalMediaStoreUri = true,
+                hasVideoPermission = true,
+            ),
+        )
+        // MediaStore content:// URI without READ_MEDIA_VIDEO requests permission rather than copying
+        assertEquals(
+            com.subcolab.android.service.ZeroCopyLocalVideoResolution.KEEP_NEEDS_VIDEO_PERMISSION,
+            com.subcolab.android.service.SubcolabCoordinator.resolveZeroCopyLocalVideoPolicy(
+                uriScheme = "content",
+                uriAuthority = "media",
+                persistOk = false,
+                hasCanonicalMediaStoreUri = true,
+                hasVideoPermission = false,
+            ),
+        )
+        // Persisted DocumentsUI URI from in-app picker stays in place with zero copy
+        assertEquals(
+            com.subcolab.android.service.ZeroCopyLocalVideoResolution.KEEP_PERSISTED_URI,
+            com.subcolab.android.service.SubcolabCoordinator.resolveZeroCopyLocalVideoPolicy(
+                uriScheme = "content",
+                uriAuthority = "com.android.externalstorage.documents",
+                persistOk = true,
+                hasCanonicalMediaStoreUri = false,
+                hasVideoPermission = false,
+            ),
+        )
+        // Blocked temporary third-party provider (e.g. Drive / WhatsApp / PhotoPicker without canonical MediaStore URI) prompts in-app picker
+        assertEquals(
+            com.subcolab.android.service.ZeroCopyLocalVideoResolution.REQUIRE_IN_APP_PICKER,
+            com.subcolab.android.service.SubcolabCoordinator.resolveZeroCopyLocalVideoPolicy(
+                uriScheme = "content",
+                uriAuthority = "com.google.android.apps.docs.storage",
+                persistOk = false,
+                hasCanonicalMediaStoreUri = false,
+                hasVideoPermission = true,
+            ),
+        )
+        assertTrue(
+            com.subcolab.android.service.SubcolabCoordinator.isBlockedThirdPartyProviderAuthority("com.whatsapp.provider.media"),
+        )
+        assertTrue(
+            com.subcolab.android.service.SubcolabCoordinator.isBlockedThirdPartyProviderAuthority("com.android.providers.media.photopicker"),
+        )
+        // External file:// URI stays in place and never copies
+        assertEquals(
+            com.subcolab.android.service.ZeroCopyLocalVideoResolution.KEEP_MEDIASTORE_IN_PLACE,
+            com.subcolab.android.service.SubcolabCoordinator.resolveZeroCopyLocalVideoPolicy(
+                uriScheme = "file",
+                uriAuthority = null,
+                persistOk = false,
+                hasCanonicalMediaStoreUri = false,
+                hasVideoPermission = true,
+                isInsideAppPrivateStorage = false,
+            ),
+        )
+        assertEquals(
+            com.subcolab.android.service.ZeroCopyLocalVideoResolution.KEEP_NEEDS_VIDEO_PERMISSION,
+            com.subcolab.android.service.SubcolabCoordinator.resolveZeroCopyLocalVideoPolicy(
+                uriScheme = "file",
+                uriAuthority = null,
+                persistOk = false,
+                hasCanonicalMediaStoreUri = false,
+                hasVideoPermission = false,
+                isInsideAppPrivateStorage = false,
+            ),
+        )
+    }
 }

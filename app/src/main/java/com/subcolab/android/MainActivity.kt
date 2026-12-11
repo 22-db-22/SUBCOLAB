@@ -96,6 +96,8 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_HIGHLIGHT_PACK_ID = "com.subcolab.android.extra.HIGHLIGHT_PACK_ID"
         const val EXTRA_PRESELECT_PACK_IDS = "com.subcolab.android.extra.PRESELECT_PACK_IDS"
         const val EXTRA_SWITCH_QUEUE_ID = "com.subcolab.android.extra.SWITCH_QUEUE_ID"
+        const val EXTRA_REQUEST_VIDEO_PERMISSION = "com.subcolab.android.extra.REQUEST_VIDEO_PERMISSION"
+        const val EXTRA_PROMPT_IN_APP_PICKER_NAME = "com.subcolab.android.extra.PROMPT_IN_APP_PICKER_NAME"
 
         fun createOpenPlayerIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
@@ -115,6 +117,8 @@ class MainActivity : ComponentActivity() {
             context: Context,
             highlightPackId: String? = null,
             preselectPackIds: List<String> = emptyList(),
+            requestVideoPermission: Boolean = false,
+            promptInAppPickerName: String? = null,
         ): Intent {
             return Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -124,6 +128,12 @@ class MainActivity : ComponentActivity() {
                 }
                 if (preselectPackIds.isNotEmpty()) {
                     putStringArrayListExtra(EXTRA_PRESELECT_PACK_IDS, ArrayList(preselectPackIds))
+                }
+                if (requestVideoPermission) {
+                    putExtra(EXTRA_REQUEST_VIDEO_PERMISSION, true)
+                }
+                if (!promptInAppPickerName.isNullOrBlank()) {
+                    putExtra(EXTRA_PROMPT_IN_APP_PICKER_NAME, promptInAppPickerName)
                 }
             }
         }
@@ -141,15 +151,42 @@ class MainActivity : ComponentActivity() {
     private var openAudioTabSignal by mutableIntStateOf(0)
     private var openVideosTabSignal by mutableIntStateOf(0)
     private var preselectVideoPackIdsSignal by mutableStateOf<List<String>>(emptyList())
+    private var promptInAppPickerNameSignal by mutableStateOf<String?>(null)
     private var switchQueueIdSignal by mutableStateOf<String?>(null)
     private var isInPipMode by mutableStateOf(false)
     private var currentRoute by mutableStateOf("home")
     private var isAudioTabSelectedInHome by mutableStateOf(false)
     private var hasRequestedAudioPermission by mutableStateOf(false)
 
-    private val notificationPermissionLauncher = registerForActivityResult(
+    private val startupPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        val videoPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_VIDEO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (results[videoPerm] == true) {
+            viewModel.refreshLocalMediaPacksAfterPermissionGrant()
+        }
+        val audioPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (results[audioPerm] == true) {
+            viewModel.rescanAudioLibrary()
+        }
+    }
+
+    private val videoPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
-    ) { /* Best-effort runtime permission on Android 13+ */ }
+    ) { granted ->
+        if (granted) {
+            viewModel.refreshLocalMediaPacksAfterPermissionGrant()
+            Toast.makeText(this, "Video storage access enabled.", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private val audioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -219,8 +256,9 @@ class MainActivity : ComponentActivity() {
                 darkScrim = android.graphics.Color.TRANSPARENT,
             ),
         )
-        runCatching { requestNotificationPermissionIfNeeded() }
-        runCatching { handleIncomingIntent(intent) }
+        val launchVideoPermFromIntent = intent?.getBooleanExtra(EXTRA_REQUEST_VIDEO_PERMISSION, false) == true
+        runCatching { requestStartupPermissionsIfNeeded(includeVideo = true) }
+        runCatching { handleIncomingIntent(intent, allowPermissionLaunch = !launchVideoPermFromIntent) }
 
         val app = application as SubcolabApp
 
@@ -425,6 +463,13 @@ class MainActivity : ComponentActivity() {
                                             viewModel.dismissReadyPrompt()
                                             SubcolabForegroundService.cancelReadyNotification(this@MainActivity)
                                             navigateToPlayer()
+                                        } else if (viewModel.isPackMissingVideoPermission(packId)) {
+                                            requestVideoPermissionIfNeeded()
+                                        } else {
+                                            val target = viewModel.jobState.value.savedPacks.firstOrNull { it.effectiveId == packId }
+                                            if (target?.isLocalVideo == true) {
+                                                promptInAppPickerNameSignal = target.displayName
+                                            }
                                         }
                                     },
                                     onDeleteSavedPack = { packId, alsoDeleteFromDeviceStorage ->
@@ -555,6 +600,9 @@ class MainActivity : ComponentActivity() {
                                     batchSubtitleState = batchSubtitleState,
                                     preselectVideoPackIds = preselectVideoPackIdsSignal,
                                     onConsumePreselectVideoPackIds = { preselectVideoPackIdsSignal = emptyList() },
+                                    promptInAppPickerName = promptInAppPickerNameSignal,
+                                    onConsumePromptInAppPicker = { promptInAppPickerNameSignal = null },
+                                    onRequestVideoPermission = { requestVideoPermissionIfNeeded() },
                                     onImportMultipleLocalVideosToLibrary = { uris, onDone ->
                                         viewModel.importMultipleLocalVideosToLibrary(uris, onDone)
                                     },
@@ -783,7 +831,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleIncomingIntent(intent: Intent?) {
+    private fun handleIncomingIntent(intent: Intent?, allowPermissionLaunch: Boolean = true) {
         if (intent == null) return
         val switchQueueId = intent.getStringExtra(EXTRA_SWITCH_QUEUE_ID)
         if (!switchQueueId.isNullOrBlank()) {
@@ -799,19 +847,53 @@ class MainActivity : ComponentActivity() {
             intent.getStringArrayListExtra(EXTRA_PRESELECT_PACK_IDS)?.takeIf { it.isNotEmpty() }?.let { ids ->
                 preselectVideoPackIdsSignal = ids.toList()
             }
+            intent.getStringExtra(EXTRA_PROMPT_IN_APP_PICKER_NAME)?.takeIf { it.isNotBlank() }?.let { name ->
+                promptInAppPickerNameSignal = name
+            }
+            if (allowPermissionLaunch && intent.getBooleanExtra(EXTRA_REQUEST_VIDEO_PERMISSION, false)) {
+                requestVideoPermissionIfNeeded()
+            }
             openVideosTabSignal++
         }
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
+    private fun requestStartupPermissionsIfNeeded(includeVideo: Boolean = true) {
+        val missing = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                missing += Manifest.permission.POST_NOTIFICATIONS
             }
+            if (includeVideo &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                missing += Manifest.permission.READ_MEDIA_VIDEO
+            }
+        } else if (includeVideo) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                missing += Manifest.permission.READ_EXTERNAL_STORAGE
+            }
+        }
+        if (missing.isNotEmpty()) {
+            startupPermissionsLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    private fun requestVideoPermissionIfNeeded() {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_VIDEO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        val granted = ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            videoPermissionLauncher.launch(perm)
+        } else {
+            viewModel.refreshLocalMediaPacksAfterPermissionGrant()
         }
     }
 

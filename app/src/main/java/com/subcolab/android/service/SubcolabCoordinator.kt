@@ -1,11 +1,17 @@
 package com.subcolab.android.service
 
+import android.Manifest
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import com.subcolab.android.MainActivity
 import com.subcolab.android.SubcolabApp
 import com.subcolab.android.colab.ColabClient
@@ -93,6 +99,29 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+enum class ZeroCopyLocalVideoResolution {
+    KEEP_PERSISTED_URI,
+    KEEP_MEDIASTORE_IN_PLACE,
+    KEEP_NEEDS_VIDEO_PERMISSION,
+    REQUIRE_IN_APP_PICKER,
+}
+
+sealed interface LocalVideoImportResult {
+    data class Imported(
+        val pack: SavedPack,
+        val needsVideoPermission: Boolean = false,
+    ) : LocalVideoImportResult
+
+    data class NeedsInAppPicker(
+        val displayName: String,
+        val reason: String,
+    ) : LocalVideoImportResult
+
+    data class Failed(
+        val reason: String,
+    ) : LocalVideoImportResult
+}
+
 /**
  * Central orchestrator shared between MainActivity / SharePromptActivity / ViewModel
  * and SubcolabForegroundService.
@@ -112,6 +141,62 @@ class SubcolabCoordinator(
 ) {
     companion object {
         private const val TAG = "SubcolabCoord"
+
+        fun hasVideoStoragePermission(context: Context): Boolean {
+            val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Manifest.permission.READ_MEDIA_VIDEO
+            } else {
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            }
+            return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+        }
+
+        fun isBlockedThirdPartyProviderAuthority(uriAuthority: String?): Boolean {
+            val auth = uriAuthority?.trim()?.lowercase().orEmpty()
+            if (auth.isBlank()) return false
+            return auth.contains("drive") ||
+                auth.contains("docs") ||
+                auth.contains("messenger") ||
+                auth.contains("facebook") ||
+                auth.contains("whatsapp") ||
+                auth.contains("telegram") ||
+                auth.contains("mms") ||
+                auth.contains("photopicker") ||
+                auth.contains("photos")
+        }
+
+        fun resolveZeroCopyLocalVideoPolicy(
+            uriScheme: String?,
+            uriAuthority: String?,
+            persistOk: Boolean,
+            hasCanonicalMediaStoreUri: Boolean,
+            hasVideoPermission: Boolean,
+            isInsideAppPrivateStorage: Boolean = false,
+        ): ZeroCopyLocalVideoResolution {
+            val scheme = uriScheme?.trim()?.lowercase().orEmpty()
+            if (scheme == "file") {
+                return if (isInsideAppPrivateStorage || hasVideoPermission || hasCanonicalMediaStoreUri) {
+                    ZeroCopyLocalVideoResolution.KEEP_MEDIASTORE_IN_PLACE
+                } else {
+                    ZeroCopyLocalVideoResolution.KEEP_NEEDS_VIDEO_PERMISSION
+                }
+            }
+            if (scheme != "content") {
+                return ZeroCopyLocalVideoResolution.REQUIRE_IN_APP_PICKER
+            }
+            val auth = uriAuthority?.trim()?.lowercase().orEmpty()
+            if (hasCanonicalMediaStoreUri || auth == "media") {
+                return if (hasVideoPermission) {
+                    ZeroCopyLocalVideoResolution.KEEP_MEDIASTORE_IN_PLACE
+                } else {
+                    ZeroCopyLocalVideoResolution.KEEP_NEEDS_VIDEO_PERMISSION
+                }
+            }
+            if (persistOk) {
+                return ZeroCopyLocalVideoResolution.KEEP_PERSISTED_URI
+            }
+            return ZeroCopyLocalVideoResolution.REQUIRE_IN_APP_PICKER
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -487,46 +572,143 @@ class SubcolabCoordinator(
         }.getOrNull()
     }
 
+    private fun resolveCanonicalMediaStoreUri(uri: Uri): Uri? {
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        val auth = uri.authority?.lowercase().orEmpty()
+        if (scheme == "content" && auth == "media") {
+            return uri
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && scheme == "content") {
+            val mapped = runCatching { MediaStore.getMediaUri(appContext, uri) }.getOrNull()
+            if (mapped != null && mapped.authority?.equals("media", ignoreCase = true) == true) {
+                return mapped
+            }
+        }
+        if (!hasVideoStoragePermission(appContext)) {
+            return null
+        }
+        if (scheme == "file") {
+            val filePath = uri.path?.takeIf { it.isNotBlank() } ?: return null
+            val canonicalPath = runCatching { File(filePath).canonicalPath }.getOrDefault(filePath)
+            runCatching {
+                appContext.contentResolver.query(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Video.Media._ID),
+                    "${MediaStore.Video.Media.DATA} = ?",
+                    arrayOf(canonicalPath),
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val id = cursor.getLong(0)
+                        if (id > 0L) {
+                            return ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+                        }
+                    }
+                }
+            }
+            return null
+        }
+        if (scheme == "content") {
+            var displayName: String? = null
+            var sizeBytes = -1L
+            runCatching {
+                appContext.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0) displayName = cursor.getString(nameIdx)?.trim()
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) sizeBytes = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+            val cleanName = displayName?.takeIf { it.isNotBlank() } ?: return null
+            if (sizeBytes <= 0L) return null
+            runCatching {
+                appContext.contentResolver.query(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Video.Media._ID),
+                    "${MediaStore.Video.Media.DISPLAY_NAME} = ? AND ${MediaStore.Video.Media.SIZE} = ?",
+                    arrayOf(cleanName, sizeBytes.toString()),
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val id = cursor.getLong(0)
+                        if (id > 0L) {
+                            return ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     /**
-     * Imports a local or externally opened video directly into SUBCOLAB's Videos tab library
-     * without forcing translation or subtitle generation.
+     * Registers a local or externally opened video in SUBCOLAB's Videos tab strictly IN PLACE
+     * without ever copying or moving the video file (only Vault hide moves a video).
      */
-    fun importLocalVideoToLibrary(uri: Uri): SavedPack? {
+    fun importLocalVideoToLibraryWithResult(uri: Uri): LocalVideoImportResult {
         return runCatching {
-            val persistOk = runCatching {
+            val takeOk = runCatching {
                 appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 true
             }.getOrDefault(false)
+            val hasPersistedPermission = runCatching {
+                appContext.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+            }.getOrDefault(false)
+            val persistOk = takeOk || hasPersistedPermission
 
-            val uriStr = uri.toString()
-            val authority = uri.authority?.lowercase().orEmpty()
-            val isMediaStore = authority == "media"
-            val looksTransient = authority.contains("drive") ||
-                authority.contains("messenger") ||
-                authority.contains("facebook") ||
-                authority.contains("whatsapp") ||
-                authority.contains("telegram") ||
-                authority.contains("mms") ||
-                (!persistOk && !isMediaStore && uri.scheme.equals("content", ignoreCase = true))
+            val hasVideoPerm = hasVideoStoragePermission(appContext)
+            val canonicalMediaUri = resolveCanonicalMediaStoreUri(uri)
+            val targetUri = canonicalMediaUri ?: uri
+            val targetUriStr = targetUri.toString()
+            val originalUriStr = uri.toString()
 
-            var stagedFile: File? = null
-            if (looksTransient || !isVideoSourcePlayable(uriStr)) {
-                stagedFile = runCatching {
-                    LocalAudioExtractor.stageUriToPrivateMediaFile(
-                        context = appContext,
-                        uri = uri,
-                        destDir = privateStateStore.sharedMediaDir,
-                    )
-                }.getOrNull()
-            }
+            val insidePrivateDir = targetUri.scheme.equals("file", ignoreCase = true) &&
+                targetUri.path?.let { path ->
+                    runCatching {
+                        File(path).canonicalPath.startsWith(appContext.filesDir.canonicalPath)
+                    }.getOrDefault(false)
+                } == true
 
-            val probeUri = stagedFile?.let { Uri.fromFile(it) } ?: uri
-            val probe = LocalAudioExtractor.inspectLocalMediaUri(appContext, probeUri)
+            val policy = resolveZeroCopyLocalVideoPolicy(
+                uriScheme = targetUri.scheme,
+                uriAuthority = targetUri.authority,
+                persistOk = persistOk,
+                hasCanonicalMediaStoreUri = canonicalMediaUri != null,
+                hasVideoPermission = hasVideoPerm,
+                isInsideAppPrivateStorage = insidePrivateDir,
+            )
+
+            // Probe metadata & tiny JPEG card thumbnail using the currently active URI grant (never copies the video)
+            val probe = LocalAudioExtractor.inspectLocalMediaUri(appContext, uri)
             val slug = LocalAudioExtractor.buildTitleSlug(probe.displayName)
 
-            val canonicalKey = stagedFile?.absolutePath ?: uriStr
+            if (policy == ZeroCopyLocalVideoResolution.REQUIRE_IN_APP_PICKER) {
+                AppLogger.i(
+                    TAG,
+                    "External video requires in-app picker for zero-copy permanent access: " +
+                        "name=${probe.displayName} uri=$originalUriStr",
+                )
+                return LocalVideoImportResult.NeedsInAppPicker(
+                    displayName = probe.displayName,
+                    reason = "External app only granted temporary access. Pick '${probe.displayName}' using SUBCOLAB's in-app picker to keep it in place without copying.",
+                )
+            }
+
+            val needsPermission = policy == ZeroCopyLocalVideoResolution.KEEP_NEEDS_VIDEO_PERMISSION
+            if (!needsPermission && !isVideoSourcePlayable(targetUriStr) && !isVideoSourcePlayable(originalUriStr)) {
+                return LocalVideoImportResult.Failed("Selected video file could not be read in place.")
+            }
+
             val digestHex = MessageDigest.getInstance("SHA-256")
-                .digest(canonicalKey.toByteArray(Charsets.UTF_8))
+                .digest(targetUriStr.toByteArray(Charsets.UTF_8))
                 .take(5)
                 .joinToString("") { "%02x".format(it) }
             val packId = "loc_$digestHex"
@@ -534,42 +716,49 @@ class SubcolabCoordinator(
             val existing = _state.value.savedPacks.firstOrNull {
                 !it.isHiddenInVault && (
                     it.effectiveId == packId ||
-                        (it.isLocalVideo && (it.sourceUrl == uriStr || it.mp4UriString == uriStr ||
-                            (stagedFile != null && it.internalVideoPath == stagedFile.absolutePath)))
+                        (it.isLocalVideo && (
+                            it.sourceUrl == targetUriStr ||
+                                it.mp4UriString == targetUriStr ||
+                                it.sourceUrl == originalUriStr ||
+                                it.mp4UriString == originalUriStr ||
+                                it.originalPublicUri == originalUriStr ||
+                                (!it.originalDisplayName.isNullOrBlank() &&
+                                    it.originalDisplayName == probe.displayName &&
+                                    !isVideoSourcePlayable(it.mp4UriString ?: it.sourceUrl))
+                            ))
                     )
             }
             val finalPackId = existing?.effectiveId ?: packId
-            val resolvedUri = if (stagedFile != null && !persistOk) {
-                Uri.fromFile(stagedFile).toString()
-            } else {
-                uriStr
-            }
+            val probeThumbSource = if (isVideoSourcePlayable(originalUriStr)) originalUriStr else targetUriStr
 
             val thumbPath = ThumbnailHelper.resolveOrCreateThumbnail(
                 context = appContext,
                 packId = finalPackId,
                 storedPath = existing?.thumbnailPath,
                 thumbnailUrl = null,
-                sourceUrl = resolvedUri,
-                mp4UriString = resolvedUri.takeIf { it.startsWith("content://") },
-                internalVideoPath = stagedFile?.absolutePath ?: existing?.internalVideoPath,
+                sourceUrl = probeThumbSource,
+                isLocalVideo = true,
+                mp4UriString = probeThumbSource.takeIf { it.startsWith("content://") },
+                internalVideoPath = null,
             )
 
+            val resolvedContentUri = targetUriStr.takeIf { it.startsWith("content://") }
             val pack = (existing ?: SavedPack(
                 id = finalPackId,
                 titleSlug = slug,
                 folderName = MediaStoreSaver.buildShortFolderName(slug),
-                sourceUrl = resolvedUri,
+                sourceUrl = targetUriStr,
                 sourceLang = settingsRepo.settings.value.defaultSourceLang.ifBlank { "auto" },
                 isLocalVideo = true,
                 createdAtMs = System.currentTimeMillis(),
             )).copy(
                 titleSlug = existing?.titleSlug?.takeIf { it.isNotBlank() } ?: slug,
+                sourceUrl = targetUriStr,
                 isLocalVideo = true,
-                mp4UriString = resolvedUri.takeIf { it.startsWith("content://") } ?: existing?.mp4UriString,
-                internalVideoPath = stagedFile?.absolutePath ?: existing?.internalVideoPath,
+                mp4UriString = resolvedContentUri,
+                internalVideoPath = null,
                 mp4DisplayPath = existing?.mp4DisplayPath ?: probe.displayName,
-                originalPublicUri = uriStr,
+                originalPublicUri = targetUriStr,
                 originalDisplayName = probe.displayName,
                 originalMimeType = probe.mimeType,
                 durationMs = if (probe.durationMs > 0L) probe.durationMs else (existing?.durationMs ?: 0L),
@@ -581,12 +770,21 @@ class SubcolabCoordinator(
             )
             upsertSavedPack(pack)
             persistSession()
-            AppLogger.i(TAG, "Imported local video directly into Videos tab: ${pack.displayName} (id=${pack.effectiveId})")
-            pack
+            AppLogger.i(
+                TAG,
+                "Registered local video IN-PLACE (zero copy): ${pack.displayName} " +
+                    "(id=${pack.effectiveId}, policy=$policy, canonical=${canonicalMediaUri != null})",
+            )
+            LocalVideoImportResult.Imported(pack = pack, needsVideoPermission = needsPermission)
         }.onFailure { err ->
-            AppLogger.w(TAG, "importLocalVideoToLibrary failed: ${err.message}", err)
-        }.getOrNull()
+            AppLogger.w(TAG, "importLocalVideoToLibraryWithResult failed: ${err.message}", err)
+        }.getOrElse { err ->
+            LocalVideoImportResult.Failed(err.message ?: "Could not open local video.")
+        }
     }
+
+    fun importLocalVideoToLibrary(uri: Uri): SavedPack? =
+        (importLocalVideoToLibraryWithResult(uri) as? LocalVideoImportResult.Imported)?.pack
 
     fun importMultipleLocalVideosToLibrary(uris: List<Uri>): List<SavedPack> {
         if (uris.isEmpty()) return emptyList()
@@ -2403,6 +2601,32 @@ class SubcolabCoordinator(
         }
     }
 
+    fun isPackMissingVideoPermission(packId: String): Boolean {
+        val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: return false
+        if (!pack.isLocalVideo || pack.isHiddenInVault) return false
+        if (hasVideoStoragePermission(appContext)) return false
+        val hasReadable = pack.mp4UriString?.let { isVideoSourcePlayable(it) } == true ||
+            isVideoSourcePlayable(pack.sourceUrl)
+        return !hasReadable
+    }
+
+    fun refreshLocalMediaPacksAfterPermissionGrant() {
+        val localPacks = _state.value.savedPacks.filter { it.isLocalVideo && !it.isHiddenInVault }
+        localPacks.forEach { pack ->
+            if (pack.thumbnailPath.isNullOrBlank()) {
+                ensurePackThumbnail(pack.effectiveId)
+            }
+        }
+        mutateState { cur ->
+            if (cur.phase == JobPhase.ERROR &&
+                (cur.statusMessage.contains("permission", ignoreCase = true) ||
+                    cur.statusMessage.contains("missing from storage", ignoreCase = true))
+            ) {
+                cur.copy(phase = JobPhase.IDLE, statusMessage = "Ready", errorMessage = null)
+            } else cur
+        }
+    }
+
     fun openSavedPackInPlayer(packId: String): Boolean {
         val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: return false
         if (pack.isHiddenInVault && !hiddenVaultManager.isVaultUnlocked.value) {
@@ -2423,11 +2647,19 @@ class SubcolabCoordinator(
 
         val mediaSrc = videoSrc ?: audioSrc
         if (mediaSrc == null) {
+            val missingPerm = pack.isLocalVideo && !hasVideoStoragePermission(appContext)
             mutateState {
                 it.copy(
                     phase = JobPhase.ERROR,
-                    statusMessage = "Media file missing from storage",
-                    errorMessage = "Tap Video or Audio on this pack to re-download it in the background.",
+                    statusMessage = if (missingPerm) "Video permission required" else "Media file missing from storage",
+                    errorMessage = when {
+                        missingPerm ->
+                            "Allow video storage permission so SUBCOLAB can read '${pack.displayName}' in place without copying."
+                        pack.isLocalVideo ->
+                            "Cannot read '${pack.displayName}' in place. Pick it once via SUBCOLAB's in-app picker without copying."
+                        else ->
+                            "Tap Video or Audio on this pack to re-download it in the background."
+                    },
                     bannerEventId = newBannerEventId(),
                 )
             }
@@ -6798,10 +7030,14 @@ class SubcolabCoordinator(
             }
 
             if (pack.isLocalVideo && (tempAudioFile == null || !tempAudioFile.exists() || tempAudioFile.length() <= 0L)) {
-                throw IllegalStateException(
-                    "Could not read local video or extract an audio track for '${pack.displayName}'. " +
-                        "Please re-select the video file and try again.",
-                )
+                val msg = if (!hasVideoStoragePermission(appContext)) {
+                    "Video storage permission is required to read '${pack.displayName}' in place without copying. " +
+                        "Please allow video access or pick the file via SUBCOLAB's in-app picker."
+                } else {
+                    "Could not read '${pack.displayName}' in place. " +
+                        "Please pick the video via SUBCOLAB's in-app picker without copying."
+                }
+                throw IllegalStateException(msg)
             }
 
             assertJobCurrent(jobToken)

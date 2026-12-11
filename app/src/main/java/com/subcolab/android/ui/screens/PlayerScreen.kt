@@ -56,6 +56,8 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.StayCurrentLandscape
+import androidx.compose.material.icons.filled.StayCurrentPortrait
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -158,6 +160,7 @@ fun PlayerScreen(
     var showSubSettingsPanel by remember { mutableStateOf(false) }
     var isRetrying by remember { mutableStateOf(false) }
     var isFullscreen by remember { mutableStateOf(true) }
+    var isLandscapeMode by remember { mutableStateOf(true) }
     var isScrubbing by remember { mutableStateOf(false) }
     var isHorizontalScrubbing by remember { mutableStateOf(false) }
     var scrubOriginSec by remember { mutableDoubleStateOf(0.0) }
@@ -170,20 +173,25 @@ fun PlayerScreen(
     var gestureHudIsBrightness by remember { mutableStateOf(true) }
     var doubleTapFeedbackLabel by remember { mutableStateOf<String?>(null) }
 
+    val latestIsLandscapeMode by rememberUpdatedState(isLandscapeMode)
     val latestPositionSec by rememberUpdatedState(playerState.positionSec)
     val latestDurationSec by rememberUpdatedState(
         maxOf(playerState.durationSec, jobState.totalDurationSec, 0.0),
     )
 
-    // Always keep video playback in horizontal (landscape) orientation; fullscreen toggles system bars only
-    LaunchedEffect(isFullscreen, isInPictureInPicture) {
+    // Open directly in horizontal landscape; user can toggle vertical <-> horizontal anytime
+    LaunchedEffect(isLandscapeMode, isFullscreen, isInPictureInPicture) {
         val window = activity?.window ?: return@LaunchedEffect
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val insetsController = WindowCompat.getInsetsController(window, view)
         insetsController.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         if (!isInPictureInPicture) {
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            activity.requestedOrientation = if (isLandscapeMode) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            }
         }
         if (isFullscreen && !isInPictureInPicture) {
             insetsController.hide(WindowInsetsCompat.Type.systemBars())
@@ -397,9 +405,9 @@ fun PlayerScreen(
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             val w = if (width > 0) width else holder.surfaceFrame.width()
                             val h = if (height > 0) height else holder.surfaceFrame.height()
-                            // Wait briefly for landscape rotation (w > h) before initializing VO
+                            // In landscape mode wait briefly for w >= h before initializing VO
                             // so libmpv never tears/recreates GL textures during portrait -> landscape transition.
-                            if (w > 0 && h > 0 && w >= h) {
+                            if (w > 0 && h > 0 && (w >= h || !latestIsLandscapeMode)) {
                                 attachNowIfValid(holder, w, h)
                             } else {
                                 val fallback = Runnable {
@@ -418,7 +426,7 @@ fun PlayerScreen(
                             width: Int,
                             height: Int,
                         ) {
-                            if (width > 0 && height > 0 && width >= height && deferredAttachRunnable != null) {
+                            if (width > 0 && height > 0 && (width >= height || !latestIsLandscapeMode) && deferredAttachRunnable != null) {
                                 attachNowIfValid(holder, width, height)
                             } else {
                                 controller.updateSurfaceSize(width, height)
@@ -1058,14 +1066,38 @@ fun PlayerScreen(
                             fontSize = 12.sp,
                         )
                     }
-                    IconButton(onClick = { showSubSettingsPanel = !showSubSettingsPanel }) {
+                    IconButton(
+                        onClick = { showSubSettingsPanel = !showSubSettingsPanel },
+                        modifier = Modifier.size(40.dp),
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Tune,
                             contentDescription = "Subtitle Timing & Style",
                             tint = if (showSubSettingsPanel) SubcolabColors.CinemaSubtitleYellow else Color.White,
                         )
                     }
-                    IconButton(onClick = onEnterPip) {
+                    IconButton(
+                        onClick = { isLandscapeMode = !isLandscapeMode },
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (isLandscapeMode) {
+                                Icons.Default.StayCurrentPortrait
+                            } else {
+                                Icons.Default.StayCurrentLandscape
+                            },
+                            contentDescription = if (isLandscapeMode) {
+                                "Switch to Vertical"
+                            } else {
+                                "Switch to Horizontal"
+                            },
+                            tint = Color.White,
+                        )
+                    }
+                    IconButton(
+                        onClick = onEnterPip,
+                        modifier = Modifier.size(40.dp),
+                    ) {
                         Icon(
                             imageVector = Icons.Default.PictureInPictureAlt,
                             contentDescription = "Picture in Picture",
@@ -1074,6 +1106,7 @@ fun PlayerScreen(
                     }
                     IconButton(
                         onClick = { isFullscreen = !isFullscreen },
+                        modifier = Modifier.size(40.dp),
                     ) {
                         Icon(
                             imageVector = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,

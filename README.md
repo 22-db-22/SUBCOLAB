@@ -4,7 +4,7 @@
 
 **Real-time English subtitles, fast media downloads, private video vault, and music/podcast playback on Android — without browser tabs or Termux**
 
-Powered by optional **Google AI Studio (Gemini API)** + modular **Google Colab T4 GPU** AI models (`Faster-Whisper`, `WhisperJAV`, `Haas-ja`, `Qwen3-ASR`, `CAT-Translate`, `Hy-MT3`, `Sugoi 14B`, plus custom Hugging Face & GitHub models) + embedded **`libmpv`** & **`yt-dlp` / `aria2c`**
+Powered by optional **Google AI Studio (Gemini API)** + modular **Google Colab T4 GPU** AI models (**Systran Faster-Whisper Large-v3**, **Large-v3-Turbo**, plus custom Hugging Face & GitHub models you add for Colab) + embedded **`libmpv`** & **`yt-dlp` / `aria2c`**
 
 [![Download APK](https://img.shields.io/badge/Download-SUBCOLAB%20v2.0-E11D48?style=for-the-badge&logo=android&logoColor=white)](https://github.com/22-db-22/SUBCOLAB/releases)
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(arm64)-2563EB?style=for-the-badge)](https://github.com/22-db-22/SUBCOLAB/releases)
@@ -34,7 +34,7 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 | Source | Platforms & Formats | Highlights |
 | :--- | :--- | :--- |
 | **Social & Community Apps** | **Instagram** (Reels & posts), **Reddit**, **TikTok**, **Facebook Watch** | Share directly via **Share → SUBCOLAB**; automatic redirect unwrapping & phone-network relay |
-| **Offline & Local Media** | Device & Drive `.mp4`, `.mkv`, `.webm`, `.mov`, `.mp3`, `.opus`, `.flac`, `.m4a` | Open local videos straight into **Videos** for playback & subtitle generation, or import audio straight into **Audio** |
+| **Offline & Local Media** | Device `.mp4`, `.mkv`, `.webm`, `.mov`, `.mp3`, `.opus`, `.flac`, `.m4a` | Open local videos straight into **Videos** in-place (zero copying!) for playback & subtitle generation, or import audio straight into **Audio** |
 | **Long-Form & Regional Video** | **Dailymotion**, **Bilibili**, **Vimeo**, **Twitch** VODs, **NicoNico**, **VK**, **Kick**, **Rumble**, and 1,500+ extractors | Adaptive `15s–60s` chunking, **Turbo Multi-Stream (`aria2c`)**, and **Auto-Resume** recovery |
 | **Optional Caption Fallbacks** | **YouTube** (`watch`, `shorts`, `live`, playlists), **X (Twitter)** | Handy fallback when creator captions or built-in auto-translate are missing, disabled, or inaccurate |
 
@@ -42,10 +42,11 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 
 ## What's New in `v2.0`
 
-### Modular AI Subtitle Pipeline & Custom Models
-- **Dual-Stage Local Colab Models (Uncensored & Modular):** Mix and match **Transcribe (ASR)** and **Translate** models independently on your free Google Colab T4 GPU:
-  - **Built-in ASR Models:** `Faster-Whisper Large-v3`, `Faster-Whisper Large-v3-Turbo`, **`WhisperJAV`** (`meizhong986/WhisperJAV` — JAV/noisy Japanese tuned with **native built-in English translation**), **`Haas-ja-v1.0`** (NeMo Japanese ASR), **`Qwen3-ASR-1.7B`** (Multilingual / Korean / CJK), and **Gemini Audio Direct**.
-  - **Built-in Translators:** **`Built-in`** (uses the ASR model's native English translation when supported), **`CAT-Translate-3.3b`** (fast casual Japanese → English), **`Hy-MT3-1.8B`** (Korean / CJK → English), **`Sugoi 14B Ultra (GGUF)`**, **`NLLB-200 600M`**, **`OPUS-MT`**, and **Gemini Text Translate**.
+### Modular AI Subtitle Pipeline & Custom Colab Models
+- **Built-in & Extensible Subtitle Engines:** Combine fast **Google AI Studio (Gemini)** and local **Google Colab T4 GPU** engines, or add custom models for Colab:
+  - **Built-in ASR Models:** **`Systran Faster-Whisper Large-v3`** (multilingual speech recognition with native built-in English translation), **`Systran Faster-Whisper Large-v3-Turbo`** (fast multilingual transcription), and **`Gemini Audio Direct`**.
+  - **Built-in Translators:** **`Built-in`** (native English translation when supported by the ASR engine) and **`Gemini Text Translate`**.
+  - **Custom Colab Models:** Other **Hugging Face** or **GitHub** ASR and translation models can also be added directly for Colab execution inside **Settings → API Key & AI Engine → `+ Add Custom Model`**.
 - **Smart Auto-Detection for Custom Models:** Paste any **Hugging Face** or **GitHub** repo URL in **Settings → API Key & AI Engine** — SUBCOLAB inspects the repo metadata (and optionally uses Gemini search) to automatically pick the right adapter, precision, GGUF quantization, and whether the model natively translates to English or needs an automatic translator pairing.
 - **High-Speed Colab Downloads & GPU-Batched Translation:** Accelerated model fetching via `hf_transfer`, Xet, and parallel `snapshot_download(max_workers=8)`, paired with left-padded GPU-batched CausalLM/Seq2Seq translation, dynamic token caps, duplicate-line caching, and live progressive subtitle streaming.
 - **Model Cache Cleanup & Runtime Updates:** One-tap buttons in **Settings → API Key & AI Engine** to **Update Models & Runtime** (Gemini catalog, custom model metadata, Colab ML libraries, and `yt-dlp`), **Clear Loaded Colab Cache** (frees Colab VRAM & disk caches), or **Remove All Custom Models**.
@@ -56,10 +57,11 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 - **Self-Healing Auto-Resume & Live Telemetry:** Recovers automatically from transient network drops, preserves `.part` resume state, and streams real-time `%`, speed, and ETA.
 - **2-Tab Share Overlay (`General` | `Save Media`):** Switch between instant AI subtitle playback/download or pure phone-network **Video (MP4)** / **Audio-Only Music Track** downloads with embedded cover art and bilingual `English Title (Original Title)` naming.
 
-### Cinema `libmpv` Video Player, WakeLock & Hidden Vault
-- **Swipe-Scrub Frame Preview & Smooth Controls:** Drag horizontally anywhere across the video canvas to scrub smoothly forward/backward with a live video-frame thumbnail preview and timestamp badge, swipe vertically on left/right edges for isolated player brightness & volume, double-tap to seek, adjust subtitle style/timing live, or jump into PiP/fullscreen.
+### Cinema `libmpv` Video Player, Zero-Copy Access & Hidden Vault
+- **Direct Landscape Playback & Orientation Toggle:** Videos open directly in horizontal fullscreen with a one-tap **Vertical / Horizontal** orientation switch in the top player bar, swipe-scrub frame thumbnail preview, isolated edge brightness/volume gestures, double-tap seek, live subtitle sync/style controls, and PiP.
+- **Zero-Copy Local Video Access:** Opening local or Gallery videos plays and extracts compact temporary speech audio directly in-place without duplicating or moving the video file (external providers with temporary access prompt for SUBCOLAB's in-app picker instead of copying).
 - **Top-Bar Keep-Screen-Awake (`WakeLock`) Toggle:** Dedicated toggle right beside the `SUBCOLAB` title in the main app header keeps your screen awake during long downloads, batch runs, or playback until you switch it off.
-- **PIN-Protected Hidden Video Vault:** Move sensitive videos into encrypted-path private app storage (`.subcolab_vault/`) with `.nomedia` isolation. Hiding a video archives all of its subtitles and removes its public `Downloads/SUBCOLAB/` folder completely; in-flight single or batch subtitle jobs on hidden videos continue writing strictly inside the private vault even if the screen locks mid-job.
+- **PIN-Protected Hidden Video Vault:** Move sensitive videos into encrypted-path private app storage (`.subcolab_vault/`) with `.nomedia` isolation — the only flow that moves videos out of public folders. Hiding a video archives all of its subtitles and removes its public copy; in-flight single or batch subtitle jobs on hidden videos write strictly inside the private vault even if the screen locks mid-job.
 
 ### Music, Podcasts & 3-Line AI Lyrics
 - **Complete Audio & Podcast Tab:** Browse by **All Songs**, **Folders**, **Playlists**, **Artists**, or **Podcasts** with instant search, pull-to-refresh rescanning, custom SAF folder imports, podcast resume memory, duplicate-free indexing, and **Hide from SUBCOLAB**.
@@ -105,9 +107,9 @@ Inside **Settings → API Key & AI Engine → Custom Models, Cache & Updates**:
        ▼ (Optional: Encrypted API Key)                       ▼ (Google OAuth)
 ┌──────────────────────────────────┐     ┌────────────────────────────────────┐
 │  Google AI Studio (Gemini API)   │     │  Your Google Colab T4 GPU Session  │
-│  • Weekly v1beta/models sync     │     │  • Faster-Whisper / WhisperJAV     │
-│  • Instant start, zero GPU boot  │     │  • Haas-ja / Qwen3-ASR / Custom HF │
-│  • Fast & Quality tier cascade   │     │  • Batched CAT-Translate / Hy-MT3  │
+│  • Weekly v1beta/models sync     │     │  • Faster-Whisper Large-v3 / Turbo │
+│  • Instant start, zero GPU boot  │     │  • Custom Hugging Face / GitHub HF │
+│  • Fast & Quality tier cascade   │     │  • Optional Custom Translator GPU  │
 └──────────────────────────────────┘     └────────────────────────────────────┘
 ```
 
@@ -117,10 +119,10 @@ Inside **Settings → API Key & AI Engine → Custom Models, Cache & Updates**:
 
 1. Download **`SUBCOLAB-v2.0-arm64-v8a.apk`** from **[GitHub Releases](https://github.com/22-db-22/SUBCOLAB/releases)** or **[GitHub Actions](https://github.com/22-db-22/SUBCOLAB/actions)** *(Android 8.0+, 64-bit `arm64-v8a`)*.
 2. Install the APK *(enable **Install unknown apps** if prompted)*.
-3. Grant **Notifications** *(and optionally **Display over other apps** if you want the floating music bar or Watch Now auto-open over other apps)*.
+3. Grant **Notifications** and **Photos/Videos Storage** access *(so local and Gallery videos play and extract subtitles in-place without copying; optionally allow **Display over other apps** if you want the floating music bar or Watch Now auto-open over other apps)*.
 4. Configure your preferred AI engine in **Settings → API Key & AI Engine** *(optional — not required for **Save Media**, **Videos**, **Audio**, or **Online Lyrics**)*:
    - Paste an optional **Google AI Studio API Key** for instant zero-GPU Gemini subtitles & 3-line lyrics, **and/or**
-   - Tap **Sign in with Google** to connect your own free **Google Colab T4 GPU** runtime for private local Whisper / WhisperJAV / Haas / Qwen3 / custom Hugging Face models.
+   - Tap **Sign in with Google** to connect your own free **Google Colab T4 GPU** runtime for built-in **Faster-Whisper Large-v3 / Large-v3-Turbo** or any custom Hugging Face / GitHub models you add.
 5. Share any link or local media file to **SUBCOLAB**, or open **Videos** / **Audio** to play, batch-subtitle, or organize your library.
 
 ---

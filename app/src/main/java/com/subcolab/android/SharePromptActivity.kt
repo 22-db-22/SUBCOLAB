@@ -85,6 +85,8 @@ import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.model.WhisperLanguages
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
+import com.subcolab.android.service.LocalVideoImportResult
+import com.subcolab.android.service.SubcolabCoordinator
 import com.subcolab.android.ui.components.ClipSectionSelector
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.ui.theme.SubcolabTheme
@@ -161,29 +163,43 @@ class SharePromptActivity : ComponentActivity() {
                             }
                         } else {
                             statusLabel = "Adding video to SUBCOLAB Videos tab..."
-                            val importedVideo = withContext(Dispatchers.IO) {
-                                app.coordinator.importLocalVideoToLibrary(sharedMediaUri)
+                            val importResult = withContext(Dispatchers.IO) {
+                                app.coordinator.importLocalVideoToLibraryWithResult(sharedMediaUri)
                             }
-                            if (importedVideo != null) {
-                                Toast.makeText(
-                                    this@SharePromptActivity,
-                                    "Added to Videos: ${importedVideo.displayName}",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
-                                startActivity(
-                                    MainActivity.createOpenVideosIntent(
-                                        context = this@SharePromptActivity,
-                                        highlightPackId = importedVideo.effectiveId,
-                                    ),
-                                )
-                                finish()
-                            } else {
-                                Toast.makeText(
-                                    this@SharePromptActivity,
-                                    "Could not open selected video file",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
-                                finish()
+                            when (importResult) {
+                                is LocalVideoImportResult.Imported -> {
+                                    Toast.makeText(
+                                        this@SharePromptActivity,
+                                        "Added to Videos: ${importResult.pack.displayName}",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                    startActivity(
+                                        MainActivity.createOpenVideosIntent(
+                                            context = this@SharePromptActivity,
+                                            highlightPackId = importResult.pack.effectiveId,
+                                            requestVideoPermission = importResult.needsVideoPermission,
+                                        ),
+                                    )
+                                    finish()
+                                }
+                                is LocalVideoImportResult.NeedsInAppPicker -> {
+                                    startActivity(
+                                        MainActivity.createOpenVideosIntent(
+                                            context = this@SharePromptActivity,
+                                            requestVideoPermission = !SubcolabCoordinator.hasVideoStoragePermission(this@SharePromptActivity),
+                                            promptInAppPickerName = importResult.displayName,
+                                        ),
+                                    )
+                                    finish()
+                                }
+                                is LocalVideoImportResult.Failed -> {
+                                    Toast.makeText(
+                                        this@SharePromptActivity,
+                                        importResult.reason,
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                    finish()
+                                }
                             }
                         }
                     }
@@ -208,10 +224,25 @@ class SharePromptActivity : ComponentActivity() {
                                 }
                             }
                             val importedAudio = audioUris.mapNotNull { app.coordinator.importSharedOrLocalAudioTrack(it) }
-                            val importedVideos = app.coordinator.importMultipleLocalVideosToLibrary(videoUris)
-                            importedAudio to importedVideos
+                            val importedVideos = mutableListOf<com.subcolab.android.model.SavedPack>()
+                            var needsVideoPerm = false
+                            var firstPickerName: String? = null
+                            for (vUri in videoUris) {
+                                when (val res = app.coordinator.importLocalVideoToLibraryWithResult(vUri)) {
+                                    is LocalVideoImportResult.Imported -> {
+                                        importedVideos += res.pack
+                                        if (res.needsVideoPermission) needsVideoPerm = true
+                                    }
+                                    is LocalVideoImportResult.NeedsInAppPicker -> {
+                                        if (firstPickerName == null) firstPickerName = res.displayName
+                                    }
+                                    is LocalVideoImportResult.Failed -> Unit
+                                }
+                            }
+                            Triple(importedAudio, importedVideos.toList(), needsVideoPerm to firstPickerName)
                         }
-                        val (importedAudio, importedVideos) = result
+                        val (importedAudio, importedVideos, videoRecovery) = result
+                        val (needsVideoPerm, firstPickerName) = videoRecovery
                         if (importedVideos.isNotEmpty()) {
                             Toast.makeText(
                                 this@SharePromptActivity,
@@ -223,6 +254,17 @@ class SharePromptActivity : ComponentActivity() {
                                     context = this@SharePromptActivity,
                                     highlightPackId = importedVideos.first().effectiveId,
                                     preselectPackIds = importedVideos.map { it.effectiveId },
+                                    requestVideoPermission = needsVideoPerm,
+                                    promptInAppPickerName = firstPickerName,
+                                ),
+                            )
+                            finish()
+                        } else if (firstPickerName != null) {
+                            startActivity(
+                                MainActivity.createOpenVideosIntent(
+                                    context = this@SharePromptActivity,
+                                    requestVideoPermission = !SubcolabCoordinator.hasVideoStoragePermission(this@SharePromptActivity),
+                                    promptInAppPickerName = firstPickerName,
                                 ),
                             )
                             finish()

@@ -300,6 +300,9 @@ fun HomeScreen(
     batchSubtitleState: BatchSubtitleState = BatchSubtitleState(),
     preselectVideoPackIds: List<String> = emptyList(),
     onConsumePreselectVideoPackIds: () -> Unit = {},
+    promptInAppPickerName: String? = null,
+    onConsumePromptInAppPicker: () -> Unit = {},
+    onRequestVideoPermission: () -> Unit = {},
     onImportMultipleLocalVideosToLibrary: (List<Uri>, (List<SavedPack>) -> Unit) -> Unit = { _, cb -> cb(emptyList()) },
     onStartBatchSubtitles: (packIds: List<String>, options: SubtitleRetranslateOptions) -> Boolean = { _, _ -> false },
     onRetryFailedBatchSubtitles: () -> Boolean = { false },
@@ -393,6 +396,18 @@ fun HomeScreen(
     var selectedBatchPackIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingHideVaultPinPack by remember { mutableStateOf<SavedPack?>(null) }
     var deleteDialogPack by remember { mutableStateOf<SavedPack?>(null) }
+    var activeInAppPickerPromptName by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(promptInAppPickerName) {
+        val name = promptInAppPickerName?.takeIf { it.isNotBlank() }
+        if (name != null) {
+            activeInAppPickerPromptName = name
+            onConsumePromptInAppPicker()
+            if (pagerState.currentPage != videosTabIdx) {
+                pagerState.animateScrollToPage(videosTabIdx)
+            }
+        }
+    }
 
     LaunchedEffect(videoPacks) {
         val visibleIds = videoPacks.mapTo(HashSet(videoPacks.size)) { it.effectiveId }
@@ -456,8 +471,8 @@ fun HomeScreen(
                                 pagerState.animateScrollToPage(videosTabIdx)
                             }
                         } else {
-                            onPickLocalVideo(uri)
-                            Toast.makeText(context, "Could not import local video to library", Toast.LENGTH_SHORT).show()
+                            onRequestVideoPermission()
+                            Toast.makeText(context, "Could not open selected video in place", Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
@@ -1319,6 +1334,42 @@ fun HomeScreen(
             },
             dismissButton = {
                 TextButton(onClick = { deleteDialogPack = null }) {
+                    Text("Cancel", color = SubcolabColors.TextSecondary)
+                }
+            },
+        )
+    }
+
+    activeInAppPickerPromptName?.let { fileName ->
+        AlertDialog(
+            onDismissRequest = { activeInAppPickerPromptName = null },
+            containerColor = SubcolabColors.SurfaceDark,
+            title = { Text("Pick Video via SUBCOLAB", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "\"$fileName\" was shared with temporary access that expires when the external app closes. " +
+                        "To play and subtitle this video in its original folder without copying it, please select it using SUBCOLAB's in-app picker.",
+                    color = SubcolabColors.TextPrimary,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        activeInAppPickerPromptName = null
+                        localVideoPicker.launch(arrayOf("video/*", "audio/*"))
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SubcolabColors.GpuCyan,
+                        contentColor = Color.Black,
+                    ),
+                ) {
+                    Text("Pick File", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { activeInAppPickerPromptName = null }) {
                     Text("Cancel", color = SubcolabColors.TextSecondary)
                 }
             },

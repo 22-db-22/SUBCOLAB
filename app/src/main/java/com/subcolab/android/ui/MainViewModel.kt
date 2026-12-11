@@ -41,6 +41,7 @@ import com.subcolab.android.model.ThemeMode
 import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
+import com.subcolab.android.service.LocalVideoImportResult
 import com.subcolab.android.service.SubcolabForegroundService
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.MediaStoreSaver
@@ -303,24 +304,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _highlightedVideoPackId.value = packId
     }
 
-    fun importLocalVideoToLibrary(uri: Uri, onComplete: (SavedPack?) -> Unit = {}) {
+    fun importLocalVideoToLibraryWithResult(uri: Uri, onComplete: (LocalVideoImportResult) -> Unit = {}) {
         viewModelScope.launch {
-            val pack = withContext(Dispatchers.IO) {
-                coordinator.importLocalVideoToLibrary(uri)
+            val result = withContext(Dispatchers.IO) {
+                coordinator.importLocalVideoToLibraryWithResult(uri)
             }
-            if (pack != null) {
-                _highlightedVideoPackId.value = pack.effectiveId
+            if (result is LocalVideoImportResult.Imported) {
+                _highlightedVideoPackId.value = result.pack.effectiveId
             }
-            onComplete(pack)
+            onComplete(result)
+        }
+    }
+
+    fun importLocalVideoToLibrary(uri: Uri, onComplete: (SavedPack?) -> Unit = {}) {
+        importLocalVideoToLibraryWithResult(uri) { result ->
+            onComplete((result as? LocalVideoImportResult.Imported)?.pack)
+        }
+    }
+
+    fun importMultipleLocalVideosToLibraryDetailed(
+        uris: List<Uri>,
+        onComplete: (List<SavedPack>, Boolean, String?) -> Unit = { _, _, _ -> },
+    ) {
+        viewModelScope.launch {
+            val (packs, needsPerm, pickerName) = withContext(Dispatchers.IO) {
+                val imported = mutableListOf<SavedPack>()
+                var permNeeded = false
+                var firstPickerName: String? = null
+                for (uri in uris) {
+                    when (val res = coordinator.importLocalVideoToLibraryWithResult(uri)) {
+                        is LocalVideoImportResult.Imported -> {
+                            imported += res.pack
+                            if (res.needsVideoPermission) permNeeded = true
+                        }
+                        is LocalVideoImportResult.NeedsInAppPicker -> {
+                            if (firstPickerName == null) firstPickerName = res.displayName
+                        }
+                        is LocalVideoImportResult.Failed -> Unit
+                    }
+                }
+                Triple(imported.toList(), permNeeded, firstPickerName)
+            }
+            packs.firstOrNull()?.let { _highlightedVideoPackId.value = it.effectiveId }
+            onComplete(packs, needsPerm, pickerName)
         }
     }
 
     fun importMultipleLocalVideosToLibrary(uris: List<Uri>, onComplete: (List<SavedPack>) -> Unit = {}) {
-        viewModelScope.launch {
-            val packs = withContext(Dispatchers.IO) {
-                coordinator.importMultipleLocalVideosToLibrary(uris)
-            }
-            packs.firstOrNull()?.let { _highlightedVideoPackId.value = it.effectiveId }
+        importMultipleLocalVideosToLibraryDetailed(uris) { packs, _, _ ->
             onComplete(packs)
         }
     }
@@ -440,6 +471,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openSavedPackInPlayer(packId: String): Boolean {
         return coordinator.openSavedPackInPlayer(packId)
+    }
+
+    fun isPackMissingVideoPermission(packId: String): Boolean {
+        return coordinator.isPackMissingVideoPermission(packId)
+    }
+
+    fun refreshLocalMediaPacksAfterPermissionGrant() {
+        coordinator.refreshLocalMediaPacksAfterPermissionGrant()
     }
 
     fun ensurePackThumbnail(packId: String) {
