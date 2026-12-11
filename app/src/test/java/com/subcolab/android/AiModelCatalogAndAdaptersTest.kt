@@ -91,8 +91,8 @@ class AiModelCatalogAndAdaptersTest {
 
         val uncensoredLocal = AppSettings(
             processingEngine = ProcessingEngine.AUTO_GEMINI_THEN_COLAB,
-            transcribeModelId = AiModelCatalog.DEFAULT_ASR_ID,
-            translateModelId = AiModelCatalog.BUILT_IN_TRANSLATE_ID,
+            transcribeModelId = customUncensoredPair.id,
+            translateModelId = customMt.id,
             allowCloudFallbackForLocalModels = false,
         )
         assertFalse(
