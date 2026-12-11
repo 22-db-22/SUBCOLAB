@@ -753,22 +753,19 @@ class BatchSubtitleQueueManager(
                 )
                 compact = LocalAudioExtractor.extractAudioFromFile(appContext, downloaded, relayDir)
                 LocalAudioExtractor.assertAudioOnlyFileForColab(compact)
-                val runtime = colabClient.activeSession
-                    ?: colabClient.ensureWarmT4Runtime { msg -> updateItemProgress(packId, msg) }
-                onPrewarmedSession(runtime)
                 val remotePath = "/content/subcolab_batch_${packId.take(8)}_${compact.name}"
-                colabClient.uploadFile(runtime, compact, remotePath)
                 try {
                     executeColabPassForBatchItem(
                         packId = packId,
                         itemMgr = itemMgr,
                         workerScript = workerScript,
                         envVars = envVars + ("SUBCOLAB_LOCAL_AUDIO" to remotePath),
-                        localAudioFile = null,
-                        uploadLocalAudio = false,
+                        localAudioFile = compact,
+                        uploadLocalAudio = true,
+                        remoteLocalPathOverride = remotePath,
                     )
                 } finally {
-                    runCatching { colabClient.deleteRemoteFile(runtime, remotePath) }
+                    runCatching { compact?.delete() }
                 }
             } finally {
                 runCatching { compact?.delete() }
@@ -777,7 +774,10 @@ class BatchSubtitleQueueManager(
             }
         }
 
-        val asrId = options.effectiveTranscribeModelId(customs)
+        val asrId = options.effectiveTranscribeModelId(
+            customs,
+            includeWhisperJav = settingsRepo.settings.value.whisperJavUnlocked,
+        )
         val effTransId = AiModelCatalog.resolveEffectiveTranslateModelId(asrId, options.translateModelId, customs)
         if (AiModelCatalog.isGeminiTranslate(effTransId, customs) &&
             !AiModelCatalog.isGeminiAsr(asrId, customs) &&
@@ -809,6 +809,7 @@ class BatchSubtitleQueueManager(
         envVars: Map<String, String>,
         localAudioFile: File?,
         uploadLocalAudio: Boolean,
+        remoteLocalPathOverride: String? = null,
     ): Boolean {
         val settings = settingsRepo.settings.value
         var botBlocked = false
@@ -838,39 +839,49 @@ class BatchSubtitleQueueManager(
         }
 
         // Reuse already-warm activeSession so Jupyter Python kernel preserves _SUBCOLAB_MODEL_CACHE!
-        val runtime = colabClient.activeSession
+        val initialRuntime = colabClient.activeSession
             ?: colabClient.ensureWarmT4Runtime { msg -> updateItemProgress(packId, msg) }
-        onPrewarmedSession(runtime)
+        onPrewarmedSession(initialRuntime)
+        var lastUsedSession = initialRuntime
 
         if (uploadLocalAudio && localAudioFile != null) {
             LocalAudioExtractor.assertAudioOnlyFileForColab(localAudioFile)
-            val remoteLocalPath = "/content/subcolab_batch_${packId.take(8)}_${localAudioFile.name}"
+            val remoteLocalPath = remoteLocalPathOverride
+                ?: "/content/subcolab_batch_${packId.take(8)}_${localAudioFile.name}"
             val kb = localAudioFile.length() / 1024
-            updateItemProgress(packId, "Uploading audio ($kb KB) to warm T4 GPU...")
-            colabClient.uploadFile(runtime, localAudioFile, remoteLocalPath)
-            runCatching { localAudioFile.delete() }
             try {
                 colabClient.executeWorkerWithAutoRecover(
                     workerScript = workerScript,
                     envVars = envVars + ("SUBCOLAB_LOCAL_AUDIO" to remoteLocalPath),
-                    initialSession = runtime,
+                    initialSession = initialRuntime,
                     onStatus = { msg -> updateItemProgress(packId, msg) },
+                    onBeforeExecute = { session ->
+                        lastUsedSession = session
+                        onPrewarmedSession(session)
+                        updateItemProgress(packId, "Uploading audio ($kb KB) to warm T4 GPU...")
+                        colabClient.uploadFile(session, localAudioFile, remoteLocalPath)
+                    },
                     onOutputLine = { line -> handleLine(line) },
                 )
             } finally {
-                runCatching { colabClient.deleteRemoteFile(runtime, remoteLocalPath) }
+                runCatching { localAudioFile.delete() }
+                runCatching { colabClient.deleteRemoteFile(lastUsedSession, remoteLocalPath) }
             }
             return botBlocked
         }
 
-        if (settingsRepo.cookiesFile.exists() && settingsRepo.cookiesFile.length() > 0L) {
-            colabClient.uploadFile(runtime, settingsRepo.cookiesFile, "/content/cookies.txt")
-        }
         colabClient.executeWorkerWithAutoRecover(
             workerScript = workerScript,
             envVars = envVars,
-            initialSession = runtime,
+            initialSession = initialRuntime,
             onStatus = { msg -> updateItemProgress(packId, msg) },
+            onBeforeExecute = { session ->
+                lastUsedSession = session
+                onPrewarmedSession(session)
+                if (settingsRepo.cookiesFile.exists() && settingsRepo.cookiesFile.length() > 0L) {
+                    colabClient.uploadFile(session, settingsRepo.cookiesFile, "/content/cookies.txt")
+                }
+            },
             onOutputLine = { line -> handleLine(line) },
         )
         return botBlocked

@@ -81,8 +81,14 @@ class SubtitleEngineRouter(
             customModels: List<ColabModelRecipe> = emptyList(),
             optionsOverride: SubtitleRetranslateOptions? = null,
         ): Boolean {
-            val asrId = optionsOverride?.effectiveTranscribeModelId(customModels)
-                ?: settings.transcribeModelId.ifBlank { AiModelCatalog.normalizeAsrModelId(settings.modelId, customModels) }
+            val asrId = optionsOverride?.effectiveTranscribeModelId(customModels, includeWhisperJav = settings.whisperJavUnlocked)
+                ?: settings.transcribeModelId.ifBlank {
+                    AiModelCatalog.normalizeAsrModelId(
+                        settings.modelId,
+                        customModels,
+                        includeWhisperJav = settings.whisperJavUnlocked,
+                    )
+                }
             val transId = AiModelCatalog.resolveEffectiveTranslateModelId(
                 asrModelId = asrId,
                 requestedTranslateModelId = optionsOverride?.translateModelId ?: settings.translateModelId,
@@ -151,8 +157,14 @@ class SubtitleEngineRouter(
         val settings = settingsRepo.settings.value
         val apiKey = settingsRepo.getGeminiApiKey()
 
-        val asrId = optionsOverride?.effectiveTranscribeModelId(customModels)
-            ?: settings.transcribeModelId.ifBlank { AiModelCatalog.normalizeAsrModelId(settings.modelId, customModels) }
+        val asrId = optionsOverride?.effectiveTranscribeModelId(customModels, includeWhisperJav = settings.whisperJavUnlocked)
+            ?: settings.transcribeModelId.ifBlank {
+                AiModelCatalog.normalizeAsrModelId(
+                    settings.modelId,
+                    customModels,
+                    includeWhisperJav = settings.whisperJavUnlocked,
+                )
+            }
         val transId = AiModelCatalog.resolveEffectiveTranslateModelId(
             asrModelId = asrId,
             requestedTranslateModelId = optionsOverride?.translateModelId ?: settings.translateModelId,

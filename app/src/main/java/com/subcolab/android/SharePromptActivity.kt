@@ -277,6 +277,8 @@ class SharePromptActivity : ComponentActivity() {
                             defaultTranscribeModelId = settings.transcribeModelId,
                             defaultTranslateModelId = settings.translateModelId,
                             customModels = customModels,
+                            whisperJavUnlocked = settings.whisperJavUnlocked,
+                            whisperJavVersion = settings.whisperJavVersion,
                             defaultQualityMode = settings.subtitleQualityMode,
                             audioQualityLabel = settings.audioQualityPreference.label,
                             onCancel = { finish() },
@@ -507,6 +509,8 @@ private fun ShareOverlayCard(
     defaultTranscribeModelId: String = AiModelCatalog.DEFAULT_ASR_ID,
     defaultTranslateModelId: String = AiModelCatalog.DEFAULT_TRANSLATE_ID,
     customModels: List<ColabModelRecipe> = emptyList(),
+    whisperJavUnlocked: Boolean = false,
+    whisperJavVersion: String = AiModelCatalog.DEFAULT_WHISPERJAV_VERSION,
     defaultQualityMode: SubtitleQualityMode,
     audioQualityLabel: String,
     onCancel: () -> Unit,
@@ -514,7 +518,13 @@ private fun ShareOverlayCard(
 ) {
     var selectedLang by remember { mutableStateOf(initialLang) }
     var transcribeModelId by remember {
-        mutableStateOf(AiModelCatalog.normalizeAsrModelId(defaultTranscribeModelId.ifBlank { defaultModelId }, customModels))
+        mutableStateOf(
+            AiModelCatalog.normalizeAsrModelId(
+                defaultTranscribeModelId.ifBlank { defaultModelId },
+                customModels,
+                includeWhisperJav = whisperJavUnlocked,
+            ),
+        )
     }
     var translateModelId by remember {
         mutableStateOf(AiModelCatalog.normalizeTranslateModelId(defaultTranslateModelId, customModels))
@@ -534,7 +544,11 @@ private fun ShareOverlayCard(
     val coroutineScope = rememberCoroutineScope()
 
     fun buildOptions(): SubtitleRetranslateOptions {
-        val normAsr = AiModelCatalog.normalizeAsrModelId(transcribeModelId, customModels)
+        val normAsr = AiModelCatalog.normalizeAsrModelId(
+            transcribeModelId,
+            customModels,
+            includeWhisperJav = whisperJavUnlocked,
+        )
         val normTrans = AiModelCatalog.normalizeTranslateModelId(translateModelId, customModels)
         return SubtitleRetranslateOptions(
             sourceLang = selectedLang.ifBlank { "auto" },
@@ -781,7 +795,12 @@ private fun ShareOverlayCard(
                         }
 
                         // Transcribe (ASR) & Translate Models
-                        val asrRecipe = AiModelCatalog.findRecipe(transcribeModelId, customModels)
+                        val asrRecipe = AiModelCatalog.findRecipe(
+                            transcribeModelId,
+                            customModels,
+                            includeWhisperJav = whisperJavUnlocked,
+                            whisperJavVersion = whisperJavVersion,
+                        )
                         val effTransId = AiModelCatalog.resolveEffectiveTranslateModelId(
                             asrModelId = transcribeModelId,
                             requestedTranslateModelId = translateModelId,
@@ -794,13 +813,25 @@ private fun ShareOverlayCard(
                             fontSize = 12.sp,
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            AiModelCatalog.transcribeModels(customModels).chunked(2).forEach { rowModels ->
+                            AiModelCatalog.transcribeModels(
+                                customModels,
+                                includeWhisperJav = whisperJavUnlocked,
+                                whisperJavVersion = whisperJavVersion,
+                            ).chunked(2).forEach { rowModels ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
                                     rowModels.forEach { recipe ->
                                         val selected = transcribeModelId.equals(recipe.id, ignoreCase = true)
+                                        val shortName = recipe.displayName
+                                            .replace("Systran ", "")
+                                            .replace("Faster-Whisper ", "FW ")
+                                        val chipLabel = if (recipe.version.isNotBlank()) {
+                                            "$shortName v${recipe.version.removePrefix("v")}"
+                                        } else {
+                                            shortName
+                                        }
                                         Surface(
                                             onClick = { transcribeModelId = recipe.id },
                                             shape = RoundedCornerShape(9.dp),
@@ -815,7 +846,7 @@ private fun ShareOverlayCard(
                                         ) {
                                             Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 5.dp)) {
                                                 Text(
-                                                    text = recipe.displayName.replace("Systran ", "").replace("Faster-Whisper ", "FW "),
+                                                    text = chipLabel,
                                                     color = if (selected) SubcolabColors.GpuCyan else SubcolabColors.TextPrimary,
                                                     fontSize = 10.sp,
                                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,

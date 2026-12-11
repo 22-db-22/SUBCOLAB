@@ -1003,8 +1003,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         coordinator.dismissReadyPrompt()
     }
 
-    fun onPlayerOpened(context: Context) {
-        coordinator.dismissReadyPrompt()
+    fun onPlayerOpened(context: Context, preservePinnedSelection: Boolean = false) {
+        if (preservePinnedSelection) {
+            coordinator.dismissReadyPrompt()
+        } else {
+            coordinator.focusActiveJobInPlayer()
+        }
         SubcolabForegroundService.cancelReadyNotification(context)
     }
 
@@ -1133,7 +1137,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setModelId(modelId: String) {
         val custom = customModels.value
-        val normAsr = AiModelCatalog.normalizeAsrModelId(modelId, custom)
+        val unlocked = settingsRepo.settings.value.whisperJavUnlocked
+        val normAsr = AiModelCatalog.normalizeAsrModelId(modelId, custom, includeWhisperJav = unlocked)
         settingsRepo.update {
             it.copy(
                 modelId = WhisperModels.normalize(AiModelCatalog.toWorkerFasterWhisperArg(normAsr)),
@@ -1144,7 +1149,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setTranscribeModel(modelId: String) {
         val custom = customModels.value
-        val normAsr = AiModelCatalog.normalizeAsrModelId(modelId, custom)
+        val unlocked = settingsRepo.settings.value.whisperJavUnlocked
+        val normAsr = AiModelCatalog.normalizeAsrModelId(modelId, custom, includeWhisperJav = unlocked)
         settingsRepo.update { cur ->
             val nextStrict = if (AiModelCatalog.isGeminiAsr(normAsr, custom)) false else cur.strictUncensoredLocal
             cur.copy(
@@ -1192,6 +1198,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveCustomModelRecipe(recipe: ColabModelRecipe, setAsDefault: Boolean) {
+        if (recipe.id.equals(AiModelCatalog.WHISPER_JAV_ID, ignoreCase = true)) {
+            val resolvedVer = recipe.version.trim().ifBlank { AiModelCatalog.DEFAULT_WHISPERJAV_VERSION }
+            settingsRepo.update {
+                it.copy(
+                    whisperJavUnlocked = true,
+                    whisperJavVersion = resolvedVer,
+                )
+            }
+            if (setAsDefault) {
+                setTranscribeModel(AiModelCatalog.WHISPER_JAV_ID)
+            }
+            return
+        }
         app.privateStateStore.upsertCustomModelRecipe(recipe)
         if (setAsDefault) {
             if (recipe.role == ModelRole.TRANSCRIBE) {
@@ -1225,7 +1244,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearAllCustomModels(onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
         val removed = app.privateStateStore.clearAllCustomModelRecipes()
         settingsRepo.update { cur ->
-            val nextAsr = AiModelCatalog.normalizeAsrModelId(cur.transcribeModelId, emptyList())
+            val nextAsr = AiModelCatalog.normalizeAsrModelId(
+                cur.transcribeModelId,
+                emptyList(),
+                includeWhisperJav = cur.whisperJavUnlocked,
+            )
             val nextTrans = AiModelCatalog.normalizeTranslateModelId(cur.translateModelId, emptyList())
             cur.copy(
                 transcribeModelId = nextAsr,
@@ -1270,6 +1293,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     anyError = true
                     notes.add("Gemini: ${err.message ?: "sync failed"}")
                 }
+            }
+
+            // 1b. Refresh latest WhisperJAV release tag if unlocked
+            if (settingsRepo.settings.value.whisperJavUnlocked) {
+                runCatching { HuggingFaceModelResolver.fetchLatestWhisperJavVersion() }
+                    .onSuccess { latestVer ->
+                        settingsRepo.update { it.copy(whisperJavVersion = latestVer) }
+                        notes.add("WhisperJAV: v${latestVer.removePrefix("v")}")
+                    }
             }
 
             // 2. Re-resolve saved custom HuggingFace/GitHub models for updated adapter/translation capabilities

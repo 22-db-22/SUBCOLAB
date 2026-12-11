@@ -54,16 +54,48 @@ object HuggingFaceModelResolver {
         isLenient = true
     }
 
+    suspend fun fetchLatestWhisperJavVersion(): String = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("https://api.github.com/repos/${AiModelCatalog.WHISPERJAV_GITHUB_REPO}/releases/latest")
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "SUBCOLAB-Android")
+            .build()
+        val fetched = runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                if (body.isBlank()) return@use null
+                val obj = json.parseToJsonElement(body).jsonObject
+                obj["tag_name"]?.jsonPrimitive?.contentOrNull
+                    ?.trim()
+                    ?.removePrefix("v")
+                    ?.removePrefix("V")
+                    ?.takeIf { it.isNotBlank() }
+            }
+        }.getOrNull()
+        fetched ?: AiModelCatalog.DEFAULT_WHISPERJAV_VERSION
+    }
+
     suspend fun resolveFromInput(
         rawRepoOrUrl: String,
         preferredRole: ModelRole,
         geminiApiKey: String?,
         geminiRegistry: GeminiModelRegistry? = null,
     ): Result<ColabModelRecipe> = withContext(Dispatchers.IO) {
+        if (rawRepoOrUrl.trim() == "1") {
+            val latestVersion = fetchLatestWhisperJavVersion()
+            return@withContext Result.success(AiModelCatalog.whisperJavRecipe(latestVersion))
+        }
+
         val repoId = AiModelCatalog.parseHuggingFaceRepoId(rawRepoOrUrl)
             ?: return@withContext Result.failure(
                 IllegalArgumentException("Enter a valid Hugging Face repo (`owner/repo`) or URL."),
             )
+
+        if (repoId.equals(AiModelCatalog.WHISPER_JAV_ID, ignoreCase = true)) {
+            val latestVersion = fetchLatestWhisperJavVersion()
+            return@withContext Result.success(AiModelCatalog.whisperJavRecipe(latestVersion))
+        }
 
         // Check if already a built-in model
         AiModelCatalog.findRecipe(repoId)?.let { builtIn ->
@@ -207,9 +239,7 @@ object HuggingFaceModelResolver {
 
         val preferredTranslatorId = when {
             inferredRole != ModelRole.TRANSCRIBE || !isAsrOnly -> null
-            isJapaneseOnly -> AiModelCatalog.CAT_TRANSLATE_3_3B_ID
-            isKoreanModel || adapterType == ModelAdapterType.QWEN3_ASR -> AiModelCatalog.HY_MT3_1_8B_ID
-            else -> AiModelCatalog.NLLB_600M_ID
+            else -> AiModelCatalog.GEMINI_TEXT_TRANSLATE_ID
         }
 
         val langsLabel = when {
@@ -379,7 +409,7 @@ object HuggingFaceModelResolver {
             2) adapterType: one of FASTER_WHISPER, WHISPER_JAV, HAAS_ASR, QWEN3_ASR, HF_ASR_PIPELINE, CAT_TRANSLATE, HY_MT3, LLAMA_CPP_GGUF, HF_SEQ2SEQ_MT, HF_CAUSAL_MT
             3) displayName, languagesLabel, isJapaneseOnly, uncensored
             4) asrOnlyRequiresTranslator: Set FALSE if the ASR model natively supports speech-to-English translation (e.g. multilingual Whisper, Faster-Whisper, WhisperJAV using task="translate"). Set TRUE ONLY if the model is strictly transcription-only (e.g. Haas-ASR, NeMo, Qwen3-ASR, Wav2Vec2, HuBERT, monolingual Kotoba/ReazonSpeech/Thaki fine-tunes).
-            5) preferredTranslatorId: null when asrOnlyRequiresTranslator is false; otherwise choose the best built-in translator (`cyberagent/CAT-Translate-3.3b` for Japanese, `tencent/Hy-MT3-1.8B` for Korean/Asian TV, or `facebook/nllb-200-distilled-600M` for other languages).
+            5) preferredTranslatorId: null when asrOnlyRequiresTranslator is false; otherwise `gemini-text-translate`.
             6) ggufFilename (if GGUF, prefer Q4_K_M filename), torchDtype ("float32" or "float16")
             7) pipPackages (comma separated, include hf_transfer for fast HF weights), promptTemplate (use {source_text} if CausalLM), promptFormatNotes, speedNote, vramNote
             Return strict JSON object only with keys:

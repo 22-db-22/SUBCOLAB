@@ -346,14 +346,6 @@ def _load_model_recipes():
         pref = (asr_rec.get("preferredTranslatorId") or "").strip()
         if pref:
             trans_rec = _default_translate_recipe(pref)
-        elif asr_rec.get("isJapaneseOnly"):
-            trans_rec = _default_translate_recipe("cyberagent/CAT-Translate-3.3b")
-        else:
-            asr_low = str(asr_rec.get("repoId") or asr_rec.get("id") or "").lower()
-            if "qwen3" in asr_low or "-ko" in asr_low or "_ko" in asr_low or "korean" in asr_low:
-                trans_rec = _default_translate_recipe("tencent/Hy-MT3-1.8B")
-            else:
-                trans_rec = _default_translate_recipe("facebook/nllb-200-distilled-600M")
     return asr_rec, trans_rec
 
 LANG_ALIASES = {
@@ -1555,7 +1547,7 @@ def _download_video_with_ytdlp(url: str, output_mp4: str, max_height: int = 720,
     parsed = urllib.parse.urlparse(url)
     h = max(360, min(1080, int(max_height or 720)))
     formats = [
-        f"bv*[height<={h}][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[height<={h}]+ba/b[height<={h}]/b",
+        f"bv*[height<={h}][vcodec!^=av01]+ba/bv*[height<={h}]+ba/b[height<={h}]/b",
         f"b[height<={h}]/b/best/worst",
     ]
     last_err = ""
@@ -2029,29 +2021,31 @@ def _has_cached_model_weights(model_id: str) -> bool:
     return False
 
 
-def _load_faster_whisper_model(device: str, compute_type: str):
+def _load_faster_whisper_model(device: str, compute_type: str, model_name: str = None):
+    target_model = (model_name or MODEL_ID).strip() or MODEL_ID
     return _self_heal_ml_call(
-        lambda: _load_faster_whisper_model_inner(device, compute_type),
-        f"faster-whisper {MODEL_ID}",
+        lambda: _load_faster_whisper_model_inner(device, compute_type, target_model),
+        f"faster-whisper {target_model}",
     )
 
 
-def _load_faster_whisper_model_inner(device: str, compute_type: str):
+def _load_faster_whisper_model_inner(device: str, compute_type: str, target_model: str = None):
     import importlib.util
     from faster_whisper import WhisperModel
 
+    model_id = (target_model or MODEL_ID).strip() or MODEL_ID
     prefetch_stalled = _wait_for_prefetch_if_running(wait_for="model", max_wait_sec=165.0)
 
     model_store = globals().setdefault("_SUBCOLAB_MODEL_CACHE", {})
-    cache_key = (MODEL_ID, device, compute_type)
+    cache_key = (model_id, device, compute_type)
     if cache_key in model_store:
-        status(f"Step 4/4: Reusing warm {MODEL_ID} model already in VRAM (0.0s)")
+        status(f"Step 4/4: Reusing warm {model_id} model already in VRAM (0.0s)")
         return model_store[cache_key]
 
     # Offload cached PyTorch models to CPU first; evict only if VRAM remains insufficient
     _evict_cached_models_for_vram(min_free_gb=3.5, keep_keys=(cache_key,))
 
-    use_local_only = _has_cached_model_weights(MODEL_ID)
+    use_local_only = _has_cached_model_weights(model_id)
     has_hf_transfer = (not prefetch_stalled) and (importlib.util.find_spec("hf_transfer") is not None)
     if has_hf_transfer:
         os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
@@ -2065,18 +2059,18 @@ def _load_faster_whisper_model_inner(device: str, compute_type: str):
         while not stop_progress.wait(12.0):
             elapsed = time.time() - t_load
             status(
-                f"Step 4/4: Downloading/loading faster-whisper {MODEL_ID} weights ({elapsed:.0f}s elapsed)..."
+                f"Step 4/4: Downloading/loading faster-whisper {model_id} weights ({elapsed:.0f}s elapsed)..."
             )
 
     threading.Thread(target=_model_progress_loop, daemon=True).start()
     try:
         try:
             status(
-                f"Step 4/4: Loading faster-whisper {MODEL_ID} ({device}, {compute_type})"
+                f"Step 4/4: Loading faster-whisper {model_id} ({device}, {compute_type})"
                 + (" from local Colab cache..." if use_local_only else (" with hf_transfer..." if has_hf_transfer else "..."))
             )
             model = WhisperModel(
-                MODEL_ID,
+                model_id,
                 device=device,
                 compute_type=compute_type,
                 download_root=MODEL_CACHE,
@@ -2084,10 +2078,10 @@ def _load_faster_whisper_model_inner(device: str, compute_type: str):
             )
         except Exception:
             speed_note = " (hf_transfer turbo)" if has_hf_transfer else ""
-            status(f"Step 4/4: Downloading faster-whisper {MODEL_ID} weights (~3 GB) to Colab T4{speed_note}...")
+            status(f"Step 4/4: Downloading faster-whisper {model_id} weights (~3 GB) to Colab T4{speed_note}...")
             try:
                 model = WhisperModel(
-                    MODEL_ID,
+                    model_id,
                     device=device,
                     compute_type=compute_type,
                     download_root=MODEL_CACHE,
@@ -2097,7 +2091,7 @@ def _load_faster_whisper_model_inner(device: str, compute_type: str):
                 if os.environ.get("HF_HUB_ENABLE_HF_TRANSFER") == "1":
                     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
                     model = WhisperModel(
-                        MODEL_ID,
+                        model_id,
                         device=device,
                         compute_type=compute_type,
                         download_root=MODEL_CACHE,
@@ -2109,11 +2103,11 @@ def _load_faster_whisper_model_inner(device: str, compute_type: str):
         stop_progress.set()
 
     model_store[cache_key] = model
-    status(f"Step 4/4: Model {MODEL_ID} loaded on {device} in {time.time() - t_load:.1f}s")
+    status(f"Step 4/4: Model {model_id} loaded on {device} in {time.time() - t_load:.1f}s")
     return model
 
 
-def _build_transcribe_runner(model, valid_codes):
+def _build_transcribe_runner(model, valid_codes, device: str = None, compute_type: str = None):
     import numpy as np
 
     lang_arg = normalize_language(SOURCE_LANG, valid_codes=valid_codes)
@@ -2125,17 +2119,28 @@ def _build_transcribe_runner(model, valid_codes):
         "orig_cue_idx": 0,
         "translit_cue_idx": 0,
         "vad_disabled": False,
+        "translate_fallback_model": None,
     }
     user_prompt = INITIAL_PROMPT or None
+    is_turbo_asr = "turbo" in (MODEL_ID or "").lower()
 
-    def _call_transcribe(sub_arr, kwargs):
+    def _call_transcribe(target_model, sub_arr, kwargs):
         try:
-            return model.transcribe(sub_arr, **kwargs)
+            return target_model.transcribe(sub_arr, **kwargs)
         except TypeError:
             kwargs.pop("repetition_penalty", None)
             if isinstance(kwargs.get("vad_parameters"), dict):
                 kwargs["vad_parameters"].pop("min_speech_duration_ms", None)
-            return model.transcribe(sub_arr, **kwargs)
+            return target_model.transcribe(sub_arr, **kwargs)
+
+    def _resolve_model_for_pass(task_name: str, pass_lang):
+        if task_name == "translate" and is_turbo_asr and pass_lang != "en":
+            if state["translate_fallback_model"] is None and device and compute_type:
+                status("Faster-Whisper large-v3-turbo: routing English translation pass through Whisper large-v3...")
+                state["translate_fallback_model"] = _load_faster_whisper_model(device, compute_type, model_name="large-v3")
+            if state["translate_fallback_model"] is not None:
+                return state["translate_fallback_model"]
+        return model
 
     def run_chunk_pass(sub_arr, task_name: str, pass_lang, use_vad: bool, c_start: float, c_end: float, total_sec_hint: float = 0.0):
         chunk_rms = float(np.sqrt(np.mean(sub_arr * sub_arr))) if len(sub_arr) > 0 else 0.0
@@ -2169,8 +2174,9 @@ def _build_transcribe_runner(model, valid_codes):
                 speech_pad_ms=250,
             )
 
+        active_model = _resolve_model_for_pass(task_name, pass_lang)
         try:
-            seg_iter, info = _call_transcribe(sub_arr, kwargs)
+            seg_iter, info = _call_transcribe(active_model, sub_arr, kwargs)
         except Exception as vad_exc:
             if effective_vad:
                 state["vad_disabled"] = True
@@ -2179,7 +2185,7 @@ def _build_transcribe_runner(model, valid_codes):
                 kwargs.pop("vad_parameters", None)
                 kwargs["log_prob_threshold"] = -1.45
                 kwargs["no_speech_threshold"] = 0.85
-                seg_iter, info = _call_transcribe(sub_arr, kwargs)
+                seg_iter, info = _call_transcribe(active_model, sub_arr, kwargs)
             else:
                 raise
 
@@ -2325,7 +2331,7 @@ def stream_faster_whisper(wav_path: str, device: str, compute_type: str) -> int:
     chunks = _build_audio_chunks(audio_arr, sr=sr, target_sec=45.0)
     n_chunks = len(chunks)
 
-    state, run_chunk_pass = _build_transcribe_runner(model, valid_codes)
+    state, run_chunk_pass = _build_transcribe_runner(model, valid_codes, device=device, compute_type=compute_type)
     lang_label = state["lang_arg"] or "auto"
     status(
         f"Translating speech -> English (lang={lang_label}, beam={BEAM_SIZE}, {n_chunks} chunk(s))..."
@@ -2453,7 +2459,7 @@ def run_colab_chunk_stream(device: str, compute_type: str, wav_path: str) -> int
     chunks = _build_audio_chunks(audio_arr, sr=sr, target_sec=45.0, first_chunk_sec=float(CHUNK_SEC))
     n_chunks = len(chunks)
 
-    state, run_chunk_pass = _build_transcribe_runner(model, valid_codes)
+    state, run_chunk_pass = _build_transcribe_runner(model, valid_codes, device=device, compute_type=compute_type)
     lang_label = state["lang_arg"] or "auto"
     status(
         f"Translating speech -> English (lang={lang_label}, beam={BEAM_SIZE}, {n_chunks} chunk(s))..."
@@ -2529,7 +2535,7 @@ def stream_queue_faster_whisper(device: str, compute_type: str) -> int:
     print("@@SUBCOLAB_WORKER_READY@@", flush=True)
     status("Whisper ready on T4 GPU — waiting for audio chunk...")
 
-    state, run_chunk_pass = _build_transcribe_runner(model, valid_codes)
+    state, run_chunk_pass = _build_transcribe_runner(model, valid_codes, device=device, compute_type=compute_type)
     processed_ready = set()
     saved_orig_chunks = []
 

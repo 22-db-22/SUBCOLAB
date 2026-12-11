@@ -823,7 +823,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
 
         val chunkSize = 4 * 1024 * 1024
         if (bytes.size <= chunkSize) {
-            putContentChunk(client, url, session.proxyToken, remotePath, filename, bytes, chunk = 1)
+            putContentChunk(client, session, url, remotePath, filename, bytes, chunk = 1)
         } else {
             var offset = 0
             var chunkNum = 1
@@ -833,8 +833,8 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                 val isLast = end >= bytes.size
                 putContentChunk(
                     client = client,
+                    session = session,
                     url = url,
-                    proxyToken = session.proxyToken,
                     remotePath = remotePath,
                     filename = filename,
                     slice = slice,
@@ -860,8 +860,8 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
 
     private suspend fun putContentChunk(
         client: OkHttpClient,
+        session: ColabRuntimeSession,
         url: String,
-        proxyToken: String,
         remotePath: String,
         filename: String,
         slice: ByteArray,
@@ -882,12 +882,32 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
             .put(payload.toRequestBody(JSON_MEDIA))
             .header("Accept", "application/json")
             .header(AGENT_HEADER, AGENT_VALUE)
-            .header(PROXY_TOKEN_HEADER, proxyToken)
+            .header(PROXY_TOKEN_HEADER, session.proxyToken)
             .build()
 
-        client.executeCancellable(req).use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("Colab file upload failed ($remotePath, ${resp.code}): ${resp.body?.string()}")
+        val resp = try {
+            client.executeCancellable(req)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ioe: IOException) {
+            if (activeSession?.endpoint == session.endpoint || activeSession?.proxyUrl == session.proxyUrl) {
+                activeSession = null
+            }
+            throw ColabConnectionLostException("Colab file upload connection lost ($remotePath): ${ioe.message}", ioe)
+        }
+
+        resp.use { r ->
+            if (!r.isSuccessful) {
+                val bodyPreview = r.body?.string().orEmpty().take(300)
+                if (r.code == 404 || r.code == 410 || r.code == 502 || r.code == 503 || r.code == 504) {
+                    if (activeSession?.endpoint == session.endpoint || activeSession?.proxyUrl == session.proxyUrl) {
+                        activeSession = null
+                    }
+                    throw ColabConnectionLostException(
+                        "Colab file upload proxy unavailable ($remotePath, ${r.code}): $bodyPreview",
+                    )
+                }
+                throw IllegalStateException("Colab file upload failed ($remotePath, ${r.code}): $bodyPreview")
             }
         }
     }
@@ -1096,6 +1116,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                 if (attempt < maxRetries) {
                     currentCoroutineContext().ensureActive()
                     onStatus("Colab runtime connection lost (${e.message}) — allocating fresh T4 (retry ${attempt + 1}/$maxRetries)...")
+                    runCatching { unassign(session.endpoint) }
                     runCatching { unassignActiveRuntime() }
                     delay(1_500L)
                 }

@@ -27,23 +27,55 @@ class SettingsRepository(private val context: Context) {
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
+    private val deprecatedBuiltInAsrIds = setOf(
+        "third-intelligence/haas-ja-v1.0",
+        "teamuniva/qwen3_asr_1.7b_ko",
+        "qwen/qwen3-asr-1.7b",
+        "thakicloud/thaki-asr-ko-dialects-v1",
+    )
+
+    private val deprecatedBuiltInTranslateIds = setOf(
+        "cyberagent/cat-translate-3.3b",
+        "cyberagent/cat-translate-1.4b",
+        "tencent/hy-mt3-1.8b",
+        "tencent/hy-mt3-7b-gguf",
+        "sugoitoolkit/sugoi-14b-ultra-gguf",
+        "facebook/nllb-200-distilled-600m",
+        "helsinki-nlp/opus-mt-ja-en",
+    )
+
     private fun normalizeSettings(raw: AppSettings): AppSettings {
         val validHeight = when (raw.defaultVideoMaxHeight) {
             480, 720, 1080 -> raw.defaultVideoMaxHeight
             else -> 720
         }
         val validSeekStep = raw.playerSeekStepSec.coerceIn(5, 30)
-        val normalizedTranscribe = if (raw.transcribeModelId.isBlank() ||
-            (raw.transcribeModelId == com.subcolab.android.model.AiModelCatalog.DEFAULT_ASR_ID &&
-                (raw.modelId.equals(WhisperModels.TURBO_MODEL_ID, ignoreCase = true) ||
-                    raw.modelId.equals("turbo", ignoreCase = true)))
-        ) {
-            com.subcolab.android.model.AiModelCatalog.normalizeAsrModelId(raw.modelId)
-        } else {
-            raw.transcribeModelId.trim()
+        val rawTranscribe = raw.transcribeModelId.trim()
+        val normalizedTranscribe = when {
+            rawTranscribe.isBlank() ||
+                (rawTranscribe == com.subcolab.android.model.AiModelCatalog.DEFAULT_ASR_ID &&
+                    (raw.modelId.equals(WhisperModels.TURBO_MODEL_ID, ignoreCase = true) ||
+                        raw.modelId.equals("turbo", ignoreCase = true))) -> {
+                com.subcolab.android.model.AiModelCatalog.normalizeAsrModelId(
+                    raw.modelId,
+                    includeWhisperJav = raw.whisperJavUnlocked,
+                )
+            }
+            rawTranscribe.lowercase() in deprecatedBuiltInAsrIds -> {
+                com.subcolab.android.model.AiModelCatalog.DEFAULT_ASR_ID
+            }
+            !raw.whisperJavUnlocked &&
+                rawTranscribe.equals(com.subcolab.android.model.AiModelCatalog.WHISPER_JAV_ID, ignoreCase = true) -> {
+                com.subcolab.android.model.AiModelCatalog.DEFAULT_ASR_ID
+            }
+            else -> rawTranscribe
         }
-        val normalizedTranslate = raw.translateModelId.trim().ifBlank {
-            com.subcolab.android.model.AiModelCatalog.DEFAULT_TRANSLATE_ID
+        val rawTranslate = raw.translateModelId.trim()
+        val normalizedTranslate = when {
+            rawTranslate.isBlank() || rawTranslate.lowercase() in deprecatedBuiltInTranslateIds -> {
+                com.subcolab.android.model.AiModelCatalog.DEFAULT_TRANSLATE_ID
+            }
+            else -> rawTranslate
         }
         return raw.copy(
             modelId = WhisperModels.normalize(
@@ -55,6 +87,11 @@ class SettingsRepository(private val context: Context) {
             ),
             transcribeModelId = normalizedTranscribe,
             translateModelId = normalizedTranslate,
+            whisperJavVersion = raw.whisperJavVersion
+                .trim()
+                .removePrefix("v")
+                .removePrefix("V")
+                .ifBlank { com.subcolab.android.model.AiModelCatalog.DEFAULT_WHISPERJAV_VERSION },
             hasCookiesFile = cookiesFile.exists() && cookiesFile.length() > 0L,
             floatingBarOpacity = raw.floatingBarOpacity.coerceIn(0.25f, 1.0f),
             hasGeminiApiKey = geminiApiKeyStore.hasApiKey(),

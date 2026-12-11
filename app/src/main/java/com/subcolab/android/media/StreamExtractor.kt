@@ -1091,7 +1091,7 @@ class StreamExtractor(private val appContext: Context? = null) {
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
         val h = maxHeight.coerceIn(360, 1080)
         val isYt = isYouTubeUrl(url)
-        val primaryFmt = "bestvideo[height<=$h][vcodec^=avc1]+bestaudio[acodec^=mp4a]/" +
+        val primaryFmt = "bestvideo[height<=$h][vcodec!^=av01]+bestaudio/" +
             "bestvideo[height<=$h]+bestaudio/" +
             "best[height<=$h][vcodec!=none][acodec!=none]/18/best"
         val attempts = if (isYt) {
@@ -2510,7 +2510,7 @@ class StreamExtractor(private val appContext: Context? = null) {
         val clients = if (isYt) FAST_CLIENTS else listOf("default")
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
         val formatFallbacks = listOf(
-            "bestvideo[height<=$h][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=$h]+bestaudio/best[height<=$h][vcodec!=none][acodec!=none]",
+            "bestvideo[height<=$h][vcodec!^=av01]+bestaudio/bestvideo[height<=$h]+bestaudio/best[height<=$h][vcodec!=none][acodec!=none]",
             "best[height<=$h][vcodec!=none][acodec!=none]/18/best/worst",
         )
 

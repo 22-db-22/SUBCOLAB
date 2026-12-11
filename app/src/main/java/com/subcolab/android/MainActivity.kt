@@ -426,7 +426,7 @@ class MainActivity : ComponentActivity() {
                                     onRetranslatePackSubtitles = viewModel::retranslatePackSubtitles,
                                     onPlaySavedPack = { packId ->
                                         if (viewModel.openSavedPackInPlayer(packId)) {
-                                            viewModel.onPlayerOpened(this@MainActivity)
+                                            viewModel.onPlayerOpened(this@MainActivity, preservePinnedSelection = true)
                                             if (currentRoute != "player" && navController.currentDestination?.route != "player") {
                                                 currentRoute = "player"
                                                 navController.navigate("player") { launchSingleTop = true }

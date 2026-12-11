@@ -21,37 +21,36 @@ import org.junit.Test
 class AiModelCatalogAndAdaptersTest {
 
     @Test
-    fun `AiModelCatalog provides expected defaults Haas auto-pairing and protected deletions`() {
+    fun `AiModelCatalog removes deprecated models keeps built-in presets and protects deletions`() {
         val defaults = AppSettings()
         assertEquals(AiModelCatalog.DEFAULT_ASR_ID, defaults.transcribeModelId)
         assertEquals(AiModelCatalog.DEFAULT_TRANSLATE_ID, defaults.translateModelId)
         assertFalse(defaults.allowCloudFallbackForLocalModels)
+        assertFalse(defaults.whisperJavUnlocked)
+        assertEquals(AiModelCatalog.DEFAULT_WHISPERJAV_VERSION, defaults.whisperJavVersion)
 
-        val haas = AiModelCatalog.findRecipe(AiModelCatalog.HAAS_JA_ASR_ID)
-        assertNotNull(haas)
-        assertTrue(haas!!.isJapaneseOnly)
-        assertTrue(haas.asrOnlyRequiresTranslator)
-        assertEquals("float32", haas.torchDtype)
-        assertEquals(ModelAdapterType.HAAS_ASR, haas.adapterType)
+        // Built-in transcribe list omits Haas/Qwen3/Thaki and hides WhisperJAV until unlocked
+        val defaultTranscribeIds = AiModelCatalog.transcribeModels().map { it.id }
+        assertTrue(AiModelCatalog.DEFAULT_ASR_ID in defaultTranscribeIds)
+        assertTrue(AiModelCatalog.TURBO_ASR_ID in defaultTranscribeIds)
+        assertTrue(AiModelCatalog.GEMINI_AUDIO_ASR_ID in defaultTranscribeIds)
+        assertFalse(AiModelCatalog.WHISPER_JAV_ID in defaultTranscribeIds)
+        assertFalse("haas-ja" in defaultTranscribeIds)
+        assertFalse("qwen3-asr-ko" in defaultTranscribeIds)
+        assertFalse("thaki-ko" in defaultTranscribeIds)
 
-        // Haas-ja + built-in auto-pairs CAT-Translate-3.3b
+        // Built-in translate list keeps only Built-In Native + Gemini Text Translate
+        val defaultTranslateIds = AiModelCatalog.translateModels().map { it.id }
         assertEquals(
-            AiModelCatalog.CAT_TRANSLATE_3_3B_ID,
-            AiModelCatalog.resolveEffectiveTranslateModelId(
-                asrModelId = AiModelCatalog.HAAS_JA_ASR_ID,
-                requestedTranslateModelId = AiModelCatalog.BUILT_IN_TRANSLATE_ID,
-            ),
+            listOf(AiModelCatalog.DEFAULT_TRANSLATE_ID, AiModelCatalog.GEMINI_TEXT_TRANSLATE_ID),
+            defaultTranslateIds,
         )
 
-        val cat33 = AiModelCatalog.findRecipe(AiModelCatalog.CAT_TRANSLATE_3_3B_ID)!!
-        assertEquals(
-            "Translate the following Japanese text into English.\n\n{source_text}",
-            cat33.promptTemplate,
-        )
-
-        val sugoi = AiModelCatalog.findRecipe(AiModelCatalog.SUGOI_14B_GGUF_ID)!!
-        assertEquals(ModelAdapterType.LLAMA_CPP_GGUF, sugoi.adapterType)
-        assertEquals("*Q4_K_M*.gguf", sugoi.ggufFilename)
+        // Faster-Whisper models carry version metadata
+        val largeV3 = AiModelCatalog.findRecipe(AiModelCatalog.DEFAULT_ASR_ID)!!
+        val turbo = AiModelCatalog.findRecipe(AiModelCatalog.TURBO_ASR_ID)!!
+        assertTrue(largeV3.version.isNotBlank())
+        assertTrue(turbo.version.isNotBlank())
 
         val customRecipe = ColabModelRecipe(
             id = "custom/my-translator",
@@ -64,53 +63,80 @@ class AiModelCatalogAndAdaptersTest {
         )
         assertTrue(AiModelCatalog.canDeleteCustomModel("custom/my-translator", listOf(customRecipe)))
         assertFalse(AiModelCatalog.canDeleteCustomModel(AiModelCatalog.DEFAULT_ASR_ID, listOf(customRecipe)))
-        assertFalse(AiModelCatalog.canDeleteCustomModel(AiModelCatalog.CAT_TRANSLATE_3_3B_ID, listOf(customRecipe)))
-        assertFalse(AiModelCatalog.canDeleteCustomModel(AiModelCatalog.NLLB_600M_ID, listOf(customRecipe)))
+        assertFalse(AiModelCatalog.canDeleteCustomModel(AiModelCatalog.TURBO_ASR_ID, listOf(customRecipe)))
+        assertFalse(AiModelCatalog.canDeleteCustomModel(AiModelCatalog.GEMINI_TEXT_TRANSLATE_ID, listOf(customRecipe)))
     }
 
     @Test
     fun `SubtitleEngineRouter blocks Gemini for uncensored local models unless cloud fallback enabled`() {
-        val uncensoredHaasCat = AppSettings(
+        val customUncensoredPair = ColabModelRecipe(
+            id = "custom/local-ja-asr",
+            repoId = "custom/local-ja-asr",
+            displayName = "Local JA ASR",
+            role = ModelRole.TRANSCRIBE,
+            adapterType = ModelAdapterType.HF_ASR_PIPELINE,
+            asrOnlyRequiresTranslator = true,
+            preferredTranslatorId = "custom/local-mt",
+            uncensored = true,
+        )
+        val customMt = ColabModelRecipe(
+            id = "custom/local-mt",
+            repoId = "custom/local-mt",
+            displayName = "Local MT",
+            role = ModelRole.TRANSLATE,
+            adapterType = ModelAdapterType.HF_SEQ2SEQ_MT,
+            uncensored = true,
+        )
+        val customs = listOf(customUncensoredPair, customMt)
+
+        val uncensoredLocal = AppSettings(
             processingEngine = ProcessingEngine.AUTO_GEMINI_THEN_COLAB,
-            transcribeModelId = AiModelCatalog.HAAS_JA_ASR_ID,
-            translateModelId = AiModelCatalog.CAT_TRANSLATE_3_3B_ID,
+            transcribeModelId = AiModelCatalog.DEFAULT_ASR_ID,
+            translateModelId = AiModelCatalog.BUILT_IN_TRANSLATE_ID,
             allowCloudFallbackForLocalModels = false,
         )
         assertFalse(
             SubtitleEngineRouter.shouldUseGeminiForSettings(
-                settings = uncensoredHaasCat,
+                settings = uncensoredLocal,
                 apiKey = "AIzaFakeKey123",
                 durationSec = 120.0,
+                customModels = customs,
             ),
         )
 
         // Enabling allowCloudFallbackForLocalModels lifts the uncensored lock
-        val withCloudFallback = uncensoredHaasCat.copy(allowCloudFallbackForLocalModels = true)
+        val withCloudFallback = uncensoredLocal.copy(allowCloudFallbackForLocalModels = true)
         assertTrue(
             SubtitleEngineRouter.shouldUseGeminiForSettings(
                 settings = withCloudFallback,
                 apiKey = "AIzaFakeKey123",
                 durationSec = 120.0,
+                customModels = customs,
             ),
         )
 
-        // Hybrid: Haas local ASR + Gemini text translate -> Colab runs ASR first (not Gemini Audio Direct)
-        val hybrid = uncensoredHaasCat.copy(translateModelId = AiModelCatalog.GEMINI_TEXT_TRANSLATE_ID)
+        // Hybrid: local ASR + Gemini text translate -> Colab runs ASR first (not Gemini Audio Direct)
+        val hybrid = uncensoredLocal.copy(
+            transcribeModelId = customUncensoredPair.id,
+            translateModelId = AiModelCatalog.GEMINI_TEXT_TRANSLATE_ID,
+        )
         assertFalse(
             SubtitleEngineRouter.shouldUseGeminiForSettings(
                 settings = hybrid,
                 apiKey = "AIzaFakeKey123",
                 durationSec = 120.0,
+                customModels = customs,
             ),
         )
 
         // Gemini Audio Direct routes directly to Gemini API
-        val geminiDirect = uncensoredHaasCat.copy(transcribeModelId = AiModelCatalog.GEMINI_AUDIO_ASR_ID)
+        val geminiDirect = uncensoredLocal.copy(transcribeModelId = AiModelCatalog.GEMINI_AUDIO_ASR_ID)
         assertTrue(
             SubtitleEngineRouter.shouldUseGeminiForSettings(
                 settings = geminiDirect,
                 apiKey = "AIzaFakeKey123",
                 durationSec = 120.0,
+                customModels = customs,
             ),
         )
     }
@@ -157,7 +183,7 @@ class AiModelCatalogAndAdaptersTest {
         assertEquals(ModelRole.TRANSCRIBE, whisperCt2.role)
         assertEquals(ModelAdapterType.FASTER_WHISPER, whisperCt2.adapterType)
 
-        // Settings search includes Hidden Video Vault and dual model entries cleanly
+        // Settings search includes Hidden Video Vault and omits removed legacy model names
         val vaultCats = SettingsSearchCatalog.visibleCategories("vault")
         assertTrue(SettingsCategoryId.HIDDEN_VAULT in vaultCats)
         val vaultKeys = SettingsSearchCatalog.visibleItemKeysForCategory(SettingsCategoryId.HIDDEN_VAULT, "pin")
@@ -187,12 +213,6 @@ class AiModelCatalogAndAdaptersTest {
         )
         assertFalse(
             AiModelCatalog.isWhisperBeamSearchApplicable(
-                asrModelId = AiModelCatalog.HAAS_JA_ASR_ID,
-                processingEngine = ProcessingEngine.COLAB_ONLY,
-            ),
-        )
-        assertFalse(
-            AiModelCatalog.isWhisperBeamSearchApplicable(
                 asrModelId = AiModelCatalog.GEMINI_AUDIO_ASR_ID,
                 processingEngine = ProcessingEngine.AUTO_GEMINI_THEN_COLAB,
             ),
@@ -215,14 +235,41 @@ class AiModelCatalogAndAdaptersTest {
     }
 
     @Test
-    fun `WhisperJAV uses native English translation parses GitHub URLs and smart-detects model capabilities`() {
-        val wjav = AiModelCatalog.findRecipe(AiModelCatalog.WHISPER_JAV_ID)
+    fun `WhisperJAV stays hidden until unlocked exposes version and deduplicates legacy custom recipes`() {
+        // Hidden when locked (even if a legacy custom WhisperJAV entry exists)
+        assertNull(AiModelCatalog.findRecipe(AiModelCatalog.WHISPER_JAV_ID, includeWhisperJav = false))
+        assertEquals(
+            AiModelCatalog.DEFAULT_ASR_ID,
+            AiModelCatalog.normalizeAsrModelId(AiModelCatalog.WHISPER_JAV_ID, includeWhisperJav = false),
+        )
+        val lockedLegacy = ColabModelRecipe(
+            id = "meizhong986/WhisperJAV",
+            repoId = "meizhong986/WhisperJAV",
+            displayName = "WhisperJAV",
+            role = ModelRole.TRANSCRIBE,
+            adapterType = ModelAdapterType.HF_ASR_PIPELINE,
+        )
+        assertTrue(
+            AiModelCatalog.transcribeModels(listOf(lockedLegacy), includeWhisperJav = false)
+                .none { it.id.equals(AiModelCatalog.WHISPER_JAV_ID, ignoreCase = true) },
+        )
+
+        // Visible with version when unlocked
+        val wjav = AiModelCatalog.findRecipe(
+            AiModelCatalog.WHISPER_JAV_ID,
+            includeWhisperJav = true,
+            whisperJavVersion = "1.10.03",
+        )
         assertNotNull(wjav)
         assertEquals(ModelAdapterType.WHISPER_JAV, wjav!!.adapterType)
+        assertEquals("1.10.03", wjav.version)
         assertTrue(wjav.isJapaneseOnly)
-        // WhisperJAV uses faster-whisper large-v2 which natively supports task="translate" -> English
         assertFalse(wjav.asrOnlyRequiresTranslator)
         assertNull(wjav.preferredTranslatorId)
+        assertEquals(
+            AiModelCatalog.WHISPER_JAV_ID,
+            AiModelCatalog.normalizeAsrModelId(AiModelCatalog.WHISPER_JAV_ID, includeWhisperJav = true),
+        )
         assertEquals(
             AiModelCatalog.BUILT_IN_TRANSLATE_ID,
             AiModelCatalog.resolveEffectiveTranslateModelId(
@@ -274,7 +321,7 @@ class AiModelCatalogAndAdaptersTest {
         assertFalse(multilingualHfWhisper.asrOnlyRequiresTranslator)
         assertNull(multilingualHfWhisper.preferredTranslatorId)
 
-        // Monolingual Japanese Whisper (kotoba-whisper) auto-detects ASR-only and pairs CAT-Translate-3.3b
+        // Monolingual Japanese Whisper (kotoba-whisper) auto-detects ASR-only and pairs Gemini Text Translate
         val kotobaJa = HuggingFaceModelResolver.inferRecipeFromHfMetadata(
             meta = HfFetchedMetadata(
                 repoId = "kotoba-tech/kotoba-whisper-v2.0-faster",
@@ -288,21 +335,18 @@ class AiModelCatalogAndAdaptersTest {
         )
         assertEquals(ModelAdapterType.FASTER_WHISPER, kotobaJa.adapterType)
         assertTrue(kotobaJa.asrOnlyRequiresTranslator)
-        assertEquals(AiModelCatalog.CAT_TRANSLATE_3_3B_ID, kotobaJa.preferredTranslatorId)
+        assertEquals(AiModelCatalog.GEMINI_TEXT_TRANSLATE_ID, kotobaJa.preferredTranslatorId)
 
-        // Older saved custom entry with HF_ASR_PIPELINE should be deduplicated and overridden by built-in WHISPER_JAV
-        val legacyCustomWjav = ColabModelRecipe(
-            id = "meizhong986/WhisperJAV",
-            repoId = "meizhong986/WhisperJAV",
-            displayName = "WhisperJAV",
-            role = ModelRole.TRANSCRIBE,
-            adapterType = ModelAdapterType.HF_ASR_PIPELINE,
+        // Older saved custom entry with HF_ASR_PIPELINE is deduplicated and overridden by built-in WHISPER_JAV when unlocked
+        val merged = AiModelCatalog.transcribeModels(
+            customModels = listOf(lockedLegacy),
+            includeWhisperJav = true,
+            whisperJavVersion = "1.10.03",
         )
-        val merged = AiModelCatalog.transcribeModels(listOf(legacyCustomWjav))
         assertEquals(1, merged.count { it.id.equals("meizhong986/WhisperJAV", ignoreCase = true) })
         assertEquals(
             ModelAdapterType.WHISPER_JAV,
-            AiModelCatalog.findRecipe("meizhong986/WhisperJAV", listOf(legacyCustomWjav))?.adapterType,
+            AiModelCatalog.findRecipe("meizhong986/WhisperJAV", listOf(lockedLegacy), includeWhisperJav = true)?.adapterType,
         )
 
         // Custom .nemo HuggingFace model resolves to NeMo/Haas adapter automatically and requires a translator

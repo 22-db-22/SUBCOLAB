@@ -1363,10 +1363,25 @@ private fun ApiAndEngineSectionContent(
         }
     }
 
-    val allTranscribeModels = remember(customModels) { AiModelCatalog.transcribeModels(customModels) }
+    val allTranscribeModels = remember(customModels, settings.whisperJavUnlocked, settings.whisperJavVersion) {
+        AiModelCatalog.transcribeModels(
+            customModels,
+            includeWhisperJav = settings.whisperJavUnlocked,
+            whisperJavVersion = settings.whisperJavVersion,
+        )
+    }
     val allTranslateModels = remember(customModels) { AiModelCatalog.translateModels(customModels) }
-    val activeAsrId = AiModelCatalog.normalizeAsrModelId(settings.transcribeModelId, customModels)
-    val activeAsrRecipe = AiModelCatalog.findRecipe(activeAsrId, customModels)
+    val activeAsrId = AiModelCatalog.normalizeAsrModelId(
+        settings.transcribeModelId,
+        customModels,
+        includeWhisperJav = settings.whisperJavUnlocked,
+    )
+    val activeAsrRecipe = AiModelCatalog.findRecipe(
+        activeAsrId,
+        customModels,
+        includeWhisperJav = settings.whisperJavUnlocked,
+        whisperJavVersion = settings.whisperJavVersion,
+    )
     val activeTransId = AiModelCatalog.normalizeTranslateModelId(settings.translateModelId, customModels)
     val effectiveTransId = AiModelCatalog.resolveEffectiveTranslateModelId(activeAsrId, activeTransId, customModels)
     val effectiveTransRecipe = AiModelCatalog.findRecipe(effectiveTransId, customModels)
@@ -2033,7 +2048,7 @@ private fun VideoAndTranslationSectionContent(
     if ("vocal_boost" in visibleKeys) {
         SettingsToggleRow(
             title = "Default Vocal Boost / Cut Music",
-            subtitle = "Default OFF. Isolates spoken dialogue & vocals over BGM across Colab local models (Whisper, Haas, custom) and on-device for Gemini.",
+            subtitle = "Default OFF. Isolates spoken dialogue & vocals over BGM across Colab local models (Whisper, custom) and on-device for Gemini.",
             checked = settings.defaultVocalBoost,
             activeTrackColor = SubcolabColors.GpuCyan,
             onCheckedChange = { enabled -> onUpdateSettings { it.copy(defaultVocalBoost = enabled) } },
@@ -2047,7 +2062,12 @@ private fun VideoAndTranslationSectionContent(
             processingEngine = settings.processingEngine,
             customModels = customModels,
         )
-        val activeAsrName = AiModelCatalog.findRecipe(activeAsrId, customModels)?.displayName ?: activeAsrId
+        val activeAsrName = AiModelCatalog.findRecipe(
+            activeAsrId,
+            customModels,
+            includeWhisperJav = settings.whisperJavUnlocked,
+            whisperJavVersion = settings.whisperJavVersion,
+        )?.displayName ?: activeAsrId
         SettingsToggleRow(
             title = "Default High-Precision Beam Search (Whisper models only)",
             subtitle = if (beamApplicable) {
@@ -2726,6 +2746,12 @@ private fun ModelRecipeSelectionCard(
                     text = if (recipe.uncensored) "Uncensored" else "CENSORED",
                     color = if (recipe.uncensored) SubcolabColors.SuccessGreen else SubcolabColors.DangerRed,
                 )
+                if (recipe.version.isNotBlank()) {
+                    ModelBadgePill(
+                        text = "v${recipe.version.removePrefix("v")}",
+                        color = SubcolabColors.SagePrimary,
+                    )
+                }
                 if (recipe.speedNote.isNotBlank()) {
                     ModelBadgePill(text = recipe.speedNote, color = SubcolabColors.SubtitleYellow)
                 }
@@ -3080,7 +3106,19 @@ private fun AddCustomHuggingFaceModelDialog(
 
                 resolvedRecipe?.let { base ->
                     HorizontalDivider(color = SubcolabColors.BorderSubtle)
-                    Text("Editable Model Info Card", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = SubcolabColors.SubtitleYellow)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Editable Model Info Card", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = SubcolabColors.SubtitleYellow)
+                        if (base.version.isNotBlank()) {
+                            ModelBadgePill(
+                                text = "v${base.version.removePrefix("v")}",
+                                color = SubcolabColors.SagePrimary,
+                            )
+                        }
+                    }
                     OutlinedTextField(
                         value = displayNameInput,
                         onValueChange = { displayNameInput = it },
@@ -3140,7 +3178,7 @@ private fun AddCustomHuggingFaceModelDialog(
                     if (roleState == ModelRole.TRANSCRIBE) {
                         SettingsToggleRow(
                             title = "ASR Only (Requires Translator)",
-                            subtitle = "Pairs automatically with CAT-Translate (JA), Hy-MT3 (KO/Qwen3), or NLLB-200",
+                            subtitle = "Pairs automatically with Gemini Text Translate (or a custom translator)",
                             checked = asrOnlyState,
                             activeTrackColor = SubcolabColors.SubtitleYellow,
                             onCheckedChange = { asrOnlyState = it },

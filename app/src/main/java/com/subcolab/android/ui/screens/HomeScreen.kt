@@ -1162,6 +1162,8 @@ fun HomeScreen(
             pack = targetPack,
             batchCount = 1,
             customModels = customModels,
+            whisperJavUnlocked = settings.whisperJavUnlocked,
+            whisperJavVersion = settings.whisperJavVersion,
             defaultSourceLang = settings.defaultSourceLang,
             defaultCleanAudio = settings.cleanAudio,
             defaultVocalBoost = settings.defaultVocalBoost,
@@ -1189,6 +1191,8 @@ fun HomeScreen(
                 pack = null,
                 batchCount = targetPackIds.size,
                 customModels = customModels,
+                whisperJavUnlocked = settings.whisperJavUnlocked,
+                whisperJavVersion = settings.whisperJavVersion,
                 defaultSourceLang = settings.defaultSourceLang,
                 defaultCleanAudio = settings.cleanAudio,
                 defaultVocalBoost = settings.defaultVocalBoost,
@@ -3629,15 +3633,17 @@ private fun VideosTabContent(
                                                 onClickSubtitles(pack)
                                             },
                                         )
-                                        DropdownMenuItem(
-                                            text = { Text("Extract Audio") },
-                                            leadingIcon = { Icon(Icons.Default.MusicNote, contentDescription = null) },
-                                            enabled = !isRunning && hasVideo,
-                                            onClick = {
-                                                menuExpanded = false
-                                                onExtractAudioPack(pack)
-                                            },
-                                        )
+                                        if (!pack.isHiddenInVault) {
+                                            DropdownMenuItem(
+                                                text = { Text("Extract Audio") },
+                                                leadingIcon = { Icon(Icons.Default.MusicNote, contentDescription = null) },
+                                                enabled = !isRunning && hasVideo,
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    onExtractAudioPack(pack)
+                                                },
+                                            )
+                                        }
                                         DropdownMenuItem(
                                             text = { Text("Rename") },
                                             leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
@@ -4414,6 +4420,8 @@ private fun SubtitleOptionsDialog(
     pack: SavedPack? = null,
     batchCount: Int = 1,
     customModels: List<ColabModelRecipe> = emptyList(),
+    whisperJavUnlocked: Boolean = false,
+    whisperJavVersion: String = AiModelCatalog.DEFAULT_WHISPERJAV_VERSION,
     defaultSourceLang: String = "auto",
     defaultCleanAudio: Boolean,
     defaultVocalBoost: Boolean = false,
@@ -4435,7 +4443,13 @@ private fun SubtitleOptionsDialog(
         )
     }
     var transcribeModelId by remember {
-        mutableStateOf(AiModelCatalog.normalizeAsrModelId(defaultTranscribeModelId, customModels))
+        mutableStateOf(
+            AiModelCatalog.normalizeAsrModelId(
+                defaultTranscribeModelId,
+                customModels,
+                includeWhisperJav = whisperJavUnlocked,
+            ),
+        )
     }
     var translateModelId by remember {
         mutableStateOf(AiModelCatalog.normalizeTranslateModelId(defaultTranslateModelId, customModels))
@@ -4449,9 +4463,20 @@ private fun SubtitleOptionsDialog(
     }
     var promptText by remember { mutableStateOf("") }
 
-    val transcribeRecipes = remember(customModels) { AiModelCatalog.transcribeModels(customModels) }
+    val transcribeRecipes = remember(customModels, whisperJavUnlocked, whisperJavVersion) {
+        AiModelCatalog.transcribeModels(
+            customModels,
+            includeWhisperJav = whisperJavUnlocked,
+            whisperJavVersion = whisperJavVersion,
+        )
+    }
     val translateRecipes = remember(customModels) { AiModelCatalog.translateModels(customModels) }
-    val activeAsrRecipe = AiModelCatalog.findRecipe(transcribeModelId, customModels)
+    val activeAsrRecipe = AiModelCatalog.findRecipe(
+        transcribeModelId,
+        customModels,
+        includeWhisperJav = whisperJavUnlocked,
+        whisperJavVersion = whisperJavVersion,
+    )
     val effectiveTranslateId = AiModelCatalog.resolveEffectiveTranslateModelId(
         asrModelId = transcribeModelId,
         requestedTranslateModelId = translateModelId,
@@ -4520,6 +4545,7 @@ private fun SubtitleOptionsDialog(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     transcribeRecipes.forEach { recipe ->
                         val badge = buildList {
+                            if (recipe.version.isNotBlank()) add("v${recipe.version.removePrefix("v")}")
                             if (recipe.speedNote.isNotBlank()) add(recipe.speedNote)
                             if (recipe.isJapaneseOnly) add("JA")
                             if (!recipe.uncensored) add("CENSORED")
@@ -4551,6 +4577,7 @@ private fun SubtitleOptionsDialog(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     translateRecipes.forEach { recipe ->
                         val badge = buildList {
+                            if (recipe.version.isNotBlank()) add("v${recipe.version.removePrefix("v")}")
                             if (recipe.speedNote.isNotBlank()) add(recipe.speedNote)
                             if (!recipe.uncensored) add("CENSORED")
                         }.joinToString(" • ")

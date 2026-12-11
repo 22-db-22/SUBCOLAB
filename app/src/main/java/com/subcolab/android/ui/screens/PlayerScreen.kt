@@ -157,7 +157,7 @@ fun PlayerScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var showSubSettingsPanel by remember { mutableStateOf(false) }
     var isRetrying by remember { mutableStateOf(false) }
-    var isFullscreen by remember { mutableStateOf(false) }
+    var isFullscreen by remember { mutableStateOf(true) }
     var isScrubbing by remember { mutableStateOf(false) }
     var isHorizontalScrubbing by remember { mutableStateOf(false) }
     var scrubOriginSec by remember { mutableDoubleStateOf(0.0) }
