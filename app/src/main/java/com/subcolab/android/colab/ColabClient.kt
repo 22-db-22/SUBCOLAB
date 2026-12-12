@@ -550,7 +550,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                     },
                 )
 
-                var getBody: String
+                val getBody: String
                 while (true) {
                     val getReq = Request.Builder()
                         .url(assignUrl)
@@ -561,12 +561,12 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                         .header(AGENT_HEADER, AGENT_VALUE)
                         .build()
 
-                    val retryAfterAuthRefresh = assignHttpClient.executeCancellable(getReq).use { resp ->
+                    val maybeGetBody: String? = assignHttpClient.executeCancellable(getReq).use { resp ->
                         val raw = resp.body?.string().orEmpty()
                         if (resp.code == 401) {
                             if (allowAuthRefresh.compareAndSet(true, false)) {
                                 AppLogger.w(TAG, "Colab GET /assign returned 401 — refreshing OAuth access token and retrying...")
-                                true
+                                null
                             } else {
                                 failUnauthorized()
                             }
@@ -580,14 +580,14 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                                 "Colab assign GET failed (${resp.code}): ${sanitizeColabErrorBody(resp.code, raw)}",
                             )
                         } else {
-                            getBody = stripXssi(raw)
-                            false
+                            stripXssi(raw)
                         }
                     }
-                    if (retryAfterAuthRefresh) {
+                    if (maybeGetBody == null) {
                         tokenRef.set(refreshTokenOrFailAuth())
                         continue
                     }
+                    getBody = maybeGetBody
                     break
                 }
 

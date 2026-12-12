@@ -76,27 +76,37 @@ class ColabAuthAndRoutingFixesTest {
     @Test
     fun `ColabClient silently refreshes expired token on 401 and retries once cleanly`() = runTest {
         val fakeAuth = FakeColabTokenProvider(token = "expired-1", refreshedToken = "fresh-2")
-        val seenTokens = mutableListOf<String>()
+        val seenAssignAuthHeaders = mutableListOf<String>()
         val client = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val req = chain.request()
-                val authHeader = req.header("Authorization").orEmpty()
-                seenTokens += authHeader
-                if (authHeader == "Bearer fresh-2") {
-                    jsonOkResponse(req, ")]}'\n{\"assignments\":[]}")
-                } else {
-                    html401Response(req)
+                val path = req.url.encodedPath
+                when {
+                    path.contains("/assignments") -> {
+                        val authHeader = req.header("Authorization").orEmpty()
+                        seenAssignAuthHeaders += authHeader
+                        if (authHeader == "Bearer fresh-2") {
+                            jsonOkResponse(
+                                req,
+                                ")]}'\n{\"assignments\":[{\"endpoint\":\"ep-1\",\"accelerator\":\"T4\",\"runtimeProxyInfo\":{\"url\":\"https://mock-proxy.local\",\"token\":\"ptok\"}}]}",
+                            )
+                        } else {
+                            html401Response(req)
+                        }
+                    }
+                    path.contains("/api/kernels") -> jsonOkResponse(req, "[]")
+                    else -> html401Response(req)
                 }
             }
             .build()
 
         val colabClient = ColabClient(authManager = fakeAuth, httpClient = client)
-        val assignments = colabClient.listAssignments()
+        val session = colabClient.ensureWarmT4Runtime {}
 
-        assertTrue(assignments.isEmpty())
+        assertEquals("ep-1", session.endpoint)
         assertEquals(1, fakeAuth.refreshCalls)
         assertEquals(0, fakeAuth.expiredCalls)
-        assertEquals(listOf("Bearer expired-1", "Bearer fresh-2"), seenTokens)
+        assertEquals(listOf("Bearer expired-1", "Bearer fresh-2"), seenAssignAuthHeaders)
     }
 
     @Test
@@ -109,7 +119,7 @@ class ColabAuthAndRoutingFixesTest {
         val colabClient = ColabClient(authManager = fakeAuth, httpClient = client)
         var caught: Throwable? = null
         try {
-            colabClient.listAssignments()
+            colabClient.ensureWarmT4Runtime {}
         } catch (t: Throwable) {
             caught = t
         }
@@ -129,17 +139,22 @@ class ColabAuthAndRoutingFixesTest {
         val client = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val req = chain.request()
-                if (req.url.encodedPath.contains("/tun/m/assign")) {
-                    assignRequestCount++
+                val path = req.url.encodedPath
+                when {
+                    path.contains("/assignments") -> jsonOkResponse(req, ")]}'\n{\"assignments\":[]}")
+                    path.contains("/tun/m/assign") -> {
+                        assignRequestCount++
+                        html401Response(req)
+                    }
+                    else -> html401Response(req)
                 }
-                html401Response(req)
             }
             .build()
 
         val colabClient = ColabClient(authManager = fakeAuth, httpClient = client)
         var caught: Throwable? = null
         try {
-            colabClient.allocateFreshT4()
+            colabClient.ensureWarmT4Runtime {}
         } catch (t: Throwable) {
             caught = t
         }
