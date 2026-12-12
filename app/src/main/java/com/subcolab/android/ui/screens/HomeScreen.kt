@@ -225,6 +225,7 @@ fun HomeScreen(
     onDeleteAudioTrack: (track: AudioTrackItem, alsoDeleteFromDeviceStorage: Boolean) -> Unit = { _, _ -> },
     onEnsurePackThumbnail: (packId: String) -> Unit = {},
     onOpenSettings: () -> Unit,
+    onOpenColabAuthSettings: () -> Unit = onOpenSettings,
     onOpenDebugLogs: () -> Unit = {},
     onCopyAllLogs: () -> String = { "" },
     onDismissLastCrash: () -> Unit = {},
@@ -900,6 +901,7 @@ fun HomeScreen(
                     onStopT4Gpu = onStopT4Gpu,
                     onOpenPlayer = onOpenPlayer,
                     onOpenSettings = onOpenSettings,
+                    onOpenColabAuthSettings = onOpenColabAuthSettings,
                     onOpenDebugLogs = onOpenDebugLogs,
                     onCopyAllLogs = {
                         clipboard.setText(AnnotatedString(onCopyAllLogs()))
@@ -976,6 +978,8 @@ fun HomeScreen(
                         }
                     },
                     onDismissBatchBanner = onDismissBatchSubtitleBanner,
+                    isColabSignedIn = authState.isSignedIn,
+                    onOpenColabAuthSettings = onOpenColabAuthSettings,
                     onEnsurePackThumbnail = onEnsurePackThumbnail,
                     onRenamePack = { pack -> renameDialogPack = pack },
                     onClickVideo = { pack ->
@@ -1631,6 +1635,7 @@ private fun GeneralTabContent(
     onStopT4Gpu: () -> Unit,
     onOpenPlayer: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenColabAuthSettings: () -> Unit = onOpenSettings,
     onOpenDebugLogs: () -> Unit,
     onCopyAllLogs: () -> Unit,
     onPasteClipboard: () -> Unit,
@@ -1774,7 +1779,7 @@ private fun GeneralTabContent(
                             fontSize = 12.sp,
                         )
                     }
-                    TextButton(onClick = onOpenSettings) {
+                    TextButton(onClick = onOpenColabAuthSettings) {
                         Text("Sign In", color = SubcolabColors.SubtitleYellow, fontWeight = FontWeight.Bold)
                     }
                 }
@@ -2173,6 +2178,28 @@ private fun GeneralTabContent(
                                 color = SubcolabColors.DangerRed,
                                 fontSize = 12.sp,
                             )
+                            val showColabSignInCta = !isRunning && !authState.isSignedIn && (
+                                jobState.requiresColabAuth ||
+                                    jobState.errorMessage.contains("Sign in to Google Colab", ignoreCase = true) ||
+                                    jobState.errorMessage.contains("Colab session expired", ignoreCase = true)
+                                )
+                            if (showColabSignInCta) {
+                                Button(
+                                    onClick = onOpenColabAuthSettings,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = SubcolabColors.SubtitleYellow,
+                                        contentColor = SubcolabColors.Obsidian,
+                                    ),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = "Sign in to Google Colab",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
                         }
 
                         Row(
@@ -3118,6 +3145,8 @@ private fun VideosTabContent(
     onCancelBatch: () -> Unit = {},
     onRetryFailedBatch: () -> Unit = {},
     onDismissBatchBanner: () -> Unit = {},
+    isColabSignedIn: Boolean = true,
+    onOpenColabAuthSettings: () -> Unit = {},
     onEnsurePackThumbnail: (packId: String) -> Unit,
     onRenamePack: (SavedPack) -> Unit,
     onClickVideo: (SavedPack) -> Unit,
@@ -3137,6 +3166,8 @@ private fun VideosTabContent(
                     BatchSubtitleBanner(
                         state = batchSubtitleState,
                         isAnyOtherRunning = isSingleJobRunning,
+                        isColabSignedIn = isColabSignedIn,
+                        onOpenColabAuth = onOpenColabAuthSettings,
                         onSkipCurrent = onSkipCurrentBatchItem,
                         onCancelBatch = onCancelBatch,
                         onRetryFailed = onRetryFailedBatch,
@@ -3217,6 +3248,8 @@ private fun VideosTabContent(
                     BatchSubtitleBanner(
                         state = batchSubtitleState,
                         isAnyOtherRunning = isSingleJobRunning,
+                        isColabSignedIn = isColabSignedIn,
+                        onOpenColabAuth = onOpenColabAuthSettings,
                         onSkipCurrent = onSkipCurrentBatchItem,
                         onCancelBatch = onCancelBatch,
                         onRetryFailed = onRetryFailedBatch,
@@ -3920,6 +3953,8 @@ private fun VideosTabContent(
 private fun BatchSubtitleBanner(
     state: BatchSubtitleState,
     isAnyOtherRunning: Boolean,
+    isColabSignedIn: Boolean = true,
+    onOpenColabAuth: () -> Unit = {},
     onSkipCurrent: () -> Unit,
     onCancelBatch: () -> Unit,
     onRetryFailed: () -> Unit,
@@ -4149,6 +4184,30 @@ private fun BatchSubtitleBanner(
                         )
                     }
                 } else {
+                    val hasBatchAuthFailure = !isColabSignedIn && state.items.any { item ->
+                        val msg = item.errorMessage.orEmpty()
+                        msg.contains("Sign in to Google Colab", ignoreCase = true) ||
+                            msg.contains("Colab session expired", ignoreCase = true)
+                    }
+                    if (hasBatchAuthFailure) {
+                        Button(
+                            onClick = onOpenColabAuth,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SubcolabColors.SagePrimary,
+                                contentColor = Color.White,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp),
+                        ) {
+                            Text(
+                                text = "Sign in to Colab",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
                     if (state.failedCount > 0) {
                         Button(
                             onClick = onRetryFailed,

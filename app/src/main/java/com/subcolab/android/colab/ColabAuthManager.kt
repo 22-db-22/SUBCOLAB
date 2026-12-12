@@ -47,6 +47,21 @@ data class AuthUiState(
     val error: String? = null,
 )
 
+const val COLAB_AUTH_REQUIRED_MESSAGE =
+    "Google Colab session expired or not signed in — tap to Sign in to Google Colab"
+
+class ColabAuthRequiredException(
+    message: String = COLAB_AUTH_REQUIRED_MESSAGE,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+interface ColabTokenProvider {
+    fun isSignedIn(): Boolean
+    suspend fun getValidAccessToken(): String
+    suspend fun forceRefreshAccessToken(): String
+    fun markSessionExpired(reason: String = COLAB_AUTH_REQUIRED_MESSAGE)
+}
+
 /**
  * Implements Google Colab OAuth2 matching googlecolab/google-colab-cli (`auth.py` + `oauth_config.json`):
  *   - Built-in client ID (`764086051850-...`) uses `REMOTE_REDIRECT_URI`
@@ -61,7 +76,7 @@ class ColabAuthManager(
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build(),
-) {
+) : ColabTokenProvider {
     companion object {
         // Default OAuth config from googlecolab/google-colab-cli (src/colab_cli/oauth_config.json)
         const val CLIENT_ID = "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com"
@@ -95,7 +110,20 @@ class ColabAuthManager(
     private var pendingManualClientId: String = CLIENT_ID
     private var pendingManualClientSecret: String = CLIENT_SECRET
 
-    fun isSignedIn(): Boolean = _authState.value.isSignedIn || loadTokens() != null
+    override fun isSignedIn(): Boolean = _authState.value.isSignedIn || loadTokens() != null
+
+    override fun markSessionExpired(reason: String) {
+        inMemorySessionTokens = null
+        SafeEncryptedPrefs.remove(context, PREFS_NAME, KEY_TOKENS)
+        pendingManualVerifier = null
+        _authState.value = AuthUiState(
+            isSignedIn = false,
+            userEmail = null,
+            isSigningIn = false,
+            awaitingManualCode = false,
+            error = reason,
+        )
+    }
 
     private fun resolveClientPair(
         customClientId: String,
@@ -274,15 +302,34 @@ class ColabAuthManager(
     /**
      * Returns a valid access token, automatically refreshing via refresh_token if expired or near expiry.
      */
-    suspend fun getValidAccessToken(): String = withContext(Dispatchers.IO) {
-        val current = loadTokens()
-            ?: throw IllegalStateException("Not signed in to Google Colab. Sign in from Settings first.")
+    override suspend fun getValidAccessToken(): String = withContext(Dispatchers.IO) {
+        val current = loadTokens() ?: run {
+            markSessionExpired(COLAB_AUTH_REQUIRED_MESSAGE)
+            throw ColabAuthRequiredException(COLAB_AUTH_REQUIRED_MESSAGE)
+        }
         val now = System.currentTimeMillis()
-        if (current.expiresAtMs - now > 120_000L) {
+        if (current.expiresAtMs - now > 120_000L && current.accessToken.isNotBlank()) {
             return@withContext current.accessToken
         }
-        val refreshToken = current.refreshToken
-            ?: throw IllegalStateException("Session expired and no refresh token stored. Please sign in again.")
+        refreshFromStoredTokens(current)
+    }
+
+    /**
+     * Forces an immediate OAuth access token refresh via refresh_token (used when Colab returns HTTP 401).
+     */
+    override suspend fun forceRefreshAccessToken(): String = withContext(Dispatchers.IO) {
+        val current = loadTokens() ?: run {
+            markSessionExpired(COLAB_AUTH_REQUIRED_MESSAGE)
+            throw ColabAuthRequiredException(COLAB_AUTH_REQUIRED_MESSAGE)
+        }
+        refreshFromStoredTokens(current)
+    }
+
+    private fun refreshFromStoredTokens(current: StoredOAuthTokens): String {
+        val refreshToken = current.refreshToken?.takeIf { it.isNotBlank() } ?: run {
+            markSessionExpired("Google Colab session expired — please sign in again.")
+            throw ColabAuthRequiredException(COLAB_AUTH_REQUIRED_MESSAGE)
+        }
         val refreshed = refreshAccessToken(
             refreshToken = refreshToken,
             existingEmail = current.userEmail,
@@ -290,7 +337,7 @@ class ColabAuthManager(
             clientSecret = current.clientSecretUsed ?: CLIENT_SECRET,
         )
         saveTokens(refreshed)
-        refreshed.accessToken
+        return refreshed.accessToken
     }
 
     private fun launchBrowser(activityContext: Context, url: String) {
@@ -462,11 +509,25 @@ class ColabAuthManager(
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw IllegalStateException("Token refresh failed (${resp.code}): $raw")
+                val low = raw.lowercase()
+                val isAuthRejection = resp.code == 400 ||
+                    resp.code == 401 ||
+                    resp.code == 403 ||
+                    low.contains("invalid_grant") ||
+                    low.contains("unauthorized") ||
+                    low.contains("revoked")
+                if (isAuthRejection) {
+                    markSessionExpired("Google Colab session expired — please sign in again.")
+                    throw ColabAuthRequiredException(COLAB_AUTH_REQUIRED_MESSAGE)
+                }
+                throw IllegalStateException("Token refresh failed (HTTP ${resp.code})")
             }
             val obj = json.parseToJsonElement(raw).jsonObject
             val accessToken = obj["access_token"]?.jsonPrimitive?.content
-                ?: throw IllegalStateException("Missing access_token in refresh response")
+                ?: run {
+                    markSessionExpired("Google Colab session expired — please sign in again.")
+                    throw ColabAuthRequiredException(COLAB_AUTH_REQUIRED_MESSAGE)
+                }
             val expiresIn = obj["expires_in"]?.jsonPrimitive?.content?.toLongOrNull() ?: 3600L
             return StoredOAuthTokens(
                 accessToken = accessToken,

@@ -74,6 +74,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.subcolab.android.model.JobPhase
+import com.subcolab.android.model.SettingsTarget
 import com.subcolab.android.model.WorkflowMode
 import com.subcolab.android.service.SubcolabForegroundService
 import com.subcolab.android.ui.MainViewModel
@@ -346,6 +347,7 @@ class MainActivity : ComponentActivity() {
                         val lastCrashText by viewModel.lastCrashText.collectAsState()
                         val debugLogs by viewModel.debugLogs.collectAsState()
                         var showDebugLogsDialog by remember { mutableStateOf(false) }
+                        var pendingSettingsTarget by remember { mutableStateOf(SettingsTarget.NONE) }
 
                         val hasPlayableMedia = jobState.playableVideoSource != null || jobState.playableChunks.isNotEmpty()
                         var autoOpenedJobKey by remember { mutableStateOf<String?>(null) }
@@ -498,6 +500,11 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onEnsurePackThumbnail = viewModel::ensurePackThumbnail,
                                     onOpenSettings = {
+                                        pendingSettingsTarget = SettingsTarget.NONE
+                                        navController.navigate("settings") { launchSingleTop = true }
+                                    },
+                                    onOpenColabAuthSettings = {
+                                        pendingSettingsTarget = SettingsTarget.COLAB_AUTH
                                         navController.navigate("settings") { launchSingleTop = true }
                                     },
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
@@ -660,6 +667,8 @@ class MainActivity : ComponentActivity() {
 
                             composable("settings") {
                                 SettingsScreen(
+                                    initialTarget = pendingSettingsTarget,
+                                    onConsumeTarget = { pendingSettingsTarget = SettingsTarget.NONE },
                                     authState = authState,
                                     settings = settings,
                                     audioScanStatus = audioScanStatus,

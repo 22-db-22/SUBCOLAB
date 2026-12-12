@@ -83,7 +83,7 @@ class ColabConnectionLostException(message: String, cause: Throwable? = null) :
  * (relying on colab_worker.py's 20s @@SUBCOLAB_HEARTBEAT@@).
  */
 class ColabClient(
-    private val authManager: ColabAuthManager,
+    private val authManager: ColabTokenProvider,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .dns(ipv4FirstDns)
         .protocols(listOf(Protocol.HTTP_1_1))
@@ -98,6 +98,8 @@ class ColabClient(
         val statusCode: Int,
         message: String,
     ) : IOException(message)
+
+    private class ColabTokenRefreshedException : RuntimeException("Colab OAuth token refreshed")
 
     private class ColabQuotaDeniedException(
         val outcome: Int,
@@ -117,6 +119,46 @@ class ColabClient(
         private val ipv4FirstDns = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> =
                 Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
+        }
+
+        fun sanitizeColabErrorBody(statusCode: Int, raw: String): String {
+            if (statusCode == 401) return COLAB_AUTH_REQUIRED_MESSAGE
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return "Colab request failed (HTTP $statusCode)."
+            val looksHtml = trimmed.startsWith("<!", ignoreCase = true) ||
+                trimmed.contains("<html", ignoreCase = true) ||
+                trimmed.contains("<body", ignoreCase = true)
+            val normalized = if (looksHtml) {
+                trimmed.replace(Regex("<style[^>]*>[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), " ")
+                    .replace(Regex("<script[^>]*>[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), " ")
+                    .replace(Regex("<[^>]+>"), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+            } else {
+                trimmed.replace(Regex("\\s+"), " ").trim()
+            }
+            val concise = normalized.take(160).trim()
+            return if (concise.isBlank() || (looksHtml && concise.startsWith("401"))) {
+                "Colab request failed (HTTP $statusCode)."
+            } else {
+                concise
+            }
+        }
+
+        fun isColabAuthError(t: Throwable?): Boolean {
+            var cur = t
+            while (cur != null) {
+                if (cur is ColabAuthRequiredException) return true
+                val msg = cur.message.orEmpty()
+                if (msg.contains("Sign in to Google Colab", ignoreCase = true) ||
+                    msg.contains("Not signed in to Google Colab", ignoreCase = true) ||
+                    msg.contains("Colab session expired", ignoreCase = true)
+                ) {
+                    return true
+                }
+                cur = cur.cause
+            }
+            return false
         }
 
         fun validateWorkerEnvForExecution(envVars: Map<String, String>) {
@@ -385,8 +427,9 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                 }
             }
 
-            val accessToken = authManager.getValidAccessToken()
-            val existingList = listAssignments(accessToken)
+            val tokenRef = AtomicReference(authManager.getValidAccessToken())
+            val allowAuthRefresh = AtomicBoolean(true)
+            val existingList = listAssignments(tokenRef, allowAuthRefresh)
             val staleEndpoints = HashSet<String>()
             val orderedCandidates = existingList.sortedByDescending {
                 it.accelerator.equals("T4", ignoreCase = true)
@@ -418,7 +461,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
 
             onStatus("Booting fresh Google Colab T4 GPU runtime...")
             AppLogger.i(TAG, "Allocating fresh Colab T4 GPU runtime")
-            val session = allocateFreshT4(accessToken, staleEndpoints, onStatus)
+            val session = allocateFreshT4(tokenRef, allowAuthRefresh, staleEndpoints, onStatus)
             AppLogger.i(TAG, "T4 runtime assigned: ${session.endpoint} (fresh=${session.isFreshlyAllocated})")
             if (session.isFreshlyAllocated) {
                 onStatus("T4 GPU allocated — waiting for Jupyter runtime...")
@@ -430,6 +473,23 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
             activeSession = session
             session
         }
+    }
+
+    private suspend fun refreshTokenOrFailAuth(): String {
+        return try {
+            authManager.forceRefreshAccessToken()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (auth: ColabAuthRequiredException) {
+            activeSession = null
+            throw auth
+        }
+    }
+
+    private fun failUnauthorized(): Nothing {
+        activeSession = null
+        authManager.markSessionExpired(COLAB_AUTH_REQUIRED_MESSAGE)
+        throw ColabAuthRequiredException(COLAB_AUTH_REQUIRED_MESSAGE)
     }
 
     private suspend fun waitForRuntimeReady(
@@ -446,7 +506,8 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
     }
 
     private suspend fun allocateFreshT4(
-        accessToken: String,
+        tokenRef: AtomicReference<String>,
+        allowAuthRefresh: AtomicBoolean,
         staleEndpoints: Set<String>,
         onStatus: (String) -> Unit,
     ): ColabRuntimeSession {
@@ -455,11 +516,12 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         val assignUrl = "$COLAB_DOMAIN$TUN_ENDPOINT/assign?nbh=${urlEncode(nbh)}&variant=GPU&accelerator=T4&authuser=0"
         val hadRecentDnsFailure = (System.currentTimeMillis() - lastDnsFailureAtMs) < 5_000L
         var lastError: Throwable? = null
+        var attempt = 0
 
-        for (attempt in 0..2) {
+        while (attempt <= 2) {
             try {
                 if (attempt > 0) {
-                    val currentAssignments = listAssignments(accessToken)
+                    val currentAssignments = listAssignments(tokenRef, allowAuthRefresh)
                     val adopted = currentAssignments.firstOrNull {
                         it.endpoint !in staleEndpoints && it.accelerator.equals("T4", ignoreCase = true)
                     } ?: currentAssignments.firstOrNull { it.endpoint !in staleEndpoints }
@@ -487,27 +549,46 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                         "Checking Colab T4 GPU allocation status (retry $attempt/2)..."
                     },
                 )
-                val getReq = Request.Builder()
-                    .url(assignUrl)
-                    .get()
-                    .header("Connection", "close")
-                    .header("Authorization", "Bearer $accessToken")
-                    .header("Accept", "application/json")
-                    .header(AGENT_HEADER, AGENT_VALUE)
-                    .build()
 
-                val getBody = assignHttpClient.executeCancellable(getReq).use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    if (resp.code == 502 || resp.code == 503 || resp.code == 504) {
-                        throw TransientColabAssignException(
-                            resp.code,
-                            "Colab assign GET gateway error (${resp.code}): ${raw.take(200)}",
-                        )
+                val getBody: String
+                while (true) {
+                    val getReq = Request.Builder()
+                        .url(assignUrl)
+                        .get()
+                        .header("Connection", "close")
+                        .header("Authorization", "Bearer ${tokenRef.get()}")
+                        .header("Accept", "application/json")
+                        .header(AGENT_HEADER, AGENT_VALUE)
+                        .build()
+
+                    val maybeGetBody: String? = assignHttpClient.executeCancellable(getReq).use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (resp.code == 401) {
+                            if (allowAuthRefresh.compareAndSet(true, false)) {
+                                AppLogger.w(TAG, "Colab GET /assign returned 401 — refreshing OAuth access token and retrying...")
+                                null
+                            } else {
+                                failUnauthorized()
+                            }
+                        } else if (resp.code == 502 || resp.code == 503 || resp.code == 504) {
+                            throw TransientColabAssignException(
+                                resp.code,
+                                "Colab assign GET gateway error (${resp.code}): ${sanitizeColabErrorBody(resp.code, raw)}",
+                            )
+                        } else if (!resp.isSuccessful) {
+                            throw IllegalStateException(
+                                "Colab assign GET failed (${resp.code}): ${sanitizeColabErrorBody(resp.code, raw)}",
+                            )
+                        } else {
+                            stripXssi(raw)
+                        }
                     }
-                    if (!resp.isSuccessful) {
-                        throw IllegalStateException("Colab assign GET failed (${resp.code}): $raw")
+                    if (maybeGetBody == null) {
+                        tokenRef.set(refreshTokenOrFailAuth())
+                        continue
                     }
-                    stripXssi(raw)
+                    getBody = maybeGetBody
+                    break
                 }
 
                 val getObj = json.parseToJsonElement(getBody).jsonObject
@@ -524,7 +605,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                     .url(assignUrl)
                     .post(ByteArray(0).toRequestBody(null))
                     .header("Connection", "close")
-                    .header("Authorization", "Bearer $accessToken")
+                    .header("Authorization", "Bearer ${tokenRef.get()}")
                     .header("Accept", "application/json")
                     .header(AGENT_HEADER, AGENT_VALUE)
                     .header(XSRF_HEADER, xsrfToken)
@@ -538,6 +619,15 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                         try {
                             val postBody = assignHttpClient.executeCancellable(postReq).use { resp ->
                                 val raw = resp.body?.string().orEmpty()
+                                if (resp.code == 401) {
+                                    if (allowAuthRefresh.compareAndSet(true, false)) {
+                                        AppLogger.w(TAG, "Colab POST /assign returned 401 — refreshing OAuth access token...")
+                                        tokenRef.set(refreshTokenOrFailAuth())
+                                        throw ColabTokenRefreshedException()
+                                    } else {
+                                        failUnauthorized()
+                                    }
+                                }
                                 if (resp.code == 412) {
                                     throw IllegalStateException("Too many active Colab sessions (412). Free a session in Colab and retry.")
                                 }
@@ -555,7 +645,9 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                                     )
                                 }
                                 if (!resp.isSuccessful) {
-                                    throw IllegalStateException("Colab T4 GPU allocation failed (${resp.code}).")
+                                    throw IllegalStateException(
+                                        "Colab T4 GPU allocation failed (${resp.code}): ${sanitizeColabErrorBody(resp.code, raw)}",
+                                    )
                                 }
                                 stripXssi(raw)
                             }
@@ -563,6 +655,10 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                             winner.complete(parsed)
                         } catch (ce: CancellationException) {
                             throw ce
+                        } catch (auth: ColabAuthRequiredException) {
+                            winner.completeExceptionally(auth)
+                        } catch (refreshed: ColabTokenRefreshedException) {
+                            winner.completeExceptionally(refreshed)
                         } catch (t: Throwable) {
                             val isTransient = t is SocketTimeoutException ||
                                 t is TransientColabAssignException ||
@@ -581,7 +677,12 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                     val watcherJob = launch {
                         delay(1_500L)
                         while (!winner.isCompleted) {
-                            val current = listAssignments(accessToken)
+                            val current = try {
+                                listAssignments(tokenRef, allowAuthRefresh)
+                            } catch (auth: ColabAuthRequiredException) {
+                                winner.completeExceptionally(auth)
+                                return@launch
+                            }
                             val found = current.firstOrNull {
                                 it.endpoint !in staleEndpoints && it.accelerator.equals("T4", ignoreCase = true)
                             } ?: current.firstOrNull { it.endpoint !in staleEndpoints }
@@ -617,6 +718,10 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (auth: ColabAuthRequiredException) {
+                throw auth
+            } catch (_: ColabTokenRefreshedException) {
+                continue
             } catch (t: Throwable) {
                 lastError = t
                 if (t.isDnsResolutionFailure()) {
@@ -625,6 +730,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                     if (attempt == 0 && !hadRecentDnsFailure) {
                         onStatus("DNS unreachable for colab.research.google.com — retrying once in 2.5s...")
                         delay(2_500L)
+                        attempt++
                         continue
                     }
                     throw ColabConnectionLostException(
@@ -637,6 +743,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                     if (attempt == 0) {
                         onStatus("Colab T4 GPUs are currently busy — retrying once in 5s...")
                         delay(5_000L)
+                        attempt++
                         continue
                     }
                     throw t
@@ -649,6 +756,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                     val backoffSec = if (attempt == 0) 6L else 12L
                     onStatus("Colab T4 allocation delayed — waiting ${backoffSec}s to recover VM (${t.message ?: "timeout"})...")
                     delay(backoffSec * 1_000L)
+                    attempt++
                 } else {
                     throw t
                 }
@@ -688,36 +796,58 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         val proxyToken: String,
     )
 
-    private suspend fun listAssignments(accessToken: String): List<ListedAssignmentLite> {
-        val req = Request.Builder()
-            .url("$COLAB_DOMAIN$TUN_ENDPOINT/assignments?authuser=0")
-            .get()
-            .header("Authorization", "Bearer $accessToken")
-            .header("Accept", "application/json")
-            .header(AGENT_HEADER, AGENT_VALUE)
-            .build()
+    private suspend fun listAssignments(
+        tokenRef: AtomicReference<String>,
+        allowAuthRefresh: AtomicBoolean,
+    ): List<ListedAssignmentLite> {
+        while (true) {
+            val req = Request.Builder()
+                .url("$COLAB_DOMAIN$TUN_ENDPOINT/assignments?authuser=0")
+                .get()
+                .header("Authorization", "Bearer ${tokenRef.get()}")
+                .header("Accept", "application/json")
+                .header(AGENT_HEADER, AGENT_VALUE)
+                .build()
 
-        return try {
-            controlHttpClient.executeCancellable(req).use { resp ->
-                if (!resp.isSuccessful) return@use emptyList()
-                val body = stripXssi(resp.body?.string().orEmpty())
-                if (body.isBlank()) return@use emptyList()
-                val arr = json.parseToJsonElement(body).jsonObject["assignments"]?.jsonArray
-                    ?: return@use emptyList()
-                arr.mapNotNull { el ->
-                    val o = el.jsonObject
-                    val endpoint = o["endpoint"]?.jsonPrimitive?.content ?: return@mapNotNull null
-                    val acc = o["accelerator"]?.jsonPrimitive?.content ?: "T4"
-                    val proxy = o["runtimeProxyInfo"]?.jsonObject ?: return@mapNotNull null
-                    val url = proxy["url"]?.jsonPrimitive?.content ?: return@mapNotNull null
-                    val token = proxy["token"]?.jsonPrimitive?.content ?: return@mapNotNull null
-                    ListedAssignmentLite(endpoint, acc, url, token)
+            try {
+                var needsRefreshRetry = false
+                val parsed = controlHttpClient.executeCancellable(req).use { resp ->
+                    if (resp.code == 401) {
+                        if (allowAuthRefresh.compareAndSet(true, false)) {
+                            AppLogger.w(TAG, "Colab GET /assignments returned 401 — refreshing OAuth access token...")
+                            needsRefreshRetry = true
+                            return@use emptyList()
+                        } else {
+                            failUnauthorized()
+                        }
+                    }
+                    if (!resp.isSuccessful) return@use emptyList()
+                    val body = stripXssi(resp.body?.string().orEmpty())
+                    if (body.isBlank()) return@use emptyList()
+                    val arr = json.parseToJsonElement(body).jsonObject["assignments"]?.jsonArray
+                        ?: return@use emptyList()
+                    arr.mapNotNull { el ->
+                        val o = el.jsonObject
+                        val endpoint = o["endpoint"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                        val acc = o["accelerator"]?.jsonPrimitive?.content ?: "T4"
+                        val proxy = o["runtimeProxyInfo"]?.jsonObject ?: return@mapNotNull null
+                        val url = proxy["url"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                        val token = proxy["token"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                        ListedAssignmentLite(endpoint, acc, url, token)
+                    }
                 }
+                if (needsRefreshRetry) {
+                    tokenRef.set(refreshTokenOrFailAuth())
+                    continue
+                }
+                return parsed
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (auth: ColabAuthRequiredException) {
+                throw auth
+            } catch (_: Throwable) {
+                return emptyList()
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            emptyList()
         }
     }
 
@@ -756,20 +886,36 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
     }
 
     suspend fun unassign(endpoint: String) = withContext(Dispatchers.IO) {
-        val accessToken = authManager.getValidAccessToken()
+        var accessToken = authManager.getValidAccessToken()
         val unassignUrl = "$COLAB_DOMAIN$TUN_ENDPOINT/unassign/$endpoint?authuser=0"
-        val getReq = Request.Builder()
-            .url(unassignUrl)
-            .get()
-            .header("Authorization", "Bearer $accessToken")
-            .header("Accept", "application/json")
-            .header(AGENT_HEADER, AGENT_VALUE)
-            .build()
-        val xsrf = abortHttpClient.executeCancellable(getReq).use { resp ->
-            val body = stripXssi(resp.body?.string().orEmpty())
-            if (!resp.isSuccessful) return@withContext
-            json.parseToJsonElement(body).jsonObject["token"]?.jsonPrimitive?.content
-        } ?: return@withContext
+        var refreshedOnce = false
+        var xsrf: String? = null
+        while (true) {
+            val getReq = Request.Builder()
+                .url(unassignUrl)
+                .get()
+                .header("Authorization", "Bearer $accessToken")
+                .header("Accept", "application/json")
+                .header(AGENT_HEADER, AGENT_VALUE)
+                .build()
+            var retryWithFreshToken = false
+            xsrf = abortHttpClient.executeCancellable(getReq).use { resp ->
+                if (resp.code == 401 && !refreshedOnce) {
+                    refreshedOnce = true
+                    retryWithFreshToken = true
+                    return@use null
+                }
+                val body = stripXssi(resp.body?.string().orEmpty())
+                if (!resp.isSuccessful) return@withContext
+                json.parseToJsonElement(body).jsonObject["token"]?.jsonPrimitive?.content
+            }
+            if (retryWithFreshToken) {
+                accessToken = refreshTokenOrFailAuth()
+                continue
+            }
+            break
+        }
+        val xsrfToken = xsrf ?: return@withContext
 
         val postReq = Request.Builder()
             .url(unassignUrl)
@@ -777,7 +923,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
             .header("Authorization", "Bearer $accessToken")
             .header("Accept", "application/json")
             .header(AGENT_HEADER, AGENT_VALUE)
-            .header(XSRF_HEADER, xsrf)
+            .header(XSRF_HEADER, xsrfToken)
             .build()
         abortHttpClient.executeCancellable(postReq).close()
     }
@@ -1114,6 +1260,8 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                 return
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (auth: ColabAuthRequiredException) {
+                throw auth
             } catch (e: ColabConnectionLostException) {
                 lastError = e
                 AppLogger.w(TAG, "Colab connection lost on attempt ${attempt + 1}", e)
@@ -1129,6 +1277,8 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                             return
                         } catch (ce: CancellationException) {
                             throw ce
+                        } catch (auth: ColabAuthRequiredException) {
+                            throw auth
                         } catch (secondErr: ColabConnectionLostException) {
                             lastError = secondErr
                             AppLogger.w(TAG, "Same-session retry after Jupyter warmup failed", secondErr)

@@ -68,32 +68,36 @@ object AppLogger {
     }
 
     fun d(tag: String, message: String) {
-        Log.d(tag, message)
+        runCatching { Log.d(tag, message) }
         appendEntry("D", tag, message)
     }
 
     fun i(tag: String, message: String) {
-        Log.i(tag, message)
+        runCatching { Log.i(tag, message) }
         appendEntry("I", tag, message)
     }
 
     fun w(tag: String, message: String, throwable: Throwable? = null) {
         if (throwable != null) {
-            Log.w(tag, message, throwable)
+            runCatching { Log.w(tag, message, throwable) }
             appendEntry("W", tag, "$message (${throwable::class.simpleName}: ${throwable.message})")
         } else {
-            Log.w(tag, message)
+            runCatching { Log.w(tag, message) }
             appendEntry("W", tag, message)
         }
     }
 
     fun e(tag: String, message: String, throwable: Throwable? = null) {
         if (throwable != null) {
-            Log.e(tag, message, throwable)
-            val trace = Log.getStackTraceString(throwable).lineSequence().take(6).joinToString("\n")
+            runCatching { Log.e(tag, message, throwable) }
+            val trace = runCatching { Log.getStackTraceString(throwable) }
+                .getOrElse { throwable.stackTraceToString() }
+                .lineSequence()
+                .take(6)
+                .joinToString("\n")
             appendEntry("E", tag, "$message\n$trace")
         } else {
-            Log.e(tag, message)
+            runCatching { Log.e(tag, message) }
             appendEntry("E", tag, message)
         }
     }

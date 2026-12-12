@@ -5,7 +5,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.provider.MediaStore
 import com.subcolab.android.data.AppPrivateStateStore
+import com.subcolab.android.media.StreamExtractor
+import com.subcolab.android.player.MediaFrameFallbackDecision
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -219,8 +222,20 @@ object ThumbnailHelper {
             (videoUriString.startsWith("content://") || videoUriString.startsWith("file://"))
         if (!hasInternal && !hasUri) return false
 
+        val primarySource = if (hasInternal) internalVideoPath!! else videoUriString!!
+        val headerBytes = peekHeaderBytes(context, primarySource)
+        if (MediaFrameFallbackDecision.shouldUseFfmpegFallback(primarySource, headerBytes)) {
+            return extractFirstFrameViaFfmpeg(
+                context = context,
+                internalVideoPath = internalVideoPath.takeIf { hasInternal },
+                videoUriString = videoUriString.takeIf { hasUri },
+                destFile = destFile,
+                maxWidth = maxWidth,
+            )
+        }
+
         val retriever = MediaMetadataRetriever()
-        return try {
+        val mmrOk = try {
             if (hasInternal) {
                 retriever.setDataSource(internalVideoPath)
             } else {
@@ -239,6 +254,192 @@ object ThumbnailHelper {
             false
         } finally {
             runCatching { retriever.release() }
+        }
+
+        if (mmrOk) return true
+
+        MediaFrameFallbackDecision.markRetrieverFailed(primarySource)
+        return extractFirstFrameViaFfmpeg(
+            context = context,
+            internalVideoPath = internalVideoPath.takeIf { hasInternal },
+            videoUriString = videoUriString.takeIf { hasUri },
+            destFile = destFile,
+            maxWidth = maxWidth,
+        )
+    }
+
+    private fun peekHeaderBytes(context: Context, source: String): ByteArray? {
+        return runCatching {
+            val stream = when {
+                source.startsWith("content://", ignoreCase = true) ->
+                    context.contentResolver.openInputStream(Uri.parse(source))
+                source.startsWith("file://", ignoreCase = true) -> {
+                    val path = Uri.parse(source).path ?: return@runCatching null
+                    File(path).takeIf { it.exists() && it.isFile }?.inputStream()
+                }
+                else -> File(source).takeIf { it.exists() && it.isFile }?.inputStream()
+            } ?: return@runCatching null
+            val buf = ByteArray(512)
+            stream.use { input ->
+                var total = 0
+                while (total < buf.size) {
+                    val n = input.read(buf, total, buf.size - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                if (total > 0) buf.copyOf(total) else null
+            }
+        }.getOrNull()
+    }
+
+    private fun resolveLocalPath(
+        context: Context,
+        internalVideoPath: String?,
+        videoUriString: String?,
+    ): String? {
+        if (!internalVideoPath.isNullOrBlank() && File(internalVideoPath).let { it.exists() && it.canRead() }) {
+            return internalVideoPath
+        }
+        if (videoUriString.isNullOrBlank()) return null
+        if (videoUriString.startsWith("file://", ignoreCase = true)) {
+            val path = Uri.parse(videoUriString).path
+            if (!path.isNullOrBlank() && File(path).let { it.exists() && it.canRead() }) return path
+        }
+        if (videoUriString.startsWith("content://", ignoreCase = true)) {
+            val dataPath = runCatching {
+                context.contentResolver.query(
+                    Uri.parse(videoUriString),
+                    arrayOf(MediaStore.Video.Media.DATA),
+                    null,
+                    null,
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                }
+            }.getOrNull()
+            if (!dataPath.isNullOrBlank() && File(dataPath).let { it.exists() && it.canRead() }) {
+                return dataPath
+            }
+        }
+        return null
+    }
+
+    private fun extractFirstFrameViaFfmpeg(
+        context: Context,
+        internalVideoPath: String?,
+        videoUriString: String?,
+        destFile: File,
+        maxWidth: Int,
+    ): Boolean {
+        destFile.parentFile?.mkdirs()
+        val localPath = resolveLocalPath(context, internalVideoPath, videoUriString)
+        if (localPath != null) {
+            for (seekSec in listOf("1", "0")) {
+                val ok = runFfmpegFileFrame(context, localPath, seekSec, destFile, maxWidth)
+                if (ok) return true
+            }
+            return false
+        }
+
+        // SAF-only content:// URI with no direct filesystem path: pipe up to 8 MB into libffmpeg.so
+        if (!videoUriString.isNullOrBlank() && videoUriString.startsWith("content://", ignoreCase = true)) {
+            return runFfmpegPipedFrame(context, Uri.parse(videoUriString), destFile, maxWidth)
+        }
+        return false
+    }
+
+    private fun runFfmpegFileFrame(
+        context: Context,
+        localPath: String,
+        seekSec: String,
+        destFile: File,
+        maxWidth: Int,
+    ): Boolean {
+        return try {
+            val proc = StreamExtractor.startFfmpegProcess(
+                context = context,
+                args = listOf(
+                    "-nostdin",
+                    "-v", "error",
+                    "-ss", seekSec,
+                    "-i", localPath,
+                    "-frames:v", "1",
+                    "-vf", "scale=$maxWidth:-1",
+                    "-q:v", "5",
+                    "-y",
+                    destFile.absolutePath,
+                ),
+            )
+            try {
+                runCatching { proc.inputStream.use { it.readBytes() } }
+                val finished = proc.waitFor(8, TimeUnit.SECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                    return false
+                }
+                destFile.exists() && destFile.length() > 0L
+            } finally {
+                if (proc.isAlive) runCatching { proc.destroyForcibly() }
+            }
+        } catch (t: Throwable) {
+            AppLogger.w(TAG, "libffmpeg thumbnail fallback failed: ${t.message}")
+            false
+        }
+    }
+
+    private fun runFfmpegPipedFrame(
+        context: Context,
+        uri: Uri,
+        destFile: File,
+        maxWidth: Int,
+    ): Boolean {
+        return try {
+            val input = context.contentResolver.openInputStream(uri) ?: return false
+            val proc = StreamExtractor.startFfmpegProcess(
+                context = context,
+                args = listOf(
+                    "-nostdin",
+                    "-v", "error",
+                    "-i", "pipe:0",
+                    "-frames:v", "1",
+                    "-vf", "scale=$maxWidth:-1",
+                    "-q:v", "5",
+                    "-y",
+                    destFile.absolutePath,
+                ),
+            )
+            try {
+                val feeder = Thread {
+                    runCatching {
+                        input.use { src ->
+                            proc.outputStream.use { dst ->
+                                val buf = ByteArray(64 * 1024)
+                                var remaining = 8 * 1024 * 1024L
+                                while (remaining > 0L) {
+                                    val read = src.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                                    if (read <= 0) break
+                                    dst.write(buf, 0, read)
+                                    remaining -= read
+                                }
+                                dst.flush()
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+                runCatching { proc.inputStream.use { it.readBytes() } }
+                val finished = proc.waitFor(10, TimeUnit.SECONDS)
+                feeder.join(500)
+                if (!finished) {
+                    proc.destroyForcibly()
+                    return false
+                }
+                destFile.exists() && destFile.length() > 0L
+            } finally {
+                if (proc.isAlive) runCatching { proc.destroyForcibly() }
+            }
+        } catch (t: Throwable) {
+            AppLogger.w(TAG, "libffmpeg piped thumbnail fallback failed: ${t.message}")
+            false
         }
     }
 
