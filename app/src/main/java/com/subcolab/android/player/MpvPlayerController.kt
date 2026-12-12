@@ -35,15 +35,135 @@ data class PlayerUiState(
     val error: String? = null,
 )
 
+/**
+ * Pure JVM-testable codec profile selector & log/stream heuristics for libmpv.
+ * Keeps `mediacodec-copy` as default for clean MP4/MKV streams and falls back to
+ * software FFmpeg (`hwdec=no`) on MPEG-TS, unsupported legacy/10-bit/interlaced codecs,
+ * or runtime MediaCodec/surface decoder failures.
+ */
+object MpvCodecProfile {
+    enum class VideoDecodeProfile {
+        HARDWARE_COPY,
+        SOFTWARE_FFMPEG,
+    }
+
+    private const val TS_SYNC_BYTE: Byte = 0x47
+    private const val TS_PACKET_SIZE = 188
+
+    private val SOFTWARE_FIRST_EXTENSIONS = setOf(
+        "ts", "m2ts", "mts", "flv", "avi", "wmv", "vob", "mpg", "mpeg", "rmvb", "divx",
+    )
+
+    private val LEGACY_VIDEO_CODECS = setOf(
+        "mpeg2video", "mpeg1video", "msmpeg4", "msmpeg4v3", "wmv1", "wmv2", "wmv3",
+        "vc1", "flv1", "vp6", "vp6f", "rv40", "theora",
+    )
+
+    fun buildDemuxerLavfOptions(): String = "fflags=+genpts+discardcorrupt"
+
+    /**
+     * Detects raw MPEG-TS container sync bytes (0x47 every 188 bytes) even when the file
+     * has no extension (e.g., Vaulted videos) or carries a misleading `.mp4` extension.
+     */
+    fun isMpegTsSyncBytes(bytes: ByteArray?, length: Int = bytes?.size ?: 0): Boolean {
+        if (bytes == null || length <= TS_PACKET_SIZE) return false
+        val safeLen = length.coerceAtMost(bytes.size)
+        if (safeLen <= TS_PACKET_SIZE) return false
+
+        val maxStart = minOf(TS_PACKET_SIZE, safeLen - TS_PACKET_SIZE)
+        for (start in 0 until maxStart) {
+            if (bytes[start] == TS_SYNC_BYTE && bytes[start + TS_PACKET_SIZE] == TS_SYNC_BYTE) {
+                val thirdOffset = start + TS_PACKET_SIZE * 2
+                if (thirdOffset < safeLen) {
+                    if (bytes[thirdOffset] == TS_SYNC_BYTE) return true
+                } else if (start == 0) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    fun detectProactiveProfile(
+        sourcePath: String,
+        headerBytes: ByteArray? = null,
+        vcodecHint: String? = null,
+        pixFmtHint: String? = null,
+        interlaced: Boolean = false,
+    ): VideoDecodeProfile {
+        if (isMpegTsSyncBytes(headerBytes)) {
+            return VideoDecodeProfile.SOFTWARE_FFMPEG
+        }
+        if (interlaced) {
+            return VideoDecodeProfile.SOFTWARE_FFMPEG
+        }
+
+        val cleanPath = sourcePath.substringBefore('?').substringBefore('#')
+        val ext = cleanPath.substringAfterLast('.', "").lowercase()
+        if (ext in SOFTWARE_FIRST_EXTENSIONS) {
+            return VideoDecodeProfile.SOFTWARE_FFMPEG
+        }
+
+        val codec = vcodecHint?.trim()?.lowercase().orEmpty()
+        val pixFmt = pixFmtHint?.trim()?.lowercase().orEmpty()
+        if (codec in LEGACY_VIDEO_CODECS) {
+            return VideoDecodeProfile.SOFTWARE_FFMPEG
+        }
+        if ((codec.contains("h264") || codec.contains("avc") || codec.isEmpty()) &&
+            (pixFmt.contains("10le") || pixFmt.contains("10be") || pixFmt.contains("p010") ||
+                pixFmt.contains("high10") || pixFmt.contains("hi10") || pixFmt.contains("yuv422") ||
+                pixFmt.contains("yuv444"))
+        ) {
+            return VideoDecodeProfile.SOFTWARE_FFMPEG
+        }
+
+        return VideoDecodeProfile.HARDWARE_COPY
+    }
+
+    fun shouldFallbackToSoftwareOnLog(prefix: String, message: String): Boolean {
+        val p = prefix.lowercase()
+        val m = message.lowercase()
+        if ((p.contains("mediacodec") || m.contains("mediacodec")) &&
+            (m.contains("null") || m.contains("failed") || m.contains("error") ||
+                m.contains("configure") || m.contains("unsupported") || m.contains("exception"))
+        ) {
+            return true
+        }
+        if (m.contains("both surface and native_window are null")) {
+            return true
+        }
+        if (p.contains("hwdec") &&
+            (m.contains("fail") || m.contains("error") || m.contains("could not") || m.contains("not available"))
+        ) {
+            return true
+        }
+        if (p.contains("ffmpeg/video") &&
+            (m.contains("could not open codec") || m.contains("hwaccel") || m.contains("failed to initialise"))
+        ) {
+            return true
+        }
+        return false
+    }
+
+    fun isGpuSurfaceFaultOnLog(prefix: String, message: String): Boolean {
+        return (prefix.contains("vo/gpu", ignoreCase = true) && message.contains("OUT_OF_MEMORY", ignoreCase = true)) ||
+            (prefix.contains("vo/gpu", ignoreCase = true) && message.contains("OpenGL error", ignoreCase = true)) ||
+            (prefix.contains("mediacodec", ignoreCase = true) && message.contains("NULL", ignoreCase = true)) ||
+            (prefix.contains("ffmpeg/video", ignoreCase = true) && message.contains("Both surface and native_window are NULL", ignoreCase = true))
+    }
+}
+
 class MpvPlayerController(private val context: Context) {
 
     companion object {
         private const val TAG = "MpvPlayerController"
         private const val MPV_FORMAT_FLAG = 3
+        private const val MPV_FORMAT_INT64 = 4
         private const val MPV_FORMAT_DOUBLE = 5
         private const val MPV_EVENT_START_FILE = 6
         private const val MPV_EVENT_END_FILE = 7
         private const val MPV_EVENT_FILE_LOADED = 8
+        private const val SOFTWARE_FALLBACK_DROP_THRESHOLD = 18L
 
         private val mpvLock = Any()
 
@@ -66,6 +186,8 @@ class MpvPlayerController(private val context: Context) {
     private var hwdecNoRetried = false
     @Volatile
     private var awaitingStartFile = false
+    @Volatile
+    private var currentDecodeProfile = MpvCodecProfile.VideoDecodeProfile.HARDWARE_COPY
 
     private var activePfd: ParcelFileDescriptor? = null
     private var loadedVideoSource: String? = null
@@ -120,19 +242,21 @@ class MpvPlayerController(private val context: Context) {
                 }
                 AppLogger.e(TAG, "mpv[$prefix]: $clean")
 
+                if (MpvCodecProfile.shouldFallbackToSoftwareOnLog(prefix, clean) && !hwdecNoRetried) {
+                    mainHandler.post { switchToSoftwareDecodeSafely(reason = "[$prefix] $clean") }
+                }
+
                 // Self-heal black screen caused by Mali/Samsung OpenGL texture OUT_OF_MEMORY
                 // or Android 17 MediaCodec NULL surface errors during playback or rotation.
-                val isGpuOrCodecFault =
-                    (prefix.contains("vo/gpu", ignoreCase = true) && clean.contains("OUT_OF_MEMORY", ignoreCase = true)) ||
-                        (prefix.contains("vo/gpu", ignoreCase = true) && clean.contains("OpenGL error", ignoreCase = true)) ||
-                        (prefix.contains("mediacodec", ignoreCase = true) && clean.contains("NULL", ignoreCase = true)) ||
-                        (prefix.contains("ffmpeg/video", ignoreCase = true) && clean.contains("Both surface and native_window are NULL", ignoreCase = true))
-                if (isGpuOrCodecFault && !gpuFallbackTriggered) {
+                if (MpvCodecProfile.isGpuSurfaceFaultOnLog(prefix, clean) && !gpuFallbackTriggered) {
                     gpuFallbackTriggered = true
                     mainHandler.post { recoverVideoOutputSafely(reason = "[$prefix] $clean") }
                 }
             } else if (level <= 30) {
                 AppLogger.w(TAG, "mpv[$prefix]: $clean")
+                if (MpvCodecProfile.shouldFallbackToSoftwareOnLog(prefix, clean) && !hwdecNoRetried) {
+                    mainHandler.post { switchToSoftwareDecodeSafely(reason = "[$prefix] $clean") }
+                }
             }
         }
     }
@@ -140,7 +264,18 @@ class MpvPlayerController(private val context: Context) {
     private val observer = object : MPVLib.EventObserver {
         override fun eventProperty(property: String) = Unit
 
-        override fun eventProperty(property: String, value: Long) = Unit
+        override fun eventProperty(property: String, value: Long) {
+            if (property == "decoder-frame-drop-count" &&
+                value >= SOFTWARE_FALLBACK_DROP_THRESHOLD &&
+                isFileLoaded &&
+                !hwdecNoRetried &&
+                currentDecodeProfile == MpvCodecProfile.VideoDecodeProfile.HARDWARE_COPY
+            ) {
+                mainHandler.post {
+                    switchToSoftwareDecodeSafely(reason = "decoder-frame-drop-count=$value")
+                }
+            }
+        }
 
         override fun eventProperty(property: String, value: Double) {
             mainHandler.post {
@@ -198,7 +333,7 @@ class MpvPlayerController(private val context: Context) {
                     mainHandler.post {
                         if (!isCreated || activeController !== this@MpvPlayerController) return@post
                         awaitingStartFile = false
-                        AppLogger.i(TAG, "MPV_EVENT_FILE_LOADED received (chunkIdx=$currentChunkIndex)")
+                        AppLogger.i(TAG, "MPV_EVENT_FILE_LOADED received (chunkIdx=$currentChunkIndex, profile=$currentDecodeProfile)")
                         isFileLoaded = true
                         eofHandledForCurrentChunk = false
                         applyEffectiveSubDelayLocked()
@@ -251,7 +386,7 @@ class MpvPlayerController(private val context: Context) {
                                 hwdecNoRetried = true
                                 AppLogger.w(TAG, "Retrying local loadfile once with hwdec=no software fallback...")
                                 runCatching {
-                                    MPVLib.setPropertyString("hwdec", "no")
+                                    applyDecodeProfileLocked(MpvCodecProfile.VideoDecodeProfile.SOFTWARE_FFMPEG)
                                     MPVLib.command(arrayOf("loadfile", currentPlaybackTarget))
                                     MPVLib.setPropertyBoolean("pause", false)
                                 }.onFailure { retryErr ->
@@ -369,6 +504,12 @@ class MpvPlayerController(private val context: Context) {
             // Keep OpenGL texture memory minimal to prevent Mali/Samsung OUT_OF_MEMORY on rotation
             setOpt("vd-lavc-dr", "no")
             setOpt("opengl-pbo", "no")
+            // Clean scrubbing & resilient demuxing for damaged/TS/concatenated containers
+            setOpt("hr-seek", "yes")
+            setOpt("hr-seek-framedrop", "no")
+            setOpt("demuxer-lavf-o", MpvCodecProfile.buildDemuxerLavfOptions())
+            setOpt("vd-lavc-o", "err_detect=ignore_err")
+            setOpt("ad-lavc-o", "err_detect=ignore_err")
             setOpt("scale", "spline36")
             setOpt("cscale", "spline36")
             setOpt("dscale", "mitchell")
@@ -411,6 +552,7 @@ class MpvPlayerController(private val context: Context) {
             MPVLib.observeProperty("duration", MPV_FORMAT_DOUBLE)
             MPVLib.observeProperty("pause", MPV_FORMAT_FLAG)
             MPVLib.observeProperty("eof-reached", MPV_FORMAT_FLAG)
+            MPVLib.observeProperty("decoder-frame-drop-count", MPV_FORMAT_INT64)
             true
         } catch (t: Throwable) {
             AppLogger.e(TAG, "libmpv init failed (hwdec=$hwdecMode)", t)
@@ -419,11 +561,81 @@ class MpvPlayerController(private val context: Context) {
         }
     }
 
+    private fun applyDecodeProfileLocked(profile: MpvCodecProfile.VideoDecodeProfile) {
+        currentDecodeProfile = profile
+        runCatching {
+            when (profile) {
+                MpvCodecProfile.VideoDecodeProfile.SOFTWARE_FFMPEG -> {
+                    MPVLib.setPropertyString("hwdec", "no")
+                    MPVLib.setPropertyString("vd-lavc-threads", "4")
+                    MPVLib.setPropertyString("vd-lavc-fast", "no")
+                }
+                MpvCodecProfile.VideoDecodeProfile.HARDWARE_COPY -> {
+                    MPVLib.setPropertyString("hwdec", "mediacodec-copy")
+                    MPVLib.setPropertyString("vd-lavc-threads", "0")
+                    MPVLib.setPropertyString("vd-lavc-fast", "yes")
+                }
+            }
+        }.onFailure { err ->
+            AppLogger.w(TAG, "applyDecodeProfileLocked($profile) failed", err)
+        }
+    }
+
+    private fun switchToSoftwareDecodeSafely(reason: String) {
+        synchronized(mpvLock) {
+            if (!isCreated || activeController !== this || hwdecNoRetried) return
+            hwdecNoRetried = true
+            AppLogger.w(TAG, "Switching dynamically to software FFmpeg decoding (hwdec=no): $reason")
+            applyDecodeProfileLocked(MpvCodecProfile.VideoDecodeProfile.SOFTWARE_FFMPEG)
+            if (isFileLoaded) {
+                runCatching {
+                    MPVLib.command(arrayOf("seek", "0", "relative+exact"))
+                }
+            }
+        }
+    }
+
+    private fun peekHeaderBytes(videoSource: String): ByteArray? {
+        if (videoSource.startsWith("http://", ignoreCase = true) ||
+            videoSource.startsWith("https://", ignoreCase = true)
+        ) {
+            return null
+        }
+        return runCatching {
+            val buf = ByteArray(512)
+            val stream = when {
+                videoSource.startsWith("content://", ignoreCase = true) -> {
+                    context.contentResolver.openInputStream(Uri.parse(videoSource))
+                }
+                videoSource.startsWith("file://", ignoreCase = true) -> {
+                    val path = Uri.parse(videoSource).path ?: return@runCatching null
+                    File(path).takeIf { it.exists() && it.isFile }?.inputStream()
+                }
+                else -> {
+                    File(videoSource).takeIf { it.exists() && it.isFile }?.inputStream()
+                }
+            } ?: return@runCatching null
+            stream.use { input ->
+                var total = 0
+                while (total < buf.size) {
+                    val n = input.read(buf, total, buf.size - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                if (total > 0) buf.copyOf(total) else null
+            }
+        }.getOrNull()
+    }
+
     private fun recoverVideoOutputSafely(reason: String) {
         synchronized(mpvLock) {
             if (!isCreated || activeController !== this) return
             AppLogger.w(TAG, "Triggering safe video output recovery after: $reason")
             runCatching {
+                if (!hwdecNoRetried && MpvCodecProfile.shouldFallbackToSoftwareOnLog("", reason)) {
+                    hwdecNoRetried = true
+                    applyDecodeProfileLocked(MpvCodecProfile.VideoDecodeProfile.SOFTWARE_FFMPEG)
+                }
                 val surf = pendingSurface
                 if (isSurfaceAttached && surf != null && surf.isValid) {
                     MPVLib.setPropertyString("vo", "null")
@@ -667,12 +879,22 @@ class MpvPlayerController(private val context: Context) {
         isFileLoaded = false
         loadRequested = true
         hwdecNoRetried = false
+        gpuFallbackTriggered = false
         currentSubLoadedPath = null
         attachedAudioSource = null
         lastMpvErrorLog = null
 
         closeActivePfdLocked()
         _uiState.update { it.copy(isFileLoaded = false, error = null) }
+
+        // Peek container header independently BEFORE opening activePfd so activePfd stays at offset 0
+        val headerBytes = peekHeaderBytes(videoSource)
+        val profile = MpvCodecProfile.detectProactiveProfile(videoSource, headerBytes = headerBytes)
+        if (profile == MpvCodecProfile.VideoDecodeProfile.SOFTWARE_FFMPEG) {
+            hwdecNoRetried = true
+            AppLogger.i(TAG, "Proactive software profile selected for ${videoSource.take(64)}")
+        }
+        applyDecodeProfileLocked(profile)
 
         if (videoSource.startsWith("content://")) {
             val parsedUri = Uri.parse(videoSource)
@@ -686,7 +908,7 @@ class MpvPlayerController(private val context: Context) {
                 activePfd = pfd
                 val fdTarget = "fd://${pfd.fd}"
                 loadedPlaybackTarget = fdTarget
-                AppLogger.i(TAG, "Opening content URI in-place via $fdTarget (size=${pfd.statSize})")
+                AppLogger.i(TAG, "Opening content URI in-place via $fdTarget (size=${pfd.statSize}, profile=$profile)")
                 loadTargetInMpvLocked(fdTarget)
             } else {
                 AppLogger.w(TAG, "Cannot open content URI in-place for playback: ${videoSource.take(80)}")
@@ -699,7 +921,7 @@ class MpvPlayerController(private val context: Context) {
             }
         } else {
             loadedPlaybackTarget = videoSource
-            AppLogger.i(TAG, "Opening local media: ${videoSource.take(80)}")
+            AppLogger.i(TAG, "Opening local media: ${videoSource.take(80)} (profile=$profile)")
             loadTargetInMpvLocked(videoSource)
         }
     }

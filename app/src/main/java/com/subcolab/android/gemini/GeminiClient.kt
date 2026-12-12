@@ -69,6 +69,8 @@ class GeminiClient(
             "PROHIBITED_CONTENT",
             "BLOCKLIST",
             "SPII",
+            "IMAGE_SAFETY",
+            "OTHER",
         )
 
         fun timeoutsFor(tier: GeminiModelTier, qualityMode: SubtitleQualityMode): Pair<Long, Long> {
@@ -815,7 +817,7 @@ class GeminiClient(
                     throw GeminiHttpException(resp.code, rawBody, resp.header("retry-after"))
                 }
                 val (text, finishOrBlock) = extractResponseText(rawBody, json)
-                if (finishOrBlock != null && finishOrBlock in BLOCKED_FINISH_REASONS) {
+                if (finishOrBlock != null && finishOrBlock.uppercase(Locale.US) in BLOCKED_FINISH_REASONS) {
                     throw IllegalStateException("Gemini blocked response ($finishOrBlock)")
                 }
                 if (text.isBlank()) {

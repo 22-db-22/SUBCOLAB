@@ -1,5 +1,6 @@
 package com.subcolab.android.gemini
 
+import com.subcolab.android.colab.ColabAuthRequiredException
 import com.subcolab.android.colab.ColabClient
 import com.subcolab.android.data.SettingsRepository
 import com.subcolab.android.media.LocalAudioExtractor
@@ -58,8 +59,7 @@ class SubtitleEngineRouter(
             val isUncensoredPair = AiModelCatalog.isUncensoredLocalPair(asrModelId, translateModelId, customModels)
             if (!isUncensoredPair) return false
             return settings.strictUncensoredLocal ||
-                (!asrModelId.equals(AiModelCatalog.DEFAULT_ASR_ID, ignoreCase = true) &&
-                    !asrModelId.equals(AiModelCatalog.TURBO_ASR_ID, ignoreCase = true)) ||
+                !asrModelId.equals(AiModelCatalog.DEFAULT_ASR_ID, ignoreCase = true) ||
                 !translateModelId.equals(AiModelCatalog.DEFAULT_TRANSLATE_ID, ignoreCase = true)
         }
 
@@ -95,6 +95,13 @@ class SubtitleEngineRouter(
                 requestedTranslateModelId = optionsOverride?.translateModelId ?: settings.translateModelId,
                 customModels = customModels,
             )
+
+            // WhisperJAV runs exclusively on Colab T4 unless user explicitly chose Gemini Only.
+            if (asrId.equals(AiModelCatalog.WHISPER_JAV_ID, ignoreCase = true) &&
+                settings.processingEngine != ProcessingEngine.GEMINI_ONLY
+            ) {
+                return false
+            }
 
             // Explicit hybrid: local ASR + Gemini text translation -> do NOT use Gemini audio direct; run local ASR in Colab first.
             if (!AiModelCatalog.isGeminiAsr(asrId, customModels) &&
@@ -171,6 +178,16 @@ class SubtitleEngineRouter(
             requestedTranslateModelId = optionsOverride?.translateModelId ?: settings.translateModelId,
             customModels = customModels,
         )
+
+        if (asrId.equals(AiModelCatalog.WHISPER_JAV_ID, ignoreCase = true) &&
+            settings.processingEngine != ProcessingEngine.GEMINI_ONLY
+        ) {
+            return VideoEngineOutcome.FallbackToColab(
+                emptyList(),
+                resumeFromSec,
+                "Running WhisperJAV directly on Google Colab T4",
+            )
+        }
 
         if (!AiModelCatalog.isGeminiAsr(asrId, customModels) &&
             AiModelCatalog.isGeminiTranslate(transId, customModels) &&
@@ -340,6 +357,7 @@ class SubtitleEngineRouter(
         runWarmColab: suspend () -> List<SubtitleCue>,
     ): VideoEngineOutcome = coroutineScope {
         val resultChannel = Channel<VideoEngineOutcome>(capacity = 2)
+        val colabAuthFailure = java.util.concurrent.atomic.AtomicReference<ColabAuthRequiredException?>(null)
         val gemJob = launch {
             try {
                 val out = runGemini()
@@ -360,6 +378,9 @@ class SubtitleEngineRouter(
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (auth: ColabAuthRequiredException) {
+                colabAuthFailure.compareAndSet(null, auth)
+                AppLogger.w(TAG, "Warm race Colab contender failed with auth expiry: ${auth.message}")
             } catch (t: Throwable) {
                 AppLogger.d(TAG, "Warm race Colab contender ended without win: ${t.message}")
             }
@@ -385,6 +406,7 @@ class SubtitleEngineRouter(
             else -> {
                 gemJob.cancel()
                 colabJob.cancel()
+                colabAuthFailure.get()?.let { throw it }
                 VideoEngineOutcome.FallbackToColab(emptyList(), 0.0, "Both warm-race contenders returned empty cues")
             }
         }

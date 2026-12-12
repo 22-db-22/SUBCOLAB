@@ -1381,6 +1381,7 @@ class SubcolabCoordinator(
                         mode = effectiveMode,
                         activePackId = null,
                         errorMessage = null,
+                        requiresColabAuth = false,
                     )
                 }
             }
@@ -2032,6 +2033,7 @@ class SubcolabCoordinator(
                         downloadSpeedText = null,
                         downloadEtaText = null,
                         errorMessage = null,
+                        requiresColabAuth = false,
                     )
                 }
                 updateNotification("SUBCOLAB — Resuming Audio", pack.displayName, ongoing = true)
@@ -2122,6 +2124,7 @@ class SubcolabCoordinator(
                         downloadSpeedText = null,
                         downloadEtaText = null,
                         errorMessage = null,
+                        requiresColabAuth = false,
                     )
                 }
                 updateNotification("SUBCOLAB — Resuming ${targetH}p Video", pack.displayName, ongoing = true)
@@ -2622,7 +2625,7 @@ class SubcolabCoordinator(
                 (cur.statusMessage.contains("permission", ignoreCase = true) ||
                     cur.statusMessage.contains("missing from storage", ignoreCase = true))
             ) {
-                cur.copy(phase = JobPhase.IDLE, statusMessage = "Ready", errorMessage = null)
+                cur.copy(phase = JobPhase.IDLE, statusMessage = "Ready", errorMessage = null, requiresColabAuth = false)
             } else cur
         }
     }
@@ -5404,6 +5407,7 @@ class SubcolabCoordinator(
                 playlistItemTotal = playlistItemTotal,
                 bannerEventId = null,
                 errorMessage = null,
+                requiresColabAuth = false,
                 logTail = emptyList(),
                 resumeFromSec = effectiveResumeSec,
             )
@@ -5802,6 +5806,7 @@ class SubcolabCoordinator(
                 playlistItemTotal = 0,
                 bannerEventId = null,
                 errorMessage = null,
+                requiresColabAuth = false,
                 logTail = emptyList(),
             )
         }
@@ -5998,6 +6003,7 @@ class SubcolabCoordinator(
                 playlistItemTotal = 0,
                 bannerEventId = null,
                 errorMessage = null,
+                requiresColabAuth = false,
             )
         }
         updateNotification("SUBCOLAB — Downloading ${maxHeight}p Video", pack.titleSlug.replace('_', ' '), ongoing = true)
@@ -6300,6 +6306,7 @@ class SubcolabCoordinator(
                 playlistItemTotal = playlistItemTotal,
                 bannerEventId = null,
                 errorMessage = null,
+                requiresColabAuth = false,
                 logTail = emptyList(),
             )
         }
@@ -6605,6 +6612,7 @@ class SubcolabCoordinator(
                 saveProgressPercent = 0,
                 saveStatusText = "Fetching track metadata on phone network...",
                 errorMessage = null,
+                requiresColabAuth = false,
             )
         }
         updateNotification("SUBCOLAB — Downloading Audio", pack.displayName, ongoing = true)
@@ -6975,6 +6983,7 @@ class SubcolabCoordinator(
                 downloadEtaText = null,
                 bannerEventId = null,
                 errorMessage = null,
+                requiresColabAuth = false,
             )
         }
         updateNotification("SUBCOLAB — Generating Subtitles", pack.titleSlug.replace('_', ' '), ongoing = true)
@@ -8301,11 +8310,13 @@ class SubcolabCoordinator(
                 failedProgressPercent = resEx?.lastProgressPercent ?: -1,
             )
         }
+        val needsColabAuth = ColabClient.isColabAuthError(t)
         mutateState {
             it.copy(
                 phase = JobPhase.ERROR,
                 statusMessage = "Error: $msg",
                 errorMessage = msg,
+                requiresColabAuth = needsColabAuth,
                 activePackId = null,
                 isReadyPromptVisible = false,
                 downloadPercent = -1,

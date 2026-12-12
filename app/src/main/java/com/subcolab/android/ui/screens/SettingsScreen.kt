@@ -7,6 +7,7 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -95,6 +97,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -124,11 +127,13 @@ import com.subcolab.android.model.ModelRole
 import com.subcolab.android.model.ProcessingEngine
 import com.subcolab.android.model.SettingsCategoryId
 import com.subcolab.android.model.SettingsSearchCatalog
+import com.subcolab.android.model.SettingsTarget
 import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.ThemeMode
 import com.subcolab.android.model.WhisperLanguages
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.vault.VaultPinCrypto
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -138,6 +143,8 @@ import kotlin.math.roundToInt
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
+    initialTarget: SettingsTarget = SettingsTarget.NONE,
+    onConsumeTarget: () -> Unit = {},
     authState: AuthUiState,
     settings: AppSettings,
     audioScanStatus: AudioScanStatus = AudioScanStatus(),
@@ -205,6 +212,8 @@ fun SettingsScreen(
 
     var searchQuery by remember { mutableStateOf("") }
     var expandedCategories by remember { mutableStateOf(emptySet<SettingsCategoryId>()) }
+    var highlightColabCard by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
     var showLanguagePicker by remember { mutableStateOf(false) }
     var showVaultPinUnlockDialog by remember { mutableStateOf(false) }
     var showVaultPinChangeDialog by remember { mutableStateOf(false) }
@@ -263,6 +272,30 @@ fun SettingsScreen(
     val isSearching = searchQuery.isNotBlank()
     val visibleCategories = remember(searchQuery) {
         SettingsSearchCatalog.visibleCategories(searchQuery)
+    }
+
+    LaunchedEffect(initialTarget) {
+        if (initialTarget == SettingsTarget.COLAB_AUTH) {
+            searchQuery = ""
+            expandedCategories = expandedCategories + SettingsCategoryId.API_AND_ENGINE
+            highlightColabCard = true
+            onConsumeTarget()
+            // Wait one frame for LazyColumn items inside expanded API_AND_ENGINE to compose
+            withFrameNanos {}
+            val catIdx = visibleCategories.indexOf(SettingsCategoryId.API_AND_ENGINE)
+            if (catIdx >= 0) {
+                // Header + models card precede "colab_account"
+                val colabLazyIdx = catIdx + 2
+                listState.animateScrollToItem(colabLazyIdx)
+            }
+        }
+    }
+
+    LaunchedEffect(highlightColabCard) {
+        if (highlightColabCard) {
+            delay(1500L)
+            highlightColabCard = false
+        }
     }
 
     Scaffold(
@@ -336,42 +369,42 @@ fun SettingsScreen(
                 ),
             )
 
-            Column(
+            LazyColumn(
+                state = listState,
                 modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                    .fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (visibleCategories.isEmpty()) {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
-                        border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
-                        shape = RoundedCornerShape(18.dp),
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                    item(key = "empty_search") {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+                            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                            shape = RoundedCornerShape(18.dp),
                         ) {
-                            Text(
-                                text = "No settings match \"$searchQuery\"",
-                                color = SubcolabColors.TextPrimary,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.sp,
-                            )
-                            TextButton(onClick = { searchQuery = "" }) {
-                                Text("Clear search", color = SubcolabColors.GpuCyan)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "No settings match \"$searchQuery\"",
+                                    color = SubcolabColors.TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                )
+                                TextButton(onClick = { searchQuery = "" }) {
+                                    Text("Clear search", color = SubcolabColors.GpuCyan)
+                                }
                             }
                         }
                     }
                 } else {
                     visibleCategories.forEach { category ->
-                        val visibleKeys = remember(category, searchQuery) {
-                            SettingsSearchCatalog.visibleItemKeysForCategory(category, searchQuery)
-                        }
+                        val visibleKeys = SettingsSearchCatalog.visibleItemKeysForCategory(category, searchQuery)
                         val isExpanded = isSearching || (category in expandedCategories)
                         val toggleCategory: () -> Unit = {
                             if (!isSearching) {
@@ -385,33 +418,35 @@ fun SettingsScreen(
 
                         when (category) {
                             SettingsCategoryId.GENERAL -> {
-                                CollapsibleSettingsCategoryCard(
-                                    title = category.title,
-                                    summary = buildString {
-                                        append("Lang: ${settings.defaultSourceLang}")
-                                        append(" • Auto-open player: ${if (settings.autoOpenPlayerOnReady) "ON" else "OFF"}")
-                                    },
-                                    icon = Icons.Default.Settings,
-                                    accentColor = SubcolabColors.SagePrimary,
-                                    expanded = isExpanded,
-                                    onToggleExpand = toggleCategory,
-                                ) {
-                                    GeneralSettingsSectionContent(
-                                        settings = settings,
-                                        visibleKeys = visibleKeys,
-                                        restoreTipsMsg = restoreTipsMsg,
-                                        onSelectDefaultLang = { lang ->
-                                            onUpdateSettings { it.copy(defaultSourceLang = lang) }
+                                item(key = "cat_GENERAL") {
+                                    CollapsibleSettingsCategoryCard(
+                                        title = category.title,
+                                        summary = buildString {
+                                            append("Lang: ${settings.defaultSourceLang}")
+                                            append(" • Auto-open player: ${if (settings.autoOpenPlayerOnReady) "ON" else "OFF"}")
                                         },
-                                        onOpenLanguagePicker = { showLanguagePicker = true },
-                                        onToggleAutoOpenPlayer = { enabled ->
-                                            onUpdateSettings { it.copy(autoOpenPlayerOnReady = enabled) }
-                                        },
-                                        onRestoreTips = {
-                                            onRestoreQuickTipsAndBanners()
-                                            restoreTipsMsg = "Quick tips & dismissed banners restored."
-                                        },
-                                    )
+                                        icon = Icons.Default.Settings,
+                                        accentColor = SubcolabColors.SagePrimary,
+                                        expanded = isExpanded,
+                                        onToggleExpand = toggleCategory,
+                                    ) {
+                                        GeneralSettingsSectionContent(
+                                            settings = settings,
+                                            visibleKeys = visibleKeys,
+                                            restoreTipsMsg = restoreTipsMsg,
+                                            onSelectDefaultLang = { lang ->
+                                                onUpdateSettings { it.copy(defaultSourceLang = lang) }
+                                            },
+                                            onOpenLanguagePicker = { showLanguagePicker = true },
+                                            onToggleAutoOpenPlayer = { enabled ->
+                                                onUpdateSettings { it.copy(autoOpenPlayerOnReady = enabled) }
+                                            },
+                                            onRestoreTips = {
+                                                onRestoreQuickTipsAndBanners()
+                                                restoreTipsMsg = "Quick tips & dismissed banners restored."
+                                            },
+                                        )
+                                    }
                                 }
                             }
 
@@ -421,315 +456,401 @@ fun SettingsScreen(
                                     ProcessingEngine.GEMINI_ONLY -> "Gemini Only"
                                     ProcessingEngine.COLAB_ONLY -> "Colab Only"
                                 }
-                                CollapsibleSettingsCategoryCard(
-                                    title = category.title,
-                                    summary = buildString {
-                                        append(if (settings.hasGeminiApiKey) "API Key saved" else "No Gemini key")
-                                        append(" • $engineShort")
-                                        append(" • ${if (authState.isSignedIn) "Colab signed in" else "Colab signed out"}")
-                                    },
-                                    icon = Icons.Default.AutoAwesome,
-                                    accentColor = SubcolabColors.SubtitleYellow,
-                                    expanded = isExpanded,
-                                    onToggleExpand = toggleCategory,
-                                ) {
-                                    ApiAndEngineSectionContent(
-                                        authState = authState,
-                                        settings = settings,
-                                        customModels = customModels,
-                                        geminiRegistry = geminiRegistry,
-                                        visibleKeys = visibleKeys,
-                                        geminiKeyInput = geminiKeyInput,
-                                        onGeminiKeyInputChange = { geminiKeyInput = it },
-                                        showGeminiKeyPlaintext = showGeminiKeyPlaintext,
-                                        onToggleGeminiKeyPlaintext = { showGeminiKeyPlaintext = !showGeminiKeyPlaintext },
-                                        isRefreshingModels = isRefreshingModels,
-                                        geminiStatusMsg = geminiStatusMsg,
-                                        manualCodeInput = manualCodeInput,
-                                        onManualCodeInputChange = { manualCodeInput = it },
-                                        showCustomOauth = showCustomOauth,
-                                        onToggleCustomOauth = { showCustomOauth = !showCustomOauth },
-                                        customClientIdInput = customClientIdInput,
-                                        customClientSecretInput = customClientSecretInput,
-                                        tunnelUrlInput = tunnelUrlInput,
-                                        tunnelTokenInput = tunnelTokenInput,
-                                        onPasteGeminiKey = {
-                                            clipboard.getText()?.text?.let { geminiKeyInput = it.trim() }
+                                item(key = "cat_API_AND_ENGINE") {
+                                    SettingsCategoryHeaderOnlyCard(
+                                        title = category.title,
+                                        summary = buildString {
+                                            append(if (settings.hasGeminiApiKey) "API Key saved" else "No Gemini key")
+                                            append(" • $engineShort")
+                                            append(" • ${if (authState.isSignedIn) "Colab signed in" else "Colab signed out"}")
                                         },
-                                        onSaveGeminiKey = { cleaned ->
-                                            onSaveGeminiApiKey(cleaned)
-                                            geminiKeyInput = ""
-                                            geminiStatusMsg = "API key encrypted & saved; syncing models..."
-                                        },
-                                        onClearGeminiKey = {
-                                            onClearGeminiApiKey()
-                                            geminiKeyInput = ""
-                                            geminiStatusMsg = "Encrypted API key removed."
-                                        },
-                                        onSetProcessingEngine = onSetProcessingEngine,
-                                        onSetSubtitleQualityMode = onSetSubtitleQualityMode,
-                                        onSetPreferColabOver10Min = onSetPreferColabOver10Min,
-                                        onSetPreferColabThresholdMin = onSetPreferColabThresholdMin,
-                                        onSetRaceWhenColabWarm = onSetRaceWhenColabWarm,
-                                        onRefreshModelsNow = {
-                                            isRefreshingModels = true
-                                            geminiStatusMsg = "Refreshing available Gemini models..."
-                                            onRefreshGeminiModelsNow { _, msg ->
-                                                isRefreshingModels = false
-                                                geminiStatusMsg = msg
-                                            }
-                                        },
-                                        onSetTranscribeModel = { id ->
-                                            onSetTranscribeModel(id)
-                                            onSetModelId(AiModelCatalog.toWorkerFasterWhisperArg(id))
-                                        },
-                                        onSetTranslateModel = onSetTranslateModel,
-                                        onSetAllowCloudFallbackForLocalModels = onSetAllowCloudFallbackForLocalModels,
-                                        onSetStrictUncensoredLocal = onSetStrictUncensoredLocal,
-                                        onOpenAddCustomModel = { showAddCustomModelDialog = true },
-                                        onDeleteCustomModel = onDeleteCustomModelRecipe,
-                                        isModelMaintenanceBusy = isModelMaintenanceBusy,
-                                        modelMaintenanceStatusMsg = modelMaintenanceStatusMsg,
-                                        onClearCachedColabModels = {
-                                            isModelMaintenanceBusy = true
-                                            modelMaintenanceStatusMsg = "Clearing loaded Colab models & disk cache..."
-                                            onClearCachedColabModels { _, msg ->
-                                                isModelMaintenanceBusy = false
-                                                modelMaintenanceStatusMsg = msg
-                                            }
-                                        },
-                                        onClearAllCustomModels = {
-                                            onClearAllCustomModels { _, msg ->
-                                                modelMaintenanceStatusMsg = msg
-                                            }
-                                        },
-                                        onCheckAndUpdateModels = {
-                                            isModelMaintenanceBusy = true
-                                            modelMaintenanceStatusMsg = "Checking & updating models, metadata, and Colab packages..."
-                                            onCheckAndUpdateModels { _, msg ->
-                                                isModelMaintenanceBusy = false
-                                                modelMaintenanceStatusMsg = msg
-                                            }
-                                        },
-                                        onSignInLoopback = onSignInLoopback,
-                                        onLaunchCopyPasteAuth = onLaunchCopyPasteAuth,
-                                        onCompleteCopyPasteAuth = onCompleteCopyPasteAuth,
-                                        onDismissCopyPasteAuth = onDismissCopyPasteAuth,
-                                        onSignOut = onSignOut,
-                                        onSetCustomOauthConfig = { id, secret ->
-                                            customClientIdInput = id
-                                            customClientSecretInput = secret
-                                            onSetCustomOauthConfig(id, secret)
-                                        },
-                                        onPasteManualAuthCode = {
-                                            clipboard.getText()?.text?.let { manualCodeInput = it.trim() }
-                                        },
-                                        onSetUseCustomTunnel = onSetUseCustomTunnel,
-                                        onSetCustomTunnelConfig = { url, token ->
-                                            tunnelUrlInput = url
-                                            tunnelTokenInput = token
-                                            onSetCustomTunnelConfig(url, token)
-                                        },
+                                        icon = Icons.Default.AutoAwesome,
+                                        accentColor = SubcolabColors.SubtitleYellow,
+                                        expanded = isExpanded,
+                                        onToggleExpand = toggleCategory,
                                     )
+                                }
+                                if (isExpanded) {
+                                    val hasModelsItems = visibleKeys.any {
+                                        it != "colab_account" && it != "custom_tunnel"
+                                    }
+                                    if (hasModelsItems) {
+                                        item(key = "api_engine_models") {
+                                            Card(
+                                                colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+                                                border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.3f)),
+                                                shape = RoundedCornerShape(16.dp),
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(16.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                                ) {
+                                                    ApiAndEngineModelsContent(
+                                                        settings = settings,
+                                                        customModels = customModels,
+                                                        geminiRegistry = geminiRegistry,
+                                                        visibleKeys = visibleKeys,
+                                                        geminiKeyInput = geminiKeyInput,
+                                                        onGeminiKeyInputChange = { geminiKeyInput = it },
+                                                        showGeminiKeyPlaintext = showGeminiKeyPlaintext,
+                                                        onToggleGeminiKeyPlaintext = { showGeminiKeyPlaintext = !showGeminiKeyPlaintext },
+                                                        isRefreshingModels = isRefreshingModels,
+                                                        geminiStatusMsg = geminiStatusMsg,
+                                                        onPasteGeminiKey = {
+                                                            clipboard.getText()?.text?.let { geminiKeyInput = it.trim() }
+                                                        },
+                                                        onSaveGeminiKey = { cleaned ->
+                                                            onSaveGeminiApiKey(cleaned)
+                                                            geminiKeyInput = ""
+                                                            geminiStatusMsg = "API key encrypted & saved; syncing models..."
+                                                        },
+                                                        onClearGeminiKey = {
+                                                            onClearGeminiApiKey()
+                                                            geminiKeyInput = ""
+                                                            geminiStatusMsg = "Encrypted API key removed."
+                                                        },
+                                                        onSetProcessingEngine = onSetProcessingEngine,
+                                                        onSetSubtitleQualityMode = onSetSubtitleQualityMode,
+                                                        onSetPreferColabOver10Min = onSetPreferColabOver10Min,
+                                                        onSetPreferColabThresholdMin = onSetPreferColabThresholdMin,
+                                                        onSetRaceWhenColabWarm = onSetRaceWhenColabWarm,
+                                                        onRefreshModelsNow = {
+                                                            isRefreshingModels = true
+                                                            geminiStatusMsg = "Refreshing available Gemini models..."
+                                                            onRefreshGeminiModelsNow { _, msg ->
+                                                                isRefreshingModels = false
+                                                                geminiStatusMsg = msg
+                                                            }
+                                                        },
+                                                        onSetTranscribeModel = onSetTranscribeModel,
+                                                        onSetTranslateModel = onSetTranslateModel,
+                                                        onSetAllowCloudFallbackForLocalModels = onSetAllowCloudFallbackForLocalModels,
+                                                        onSetStrictUncensoredLocal = onSetStrictUncensoredLocal,
+                                                        onOpenAddCustomModel = { showAddCustomModelDialog = true },
+                                                        onDeleteCustomModel = onDeleteCustomModelRecipe,
+                                                        isModelMaintenanceBusy = isModelMaintenanceBusy,
+                                                        modelMaintenanceStatusMsg = modelMaintenanceStatusMsg,
+                                                        onClearCachedColabModels = {
+                                                            isModelMaintenanceBusy = true
+                                                            modelMaintenanceStatusMsg = "Clearing loaded Colab models & disk cache..."
+                                                            onClearCachedColabModels { _, msg ->
+                                                                isModelMaintenanceBusy = false
+                                                                modelMaintenanceStatusMsg = msg
+                                                            }
+                                                        },
+                                                        onClearAllCustomModels = {
+                                                            onClearAllCustomModels { _, msg ->
+                                                                modelMaintenanceStatusMsg = msg
+                                                            }
+                                                        },
+                                                        onCheckAndUpdateModels = {
+                                                            isModelMaintenanceBusy = true
+                                                            modelMaintenanceStatusMsg = "Checking & updating models, metadata, and Colab packages..."
+                                                            onCheckAndUpdateModels { _, msg ->
+                                                                isModelMaintenanceBusy = false
+                                                                modelMaintenanceStatusMsg = msg
+                                                            }
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if ("colab_account" in visibleKeys) {
+                                        item(key = "colab_account") {
+                                            val highlightBorderColor by animateColorAsState(
+                                                targetValue = if (highlightColabCard) {
+                                                    SubcolabColors.SubtitleYellow
+                                                } else {
+                                                    SubcolabColors.GpuCyan.copy(alpha = 0.4f)
+                                                },
+                                                label = "colabCardHighlightBorder",
+                                            )
+                                            Card(
+                                                colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+                                                border = BorderStroke(
+                                                    width = if (highlightColabCard) 2.dp else 1.dp,
+                                                    color = highlightBorderColor,
+                                                ),
+                                                shape = RoundedCornerShape(16.dp),
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(16.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    ColabAccountContent(
+                                                        authState = authState,
+                                                        manualCodeInput = manualCodeInput,
+                                                        onManualCodeInputChange = { manualCodeInput = it },
+                                                        showCustomOauth = showCustomOauth,
+                                                        onToggleCustomOauth = { showCustomOauth = !showCustomOauth },
+                                                        customClientIdInput = customClientIdInput,
+                                                        customClientSecretInput = customClientSecretInput,
+                                                        onSignInLoopback = onSignInLoopback,
+                                                        onLaunchCopyPasteAuth = onLaunchCopyPasteAuth,
+                                                        onCompleteCopyPasteAuth = onCompleteCopyPasteAuth,
+                                                        onDismissCopyPasteAuth = onDismissCopyPasteAuth,
+                                                        onSignOut = onSignOut,
+                                                        onSetCustomOauthConfig = { id, secret ->
+                                                            customClientIdInput = id
+                                                            customClientSecretInput = secret
+                                                            onSetCustomOauthConfig(id, secret)
+                                                        },
+                                                        onPasteManualAuthCode = {
+                                                            clipboard.getText()?.text?.let { manualCodeInput = it.trim() }
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if ("custom_tunnel" in visibleKeys) {
+                                        item(key = "custom_tunnel") {
+                                            Card(
+                                                colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+                                                border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                                                shape = RoundedCornerShape(16.dp),
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(16.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    CustomTunnelContent(
+                                                        settings = settings,
+                                                        tunnelUrlInput = tunnelUrlInput,
+                                                        tunnelTokenInput = tunnelTokenInput,
+                                                        onSetUseCustomTunnel = onSetUseCustomTunnel,
+                                                        onSetCustomTunnelConfig = { url, token ->
+                                                            tunnelUrlInput = url
+                                                            tunnelTokenInput = token
+                                                            onSetCustomTunnelConfig(url, token)
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
                             SettingsCategoryId.DISPLAY_AND_SUBTITLES -> {
-                                val floatingLabel = if (settings.floatingMusicBarEnabled) {
-                                    "Bar ${(settings.floatingBarOpacity.coerceIn(0.25f, 1.0f) * 100f).toInt()}%"
-                                } else {
-                                    "Bar OFF"
-                                }
-                                CollapsibleSettingsCategoryCard(
-                                    title = category.title,
-                                    summary = "${settings.themeMode.label} • Sub ${settings.subtitleFontSize}px • Seek ${settings.playerSeekStepSec}s • $floatingLabel",
-                                    icon = Icons.Default.Palette,
-                                    accentColor = SubcolabColors.GpuCyan,
-                                    expanded = isExpanded,
-                                    onToggleExpand = toggleCategory,
-                                ) {
-                                    DisplayAndSubtitlesSectionContent(
-                                        settings = settings,
-                                        canDrawOverlays = canDrawOverlays,
-                                        visibleKeys = visibleKeys,
-                                        onSetThemeMode = onSetThemeMode,
-                                        onSetSubtitleFontSize = onSetSubtitleFontSize,
-                                        onSetFloatingBarOpacity = onSetFloatingBarOpacity,
-                                        onUpdateSettings = onUpdateSettings,
-                                        onOpenOverlayPermissionSettings = {
-                                            runCatching {
-                                                val intent = Intent(
-                                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                                    Uri.parse("package:${context.packageName}"),
-                                                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-                                                context.startActivity(intent)
-                                            }
-                                        },
-                                    )
+                                item(key = "cat_DISPLAY_AND_SUBTITLES") {
+                                    val floatingLabel = if (settings.floatingMusicBarEnabled) {
+                                        "Bar ${(settings.floatingBarOpacity.coerceIn(0.25f, 1.0f) * 100f).toInt()}%"
+                                    } else {
+                                        "Bar OFF"
+                                    }
+                                    CollapsibleSettingsCategoryCard(
+                                        title = category.title,
+                                        summary = "${settings.themeMode.label} • Sub ${settings.subtitleFontSize}px • Seek ${settings.playerSeekStepSec}s • $floatingLabel",
+                                        icon = Icons.Default.Palette,
+                                        accentColor = SubcolabColors.GpuCyan,
+                                        expanded = isExpanded,
+                                        onToggleExpand = toggleCategory,
+                                    ) {
+                                        DisplayAndSubtitlesSectionContent(
+                                            settings = settings,
+                                            canDrawOverlays = canDrawOverlays,
+                                            visibleKeys = visibleKeys,
+                                            onSetThemeMode = onSetThemeMode,
+                                            onSetSubtitleFontSize = onSetSubtitleFontSize,
+                                            onSetFloatingBarOpacity = onSetFloatingBarOpacity,
+                                            onUpdateSettings = onUpdateSettings,
+                                            onOpenOverlayPermissionSettings = {
+                                                runCatching {
+                                                    val intent = Intent(
+                                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                                        Uri.parse("package:${context.packageName}"),
+                                                    ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                                                    context.startActivity(intent)
+                                                }
+                                            },
+                                        )
+                                    }
                                 }
                             }
 
                             SettingsCategoryId.VIDEO_AND_TRANSLATION -> {
-                                CollapsibleSettingsCategoryCard(
-                                    title = category.title,
-                                    summary = "${settings.defaultVideoMaxHeight}p • CleanAudio ${if (settings.cleanAudio) "ON" else "OFF"} • Beam ${if (settings.defaultHighPrecisionBeam) "8" else "5"} • Cookies ${if (settings.hasCookiesFile) "ON" else "OFF"}",
-                                    icon = Icons.Default.Videocam,
-                                    accentColor = SubcolabColors.SkyAccent,
-                                    expanded = isExpanded,
-                                    onToggleExpand = toggleCategory,
-                                ) {
-                                    VideoAndTranslationSectionContent(
-                                        settings = settings,
-                                        customModels = customModels,
-                                        visibleKeys = visibleKeys,
-                                        cookiesStatusMsg = cookiesStatusMsg,
-                                        onSetCleanAudio = onSetCleanAudio,
-                                        onUpdateSettings = onUpdateSettings,
-                                        onPickCookies = { cookiesPicker.launch(arrayOf("text/plain", "*/*")) },
-                                        onClearCookies = {
-                                            onClearCookies()
-                                            cookiesStatusMsg = "Removed cookies.txt"
-                                        },
-                                    )
+                                item(key = "cat_VIDEO_AND_TRANSLATION") {
+                                    CollapsibleSettingsCategoryCard(
+                                        title = category.title,
+                                        summary = "${settings.defaultVideoMaxHeight}p • CleanAudio ${if (settings.cleanAudio) "ON" else "OFF"} • Beam ${if (settings.defaultHighPrecisionBeam) "8" else "5"} • Cookies ${if (settings.hasCookiesFile) "ON" else "OFF"}",
+                                        icon = Icons.Default.Videocam,
+                                        accentColor = SubcolabColors.SkyAccent,
+                                        expanded = isExpanded,
+                                        onToggleExpand = toggleCategory,
+                                    ) {
+                                        VideoAndTranslationSectionContent(
+                                            settings = settings,
+                                            customModels = customModels,
+                                            visibleKeys = visibleKeys,
+                                            cookiesStatusMsg = cookiesStatusMsg,
+                                            onSetCleanAudio = onSetCleanAudio,
+                                            onUpdateSettings = onUpdateSettings,
+                                            onPickCookies = { cookiesPicker.launch(arrayOf("text/plain", "*/*")) },
+                                            onClearCookies = {
+                                                onClearCookies()
+                                                cookiesStatusMsg = "Removed cookies.txt"
+                                            },
+                                        )
+                                    }
                                 }
                             }
 
                             SettingsCategoryId.DOWNLOADS -> {
-                                CollapsibleSettingsCategoryCard(
-                                    title = category.title,
-                                    summary = "Turbo ${if (settings.turboMultiStreamEnabled) "${settings.resolvedNonYoutubeStreamCount}x (Non-YT)" else "OFF"} • Auto-Resume ${if (settings.autoResumeEnabled) "ON" else "OFF"}",
-                                    icon = Icons.Default.Download,
-                                    accentColor = SubcolabColors.GpuCyan,
-                                    expanded = isExpanded,
-                                    onToggleExpand = toggleCategory,
-                                ) {
-                                    DownloadsSectionContent(
-                                        settings = settings,
-                                        visibleKeys = visibleKeys,
-                                        onUpdateSettings = onUpdateSettings,
-                                    )
+                                item(key = "cat_DOWNLOADS") {
+                                    CollapsibleSettingsCategoryCard(
+                                        title = category.title,
+                                        summary = "Turbo ${if (settings.turboMultiStreamEnabled) "${settings.resolvedNonYoutubeStreamCount}x (Non-YT)" else "OFF"} • Auto-Resume ${if (settings.autoResumeEnabled) "ON" else "OFF"}",
+                                        icon = Icons.Default.Download,
+                                        accentColor = SubcolabColors.GpuCyan,
+                                        expanded = isExpanded,
+                                        onToggleExpand = toggleCategory,
+                                    ) {
+                                        DownloadsSectionContent(
+                                            settings = settings,
+                                            visibleKeys = visibleKeys,
+                                            onUpdateSettings = onUpdateSettings,
+                                        )
+                                    }
                                 }
                             }
 
                             SettingsCategoryId.AUDIO_AND_LIBRARY -> {
-                                CollapsibleSettingsCategoryCard(
-                                    title = category.title,
-                                    summary = "${settings.audioQualityPreference.label} • ${settings.customAudioFolders.size + 1} folders • Podcast resume ${if (settings.podcastAutoResumeEnabled) "ON" else "OFF"}",
-                                    icon = Icons.Default.LibraryMusic,
-                                    accentColor = SubcolabColors.SagePrimary,
-                                    expanded = isExpanded,
-                                    onToggleExpand = toggleCategory,
-                                ) {
-                                    AudioAndLibrarySectionContent(
-                                        settings = settings,
-                                        audioScanStatus = audioScanStatus,
-                                        audioFolderStatusMsg = audioFolderStatusMsg,
-                                        hiddenAudioCount = hiddenAudioCount,
-                                        restoreHiddenMsg = restoreHiddenMsg,
-                                        visibleKeys = visibleKeys,
-                                        onSetAudioQualityPreference = onSetAudioQualityPreference,
-                                        onAddFolderClick = { audioFolderPicker.launch(null) },
-                                        onRemoveAudioFolder = { uriStr, name ->
-                                            onRemoveAudioFolder(uriStr)
-                                            audioFolderStatusMsg = "Removed $name"
-                                        },
-                                        onRescanAudioLibrary = {
-                                            audioFolderStatusMsg = null
-                                            onRescanAudioLibrary()
-                                        },
-                                        onTogglePodcastResume = { enabled ->
-                                            onUpdateSettings { it.copy(podcastAutoResumeEnabled = enabled) }
-                                        },
-                                        onRestoreHiddenTracks = {
-                                            val count = onRestoreHiddenAudioTracks()
-                                            restoreHiddenMsg = if (count > 0) {
-                                                "Restored hidden track entries — rescanning library..."
-                                            } else {
-                                                "No hidden tracks found."
-                                            }
-                                        },
-                                    )
+                                item(key = "cat_AUDIO_AND_LIBRARY") {
+                                    CollapsibleSettingsCategoryCard(
+                                        title = category.title,
+                                        summary = "${settings.audioQualityPreference.label} • ${settings.customAudioFolders.size + 1} folders • Podcast resume ${if (settings.podcastAutoResumeEnabled) "ON" else "OFF"}",
+                                        icon = Icons.Default.LibraryMusic,
+                                        accentColor = SubcolabColors.SagePrimary,
+                                        expanded = isExpanded,
+                                        onToggleExpand = toggleCategory,
+                                    ) {
+                                        AudioAndLibrarySectionContent(
+                                            settings = settings,
+                                            audioScanStatus = audioScanStatus,
+                                            audioFolderStatusMsg = audioFolderStatusMsg,
+                                            hiddenAudioCount = hiddenAudioCount,
+                                            restoreHiddenMsg = restoreHiddenMsg,
+                                            visibleKeys = visibleKeys,
+                                            onSetAudioQualityPreference = onSetAudioQualityPreference,
+                                            onAddFolderClick = { audioFolderPicker.launch(null) },
+                                            onRemoveAudioFolder = { uriStr, name ->
+                                                onRemoveAudioFolder(uriStr)
+                                                audioFolderStatusMsg = "Removed $name"
+                                            },
+                                            onRescanAudioLibrary = {
+                                                audioFolderStatusMsg = null
+                                                onRescanAudioLibrary()
+                                            },
+                                            onTogglePodcastResume = { enabled ->
+                                                onUpdateSettings { it.copy(podcastAutoResumeEnabled = enabled) }
+                                            },
+                                            onRestoreHiddenTracks = {
+                                                val count = onRestoreHiddenAudioTracks()
+                                                restoreHiddenMsg = if (count > 0) {
+                                                    "Restored hidden track entries — rescanning library..."
+                                                } else {
+                                                    "No hidden tracks found."
+                                                }
+                                            },
+                                        )
+                                    }
                                 }
                             }
 
                             SettingsCategoryId.HIDDEN_VAULT -> {
-                                val hasPin = hasCustomVaultPin()
-                                CollapsibleSettingsCategoryCard(
-                                    title = category.title,
-                                    summary = buildString {
-                                        append(if (isVaultUnlocked) "Unlocked" else "Locked")
-                                        append(" • ")
-                                        append(if (hasPin) "Custom PIN set" else "No custom PIN set")
-                                    },
-                                    icon = if (isVaultUnlocked) Icons.Default.LockOpen else Icons.Default.Lock,
-                                    accentColor = if (isVaultUnlocked) SubcolabColors.SubtitleYellow else SubcolabColors.GpuCyan,
-                                    expanded = isExpanded,
-                                    onToggleExpand = toggleCategory,
-                                ) {
-                                    HiddenVideoVaultSectionContent(
-                                        isVaultUnlocked = isVaultUnlocked,
-                                        hasCustomPin = hasPin,
-                                        vaultStatusMsg = vaultStatusMsg,
-                                        visibleKeys = visibleKeys,
-                                        onToggleShowHiddenVideos = { wantUnlocked ->
-                                            if (wantUnlocked) {
-                                                showVaultPinUnlockDialog = true
-                                            } else {
-                                                onLockVault()
-                                                vaultStatusMsg = "Hidden Video Vault locked."
-                                            }
+                                item(key = "cat_HIDDEN_VAULT") {
+                                    val hasPin = hasCustomVaultPin()
+                                    CollapsibleSettingsCategoryCard(
+                                        title = category.title,
+                                        summary = buildString {
+                                            append(if (isVaultUnlocked) "Unlocked" else "Locked")
+                                            append(" • ")
+                                            append(if (hasPin) "Custom PIN set" else "No custom PIN set")
                                         },
-                                        onOpenChangePin = { showVaultPinChangeDialog = true },
-                                    )
+                                        icon = if (isVaultUnlocked) Icons.Default.LockOpen else Icons.Default.Lock,
+                                        accentColor = if (isVaultUnlocked) SubcolabColors.SubtitleYellow else SubcolabColors.GpuCyan,
+                                        expanded = isExpanded,
+                                        onToggleExpand = toggleCategory,
+                                    ) {
+                                        HiddenVideoVaultSectionContent(
+                                            isVaultUnlocked = isVaultUnlocked,
+                                            hasCustomPin = hasPin,
+                                            vaultStatusMsg = vaultStatusMsg,
+                                            visibleKeys = visibleKeys,
+                                            onToggleShowHiddenVideos = { wantUnlocked ->
+                                                if (wantUnlocked) {
+                                                    showVaultPinUnlockDialog = true
+                                                } else {
+                                                    onLockVault()
+                                                    vaultStatusMsg = "Hidden Video Vault locked."
+                                                }
+                                            },
+                                            onOpenChangePin = { showVaultPinChangeDialog = true },
+                                        )
+                                    }
                                 }
                             }
 
                             SettingsCategoryId.LOGS_AND_DIAGNOSTICS -> {
-                                val hasCrash = !lastCrashText.isNullOrBlank()
-                                CollapsibleSettingsCategoryCard(
-                                    title = category.title,
-                                    summary = if (hasCrash) "Crash log captured — tap to view or copy" else "Inspect live Colab, yt-dlp, and libmpv logs",
-                                    icon = Icons.Default.BugReport,
-                                    accentColor = if (hasCrash) SubcolabColors.DangerRed else SubcolabColors.GpuCyan,
-                                    borderOverride = if (hasCrash) SubcolabColors.DangerRed.copy(alpha = 0.6f) else null,
-                                    expanded = isExpanded,
-                                    onToggleExpand = toggleCategory,
-                                ) {
-                                    LogsAndDiagnosticsSectionContent(
-                                        lastCrashText = lastCrashText,
-                                        onOpenDebugLogs = onOpenDebugLogs,
-                                        onCopyAllLogs = {
-                                            clipboard.setText(AnnotatedString(onCopyAllLogs()))
-                                        },
-                                    )
+                                item(key = "cat_LOGS_AND_DIAGNOSTICS") {
+                                    val hasCrash = !lastCrashText.isNullOrBlank()
+                                    CollapsibleSettingsCategoryCard(
+                                        title = category.title,
+                                        summary = if (hasCrash) "Crash log captured — tap to view or copy" else "Inspect live Colab, yt-dlp, and libmpv logs",
+                                        icon = Icons.Default.BugReport,
+                                        accentColor = if (hasCrash) SubcolabColors.DangerRed else SubcolabColors.GpuCyan,
+                                        borderOverride = if (hasCrash) SubcolabColors.DangerRed.copy(alpha = 0.6f) else null,
+                                        expanded = isExpanded,
+                                        onToggleExpand = toggleCategory,
+                                    ) {
+                                        LogsAndDiagnosticsSectionContent(
+                                            lastCrashText = lastCrashText,
+                                            onOpenDebugLogs = onOpenDebugLogs,
+                                            onCopyAllLogs = {
+                                                clipboard.setText(AnnotatedString(onCopyAllLogs()))
+                                            },
+                                        )
+                                    }
                                 }
                             }
 
                             SettingsCategoryId.ABOUT -> {
-                                CollapsibleSettingsCategoryCard(
-                                    title = category.title,
-                                    summary = "SUBCOLAB v2.0 • Created by 22-db-22 • Open-source licenses",
-                                    icon = Icons.Default.Info,
-                                    accentColor = SubcolabColors.SagePrimary,
-                                    borderOverride = SubcolabColors.WarmBorder,
-                                    containerColorOverride = SubcolabColors.CardSurface,
-                                    expanded = isExpanded,
-                                    onToggleExpand = toggleCategory,
-                                ) {
-                                    AboutSectionContent(
-                                        onOpenGitHub = {
-                                            runCatching {
-                                                uriHandler.openUri("https://github.com/22-db-22/SUBCOLAB")
-                                            }
-                                        },
-                                    )
+                                item(key = "cat_ABOUT") {
+                                    CollapsibleSettingsCategoryCard(
+                                        title = category.title,
+                                        summary = "SUBCOLAB v2.0 • Created by 22-db-22 • Open-source licenses",
+                                        icon = Icons.Default.Info,
+                                        accentColor = SubcolabColors.SagePrimary,
+                                        borderOverride = SubcolabColors.WarmBorder,
+                                        containerColorOverride = SubcolabColors.CardSurface,
+                                        expanded = isExpanded,
+                                        onToggleExpand = toggleCategory,
+                                    ) {
+                                        AboutSectionContent(
+                                            onOpenGitHub = {
+                                                runCatching {
+                                                    uriHandler.openUri("https://github.com/22-db-22/SUBCOLAB")
+                                                }
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(24.dp))
+                item(key = "bottom_spacer") {
+                    Spacer(modifier = Modifier.height(24.dp))
+                }
             }
         }
     }
@@ -888,6 +1009,69 @@ private fun CollapsibleSettingsCategoryCard(
     }
 }
 
+@Composable
+private fun SettingsCategoryHeaderOnlyCard(
+    title: String,
+    summary: String,
+    icon: ImageVector,
+    accentColor: Color,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (expanded) accentColor.copy(alpha = 0.5f) else SubcolabColors.BorderSubtle,
+        ),
+        shape = RoundedCornerShape(18.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggleExpand)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(
+                color = accentColor.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.size(36.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = SubcolabColors.TextPrimary,
+                )
+                Text(
+                    text = summary,
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                contentDescription = if (expanded) "Collapse" else "Expand",
+                tint = SubcolabColors.TextSecondary,
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GeneralSettingsSectionContent(
@@ -1003,8 +1187,7 @@ private fun GeneralSettingsSectionContent(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ApiAndEngineSectionContent(
-    authState: AuthUiState,
+private fun ApiAndEngineModelsContent(
     settings: AppSettings,
     customModels: List<ColabModelRecipe>,
     geminiRegistry: GeminiRegistryCache,
@@ -1015,14 +1198,6 @@ private fun ApiAndEngineSectionContent(
     onToggleGeminiKeyPlaintext: () -> Unit,
     isRefreshingModels: Boolean,
     geminiStatusMsg: String?,
-    manualCodeInput: String,
-    onManualCodeInputChange: (String) -> Unit,
-    showCustomOauth: Boolean,
-    onToggleCustomOauth: () -> Unit,
-    customClientIdInput: String,
-    customClientSecretInput: String,
-    tunnelUrlInput: String,
-    tunnelTokenInput: String,
     onPasteGeminiKey: () -> Unit,
     onSaveGeminiKey: (String) -> Unit,
     onClearGeminiKey: () -> Unit,
@@ -1043,15 +1218,6 @@ private fun ApiAndEngineSectionContent(
     onClearCachedColabModels: () -> Unit = {},
     onClearAllCustomModels: () -> Unit = {},
     onCheckAndUpdateModels: () -> Unit = {},
-    onSignInLoopback: () -> Unit,
-    onLaunchCopyPasteAuth: () -> Unit,
-    onCompleteCopyPasteAuth: (String) -> Unit,
-    onDismissCopyPasteAuth: () -> Unit,
-    onSignOut: () -> Unit,
-    onSetCustomOauthConfig: (String, String) -> Unit,
-    onPasteManualAuthCode: () -> Unit,
-    onSetUseCustomTunnel: (Boolean) -> Unit,
-    onSetCustomTunnelConfig: (String, String) -> Unit,
 ) {
     if ("gemini_api_key" in visibleKeys) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1509,7 +1675,7 @@ private fun ApiAndEngineSectionContent(
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, tint = SubcolabColors.GpuCyan, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("+ Add Custom Model", color = SubcolabColors.GpuCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text("Add Custom Model", color = SubcolabColors.GpuCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
                 OutlinedButton(
                     onClick = onCheckAndUpdateModels,
@@ -1555,9 +1721,26 @@ private fun ApiAndEngineSectionContent(
             }
         }
     }
+}
 
-    if ("colab_account" in visibleKeys) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+@Composable
+private fun ColabAccountContent(
+    authState: AuthUiState,
+    manualCodeInput: String,
+    onManualCodeInputChange: (String) -> Unit,
+    showCustomOauth: Boolean,
+    onToggleCustomOauth: () -> Unit,
+    customClientIdInput: String,
+    customClientSecretInput: String,
+    onSignInLoopback: () -> Unit,
+    onLaunchCopyPasteAuth: () -> Unit,
+    onCompleteCopyPasteAuth: (String) -> Unit,
+    onDismissCopyPasteAuth: () -> Unit,
+    onSignOut: () -> Unit,
+    onSetCustomOauthConfig: (String, String) -> Unit,
+    onPasteManualAuthCode: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Icon(Icons.Default.AccountCircle, contentDescription = null, tint = SubcolabColors.GpuCyan, modifier = Modifier.size(18.dp))
                 Text(
@@ -1699,11 +1882,18 @@ private fun ApiAndEngineSectionContent(
             if (!authState.error.isNullOrBlank()) {
                 Text(authState.error, color = SubcolabColors.DangerRed, fontSize = 12.sp)
             }
-        }
     }
+}
 
-    if ("custom_tunnel" in visibleKeys) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+@Composable
+private fun CustomTunnelContent(
+    settings: AppSettings,
+    tunnelUrlInput: String,
+    tunnelTokenInput: String,
+    onSetUseCustomTunnel: (Boolean) -> Unit,
+    onSetCustomTunnelConfig: (String, String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             SettingsToggleRow(
                 title = "Custom Colab Tunnel URL (Fallback)",
                 subtitle = "Default OFF. Use a direct HTTP/SSE worker endpoint instead of Colab OAuth APIs.",
@@ -1739,7 +1929,6 @@ private fun ApiAndEngineSectionContent(
                     ),
                 )
             }
-        }
     }
 }
 

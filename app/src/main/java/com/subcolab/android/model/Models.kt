@@ -1401,6 +1401,11 @@ data class BatchSubtitleState(
         get() = isRunning || items.isNotEmpty()
 }
 
+enum class SettingsTarget {
+    NONE,
+    COLAB_AUTH,
+}
+
 data class JobProgressState(
     val phase: JobPhase = JobPhase.IDLE,
     val statusMessage: String = "Ready",
@@ -1435,6 +1440,7 @@ data class JobProgressState(
     val saveProgressPercent: Int = 0,
     val saveStatusText: String? = null,
     val errorMessage: String? = null,
+    val requiresColabAuth: Boolean = false,
     val savedPacks: List<SavedPack> = emptyList(),
     val playlists: List<AudioPlaylist> = emptyList(),
     val logTail: List<String> = emptyList(),
