@@ -137,7 +137,8 @@ SKIP_COLAB_YT    = os.environ.get("SUBCOLAB_SKIP_COLAB_YT", "False").lower() == 
 STREAMING_QUEUE   = os.environ.get("SUBCOLAB_STREAMING_QUEUE", "False").lower() == "true"
 COLAB_CHUNK_STREAM = os.environ.get("SUBCOLAB_COLAB_CHUNK_STREAM", "False").lower() == "true"
 DOWNLOAD_MP4_ONLY = os.environ.get("SUBCOLAB_DOWNLOAD_MP4_ONLY", "False").lower() == "true"
-MAX_HEIGHT        = max(360, min(1080, int(os.environ.get("SUBCOLAB_MAX_HEIGHT", "720") or "720")))
+_raw_max_h     = int(os.environ.get("SUBCOLAB_MAX_HEIGHT", "720") or "720")
+MAX_HEIGHT        = 0 if _raw_max_h <= 0 else max(360, min(4320, _raw_max_h))
 CHUNK_SEC         = max(12, min(60, int(os.environ.get("SUBCOLAB_CHUNK_SEC", "20") or "20")))
 JOB_ID            = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("SUBCOLAB_JOB_ID", "default").strip()) or "default"
 TOTAL_DUR_HINT    = float(os.environ.get("SUBCOLAB_TOTAL_DURATION_SEC", "0") or "0")
@@ -1440,11 +1441,18 @@ def _download_video_with_ytdlp(url: str, output_mp4: str, max_height: int = 720,
     _ensure_ytdlp(upgrade=False)
 
     parsed = urllib.parse.urlparse(url)
-    h = max(360, min(1080, int(max_height or 720)))
-    formats = [
-        f"bv*[height<={h}][vcodec!^=av01]+ba/bv*[height<={h}]+ba/b[height<={h}]/b",
-        f"b[height<={h}]/b/best/worst",
-    ]
+    raw_h = int(max_height) if max_height is not None else 720
+    if raw_h <= 0:
+        formats = [
+            "bv*[vcodec!^=av01]+ba/bv*+ba/b",
+            "b/best/worst",
+        ]
+    else:
+        h = max(360, min(4320, raw_h))
+        formats = [
+            f"bv*[height<={h}][vcodec!^=av01]+ba/bv*[height<={h}]+ba/b[height<={h}]/b",
+            f"b[height<={h}]/b/best/worst",
+        ]
     last_err = ""
     for attempt_idx, use_desktop in enumerate((False, True)):
         if abort_requested():

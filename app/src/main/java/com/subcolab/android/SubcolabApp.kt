@@ -19,6 +19,7 @@ import com.subcolab.android.player.MusicPlaybackController
 import com.subcolab.android.service.SubcolabCoordinator
 import com.subcolab.android.service.SubcolabForegroundService
 import com.subcolab.android.util.AppLogger
+import com.subcolab.android.util.ImageBitmapCache
 import com.subcolab.android.util.SubtitleManager
 import com.subcolab.android.util.TempCacheSweeper
 import com.subcolab.android.vault.HiddenVaultManager
@@ -33,6 +34,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -52,6 +56,10 @@ class SubcolabApp : Application() {
         val isMainActivityForegroundFlow: StateFlow<Boolean> = _isMainActivityForegroundFlow.asStateFlow()
         private val _isAudioTabSelectedFlow = MutableStateFlow(false)
         val isAudioTabSelectedFlow: StateFlow<Boolean> = _isAudioTabSelectedFlow.asStateFlow()
+        private val _isLyricsUiActiveFlow = MutableStateFlow(false)
+        val isLyricsUiActiveFlow: StateFlow<Boolean> = _isLyricsUiActiveFlow.asStateFlow()
+        private val _isFloatingOverlayVisibleFlow = MutableStateFlow(false)
+        val isFloatingOverlayVisibleFlow: StateFlow<Boolean> = _isFloatingOverlayVisibleFlow.asStateFlow()
         private val _floatingBarRearmSeq = MutableStateFlow(0L)
         val floatingBarRearmSeq: StateFlow<Long> = _floatingBarRearmSeq.asStateFlow()
         val isAppInForeground: Boolean
@@ -59,6 +67,14 @@ class SubcolabApp : Application() {
 
         fun setAudioTabSelected(selected: Boolean) {
             _isAudioTabSelectedFlow.value = selected
+        }
+
+        fun setLyricsUiActive(active: Boolean) {
+            _isLyricsUiActiveFlow.value = active
+        }
+
+        fun setFloatingOverlayVisible(visible: Boolean) {
+            _isFloatingOverlayVisibleFlow.value = visible
         }
 
         fun rearmFloatingMusicBar() {
@@ -111,8 +127,15 @@ class SubcolabApp : Application() {
                 if (activity is MainActivity) {
                     _isMainActivityForegroundFlow.value = mainStartedCount.incrementAndGet() > 0
                 }
+                if (::musicController.isInitialized) {
+                    musicController.syncPositionImmediately()
+                }
             }
-            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityResumed(activity: Activity) {
+                if (::musicController.isInitialized) {
+                    musicController.syncPositionImmediately()
+                }
+            }
             override fun onActivityPaused(activity: Activity) = Unit
             override fun onActivityStopped(activity: Activity) {
                 val count = startedActivitiesCount.updateAndGet { current -> maxOf(0, current - 1) }
@@ -182,11 +205,13 @@ class SubcolabApp : Application() {
             }
         }
 
-        // Sync library prefs (podcasts/hidden tracks) to active music queue & run weekly Gemini model check
+        // Sync library prefs (podcasts/hidden tracks/metadata overrides) to active music queue without reacting to 15s resume writes
         appScope.launch {
-            privateStateStore.libraryPrefs.collect { prefs ->
-                musicController.syncTrackLibraryPrefs(prefs)
-            }
+            privateStateStore.libraryPrefs
+                .distinctUntilChangedBy { Triple(it.podcastKeys, it.hiddenAudioKeys, it.metadataOverrides) }
+                .collect { prefs ->
+                    musicController.syncTrackLibraryPrefs(prefs)
+                }
         }
         appScope.launch {
             settingsRepository.getGeminiApiKey()?.let { key ->
@@ -197,13 +222,15 @@ class SubcolabApp : Application() {
         // Start SubcolabForegroundService lazily whenever music becomes active so background audio + controls work
         appScope.launch {
             var wasMusicActive = false
-            musicController.state.collect { st ->
-                val isActive = st.isActiveSession
-                if (isActive && !wasMusicActive) {
-                    SubcolabForegroundService.startMusicService(this@SubcolabApp)
+            musicController.state
+                .map { it.isActiveSession }
+                .distinctUntilChanged()
+                .collect { isActive ->
+                    if (isActive && !wasMusicActive) {
+                        SubcolabForegroundService.startMusicService(this@SubcolabApp)
+                    }
+                    wasMusicActive = isActive
                 }
-                wasMusicActive = isActive
-            }
         }
 
         // Initialize embedded yt-dlp, FFmpeg, and Aria2c off the Main UI thread so launch is instant
@@ -234,6 +261,9 @@ class SubcolabApp : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND && !isAppInForeground) {
+            ImageBitmapCache.clear()
+        }
         if (level >= TRIM_MEMORY_BACKGROUND &&
             !coordinator.hasActiveJob() &&
             !coordinator.hasQueuedJobs() &&

@@ -1,6 +1,9 @@
 package com.subcolab.android.player
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -8,6 +11,8 @@ import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import androidx.core.content.ContextCompat
+import com.subcolab.android.SubcolabApp
 import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.data.SettingsRepository
 import com.subcolab.android.model.AudioLibraryHelpers
@@ -22,13 +27,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import kotlin.random.Random
 
@@ -45,6 +53,13 @@ class MusicPlaybackController(
 
     companion object {
         private const val TAG = "MusicPlaybackCtrl"
+        @androidx.annotation.VisibleForTesting
+        internal const val PODCAST_CHECKPOINT_INTERVAL_MS = 15_000L
+        @androidx.annotation.VisibleForTesting
+        internal const val PODCAST_AUTO_REWIND_MS = 2_500L
+        private const val TICK_LYRICS_FG_MS = 300L
+        private const val TICK_ACTIVE_UI_MS = 1_000L
+        private const val TICK_IDLE_BG_MS = 60_000L
 
         internal fun <T> moveItemInList(list: List<T>, fromIndex: Int, toIndex: Int): List<T> {
             if (fromIndex !in list.indices || toIndex !in list.indices || fromIndex == toIndex) return list
@@ -72,7 +87,16 @@ class MusicPlaybackController(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
-    private val _state = MutableStateFlow(MusicPlaybackState())
+    private val initialMusicSpeed = privateStateStore?.libraryPrefs?.value?.musicPlaybackSpeed ?: 1.0f
+    private val initialPodcastSpeed = privateStateStore?.libraryPrefs?.value?.podcastPlaybackSpeed ?: 1.0f
+
+    @Volatile
+    private var musicPlaybackSpeed: Float = initialMusicSpeed
+
+    @Volatile
+    private var podcastPlaybackSpeed: Float = initialPodcastSpeed
+
+    private val _state = MutableStateFlow(MusicPlaybackState(playbackSpeed = initialMusicSpeed))
     val state: StateFlow<MusicPlaybackState> = _state.asStateFlow()
 
     private var mediaPlayer: MediaPlayer? = null
@@ -80,12 +104,44 @@ class MusicPlaybackController(
     private var lyricsLoadJob: Job? = null
     private var focusRequest: AudioFocusRequest? = null
     private var resumeAfterTransientLoss = false
+    private var isNoisyReceiverRegistered = false
+    private val tickerWakeChannel = Channel<Unit>(Channel.CONFLATED)
 
     @Volatile
     private var onMusicSessionUpdated: ((MusicPlaybackState) -> Unit)? = null
 
     @Volatile
     private var onMusicSessionStopped: (() -> Unit)? = null
+
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                if (_state.value.isPlaying) {
+                    pause()
+                }
+                flushPodcastCheckpoint(flushDisk = true)
+            }
+        }
+    }
+
+    init {
+        scope.launch {
+            combine(
+                SubcolabApp.isAppInForegroundFlow,
+                SubcolabApp.isLyricsUiActiveFlow,
+                SubcolabApp.isFloatingOverlayVisibleFlow,
+            ) { inFg, lyricsActive, overlayVisible ->
+                Triple(inFg, lyricsActive, overlayVisible)
+            }
+                .distinctUntilChanged()
+                .collect { (inFg, lyricsActive, overlayVisible) ->
+                    if (inFg || lyricsActive || overlayVisible) {
+                        syncPositionImmediately()
+                    }
+                    tickerWakeChannel.trySend(Unit)
+                }
+        }
+    }
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
@@ -226,12 +282,31 @@ class MusicPlaybackController(
         }
     }
 
+    fun syncPositionImmediately() {
+        scope.launch {
+            val mp = mediaPlayer ?: return@launch
+            val st = _state.value
+            if (!st.isPrepared) return@launch
+            val pos = runCatching { mp.currentPosition.toLong() }.getOrNull()?.coerceAtLeast(0L) ?: return@launch
+            val dur = runCatching { mp.duration.toLong() }.getOrNull()?.takeIf { it > 0L } ?: st.durationMs
+            _state.update { it.copy(positionMs = pos, durationMs = dur) }
+            tickerWakeChannel.trySend(Unit)
+        }
+    }
+
+    fun flushPodcastCheckpoint(flushDisk: Boolean = false) {
+        persistCurrentPodcastPositionSnapshot()
+        if (flushDisk) {
+            privateStateStore?.flushLibraryPrefsBlocking()
+        }
+    }
+
     fun pause() {
         val mp = mediaPlayer ?: return
         runCatching {
             if (mp.isPlaying) mp.pause()
         }
-        val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(_state.value.positionMs)
+        val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(_state.value.positionMs).coerceAtLeast(0L)
         _state.update {
             it.copy(
                 isPlaying = false,
@@ -240,6 +315,7 @@ class MusicPlaybackController(
             )
         }
         savePodcastResumeForTrack(_state.value.currentTrack, pos, _state.value.durationMs)
+        unregisterBecomingNoisyReceiver()
         stopTicker()
         notifyService()
     }
@@ -253,10 +329,30 @@ class MusicPlaybackController(
         }
         if (!cur.isPrepared) return
         requestAudioFocus()
+        registerBecomingNoisyReceiver()
         runCatching {
+            val track = cur.currentTrack
+            val isPod = track != null && isTrackPodcast(track)
+            val currentPos = runCatching { mp.currentPosition.toLong() }.getOrDefault(cur.positionMs).coerceAtLeast(0L)
+            val targetPos = if (isPod && cur.isPaused && currentPos > 0L) {
+                val rewound = (currentPos - PODCAST_AUTO_REWIND_MS).coerceAtLeast(0L)
+                runCatching { mp.seekTo(rewound.toInt()) }
+                rewound
+            } else {
+                currentPos
+            }
+            val speed = resolveSpeedForTrack(track)
             mp.start()
-            applySpeedInternal(mp, cur.playbackSpeed)
-            _state.update { it.copy(isPlaying = true, isPaused = false, statusNotice = null) }
+            applySpeedInternal(mp, speed)
+            _state.update {
+                it.copy(
+                    isPlaying = true,
+                    isPaused = false,
+                    positionMs = targetPos,
+                    playbackSpeed = speed,
+                    statusNotice = null,
+                )
+            }
             startTicker()
             notifyService()
         }.onFailure { err ->
@@ -306,8 +402,24 @@ class MusicPlaybackController(
             cur.repeatMode == RepeatMode.ALL -> 0
             !autoAdvance -> 0
             else -> {
-                pause()
-                seekTo(0L)
+                val dur = _state.value.durationMs
+                runCatching {
+                    mediaPlayer?.let { mp ->
+                        if (mp.isPlaying) mp.pause()
+                        mp.seekTo(0)
+                    }
+                }
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isPaused = true,
+                        positionMs = 0L,
+                        durationMs = dur,
+                    )
+                }
+                unregisterBecomingNoisyReceiver()
+                stopTicker()
+                notifyService()
                 return
             }
         }
@@ -352,11 +464,37 @@ class MusicPlaybackController(
 
     fun setPlaybackSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.5f, 2.5f)
+        val curTrack = _state.value.currentTrack
+        val isPod = curTrack != null && isTrackPodcast(curTrack)
+        if (isPod) {
+            podcastPlaybackSpeed = clamped
+            privateStateStore?.setPodcastPlaybackSpeed(clamped)
+        } else {
+            musicPlaybackSpeed = clamped
+            privateStateStore?.setMusicPlaybackSpeed(clamped)
+        }
         _state.update { it.copy(playbackSpeed = clamped) }
         mediaPlayer?.let { mp ->
             if (_state.value.isPrepared && _state.value.isPlaying) {
                 applySpeedInternal(mp, clamped)
             }
+        }
+        if (_state.value.isActiveSession) notifyService()
+    }
+
+    fun setPodcastPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.5f)
+        podcastPlaybackSpeed = clamped
+        privateStateStore?.setPodcastPlaybackSpeed(clamped)
+        val curTrack = _state.value.currentTrack
+        if (curTrack != null && isTrackPodcast(curTrack)) {
+            _state.update { it.copy(playbackSpeed = clamped) }
+            mediaPlayer?.let { mp ->
+                if (_state.value.isPrepared && _state.value.isPlaying) {
+                    applySpeedInternal(mp, clamped)
+                }
+            }
+            if (_state.value.isActiveSession) notifyService()
         }
     }
 
@@ -529,11 +667,12 @@ class MusicPlaybackController(
 
     fun stopAndClear() {
         persistCurrentPodcastPositionSnapshot()
+        unregisterBecomingNoisyReceiver()
         stopTicker()
         lyricsLoadJob?.cancel()
         releasePlayer()
         abandonAudioFocus()
-        _state.value = MusicPlaybackState()
+        _state.value = MusicPlaybackState(playbackSpeed = musicPlaybackSpeed)
         onMusicSessionStopped?.invoke()
     }
 
@@ -541,6 +680,15 @@ class MusicPlaybackController(
         stopTicker()
         releasePlayer()
         loadLyricsAsync(track.lyricsPath)
+
+        val keys = AppPrivateStateStore.buildTrackMatchKeys(track)
+        val isPod = track.isPodcast || (privateStateStore?.isTrackPodcast(keys) == true)
+        if (isPod) {
+            privateStateStore?.touchPodcastPlayed(keys, track.durationMs)
+        } else {
+            privateStateStore?.recordTrackPlayed(track)
+        }
+        val effectiveSpeed = resolveSpeedForTrack(track)
 
         _state.update {
             it.copy(
@@ -551,12 +699,13 @@ class MusicPlaybackController(
                 isPaused = false,
                 positionMs = 0L,
                 durationMs = track.durationMs.coerceAtLeast(0L),
+                playbackSpeed = effectiveSpeed,
                 statusNotice = null,
             )
         }
         requestAudioFocus()
+        registerBecomingNoisyReceiver()
 
-        val speed = _state.value.playbackSpeed
         val mp = MediaPlayer()
         mediaPlayer = mp
         mp.setAudioAttributes(
@@ -576,7 +725,7 @@ class MusicPlaybackController(
                     player.seekTo(resumePosMs.toInt())
                 }
                 player.start()
-                applySpeedInternal(player, speed)
+                applySpeedInternal(player, effectiveSpeed)
             }
             _state.update {
                 it.copy(
@@ -586,6 +735,7 @@ class MusicPlaybackController(
                     isPaused = false,
                     durationMs = durMs,
                     positionMs = resumePosMs,
+                    playbackSpeed = effectiveSpeed,
                 )
             }
             startTicker()
@@ -594,7 +744,8 @@ class MusicPlaybackController(
 
         mp.setOnCompletionListener { player ->
             if (mediaPlayer !== player) return@setOnCompletionListener
-            savePodcastResumeForTrack(track, 0L, track.durationMs)
+            val resolvedDur = maxOf(_state.value.durationMs, track.durationMs)
+            markPodcastCompletedForTrack(track, resolvedDur)
             next(autoAdvance = true)
         }
 
@@ -610,6 +761,7 @@ class MusicPlaybackController(
                     statusNotice = "Cannot play track (${track.title})",
                 )
             }
+            unregisterBecomingNoisyReceiver()
             stopTicker()
             notifyService()
             true
@@ -671,30 +823,69 @@ class MusicPlaybackController(
     private fun startTicker() {
         positionTickerJob?.cancel()
         positionTickerJob = scope.launch {
-            var lastSavedAtMs = 0L
+            var lastSavedAtMs = System.currentTimeMillis()
             while (true) {
                 val mp = mediaPlayer
-                if (mp != null && _state.value.isPrepared && _state.value.isPlaying) {
+                val stSnapshot = _state.value
+                if (mp == null || !stSnapshot.isPrepared || !stSnapshot.isPlaying) {
+                    break
+                }
+                val inFg = SubcolabApp.isAppInForegroundFlow.value
+                val lyricsActive = SubcolabApp.isLyricsUiActiveFlow.value
+                val overlayVisible = SubcolabApp.isFloatingOverlayVisibleFlow.value
+                val curTrack = stSnapshot.currentTrack
+                val isPod = curTrack != null && isTrackPodcast(curTrack)
+                val now = System.currentTimeMillis()
+
+                val needPositionUi = inFg || overlayVisible
+                val needCheckpoint = isPod && (now - lastSavedAtMs >= PODCAST_CHECKPOINT_INTERVAL_MS)
+
+                if (needPositionUi || needCheckpoint) {
                     val pos = runCatching { mp.currentPosition.toLong() }.getOrNull()
                     val dur = runCatching { mp.duration.toLong() }.getOrNull()
                     if (pos != null) {
                         val safePos = pos.coerceAtLeast(0L)
-                        val resolvedDur = dur?.takeIf { it > 0L } ?: _state.value.durationMs
-                        _state.update { st ->
-                            st.copy(
-                                positionMs = safePos,
-                                durationMs = resolvedDur,
-                            )
+                        val resolvedDur = dur?.takeIf { it > 0L } ?: stSnapshot.durationMs
+                        if (needPositionUi) {
+                            _state.update { st ->
+                                st.copy(
+                                    positionMs = safePos,
+                                    durationMs = resolvedDur,
+                                )
+                            }
                         }
-                        val now = System.currentTimeMillis()
-                        if (now - lastSavedAtMs >= 4_000L) {
+                        if (needCheckpoint) {
                             lastSavedAtMs = now
-                            savePodcastResumeForTrack(_state.value.currentTrack, safePos, resolvedDur)
+                            savePodcastResumeForTrack(curTrack, safePos, resolvedDur)
                         }
                     }
                 }
-                delay(250L)
+
+                val delayMs = when {
+                    inFg && lyricsActive -> TICK_LYRICS_FG_MS
+                    inFg || overlayVisible -> TICK_ACTIVE_UI_MS
+                    isPod -> (PODCAST_CHECKPOINT_INTERVAL_MS - (System.currentTimeMillis() - lastSavedAtMs))
+                        .coerceIn(TICK_ACTIVE_UI_MS, PODCAST_CHECKPOINT_INTERVAL_MS)
+                    else -> TICK_IDLE_BG_MS
+                }
+                withTimeoutOrNull(delayMs) {
+                    tickerWakeChannel.receive()
+                }
             }
+        }
+    }
+
+    private fun isTrackPodcast(track: AudioTrackItem): Boolean {
+        if (track.isPodcast) return true
+        val store = privateStateStore ?: return false
+        return store.isTrackPodcast(AppPrivateStateStore.buildTrackMatchKeys(track))
+    }
+
+    private fun resolveSpeedForTrack(track: AudioTrackItem?): Float {
+        return if (track != null && isTrackPodcast(track)) {
+            podcastPlaybackSpeed
+        } else {
+            musicPlaybackSpeed
         }
     }
 
@@ -705,8 +896,10 @@ class MusicPlaybackController(
         val isPod = track.isPodcast || store.isTrackPodcast(keys)
         if (!isPod) return 0L
         val saved = store.getPodcastResume(keys) ?: return 0L
+        if (saved.completed) return 0L
         val effectiveDur = maxOf(preparedDurationMs, saved.durationMs, track.durationMs)
-        return AppPrivateStateStore.resolveValidResumePositionMs(saved.positionMs, effectiveDur)
+        val validPos = AppPrivateStateStore.resolveValidResumePositionMs(saved.positionMs, effectiveDur)
+        return if (validPos > 0L) (validPos - PODCAST_AUTO_REWIND_MS).coerceAtLeast(0L) else 0L
     }
 
     private fun persistCurrentPodcastPositionSnapshot() {
@@ -725,6 +918,37 @@ class MusicPlaybackController(
         if (track.isPodcast || store.isTrackPodcast(keys)) {
             store.savePodcastResume(keys, positionMs, durationMs)
         }
+    }
+
+    private fun markPodcastCompletedForTrack(track: AudioTrackItem?, durationMs: Long) {
+        if (settingsRepo?.settings?.value?.podcastAutoResumeEnabled == false) return
+        val store = privateStateStore ?: return
+        if (track == null) return
+        val keys = AppPrivateStateStore.buildTrackMatchKeys(track)
+        if (track.isPodcast || store.isTrackPodcast(keys)) {
+            store.markPodcastCompleted(keys, durationMs)
+        }
+    }
+
+    private fun registerBecomingNoisyReceiver() {
+        if (isNoisyReceiverRegistered) return
+        runCatching {
+            ContextCompat.registerReceiver(
+                appContext,
+                becomingNoisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            isNoisyReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterBecomingNoisyReceiver() {
+        if (!isNoisyReceiverRegistered) return
+        runCatching {
+            appContext.unregisterReceiver(becomingNoisyReceiver)
+        }
+        isNoisyReceiverRegistered = false
     }
 
     private fun stopTicker() {

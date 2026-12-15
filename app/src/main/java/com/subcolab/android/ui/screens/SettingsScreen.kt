@@ -182,7 +182,7 @@ fun SettingsScreen(
     onRestoreHiddenAudioTracks: () -> Int = { 0 },
     onRestoreQuickTipsAndBanners: () -> Unit = {},
     onOpenDebugLogs: () -> Unit = {},
-    onCopyAllLogs: () -> String = { "" },
+    onDownloadLogsTxt: () -> Unit = {},
     customModels: List<ColabModelRecipe> = emptyList(),
     isVaultUnlocked: Boolean = false,
     hasCustomVaultPin: () -> Boolean = { false },
@@ -804,7 +804,7 @@ fun SettingsScreen(
                                     val hasCrash = !lastCrashText.isNullOrBlank()
                                     CollapsibleSettingsCategoryCard(
                                         title = category.title,
-                                        summary = if (hasCrash) "Crash log captured — tap to view or copy" else "Inspect live Colab, yt-dlp, and libmpv logs",
+                                        summary = if (hasCrash) "Crash log captured — tap to view or download .txt" else "Inspect Colab, yt-dlp, and libmpv logs",
                                         icon = Icons.Default.BugReport,
                                         accentColor = if (hasCrash) SubcolabColors.DangerRed else SubcolabColors.GpuCyan,
                                         borderOverride = if (hasCrash) SubcolabColors.DangerRed.copy(alpha = 0.6f) else null,
@@ -814,9 +814,7 @@ fun SettingsScreen(
                                         LogsAndDiagnosticsSectionContent(
                                             lastCrashText = lastCrashText,
                                             onOpenDebugLogs = onOpenDebugLogs,
-                                            onCopyAllLogs = {
-                                                clipboard.setText(AnnotatedString(onCopyAllLogs()))
-                                            },
+                                            onDownloadLogsTxt = onDownloadLogsTxt,
                                         )
                                     }
                                 }
@@ -2602,13 +2600,13 @@ private fun AudioAndLibrarySectionContent(
 private fun LogsAndDiagnosticsSectionContent(
     lastCrashText: String?,
     onOpenDebugLogs: () -> Unit,
-    onCopyAllLogs: () -> Unit,
+    onDownloadLogsTxt: () -> Unit,
 ) {
     Text(
         text = if (!lastCrashText.isNullOrBlank()) {
-            "A crash log was captured in filesDir/last_crash.txt. Tap below to inspect or copy all logs."
+            "A crash log was captured in filesDir/last_crash.txt. Tap below to inspect or download a .txt log report."
         } else {
-            "Inspect live Colab, Gemini, yt-dlp, ForegroundService, and libmpv logs or copy a full report."
+            "Inspect Colab, Gemini, yt-dlp, ForegroundService, and libmpv event logs or download as .txt."
         },
         color = if (!lastCrashText.isNullOrBlank()) SubcolabColors.DangerRed else SubcolabColors.TextSecondary,
         fontSize = 12.sp,
@@ -2624,12 +2622,12 @@ private fun LogsAndDiagnosticsSectionContent(
             Text("View Logs")
         }
         OutlinedButton(
-            onClick = onCopyAllLogs,
+            onClick = onDownloadLogsTxt,
             border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.7f)),
         ) {
-            Icon(Icons.Default.ContentCopy, contentDescription = null, tint = SubcolabColors.SubtitleYellow)
+            Icon(Icons.Default.Download, contentDescription = null, tint = SubcolabColors.SubtitleYellow)
             Spacer(modifier = Modifier.width(6.dp))
-            Text("Copy All Logs", color = SubcolabColors.SubtitleYellow)
+            Text("Download .txt", color = SubcolabColors.SubtitleYellow)
         }
     }
 }

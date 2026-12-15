@@ -121,7 +121,57 @@ class TempCacheSweeperTest {
         assertFalse(TempCacheSweeper.isOrphanedCacheEntryEligible(".subcolab_vault", ancientMs, nowMs))
         assertFalse(TempCacheSweeper.isOrphanedCacheEntryEligible("shared_media", ancientMs, nowMs))
         assertFalse(TempCacheSweeper.isOrphanedCacheEntryEligible("subcolab_settings.xml", ancientMs, nowMs))
+        assertFalse(TempCacheSweeper.isOrphanedCacheEntryEligible(".subcolab_logs", ancientMs, nowMs))
+        assertFalse(TempCacheSweeper.isOrphanedCacheEntryEligible("thumbs", ancientMs, nowMs))
+        assertFalse(TempCacheSweeper.isOrphanedCacheEntryEligible("whisper_models", ancientMs, nowMs))
         assertFalse(TempCacheSweeper.isOrphanedCacheEntryEligible(".nomedia", ancientMs, nowMs))
         assertTrue(TempCacheSweeper.isOrphanedCacheEntryEligible("subcolab_relay_audio.webm.part", ancientMs, nowMs))
+    }
+
+    @Test
+    fun sweepEnforcesWorkDirAgeAndCacheCapWhileKeepingProtectedDirs() {
+        val cacheRoot = Files.createTempDirectory("subcolab_cap_test").toFile()
+        try {
+            val workDir = File(cacheRoot, "dl_mp4_orphan").apply { mkdirs() }
+            val workTempFile = File(workDir, "temp.mp4").apply { writeBytes(ByteArray(100)) }
+
+            val oldestCache = File(cacheRoot, "misc_old.bin").apply { writeBytes(ByteArray(120)) }
+            val newestCache = File(cacheRoot, "misc_new.bin").apply { writeBytes(ByteArray(80)) }
+            val protectedThumbs = File(cacheRoot, "thumbs/cover.jpg").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(200))
+            }
+
+            val nowMs = 1_700_000_000_000L
+            // 8h old -> exceeds 6h tempWorkDirMaxAgeMs, under 24h general maxAgeMs
+            val eightHoursAgo = nowMs - (8L * 60L * 60L * 1000L)
+            val twoHoursAgo = nowMs - (2L * 60L * 60L * 1000L)
+            val oneHourAgo = nowMs - (1L * 60L * 60L * 1000L)
+
+            workTempFile.setLastModified(eightHoursAgo)
+            workDir.setLastModified(eightHoursAgo)
+            oldestCache.setLastModified(twoHoursAgo)
+            newestCache.setLastModified(oneHourAgo)
+            protectedThumbs.setLastModified(eightHoursAgo)
+
+            val result = TempCacheSweeper.sweepOrphanedDirectoryTree(
+                rootCacheDir = cacheRoot,
+                nowMs = nowMs,
+                maxAgeMs = TempCacheSweeper.DEFAULT_ORPHAN_AGE_MS,
+                tempWorkDirMaxAgeMs = TempCacheSweeper.DEFAULT_WORK_DIR_ORPHAN_AGE_MS,
+                maxTotalBytes = 100L,
+            )
+
+            assertFalse("Work dir artifact >6h must be removed", workTempFile.exists())
+            assertFalse("Empty work dir >6h must be removed", workDir.exists())
+            assertFalse("Oldest non-protected cache file must be evicted to satisfy 100B cap", oldestCache.exists())
+            assertTrue("Newest cache file within 100B cap should remain", newestCache.exists())
+            assertTrue("Protected thumbs entry must never be evicted", protectedThumbs.exists())
+            assertEquals(2, result.deletedFiles)
+            assertEquals(1, result.deletedDirs)
+            assertEquals(220L, result.freedBytes)
+        } finally {
+            cacheRoot.deleteRecursively()
+        }
     }
 }

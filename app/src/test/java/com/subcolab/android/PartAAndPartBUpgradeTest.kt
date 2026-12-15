@@ -295,7 +295,16 @@ class PartAAndPartBUpgradeTest {
 
         assertEquals(listOf("s1"), musicOnly.map { it.id })
         assertEquals(listOf("p1"), podcastsOnly.map { it.id })
-        assertTrue(AudioBrowseMode.entries.contains(AudioBrowseMode.PODCASTS))
+        assertEquals(
+            listOf(
+                AudioBrowseMode.RECENT,
+                AudioBrowseMode.ALL_SONGS,
+                AudioBrowseMode.FOLDERS,
+                AudioBrowseMode.PLAYLISTS,
+                AudioBrowseMode.ARTISTS,
+            ),
+            AudioBrowseMode.entries,
+        )
     }
 
     @Test

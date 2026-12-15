@@ -229,5 +229,39 @@ class StreamExtractorTest {
         )
         assertEquals(100, doneProg?.percent)
     }
+
+    @Test
+    fun `parseInspectedFormatsJson filters videoFormatOptions strictly by max available resolution`() {
+        val json720Max = """
+            {
+              "title": "720p Clip",
+              "formats": [
+                {"format_id": "136", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 720, "tbr": 2200.0},
+                {"format_id": "18", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "tbr": 500.0},
+                {"format_id": "251", "ext": "webm", "acodec": "opus", "vcodec": "none", "abr": 160.0}
+              ]
+            }
+        """.trimIndent()
+        val parsed720 = StreamExtractor.parseInspectedFormatsJson(json720Max)
+        assertNotNull(parsed720)
+        val tiers720 = parsed720!!.videoFormatOptions.map { it.tier }
+        assertEquals(
+            listOf(
+                com.subcolab.android.model.VideoFormatTier.BEST,
+                com.subcolab.android.model.VideoFormatTier.H720,
+                com.subcolab.android.model.VideoFormatTier.H360,
+            ),
+            tiers720,
+        )
+        assertEquals(720, parsed720.videoFormatOptions.first().actualHeight)
+
+        val bestFallbacks = StreamExtractor.videoFormatFallbacks(0)
+        assertTrue(bestFallbacks.first().startsWith("bestvideo[vcodec!^=av01]+bestaudio"))
+        assertFalse(bestFallbacks.first().contains("height<="))
+
+        val capped720Fallbacks = StreamExtractor.videoFormatFallbacks(720)
+        assertTrue(capped720Fallbacks.first().contains("[height<=720]"))
+        assertTrue(capped720Fallbacks.first().contains("+bestaudio"))
+    }
 }
 

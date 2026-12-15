@@ -116,7 +116,7 @@ object AudioLibraryScanner {
         }
     }
 
-    internal fun applyLibraryPrefsAndFilter(
+    fun applyLibraryPrefsAndFilter(
         tracks: List<AudioTrackItem>,
         prefs: LibraryPrefsState,
     ): List<AudioTrackItem> {
@@ -130,28 +130,31 @@ object AudioLibraryScanner {
             val resumeEntry = if (isPod) {
                 keys.firstNotNullOfOrNull { prefs.podcastResume[it] }
             } else null
-            val validResumeMs = if (resumeEntry != null) {
+            val validResumeMs = if (resumeEntry != null && !resumeEntry.completed) {
                 AppPrivateStateStore.resolveValidResumePositionMs(
                     resumeEntry.positionMs,
                     maxOf(track.durationMs, resumeEntry.durationMs),
                 )
+            } else 0L
+            val recentAtMs = if (!isPod && keys.none { it in prefs.removedRecentKeys }) {
+                keys.mapNotNull { prefs.recentTracks[it] }.maxOrNull() ?: 0L
             } else 0L
             val metaOverride = AudioLibraryHelpers.findMetadataOverride(keys, prefs.metadataOverrides)
             val baseTrack = AudioLibraryHelpers.applyMetadataOverride(track, metaOverride)
             baseTrack.copy(
                 isPodcast = isPod,
                 resumePositionMs = validResumeMs,
-                lastPlayedAtMs = resumeEntry?.updatedAtMs ?: 0L,
+                lastPlayedAtMs = resumeEntry?.updatedAtMs ?: recentAtMs,
+                isPodcastCompleted = resumeEntry?.completed == true,
                 matchKeys = keys,
             )
         }
     }
 
-    suspend fun buildUnifiedAudioLibrary(
+    suspend fun scanRawAudioLibrary(
         context: Context,
         savedPacks: List<SavedPack>,
         customFolders: List<SavedAudioFolder>,
-        libraryPrefs: LibraryPrefsState = LibraryPrefsState(),
     ): List<AudioTrackItem> = withContext(Dispatchers.IO) {
         val result = ArrayList<AudioTrackItem>()
         val seenUris = HashSet<String>()
@@ -182,26 +185,37 @@ object AudioLibraryScanner {
                 ?.substringBeforeLast('/', "")
                 ?.takeIf { it.isNotBlank() }
                 ?: "Music/SUBCOLAB"
+            val item = AudioTrackItem(
+                id = "pack:${pack.effectiveId}",
+                title = pack.displayName,
+                artist = pack.artist,
+                album = pack.album,
+                year = pack.uploadYear,
+                durationMs = durationMs,
+                uriString = playableUri,
+                filePath = pack.internalAudioPath,
+                coverArtPath = thumb,
+                ext = pack.audioExt ?: "opus",
+                qualityLabel = pack.audioQualityLabel,
+                sourceUrl = pack.sourceUrl.takeIf { !pack.isLocalVideo && it.startsWith("http") },
+                packId = pack.effectiveId,
+                lyricsPath = pack.effectiveLyricsPath,
+                isFromSubcolab = true,
+                folderLabel = derivedFolderLabel,
+                playlistGroupName = pack.playlistGroupName,
+                createdAtMs = pack.createdAtMs,
+            )
             result.add(
-                AudioTrackItem(
-                    id = "pack:${pack.effectiveId}",
-                    title = pack.displayName,
-                    artist = pack.artist,
-                    album = pack.album,
-                    year = pack.uploadYear,
-                    durationMs = durationMs,
-                    uriString = playableUri,
-                    filePath = pack.internalAudioPath,
-                    coverArtPath = thumb,
-                    ext = pack.audioExt ?: "opus",
-                    qualityLabel = pack.audioQualityLabel,
-                    sourceUrl = pack.sourceUrl.takeIf { !pack.isLocalVideo && it.startsWith("http") },
-                    packId = pack.effectiveId,
-                    lyricsPath = pack.effectiveLyricsPath,
-                    isFromSubcolab = true,
-                    folderLabel = derivedFolderLabel,
-                    playlistGroupName = pack.playlistGroupName,
-                    createdAtMs = pack.createdAtMs,
+                item.copy(
+                    matchKeys = AppPrivateStateStore.buildTrackMatchKeys(
+                        trackId = item.id,
+                        uriString = item.uriString,
+                        filePath = item.filePath,
+                        title = item.title,
+                        durationMs = item.durationMs,
+                        packId = item.packId,
+                        fileSizeBytes = resolvedSize,
+                    ),
                 ),
             )
         }
@@ -215,7 +229,7 @@ object AudioLibraryScanner {
             seenUris = seenUris,
             seenCanonicalKeys = seenCanonicalKeys,
             seenStemDurationKeys = seenStemDurationKeys,
-        )
+        ).map { tr -> tr.copy(matchKeys = AppPrivateStateStore.buildTrackMatchKeys(tr)) }
         result.addAll(builtInTracks)
 
         // 3. Custom SAF folders added in Settings (recursively walk subdirectories, deduping SUBCOLAB copies)
@@ -229,11 +243,21 @@ object AudioLibraryScanner {
                 seenUris = seenUris,
                 seenCanonicalKeys = seenCanonicalKeys,
                 seenStemDurationKeys = seenStemDurationKeys,
-            )
+            ).map { tr -> tr.copy(matchKeys = AppPrivateStateStore.buildTrackMatchKeys(tr)) }
             result.addAll(scanned)
         }
 
-        applyLibraryPrefsAndFilter(result, libraryPrefs)
+        result
+    }
+
+    suspend fun buildUnifiedAudioLibrary(
+        context: Context,
+        savedPacks: List<SavedPack>,
+        customFolders: List<SavedAudioFolder>,
+        libraryPrefs: LibraryPrefsState = LibraryPrefsState(),
+    ): List<AudioTrackItem> = withContext(Dispatchers.IO) {
+        val raw = scanRawAudioLibrary(context, savedPacks, customFolders)
+        applyLibraryPrefsAndFilter(raw, libraryPrefs)
     }
 
     private fun resolveUriDisplayNameAndSize(

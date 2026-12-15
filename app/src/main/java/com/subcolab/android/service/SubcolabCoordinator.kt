@@ -58,6 +58,7 @@ import com.subcolab.android.model.VideoChunkInfo
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
 import com.subcolab.android.util.AppLogger
+import com.subcolab.android.util.AssSubtitleStyle
 import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.SavedMediaResult
 import com.subcolab.android.util.SubtitleManager
@@ -1285,6 +1286,38 @@ class SubcolabCoordinator(
         queuedReadyNotificationCallback = null
     }
 
+    private fun normalizeVideoMaxHeight(rawHeight: Int): Int =
+        if (rawHeight <= 0) 0 else rawHeight.coerceIn(360, 4320)
+
+    private fun formatVideoHeightLabel(height: Int): String =
+        if (height <= 0) "Best" else "${height}p"
+
+    suspend fun inspectFormatsForUrl(rawUrl: String): Result<InspectedMediaFormats> = withContext(Dispatchers.IO) {
+        val cleanUrl = UrlUnwrapper.extractAndUnwrap(rawUrl)
+        if (!UrlUnwrapper.isValidVideoUrl(cleanUrl)) {
+            return@withContext Result.failure(IllegalArgumentException("Enter or paste a valid video URL first."))
+        }
+        streamExtractor.cancelProcess("inspect_formats")
+        val inspected = runCatching {
+            streamExtractor.inspectMediaFormats(
+                url = cleanUrl,
+                cookiesFile = settingsRepo.cookiesFile,
+                processId = "inspect_formats",
+            )
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+        }.getOrNull()
+            ?: return@withContext Result.failure(
+                IllegalStateException("Could not fetch formats for this link. Check connection or try another URL."),
+            )
+        if (inspected.videoFormatOptions.isEmpty() && inspected.videoHeights.isEmpty() && inspected.audioFormats.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException("No downloadable video or audio formats found for this URL."),
+            )
+        }
+        Result.success(inspected)
+    }
+
     fun startUrlJob(
         rawUrl: String,
         sourceLang: String,
@@ -1295,6 +1328,7 @@ class SubcolabCoordinator(
         subtitleOptions: SubtitleRetranslateOptions? = null,
         forceReplace: Boolean = false,
         videoMaxHeight: Int = 720,
+        audioQualityOverride: AudioQualityPreference? = null,
         bypassPlaylistExpansion: Boolean = false,
         titleHint: String? = null,
         playlistGroupName: String? = null,
@@ -1324,7 +1358,7 @@ class SubcolabCoordinator(
         } else {
             workflowMode
         }
-        val clampedHeight = videoMaxHeight.coerceIn(360, 1080)
+        val clampedHeight = normalizeVideoMaxHeight(videoMaxHeight)
 
         val settings = settingsRepo.settings.value
         val customs = privateStateStore.customModels.value
@@ -1453,6 +1487,7 @@ class SubcolabCoordinator(
                             mode = effectiveMode,
                             fromExternalShare = fromExternalShare,
                             videoMaxHeight = clampedHeight,
+                            audioQualityOverride = audioQualityOverride,
                             subtitleOptions = resolvedOptions,
                             playlistGroupName = resolvedGroupName,
                             playlistSourceUrl = cleanUrl,
@@ -1486,6 +1521,7 @@ class SubcolabCoordinator(
                             subtitleOptions = resolvedOptions,
                             forceReplace = true,
                             videoMaxHeight = clampedHeight,
+                            audioQualityOverride = audioQualityOverride,
                             bypassPlaylistExpansion = true,
                             titleHint = first.title,
                             playlistGroupName = resolvedGroupName,
@@ -1535,6 +1571,7 @@ class SubcolabCoordinator(
                 mode = effectiveMode,
                 fromExternalShare = fromExternalShare,
                 videoMaxHeight = clampedHeight,
+                audioQualityOverride = audioQualityOverride,
                 subtitleOptions = resolvedOptions,
                 playlistGroupName = playlistGroupName,
                 playlistSourceUrl = playlistSourceUrl,
@@ -1577,7 +1614,7 @@ class SubcolabCoordinator(
             return queuePosition
         }
 
-        AppLogger.i(TAG, "Starting URL job: mode=$effectiveMode url=$cleanUrl lang=$normalizedLang maxH=${clampedHeight}p model=${resolvedOptions.modelId} externalShare=$fromExternalShare reuse=$reusePreviousCache resumeSec=$resumeFromSec")
+        AppLogger.i(TAG, "Starting URL job: mode=$effectiveMode url=$cleanUrl lang=$normalizedLang maxH=${formatVideoHeightLabel(clampedHeight)} model=${resolvedOptions.modelId} externalShare=$fromExternalShare reuse=$reusePreviousCache resumeSec=$resumeFromSec")
         startForegroundServiceSafe()
 
         synchronized(playerMirrorLock) {
@@ -1617,6 +1654,7 @@ class SubcolabCoordinator(
                 isQueuedJob = false,
                 queueId = null,
                 videoMaxHeight = clampedHeight,
+                audioQualityOverride = audioQualityOverride,
                 playlistGroupName = playlistGroupName,
                 playlistSourceUrl = playlistSourceUrl,
                 playlistItemIndex = playlistItemIndex,
@@ -1659,6 +1697,7 @@ class SubcolabCoordinator(
                 isQueuedJob = true,
                 queueId = item.queueId,
                 videoMaxHeight = item.videoMaxHeight,
+                audioQualityOverride = item.audioQualityOverride,
                 playlistGroupName = item.playlistGroupName,
                 playlistSourceUrl = item.playlistSourceUrl,
                 playlistItemIndex = item.playlistItemIndex,
@@ -1685,6 +1724,28 @@ class SubcolabCoordinator(
             startQueuedUrlJobInternal(nextItem)
         } else {
             mutateState { it.copy(activeJobQueueId = null, isActiveJobQueued = false) }
+            scheduleIdleCacheSweepIfDue()
+        }
+    }
+
+    @Volatile
+    private var lastIdleCacheSweepMs: Long = 0L
+
+    private fun scheduleIdleCacheSweepIfDue() {
+        val now = System.currentTimeMillis()
+        if (now - lastIdleCacheSweepMs < 30L * 60L * 1000L) return
+        lastIdleCacheSweepMs = now
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                TempCacheSweeper.sweepOrphanedCacheFiles(
+                    context = appContext,
+                    extraProtectedDirs = listOf(
+                        privateStateStore.privateRootDir,
+                        privateStateStore.sharedMediaDir,
+                        hiddenVaultManager.vaultRootDir,
+                    ),
+                )
+            }
         }
     }
 
@@ -2096,7 +2157,12 @@ class SubcolabCoordinator(
                 }
             } else {
                 val settings = settingsRepo.settings.value
-                val targetH = pack.failedMaxHeight.takeIf { it in 360..1080 } ?: settings.defaultVideoMaxHeight
+                val targetH = if (pack.failedMaxHeight <= 0) {
+                    0
+                } else {
+                    pack.failedMaxHeight.takeIf { it in 360..4320 } ?: normalizeVideoMaxHeight(settings.defaultVideoMaxHeight)
+                }
+                val heightLabel = formatVideoHeightLabel(targetH)
                 val workDir = File(appContext.cacheDir, "resume_mp4_$packId").apply { mkdirs() }
                 val targetName = pack.failedOutputPath?.let { File(it).name }
                     ?.takeIf { it.endsWith(".mp4", ignoreCase = true) }
@@ -2112,7 +2178,7 @@ class SubcolabCoordinator(
                 mutateState {
                     it.copy(
                         phase = JobPhase.SAVING_PACK,
-                        statusMessage = "Resuming <=${targetH}p MP4 for ${pack.displayName}...",
+                        statusMessage = "Resuming $heightLabel MP4 for ${pack.displayName}...",
                         currentUrl = dlUrl,
                         titleSlug = pack.titleSlug,
                         mode = WorkflowMode.DIRECT_VIDEO_ONLY,
@@ -2127,7 +2193,7 @@ class SubcolabCoordinator(
                         requiresColabAuth = false,
                     )
                 }
-                updateNotification("SUBCOLAB — Resuming ${targetH}p Video", pack.displayName, ongoing = true)
+                updateNotification("SUBCOLAB — Resuming $heightLabel Video", pack.displayName, ongoing = true)
                 try {
                     streamExtractor.cancelProcess("save_mp4")
                     val downloadedMp4 = streamExtractor.downloadMp4ForSave(
@@ -2283,22 +2349,24 @@ class SubcolabCoordinator(
             }.getOrNull()
         } else null
 
-        val renamedEnSrt = if (!pack.enSrtUriString.isNullOrBlank() || !pack.srtDisplayPath.isNullOrBlank()) {
+        val renamedEnSrt = if (!pack.enSrtUriString.isNullOrBlank()) {
             runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.enSrtUriString, pack.srtDisplayPath, "$cleanStem.en.srt") }.getOrNull()
         } else null
-        val renamedEnAss = if (!pack.enAssUriString.isNullOrBlank()) {
-            runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.enAssUriString, null, "$cleanStem.en.ass") }.getOrNull()
+        val enAssFallbackDisplay = if (pack.enSrtUriString.isNullOrBlank()) pack.srtDisplayPath else null
+        val renamedEnAss = if (!pack.enAssUriString.isNullOrBlank() || !enAssFallbackDisplay.isNullOrBlank()) {
+            runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.enAssUriString, enAssFallbackDisplay, "$cleanStem.en.ass") }.getOrNull()
         } else null
         val renamedEnVtt = if (!pack.enVttUriString.isNullOrBlank()) {
             runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.enVttUriString, null, "$cleanStem.en.vtt") }.getOrNull()
         } else null
 
         val origCode = pack.detectedLang?.lowercase()?.takeIf { it.isNotBlank() && it != "auto" && it != "en" } ?: "orig"
-        val renamedOrigSrt = if (!pack.origSrtUriString.isNullOrBlank() || !pack.origSrtDisplayPath.isNullOrBlank()) {
+        val renamedOrigSrt = if (!pack.origSrtUriString.isNullOrBlank()) {
             runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.origSrtUriString, pack.origSrtDisplayPath, "$cleanStem.$origCode.srt") }.getOrNull()
         } else null
-        val renamedOrigAss = if (!pack.origAssUriString.isNullOrBlank()) {
-            runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.origAssUriString, null, "$cleanStem.$origCode.ass") }.getOrNull()
+        val origAssFallbackDisplay = if (pack.origSrtUriString.isNullOrBlank()) pack.origSrtDisplayPath else null
+        val renamedOrigAss = if (!pack.origAssUriString.isNullOrBlank() || !origAssFallbackDisplay.isNullOrBlank()) {
+            runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.origAssUriString, origAssFallbackDisplay, "$cleanStem.$origCode.ass") }.getOrNull()
         } else null
         val renamedOrigVtt = if (!pack.origVttUriString.isNullOrBlank()) {
             runCatching { MediaStoreSaver.renameSavedEntry(appContext, pack.origVttUriString, null, "$cleanStem.$origCode.vtt") }.getOrNull()
@@ -2310,11 +2378,11 @@ class SubcolabCoordinator(
             mp4UriString = renamedMp4?.uriString ?: pack.mp4UriString,
             audioDisplayPath = renamedAudio?.displayPath ?: pack.audioDisplayPath,
             audioUriString = renamedAudio?.uriString ?: pack.audioUriString,
-            srtDisplayPath = renamedEnSrt?.displayPath ?: pack.srtDisplayPath,
+            srtDisplayPath = renamedEnSrt?.displayPath ?: renamedEnAss?.displayPath ?: pack.srtDisplayPath,
             enSrtUriString = renamedEnSrt?.uriString ?: pack.enSrtUriString,
             enAssUriString = renamedEnAss?.uriString ?: pack.enAssUriString,
             enVttUriString = renamedEnVtt?.uriString ?: pack.enVttUriString,
-            origSrtDisplayPath = renamedOrigSrt?.displayPath ?: pack.origSrtDisplayPath,
+            origSrtDisplayPath = renamedOrigSrt?.displayPath ?: renamedOrigAss?.displayPath ?: pack.origSrtDisplayPath,
             origSrtUriString = renamedOrigSrt?.uriString ?: pack.origSrtUriString,
             origAssUriString = renamedOrigAss?.uriString ?: pack.origAssUriString,
             origVttUriString = renamedOrigVtt?.uriString ?: pack.origVttUriString,
@@ -2584,6 +2652,8 @@ class SubcolabCoordinator(
         }
         return@withContext runCatching {
             val restored = hiddenVaultManager.restorePackFromVault(pack)
+            val enRestoredIsAss = restored.restoredEnSrtDisplayPath?.endsWith(".ass", ignoreCase = true) == true
+            val origRestoredIsAss = restored.restoredOrigSrtDisplayPath?.endsWith(".ass", ignoreCase = true) == true
             val updatedPack = pack.copy(
                 isHiddenInVault = false,
                 vaultId = null,
@@ -2592,9 +2662,11 @@ class SubcolabCoordinator(
                 sourceUrl = if (pack.isLocalVideo) (restored.restoredVideoUri ?: pack.sourceUrl) else pack.sourceUrl,
                 mp4UriString = restored.restoredVideoUri,
                 mp4DisplayPath = restored.restoredVideoDisplayPath,
-                enSrtUriString = restored.restoredEnSrtUri,
+                enSrtUriString = if (enRestoredIsAss) null else restored.restoredEnSrtUri,
+                enAssUriString = if (enRestoredIsAss) restored.restoredEnSrtUri else null,
                 srtDisplayPath = restored.restoredEnSrtDisplayPath,
-                origSrtUriString = restored.restoredOrigSrtUri,
+                origSrtUriString = if (origRestoredIsAss) null else restored.restoredOrigSrtUri,
+                origAssUriString = if (origRestoredIsAss) restored.restoredOrigSrtUri else null,
                 origSrtDisplayPath = restored.restoredOrigSrtDisplayPath,
             )
             upsertSavedPack(updatedPack)
@@ -3769,6 +3841,13 @@ class SubcolabCoordinator(
             MediaStoreSaver.deleteSavedEntry(appContext, oldPack.origVttUriString, null)
         }
 
+        val s = settingsRepo.settings.value
+        val assStyle = AssSubtitleStyle.fromAppSettings(
+            subtitleFontSize = s.subtitleFontSize,
+            subtitleBorderSize = s.subtitleBorderSize,
+            subtitleBoxEnabled = s.subtitleBoxEnabled,
+        )
+
         val pDir = packDir(packId)
         val internalEnFile = File(pDir, "sub_en.srt")
         mgr.writeLiveSrt(internalEnFile)
@@ -3776,23 +3855,12 @@ class SubcolabCoordinator(
             mgr.writeLiveSrt(liveSrtFile)
         }
 
-        val enSrtContent = mgr.buildSrtContent()
-        val enAssContent = mgr.buildAssContent(titleSlug)
-        val enVttContent = mgr.buildVttContent()
-
-        val savedEnSrt = MediaStoreSaver.saveTextFile(
-            appContext, "${folder}.en.srt", "application/x-subrip", enSrtContent, subfolder = folder,
-        )
+        val enAssContent = mgr.buildAssContent(titleSlug, assStyle)
         val savedEnAss = MediaStoreSaver.saveTextFile(
             appContext, "${folder}.en.ass", "text/plain", enAssContent, subfolder = folder,
         )
-        val savedEnVtt = MediaStoreSaver.saveTextFile(
-            appContext, "${folder}.en.vtt", "text/vtt", enVttContent, subfolder = folder,
-        )
 
-        var savedOrigSrt: SavedMediaResult? = null
         var savedOrigAss: SavedMediaResult? = null
-        var savedOrigVtt: SavedMediaResult? = null
         var internalOrigPath: String? = null
 
         if (origCount > 0) {
@@ -3806,14 +3874,8 @@ class SubcolabCoordinator(
                 internalOrigPath = internalOrigFile.absolutePath
 
                 val code = rawOrigLang ?: "orig"
-                savedOrigSrt = MediaStoreSaver.saveTextFile(
-                    appContext, "${folder}.${code}.srt", "application/x-subrip", origSrtContent, subfolder = folder,
-                )
                 savedOrigAss = MediaStoreSaver.saveTextFile(
-                    appContext, "${folder}.${code}.ass", "text/plain", mgr.buildOrigAssContent(titleSlug), subfolder = folder,
-                )
-                savedOrigVtt = MediaStoreSaver.saveTextFile(
-                    appContext, "${folder}.${code}.vtt", "text/vtt", mgr.buildOrigVttContent(), subfolder = folder,
+                    appContext, "${folder}.${code}.ass", "text/plain", mgr.buildOrigAssContent(titleSlug, assStyle), subfolder = folder,
                 )
             }
         } else {
@@ -3829,12 +3891,12 @@ class SubcolabCoordinator(
             enCueCount = mgr.cueCount(),
             origCueCount = origCount,
             detectedOrigLang = mgr.detectedOrigLang,
-            enSrt = savedEnSrt,
+            enSrt = null,
             enAss = savedEnAss,
-            enVtt = savedEnVtt,
-            origSrt = savedOrigSrt,
+            enVtt = null,
+            origSrt = null,
             origAss = savedOrigAss,
-            origVtt = savedOrigVtt,
+            origVtt = null,
             internalEnSrtPath = internalEnFile.takeIf { it.exists() && it.length() > 0L }?.absolutePath,
             internalOrigSrtPath = internalOrigPath,
         )
@@ -3897,11 +3959,11 @@ class SubcolabCoordinator(
                 detectedLang = subBundle.detectedOrigLang,
                 cueCount = subBundle.enCueCount,
                 origCueCount = subBundle.origCueCount,
-                srtDisplayPath = subBundle.enSrt?.displayPath,
+                srtDisplayPath = subBundle.enSrt?.displayPath ?: subBundle.enAss?.displayPath,
                 enSrtUriString = subBundle.enSrt?.uriString,
                 enAssUriString = subBundle.enAss?.uriString,
                 enVttUriString = subBundle.enVtt?.uriString,
-                origSrtDisplayPath = subBundle.origSrt?.displayPath,
+                origSrtDisplayPath = subBundle.origSrt?.displayPath ?: subBundle.origAss?.displayPath,
                 origSrtUriString = subBundle.origSrt?.uriString,
                 origAssUriString = subBundle.origAss?.uriString,
                 origVttUriString = subBundle.origVtt?.uriString,
@@ -5076,7 +5138,7 @@ class SubcolabCoordinator(
             it.copy(
                 phase = JobPhase.SAVING_PACK,
                 statusMessage = "Saving subtitles to Downloads/SUBCOLAB/...",
-                saveStatusText = "Writing SRT/ASS/VTT...",
+                saveStatusText = "Writing ASS subtitles...",
             )
         }
 
@@ -5108,11 +5170,11 @@ class SubcolabCoordinator(
             mp4DisplayPath = holders.savedMp4Result?.displayPath ?: latestExisting?.mp4DisplayPath,
             mp4UriString = holders.savedMp4Result?.uriString ?: latestExisting?.mp4UriString
                 ?: resolvedFinalVideo.takeIf { it.startsWith("content://") },
-            srtDisplayPath = subBundle.enSrt?.displayPath,
+            srtDisplayPath = subBundle.enSrt?.displayPath ?: subBundle.enAss?.displayPath,
             enSrtUriString = subBundle.enSrt?.uriString,
             enAssUriString = subBundle.enAss?.uriString,
             enVttUriString = subBundle.enVtt?.uriString,
-            origSrtDisplayPath = subBundle.origSrt?.displayPath,
+            origSrtDisplayPath = subBundle.origSrt?.displayPath ?: subBundle.origAss?.displayPath,
             origSrtUriString = subBundle.origSrt?.uriString,
             origAssUriString = subBundle.origAss?.uriString,
             origVttUriString = subBundle.origVtt?.uriString,
@@ -5264,11 +5326,11 @@ class SubcolabCoordinator(
                 detectedLang = subBundle.detectedOrigLang,
                 cueCount = subBundle.enCueCount,
                 origCueCount = subBundle.origCueCount,
-                srtDisplayPath = subBundle.enSrt?.displayPath,
+                srtDisplayPath = subBundle.enSrt?.displayPath ?: subBundle.enAss?.displayPath,
                 enSrtUriString = subBundle.enSrt?.uriString,
                 enAssUriString = subBundle.enAss?.uriString,
                 enVttUriString = subBundle.enVtt?.uriString,
-                origSrtDisplayPath = subBundle.origSrt?.displayPath,
+                origSrtDisplayPath = subBundle.origSrt?.displayPath ?: subBundle.origAss?.displayPath,
                 origSrtUriString = subBundle.origSrt?.uriString,
                 origAssUriString = subBundle.origAss?.uriString,
                 origVttUriString = subBundle.origVtt?.uriString,
@@ -5449,6 +5511,7 @@ class SubcolabCoordinator(
         isQueuedJob: Boolean = false,
         queueId: String? = null,
         videoMaxHeight: Int = 720,
+        audioQualityOverride: AudioQualityPreference? = null,
         playlistGroupName: String? = null,
         playlistSourceUrl: String? = null,
         playlistItemIndex: Int = 0,
@@ -5456,7 +5519,7 @@ class SubcolabCoordinator(
         clipSection: MediaClipSection? = null,
     ) {
         assertJobCurrent(jobToken)
-        val clampedHeight = videoMaxHeight.coerceIn(360, 1080)
+        val clampedHeight = normalizeVideoMaxHeight(videoMaxHeight)
         if (!workflowMode.usesColab) {
             runDirectMediaPipeline(
                 jobToken = jobToken,
@@ -5464,6 +5527,7 @@ class SubcolabCoordinator(
                 workflowMode = workflowMode,
                 fromExternalShare = fromExternalShare,
                 videoMaxHeight = clampedHeight,
+                audioQualityOverride = audioQualityOverride,
                 queueId = queueId,
                 playlistGroupName = playlistGroupName,
                 playlistSourceUrl = playlistSourceUrl,
@@ -5889,7 +5953,7 @@ class SubcolabCoordinator(
                     statusMessage = "Saving subtitles to Downloads/SUBCOLAB/...",
                     savePackStatus = SavePackStatus.SAVING,
                     saveProgressPercent = 80,
-                    saveStatusText = "Writing EN + Original SRT/ASS/VTT...",
+                    saveStatusText = "Writing EN + Original ASS subtitles...",
                 )
             }
 
@@ -5913,11 +5977,11 @@ class SubcolabCoordinator(
                 origCueCount = subBundle.origCueCount,
                 mp4DisplayPath = null,
                 mp4UriString = videoUriString,
-                srtDisplayPath = subBundle.enSrt?.displayPath,
+                srtDisplayPath = subBundle.enSrt?.displayPath ?: subBundle.enAss?.displayPath,
                 enSrtUriString = subBundle.enSrt?.uriString,
                 enAssUriString = subBundle.enAss?.uriString,
                 enVttUriString = subBundle.enVtt?.uriString,
-                origSrtDisplayPath = subBundle.origSrt?.displayPath,
+                origSrtDisplayPath = subBundle.origSrt?.displayPath ?: subBundle.origAss?.displayPath,
                 origSrtUriString = subBundle.origSrt?.uriString,
                 origAssUriString = subBundle.origAss?.uriString,
                 origVttUriString = subBundle.origVtt?.uriString,
@@ -5985,17 +6049,19 @@ class SubcolabCoordinator(
     ) {
         val packId = pack.effectiveId
         val folder = pack.effectiveFolder
+        val normH = normalizeVideoMaxHeight(maxHeight)
+        val heightLabel = formatVideoHeightLabel(normH)
         val mp4WorkDir = File(appContext.cacheDir, "redl_mp4_$packId").apply { mkdirs() }
         val tempMp4 = File(mp4WorkDir, "subcolab_pack_${packId}_redl.mp4")
 
         mutateState {
             it.copy(
                 phase = JobPhase.SAVING_PACK,
-                statusMessage = "Downloading ${maxHeight}p MP4 for ${pack.titleSlug.replace('_', ' ')}...",
+                statusMessage = "Downloading $heightLabel MP4 for ${pack.titleSlug.replace('_', ' ')}...",
                 activePackId = packId,
                 savePackStatus = SavePackStatus.SAVING,
                 saveProgressPercent = 0,
-                saveStatusText = "Downloading ${maxHeight}p video in background...",
+                saveStatusText = "Downloading $heightLabel video in background...",
                 downloadPercent = -1,
                 downloadSpeedText = null,
                 downloadEtaText = null,
@@ -6006,7 +6072,7 @@ class SubcolabCoordinator(
                 requiresColabAuth = false,
             )
         }
-        updateNotification("SUBCOLAB — Downloading ${maxHeight}p Video", pack.titleSlug.replace('_', ' '), ongoing = true)
+        updateNotification("SUBCOLAB — Downloading $heightLabel Video", pack.titleSlug.replace('_', ' '), ongoing = true)
 
         try {
             streamExtractor.cancelProcess("save_mp4")
@@ -6018,7 +6084,7 @@ class SubcolabCoordinator(
                     url = pack.sourceUrl,
                     outputMp4 = tempMp4,
                     cookiesFile = settingsRepo.cookiesFile,
-                    maxHeight = maxHeight,
+                    maxHeight = normH,
                     processId = "save_mp4",
                     turboMultiStreamEnabled = dlSettings.turboMultiStreamEnabled,
                     nonYoutubeStreamCount = dlSettings.resolvedNonYoutubeStreamCount,
@@ -6031,7 +6097,7 @@ class SubcolabCoordinator(
                     onTransferProgress = { tp ->
                         applyTransferProgress(
                             jobToken = jobToken,
-                            prefix = "Downloading ${maxHeight}p MP4",
+                            prefix = "Downloading $heightLabel MP4",
                             tp = tp,
                         )
                     },
@@ -6088,7 +6154,7 @@ class SubcolabCoordinator(
                 mp4DisplayPath = savedMp4?.displayPath,
                 mp4UriString = savedMp4?.uriString,
                 internalVideoPath = fallbackPath,
-                videoResolution = maxHeight,
+                videoResolution = normH,
                 thumbnailPath = thumbPath ?: pack.thumbnailPath,
                 isCancelled = false,
                 isError = false,
@@ -6213,32 +6279,29 @@ class SubcolabCoordinator(
             )
         }
 
-        val assContent = SubtitleManager.buildAssContentFromCues(cues, cleanTitle)
-        val vttContent = SubtitleManager.buildVttContentFromCues(cues)
+        val s = settingsRepo.settings.value
+        val assStyle = AssSubtitleStyle.fromAppSettings(
+            subtitleFontSize = s.subtitleFontSize,
+            subtitleBorderSize = s.subtitleBorderSize,
+            subtitleBoxEnabled = s.subtitleBoxEnabled,
+        )
+        val assContent = SubtitleManager.buildAssContentFromCues(cues, cleanTitle, assStyle)
         val codeTag = if (isEn) "en" else langLower.replace(Regex("[^a-z0-9_-]"), "_").ifBlank { "orig" }
 
         val internalFile = File(pDir, if (isEn) "sub_en.srt" else "sub_orig.srt")
         internalFile.writeText(srtContent, Charsets.UTF_8)
 
-        val savedSrt = MediaStoreSaver.saveTextFile(
-            appContext, "${fileStem}.${codeTag}.srt", "application/x-subrip", srtContent,
-            subfolder = folder, overwriteExisting = overwriteExisting,
-        )
         val savedAss = MediaStoreSaver.saveTextFile(
             appContext, "${fileStem}.${codeTag}.ass", "text/plain", assContent,
-            subfolder = folder, overwriteExisting = overwriteExisting,
-        )
-        val savedVtt = MediaStoreSaver.saveTextFile(
-            appContext, "${fileStem}.${codeTag}.vtt", "text/vtt", vttContent,
             subfolder = folder, overwriteExisting = overwriteExisting,
         )
         return DirectManualSubResult(
             isEnglish = isEn,
             cueCount = cues.size,
             langCode = codeTag,
-            srtResult = savedSrt,
+            srtResult = null,
             assResult = savedAss,
-            vttResult = savedVtt,
+            vttResult = null,
             internalSrtPath = internalFile.absolutePath,
         )
     }
@@ -6254,6 +6317,7 @@ class SubcolabCoordinator(
         workflowMode: WorkflowMode,
         fromExternalShare: Boolean,
         videoMaxHeight: Int,
+        audioQualityOverride: AudioQualityPreference? = null,
         queueId: String?,
         playlistGroupName: String? = null,
         playlistSourceUrl: String? = null,
@@ -6298,7 +6362,11 @@ class SubcolabCoordinator(
                 chunkDownloadStatus = null,
                 savePackStatus = SavePackStatus.SAVING,
                 saveProgressPercent = 0,
-                saveStatusText = if (isAudioOnly) "Checking audio track metadata..." else "Checking <=${videoMaxHeight}p streams...",
+                saveStatusText = if (isAudioOnly) {
+                    "Checking audio track metadata..."
+                } else {
+                    "Checking ${if (videoMaxHeight <= 0) "Best quality" else "<=${videoMaxHeight}p"} streams..."
+                },
                 downloadPercent = -1,
                 downloadSpeedText = null,
                 downloadEtaText = null,
@@ -6406,22 +6474,24 @@ class SubcolabCoordinator(
                     existingPack = existingPack,
                     workDir = workDir,
                     preferredFormatId = null,
+                    audioQualityOverride = audioQualityOverride,
                     playlistGroupName = playlistGroupName,
                     playlistSourceUrl = playlistSourceUrl,
                     clipSection = clipSection,
                 )
             } else {
-                val targetH = videoMaxHeight.coerceIn(360, 1080)
+                val targetH = normalizeVideoMaxHeight(videoMaxHeight)
+                val heightLabel = formatVideoHeightLabel(targetH)
                 val tempMp4 = File(workDir, "direct_video.mp4")
                 mutateState {
                     it.copy(
                         phase = JobPhase.SAVING_PACK,
-                        statusMessage = "Downloading <=${targetH}p MP4 (with audio)...",
-                        saveStatusText = "Downloading <=${targetH}p MP4 on phone network...",
+                        statusMessage = "Downloading $heightLabel MP4 (with audio)...",
+                        saveStatusText = "Downloading $heightLabel MP4 on phone network...",
                     )
                 }
                 updateNotification(
-                    "SUBCOLAB — Downloading ${targetH}p Video",
+                    "SUBCOLAB — Downloading $heightLabel Video",
                     cleanTitle,
                     ongoing = true,
                 )
@@ -6445,7 +6515,7 @@ class SubcolabCoordinator(
                     onTransferProgress = { tp ->
                         applyTransferProgress(
                             jobToken = jobToken,
-                            prefix = "Downloading <=${targetH}p MP4",
+                            prefix = "Downloading $heightLabel MP4",
                             tp = tp,
                         )
                     },
@@ -6497,6 +6567,9 @@ class SubcolabCoordinator(
                     )
                 }.getOrNull()
 
+                val savedHeight = if (targetH > 0) targetH else (availableHeights.maxOrNull() ?: 0)
+                val savedHeightLabel = formatVideoHeightLabel(savedHeight)
+
                 val updatedPack = (existingPack ?: SavedPack(
                     id = packId,
                     titleSlug = resolvedSlug,
@@ -6510,7 +6583,7 @@ class SubcolabCoordinator(
                     mp4DisplayPath = savedMp4?.displayPath,
                     mp4UriString = savedMp4?.uriString,
                     internalVideoPath = fallbackPath,
-                    videoResolution = targetH,
+                    videoResolution = savedHeight,
                     artist = artist,
                     album = album,
                     uploadYear = uploadYear,
@@ -6522,11 +6595,15 @@ class SubcolabCoordinator(
                     cueCount = if (directSub?.isEnglish == true) directSub.cueCount else (existingPack?.cueCount ?: 0),
                     origCueCount = if (directSub != null && !directSub.isEnglish) directSub.cueCount else (existingPack?.origCueCount ?: 0),
                     detectedLang = directSub?.langCode ?: existingPack?.detectedLang,
-                    srtDisplayPath = if (directSub?.isEnglish == true) directSub.srtResult?.displayPath else existingPack?.srtDisplayPath,
+                    srtDisplayPath = if (directSub?.isEnglish == true) {
+                        directSub.srtResult?.displayPath ?: directSub.assResult?.displayPath
+                    } else existingPack?.srtDisplayPath,
                     enSrtUriString = if (directSub?.isEnglish == true) directSub.srtResult?.uriString else existingPack?.enSrtUriString,
                     enAssUriString = if (directSub?.isEnglish == true) directSub.assResult?.uriString else existingPack?.enAssUriString,
                     enVttUriString = if (directSub?.isEnglish == true) directSub.vttResult?.uriString else existingPack?.enVttUriString,
-                    origSrtDisplayPath = if (directSub != null && !directSub.isEnglish) directSub.srtResult?.displayPath else existingPack?.origSrtDisplayPath,
+                    origSrtDisplayPath = if (directSub != null && !directSub.isEnglish) {
+                        directSub.srtResult?.displayPath ?: directSub.assResult?.displayPath
+                    } else existingPack?.origSrtDisplayPath,
                     origSrtUriString = if (directSub != null && !directSub.isEnglish) directSub.srtResult?.uriString else existingPack?.origSrtUriString,
                     origAssUriString = if (directSub != null && !directSub.isEnglish) directSub.assResult?.uriString else existingPack?.origAssUriString,
                     origVttUriString = if (directSub != null && !directSub.isEnglish) directSub.vttResult?.uriString else existingPack?.origVttUriString,
@@ -6548,8 +6625,8 @@ class SubcolabCoordinator(
                 mutateState {
                     it.copy(
                         phase = JobPhase.COMPLETED,
-                        statusMessage = "Saved ${targetH}p Video$subBadge to Downloads/SUBCOLAB/$folder/",
-                        translationProgressText = "Phone network • ${targetH}p MP4$subBadge",
+                        statusMessage = "Saved $savedHeightLabel Video$subBadge to Downloads/SUBCOLAB/$folder/",
+                        translationProgressText = "Phone network • $savedHeightLabel MP4$subBadge",
                         activePackId = null,
                         savePackStatus = SavePackStatus.SAVED,
                         saveProgressPercent = 100,
@@ -6569,7 +6646,7 @@ class SubcolabCoordinator(
                 }
                 persistSession(wasCompletedOverride = true)
                 updateNotification(
-                    "SUBCOLAB — ${targetH}p Video Saved",
+                    "SUBCOLAB — $savedHeightLabel Video Saved",
                     "$cleanTitle saved to Downloads/SUBCOLAB/$folder/",
                     ongoing = _state.value.queuedJobs.isNotEmpty(),
                 )
@@ -6582,7 +6659,7 @@ class SubcolabCoordinator(
                 t = t,
                 fromExternalShare = fromExternalShare,
                 resumableUrl = cleanUrl,
-                resumableMaxHeight = videoMaxHeight.coerceIn(360, 1080),
+                resumableMaxHeight = normalizeVideoMaxHeight(videoMaxHeight),
                 resumableIsAudio = isAudioOnly,
             )
         } finally {
@@ -6703,9 +6780,10 @@ class SubcolabCoordinator(
         playlistSourceUrl: String? = null,
         clipSection: MediaClipSection? = null,
         preserveExistingPart: Boolean = false,
+        audioQualityOverride: AudioQualityPreference? = null,
     ) {
         val dlSettings = settingsRepo.settings.value
-        val audioPref = dlSettings.audioQualityPreference
+        val audioPref = audioQualityOverride ?: dlSettings.audioQualityPreference
         val qualityBadge = when {
             !preferredFormatId.isNullOrBlank() -> "Format $preferredFormatId"
             audioPref == AudioQualityPreference.BEST_OPUS -> "Best Opus"
@@ -6808,6 +6886,7 @@ class SubcolabCoordinator(
             year = uploadYear,
             sourceUrl = cleanUrl,
             preferMp3 = (audioPref == AudioQualityPreference.BEST_MP3 && preferredFormatId.isNullOrBlank()),
+            preferOpus = (audioPref == AudioQualityPreference.BEST_OPUS && preferredFormatId.isNullOrBlank()),
         )
         assertJobCurrent(jobToken)
 
@@ -7708,10 +7787,12 @@ class SubcolabCoordinator(
         assertJobCurrent(jobToken)
         val workerScript = loadAssetText("colab_worker.py")
         var remoteMp4Path = "/content/subcolab_mp4_export.mp4"
+        val normH = normalizeVideoMaxHeight(maxHeight)
+        val heightLabel = formatVideoHeightLabel(normH)
         val envVars = linkedMapOf(
             "SUBCOLAB_VIDEO_URL" to cleanUrl,
             "SUBCOLAB_DOWNLOAD_MP4_ONLY" to "True",
-            "SUBCOLAB_MAX_HEIGHT" to maxHeight.coerceIn(360, 1080).toString(),
+            "SUBCOLAB_MAX_HEIGHT" to normH.toString(),
             "SUBCOLAB_LOCAL_AUDIO" to "",
             "SUBCOLAB_STREAMING_QUEUE" to "False",
             "SUBCOLAB_JOB_ID" to "",
@@ -7720,15 +7801,15 @@ class SubcolabCoordinator(
         mutateState {
             it.copy(
                 phase = JobPhase.SAVING_PACK,
-                statusMessage = "Downloading <=${maxHeight}p MP4 via Colab relay...",
+                statusMessage = "Downloading $heightLabel MP4 via Colab relay...",
                 savePackStatus = SavePackStatus.SAVING,
                 saveProgressPercent = 5,
-                saveStatusText = "Fetching <=${maxHeight}p MP4 on Colab...",
+                saveStatusText = "Fetching $heightLabel MP4 on Colab...",
             )
         }
         updateNotification(
             "SUBCOLAB — Colab Video Relay",
-            "Downloading <=${maxHeight}p MP4 via Colab relay...",
+            "Downloading $heightLabel MP4 via Colab relay...",
             ongoing = true,
         )
 

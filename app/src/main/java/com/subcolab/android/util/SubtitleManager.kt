@@ -7,6 +7,44 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
+data class AssSubtitleStyle(
+    val fontName: String = "Roboto",
+    val fontSize: Int = 54,
+    val primaryColorAss: String = "&H0000FFFF",
+    val outlineColorAss: String = "&H00000000",
+    val backColorAss: String = "&H80000000",
+    val bold: Int = -1,
+    val borderStyle: Int = 1,
+    val outline: Int = 3,
+    val shadow: Int = 1,
+    val alignment: Int = 2,
+    val marginV: Int = 48,
+) {
+    companion object {
+        fun fromAppSettings(
+            subtitleFontSize: Int = 46,
+            subtitleBorderSize: Int = 3,
+            subtitleBoxEnabled: Boolean = false,
+        ): AssSubtitleStyle {
+            val scaledFont = ((subtitleFontSize.coerceIn(28, 72) / 46.0) * 54.0).toInt().coerceIn(32, 86)
+            val border = subtitleBorderSize.coerceIn(0, 6)
+            return AssSubtitleStyle(
+                fontName = "Roboto",
+                fontSize = scaledFont,
+                primaryColorAss = "&H0000FFFF",
+                outlineColorAss = "&H00000000",
+                backColorAss = if (subtitleBoxEnabled) "&H66000000" else "&H80000000",
+                bold = -1,
+                borderStyle = if (subtitleBoxEnabled) 3 else 1,
+                outline = border,
+                shadow = if (subtitleBoxEnabled) 0 else 1,
+                alignment = 2,
+                marginV = 48,
+            )
+        }
+    }
+}
+
 sealed class WorkerEvent {
     data class Status(val message: String) : WorkerEvent()
     data class Title(val slug: String) : WorkerEvent()
@@ -308,11 +346,16 @@ class SubtitleManager {
     fun buildOrigVttContent(): String = buildVttFromCues(getSortedOrigCues())
 
     @Synchronized
-    fun buildAssContent(title: String = "SUBCOLAB"): String = buildAssFromCues(getSortedCues(), title)
+    fun buildAssContent(
+        title: String = "SUBCOLAB",
+        style: AssSubtitleStyle = AssSubtitleStyle(),
+    ): String = buildAssFromCues(getSortedCues(), title, style)
 
     @Synchronized
-    fun buildOrigAssContent(title: String = "SUBCOLAB Original"): String =
-        buildAssFromCues(getSortedOrigCues(), title)
+    fun buildOrigAssContent(
+        title: String = "SUBCOLAB Original",
+        style: AssSubtitleStyle = AssSubtitleStyle(),
+    ): String = buildAssFromCues(getSortedOrigCues(), title, style)
 
     private fun buildSrtFromCues(cues: List<SubtitleCue>): String {
         if (cues.isEmpty()) return ""
@@ -337,30 +380,13 @@ class SubtitleManager {
         }
     }
 
-    private fun buildAssFromCues(cues: List<SubtitleCue>, title: String): String {
+    private fun buildAssFromCues(
+        cues: List<SubtitleCue>,
+        title: String,
+        style: AssSubtitleStyle = AssSubtitleStyle(),
+    ): String {
         if (cues.isEmpty()) return ""
-        return buildString {
-            append("[Script Info]\n")
-            append("Title: ").append(title).append('\n')
-            append("ScriptType: v4.00+\n")
-            append("WrapStyle: 0\n")
-            append("ScaledBorderAndShadow: yes\n")
-            append("PlayResX: 1920\n")
-            append("PlayResY: 1080\n\n")
-            append("[V4+ Styles]\n")
-            append("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
-            append("Style: Default,Arial,54,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,48,1\n\n")
-            append("[Events]\n")
-            append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
-            cues.forEach { cue ->
-                val cleanText = cue.text.replace("\n", "\\N")
-                append("Dialogue: 0,")
-                    .append(formatAssTimestamp(cue.startMs)).append(',')
-                    .append(formatAssTimestamp(cue.endMs)).append(',')
-                    .append("Default,,0,0,0,,")
-                    .append(cleanText).append('\n')
-            }
-        }
+        return buildAssContentFromCues(cues, title, style)
     }
 
     fun writeLiveSrt(targetFile: File): File {
@@ -423,6 +449,13 @@ class SubtitleManager {
 
         val targetMap = if (intoOriginal) origCuesByStartMs else cuesByStartMs
         targetMap.clear()
+        val parsed = parseVttOrSrtToCues(raw)
+        if (parsed.isNotEmpty()) {
+            for (cue in parsed) {
+                insertDedupCue(targetMap, cue)
+            }
+            return targetMap.size
+        }
         val blocks = raw.replace("\r\n", "\n").split(Regex("\n{2,}"))
         for (block in blocks) {
             val lines = block.lines().map { it.trimEnd() }.filter { it.isNotEmpty() }
@@ -446,6 +479,11 @@ class SubtitleManager {
                 .replace("\r\n", "\n")
                 .replace('\r', '\n')
             if (cleaned.isBlank()) return emptyList()
+
+            if (cleaned.contains("[Events]") && cleaned.contains("Dialogue:", ignoreCase = true)) {
+                val assCues = parseAssToCues(cleaned)
+                if (assCues.isNotEmpty()) return assCues
+            }
 
             val blocks = cleaned.split(Regex("\n{2,}"))
             val result = ArrayList<SubtitleCue>()
@@ -567,18 +605,66 @@ class SubtitleManager {
             }
         }
 
-        fun buildAssContentFromCues(cues: List<SubtitleCue>, titleSlug: String): String = buildString {
-            append("[Script Info]\nTitle: ").append(titleSlug).append('\n')
-            append("ScriptType: v4.00+\nWrapStyle: 0\nScaledBorderAndShadow: yes\nPlayResX: 1920\nPlayResY: 1080\n\n")
-            append("[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
-            append("Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,2,40,40,48,1\n\n")
-            append("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
-            cues.forEach { cue ->
-                val cleanText = cue.text.replace("\n", "\\N")
-                append("Dialogue: 0,")
-                append(formatAssTimestamp(cue.startMs)).append(',')
-                append(formatAssTimestamp(cue.endMs)).append(",Default,,0,0,0,,")
-                append(cleanText).append('\n')
+        fun parseAssToCues(rawAss: String): List<SubtitleCue> {
+            val result = ArrayList<SubtitleCue>()
+            for (line in rawAss.lineSequence()) {
+                val trimmed = line.trimStart()
+                if (!trimmed.startsWith("Dialogue:", ignoreCase = true)) continue
+                val payload = trimmed.substringAfter(':', "").trimStart()
+                val fields = payload.split(',', limit = 10)
+                if (fields.size < 10) continue
+                val startMs = parseSrtTimestampMs(fields[1].trim()) ?: continue
+                val endMs = parseSrtTimestampMs(fields[2].trim()) ?: (startMs + 1_500L)
+                val rawText = fields[9]
+                    .replace("\\N", "\n")
+                    .replace("\\n", "\n")
+                    .replace("\\h", " ")
+                    .replace(INLINE_TAG_REGEX, "")
+                    .trim()
+                if (rawText.isEmpty()) continue
+                result.add(
+                    SubtitleCue(
+                        index = result.size + 1,
+                        startMs = startMs,
+                        endMs = maxOf(endMs, startMs + 200L),
+                        text = rawText,
+                    ),
+                )
+            }
+            return result
+        }
+
+        fun buildAssContentFromCues(
+            cues: List<SubtitleCue>,
+            titleSlug: String,
+            style: AssSubtitleStyle = AssSubtitleStyle(),
+        ): String {
+            if (cues.isEmpty()) return ""
+            return buildString {
+                append("[Script Info]\nTitle: ").append(titleSlug).append('\n')
+                append("ScriptType: v4.00+\nWrapStyle: 0\nScaledBorderAndShadow: yes\nPlayResX: 1920\nPlayResY: 1080\n\n")
+                append("[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
+                append("Style: Default,")
+                    .append(style.fontName).append(',')
+                    .append(style.fontSize).append(',')
+                    .append(style.primaryColorAss).append(',')
+                    .append("&H000000FF,")
+                    .append(style.outlineColorAss).append(',')
+                    .append(style.backColorAss).append(',')
+                    .append(style.bold).append(",0,0,0,100,100,0,0,")
+                    .append(style.borderStyle).append(',')
+                    .append(style.outline).append(',')
+                    .append(style.shadow).append(',')
+                    .append(style.alignment).append(",40,40,")
+                    .append(style.marginV).append(",1\n\n")
+                append("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+                cues.forEach { cue ->
+                    val cleanText = cue.text.replace("\n", "\\N")
+                    append("Dialogue: 0,")
+                    append(formatAssTimestamp(cue.startMs)).append(',')
+                    append(formatAssTimestamp(cue.endMs)).append(",Default,,0,0,0,,")
+                    append(cleanText).append('\n')
+                }
             }
         }
 

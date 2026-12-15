@@ -85,8 +85,10 @@ import com.subcolab.android.ui.screens.SettingsScreen
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.ui.theme.SubcolabTheme
 import com.subcolab.android.ui.theme.isSubcolabDarkTheme
-
+import com.subcolab.android.util.AppLogger
+import com.subcolab.android.util.SavedMediaResult
 import com.subcolab.android.vault.VaultOriginalDeleteResult
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 class MainActivity : ComponentActivity() {
 
@@ -245,6 +247,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val exportLogsLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        if (uri != null) {
+            val ok = viewModel.writeLogReportToUri(uri)
+            Toast.makeText(
+                this,
+                if (ok) "Diagnostic logs saved (.txt)" else "Could not write log file",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -334,8 +349,15 @@ class MainActivity : ComponentActivity() {
                         val playerJobState by viewModel.playerState.collectAsState()
                         val liveSrtRevision by viewModel.liveSrtRevision.collectAsState()
                         val playerSrtRevision by viewModel.playerSrtRevision.collectAsState()
-                        val musicState by viewModel.musicState.collectAsState()
+                        val musicState by remember(viewModel) {
+                            viewModel.musicState.distinctUntilChanged { old, new ->
+                                old.copy(positionMs = 0L) == new.copy(positionMs = 0L)
+                            }
+                        }.collectAsState(initial = viewModel.musicState.value)
                         val audioTracks by viewModel.audioTracks.collectAsState()
+                        val recentAudioTracks by viewModel.recentAudioTracks.collectAsState()
+                        val podcastResumeStates by viewModel.podcastResumeStates.collectAsState()
+                        val podcastPositionsMs by viewModel.podcastPositionsMs.collectAsState()
                         val audioScanStatus by viewModel.audioScanStatus.collectAsState()
                         val trackLyricsStates by viewModel.trackLyricsStates.collectAsState()
                         val libraryPrefs by viewModel.libraryPrefs.collectAsState()
@@ -346,8 +368,22 @@ class MainActivity : ComponentActivity() {
                         val authState by viewModel.authState.collectAsState()
                         val lastCrashText by viewModel.lastCrashText.collectAsState()
                         val debugLogs by viewModel.debugLogs.collectAsState()
+                        val formatProbeState by viewModel.formatProbeState.collectAsState()
                         var showDebugLogsDialog by remember { mutableStateOf(false) }
                         var pendingSettingsTarget by remember { mutableStateOf(SettingsTarget.NONE) }
+                        val handleDownloadLogsTxt: () -> SavedMediaResult? = {
+                            val saved = viewModel.exportLogsAsTxt()
+                            if (saved != null) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Saved ${saved.displayPath}",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } else {
+                                exportLogsLauncher.launch(AppLogger.buildExportFileName())
+                            }
+                            saved
+                        }
 
                         val hasPlayableMedia = jobState.playableVideoSource != null || jobState.playableChunks.isNotEmpty()
                         var autoOpenedJobKey by remember { mutableStateOf<String?>(null) }
@@ -438,6 +474,12 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onStartDirectVideoJob = viewModel::startDirectVideoJob,
                                     onStartDirectAudioJob = viewModel::startDirectAudioJob,
+                                    formatProbeState = formatProbeState,
+                                    onProbeFormats = { viewModel.probeFormatsForUrl() },
+                                    onSetProcessingEngine = viewModel::setProcessingEngine,
+                                    onSetSubtitleQualityMode = viewModel::setSubtitleQualityMode,
+                                    onSetTranscribeModel = viewModel::setTranscribeModel,
+                                    onSetTranslateModel = viewModel::setTranslateModel,
                                     onPickLocalVideo = viewModel::selectLocalVideo,
                                     onClearLocalVideo = viewModel::clearSelectedLocalVideo,
                                     onStartLocalVideoJob = { cleanAudio, vocalBoost, highPrecisionBeam ->
@@ -508,7 +550,7 @@ class MainActivity : ComponentActivity() {
                                         navController.navigate("settings") { launchSingleTop = true }
                                     },
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
-                                    onCopyAllLogs = viewModel::buildFullLogReport,
+                                    onDownloadLogsTxt = { handleDownloadLogsTxt(); Unit },
                                     onDismissLastCrash = viewModel::clearLastCrash,
                                     onDismissQuickTips = viewModel::dismissQuickTips,
                                     onRemoveQueuedJob = viewModel::removeQueuedJob,
@@ -522,7 +564,11 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onTranslateTabVisible = {},
                                     audioTracks = audioTracks,
+                                    recentAudioTracks = recentAudioTracks,
+                                    podcastResumeStates = podcastResumeStates,
+                                    podcastPositionsMs = podcastPositionsMs,
                                     musicState = musicState,
+                                    liveMusicPositionMsFlow = viewModel.musicPositionMs,
                                     trackLyricsStates = trackLyricsStates,
                                     audioScanStatus = audioScanStatus,
                                     openAudioTabSignal = openAudioTabSignal,
@@ -546,6 +592,7 @@ class MainActivity : ComponentActivity() {
                                     onToggleMusicShuffle = viewModel::toggleMusicShuffle,
                                     onCycleMusicRepeat = viewModel::cycleMusicRepeat,
                                     onSetMusicSpeed = viewModel::setMusicSpeed,
+                                    onSetPodcastPlaybackSpeed = viewModel::setPodcastPlaybackSpeed,
                                     onStopMusic = viewModel::stopMusic,
                                     onCreatePlaylist = viewModel::createPlaylist,
                                     onRenamePlaylist = viewModel::renamePlaylist,
@@ -574,6 +621,9 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onMoveTrackToPodcasts = viewModel::moveTrackToPodcasts,
                                     onRemoveTrackFromPodcasts = viewModel::removeTrackFromPodcasts,
+                                    onRemoveTrackFromRecent = viewModel::removeTrackFromRecent,
+                                    onMarkPodcastAsPlayed = viewModel::markPodcastAsPlayed,
+                                    onResetPodcastProgress = viewModel::resetPodcastProgress,
                                     onHideAudioTrack = viewModel::hideAudioTrack,
                                     onEditAudioTrackMetadata = viewModel::editAudioTrackMetadata,
                                     customModels = customModels,
@@ -706,7 +756,7 @@ class MainActivity : ComponentActivity() {
                                     onRestoreHiddenAudioTracks = { viewModel.restoreHiddenAudioTracks() },
                                     onRestoreQuickTipsAndBanners = viewModel::restoreQuickTipsAndBanners,
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
-                                    onCopyAllLogs = viewModel::buildFullLogReport,
+                                    onDownloadLogsTxt = { handleDownloadLogsTxt(); Unit },
                                     customModels = customModels,
                                     isVaultUnlocked = isVaultUnlocked,
                                     hasCustomVaultPin = viewModel::hasCustomVaultPin,
@@ -796,7 +846,7 @@ class MainActivity : ComponentActivity() {
                             DebugLogsDialog(
                                 lastCrashText = lastCrashText,
                                 debugLogs = debugLogs,
-                                onCopyAllLogs = viewModel::buildFullLogReport,
+                                onDownloadLogsTxt = handleDownloadLogsTxt,
                                 onClearLastCrash = viewModel::clearLastCrash,
                                 onClearLogs = viewModel::clearDebugLogs,
                                 onDismiss = { showDebugLogsDialog = false },

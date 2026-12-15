@@ -213,6 +213,31 @@ enum class AudioQualityPreference(
     ),
 }
 
+enum class VideoFormatTier(
+    val maxHeight: Int,
+    val label: String,
+) {
+    BEST(maxHeight = 0, label = "Best Video"),
+    H1080(maxHeight = 1080, label = "1080p"),
+    H720(maxHeight = 720, label = "720p"),
+    H360(maxHeight = 360, label = "360p");
+
+    companion object {
+        fun fromHeight(maxHeight: Int): VideoFormatTier = when {
+            maxHeight <= 0 || maxHeight > 1080 -> BEST
+            maxHeight >= 1080 -> H1080
+            maxHeight >= 720 -> H720
+            else -> H360
+        }
+    }
+}
+
+data class VideoFormatOption(
+    val tier: VideoFormatTier,
+    val actualHeight: Int,
+    val hintText: String? = null,
+)
+
 enum class JobPhase {
     IDLE,
     BOOTING_GPU,
@@ -698,6 +723,7 @@ data class PodcastResumeState(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val updatedAtMs: Long = 0L,
+    val completed: Boolean = false,
 )
 
 @Serializable
@@ -715,6 +741,10 @@ data class LibraryPrefsState(
     val podcastResume: Map<String, PodcastResumeState> = emptyMap(),
     val dismissedBannerIds: Set<String> = emptySet(),
     val metadataOverrides: Map<String, AudioMetadataOverride> = emptyMap(),
+    val recentTracks: Map<String, Long> = emptyMap(),
+    val removedRecentKeys: Set<String> = emptySet(),
+    val podcastPlaybackSpeed: Float = 1.0f,
+    val musicPlaybackSpeed: Float = 1.0f,
 )
 
 data class StructuredVideoCue(
@@ -908,6 +938,7 @@ data class QueuedJobItem(
     val playlistItemTotal: Int = 0,
     val enqueuedAtMs: Long = System.currentTimeMillis(),
     val clipSection: MediaClipSection? = null,
+    val audioQualityOverride: AudioQualityPreference? = null,
 )
 
 data class ReadyQueuedOffer(
@@ -1006,8 +1037,10 @@ data class SavedPack(
     val hasSubtitles: Boolean
         get() = (cueCount > 0 || origCueCount > 0) && (
             !srtDisplayPath.isNullOrBlank() ||
+                !enAssUriString.isNullOrBlank() ||
                 !internalEnSrtPath.isNullOrBlank() ||
                 !origSrtDisplayPath.isNullOrBlank() ||
+                !origAssUriString.isNullOrBlank() ||
                 !internalOrigSrtPath.isNullOrBlank() ||
                 vaultSubtitlePaths.isNotEmpty()
             )
@@ -1063,6 +1096,7 @@ data class AudioTrackItem(
     val isPodcast: Boolean = false,
     val resumePositionMs: Long = 0L,
     val lastPlayedAtMs: Long = 0L,
+    val isPodcastCompleted: Boolean = false,
     val matchKeys: Set<String> = emptySet(),
 ) {
     val hasLyrics: Boolean
@@ -1083,11 +1117,11 @@ data class AudioScanStatus(
 )
 
 enum class AudioBrowseMode(val label: String) {
+    RECENT("Recent"),
     ALL_SONGS("All Songs"),
     FOLDERS("Folders"),
     PLAYLISTS("Playlists"),
     ARTISTS("Artists"),
-    PODCASTS("Podcasts"),
 }
 
 enum class RepeatMode {

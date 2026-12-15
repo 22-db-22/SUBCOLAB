@@ -31,6 +31,14 @@ data class SubcolabPalette(
     val textSecondary: Color,
     val successGreen: Color,
     val dangerRed: Color,
+    val accentGeneral: Color,
+    val accentVideos: Color,
+    val accentPodcasts: Color,
+    val accentAudio: Color,
+    val accentRecent: Color,
+    val accentFolders: Color,
+    val accentPlaylists: Color,
+    val accentArtists: Color,
 )
 
 private val LightPalette = SubcolabPalette(
@@ -47,6 +55,14 @@ private val LightPalette = SubcolabPalette(
     textSecondary = Color(0xFF5A6860),
     successGreen = Color(0xFF16A34A),
     dangerRed = Color(0xFFDC2626),
+    accentGeneral = Color(0xFFB45309),
+    accentVideos = Color(0xFF0284C7),
+    accentPodcasts = Color(0xFF7C3AED),
+    accentAudio = Color(0xFF2E7D5B),
+    accentRecent = Color(0xFF0D9488),
+    accentFolders = Color(0xFFD97706),
+    accentPlaylists = Color(0xFF2563EB),
+    accentArtists = Color(0xFFDB2777),
 )
 
 private val DarkPalette = SubcolabPalette(
@@ -63,6 +79,14 @@ private val DarkPalette = SubcolabPalette(
     textSecondary = Color(0xFF94A3B8),
     successGreen = Color(0xFF34D399),
     dangerRed = Color(0xFFF87171),
+    accentGeneral = Color(0xFFFBBF24),
+    accentVideos = Color(0xFF38BDF8),
+    accentPodcasts = Color(0xFFA78BFA),
+    accentAudio = Color(0xFF34D399),
+    accentRecent = Color(0xFF2DD4BF),
+    accentFolders = Color(0xFFF59E0B),
+    accentPlaylists = Color(0xFF60A5FA),
+    accentArtists = Color(0xFFF472B6),
 )
 
 private val SoftDarkPalette = SubcolabPalette(
@@ -79,6 +103,14 @@ private val SoftDarkPalette = SubcolabPalette(
     textSecondary = Color(0xFFA6B0C0),
     successGreen = Color(0xFF4ADE80),
     dangerRed = Color(0xFFE14D67),
+    accentGeneral = Color(0xFFF5C451),
+    accentVideos = Color(0xFF64B5F6),
+    accentPodcasts = Color(0xFFB39DDB),
+    accentAudio = Color(0xFF5ED49D),
+    accentRecent = Color(0xFF4DD0E1),
+    accentFolders = Color(0xFFFFB74D),
+    accentPlaylists = Color(0xFF7AA7FA),
+    accentArtists = Color(0xFFF08CAE),
 )
 
 private val LocalSubcolabPalette = staticCompositionLocalOf { SoftDarkPalette }
@@ -99,6 +131,15 @@ object SubcolabColors {
     val TextSecondary: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.textSecondary
     val SuccessGreen: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.successGreen
     val DangerRed: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.dangerRed
+
+    val AccentGeneral: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentGeneral
+    val AccentVideos: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentVideos
+    val AccentPodcasts: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentPodcasts
+    val AccentAudio: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentAudio
+    val AccentRecent: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentRecent
+    val AccentFolders: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentFolders
+    val AccentPlaylists: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentPlaylists
+    val AccentArtists: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentArtists
 
     // Cinema Player Exception (always cinema-black + high-contrast yellow subtitles regardless of Light/Dark mode)
     val CinemaBackground = Color(0xFF000000)

@@ -2,9 +2,9 @@ name: Build SUBCOLAB Android APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ dev, main, master ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ dev, main, master ]
   workflow_dispatch:
 
 jobs:
@@ -15,7 +15,7 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v6
-        
+
       - name: Check colab_worker.py syntax
         run: python3 -m py_compile app/src/main/assets/colab_worker.py
 
@@ -24,7 +24,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -38,17 +38,47 @@ jobs:
       - name: Run Kotlin Unit Tests
         run: gradle testDebugUnitTest --no-daemon
 
-      - name: Build SUBCOLAB Release APK (arm64-v8a)
-        run: gradle assembleRelease --no-daemon
-
-      - name: Sign Release APK
-        id: sign_apk
+      - name: Prepare Release Signing Keystore
+        id: prepare_signing
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
           ALIAS: ${{ secrets.ALIAS }}
           KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        if: env.SIGNING_KEY != ''
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEY:-}" ]; then
+            echo "SIGNING_KEY secret is not set; skipping release keystore setup."
+            echo "signing_configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "${ALIAS:-}" ] || [ -z "${KEY_STORE_PASSWORD:-}" ]; then
+            echo "SIGNING_KEY is set, but ALIAS or KEY_STORE_PASSWORD secret is missing." >&2
+            exit 1
+          fi
+
+          KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          printf '%s' "$SIGNING_KEY" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "Decoded release keystore at $KEYSTORE_PATH is empty." >&2
+            exit 1
+          fi
+
+          EFFECTIVE_KEY_PASSWORD="${KEY_PASSWORD:-$KEY_STORE_PASSWORD}"
+          {
+            echo "SIGNING_KEY_STORE_PATH=$KEYSTORE_PATH"
+            echo "ALIAS=$ALIAS"
+            echo "KEY_STORE_PASSWORD=$KEY_STORE_PASSWORD"
+            echo "KEY_PASSWORD=$EFFECTIVE_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+          echo "signing_configured=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build SUBCOLAB Release APK (arm64-v8a)
+        run: gradle assembleRelease --no-daemon
+
+      - name: Verify Signed Release APK
+        if: steps.prepare_signing.outputs.signing_configured == 'true'
         run: |
           set -euo pipefail
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -57,42 +87,27 @@ jobs:
             BUILD_TOOLS_DIR=$(ls -d "$SDK_DIR/build-tools/"* | sort -V | tail -n 1)
           fi
 
-          UNSIGNED_APK=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)
-          if [ -z "$UNSIGNED_APK" ]; then
-            echo "No release APK found in app/build/outputs/apk/release" >&2
+          RELEASE_APK=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)
+          if [ -z "$RELEASE_APK" ]; then
+            echo "Expected a signed release APK in app/build/outputs/apk/release, found:" >&2
+            ls -la app/build/outputs/apk/release >&2 || true
             exit 1
           fi
 
-          KEYSTORE_FILE=$(mktemp /tmp/subcolab-release-XXXXXX.jks)
-          trap 'rm -f "$KEYSTORE_FILE"' EXIT
-          printf '%s' "$SIGNING_KEY" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_FILE"
-
-          if [ -z "${KEY_PASSWORD:-}" ]; then
-            export KEY_PASSWORD="$KEY_STORE_PASSWORD"
+          VERIFY_OUTPUT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$RELEASE_APK")
+          printf '%s\n' "$VERIFY_OUTPUT"
+          if printf '%s' "$VERIFY_OUTPUT" | grep -qi "CN=Android Debug"; then
+            echo "Release APK appears to be signed with the Android Debug certificate!" >&2
+            exit 1
           fi
 
-          ALIGNED_APK="${UNSIGNED_APK%.apk}-aligned.apk"
-          SIGNED_APK="${UNSIGNED_APK%-unsigned.apk}.apk"
-          if [ "$SIGNED_APK" = "$UNSIGNED_APK" ]; then
-            SIGNED_APK="${UNSIGNED_APK%.apk}-signed.apk"
-          fi
-
-          "$BUILD_TOOLS_DIR/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
-          "$BUILD_TOOLS_DIR/apksigner" sign \
-            --ks "$KEYSTORE_FILE" \
-            --ks-key-alias "$ALIAS" \
-            --ks-pass env:KEY_STORE_PASSWORD \
-            --key-pass env:KEY_PASSWORD \
-            --out "$SIGNED_APK" \
-            "$ALIGNED_APK"
-          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
-          rm -f "$ALIGNED_APK" "$UNSIGNED_APK"
-          echo "signedReleaseFile=$SIGNED_APK" >> "$GITHUB_OUTPUT"
+      - name: Clean Up Release Keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
 
       - name: Upload SUBCOLAB Release APK
         uses: actions/upload-artifact@v6
         with:
           name: SUBCOLAB-Android-APKs
-          path: |
-            ${{ steps.sign_apk.outputs.signedReleaseFile || 'app/build/outputs/apk/release/*.apk' }}
+          path: app/build/outputs/apk/release/*.apk
           retention-days: 30

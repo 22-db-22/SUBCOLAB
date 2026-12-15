@@ -3,7 +3,6 @@ package com.subcolab.android.ui.screens
 import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
-import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -81,7 +80,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -114,10 +112,9 @@ import com.subcolab.android.player.MpvPlayerController
 import com.subcolab.android.player.ScrubPreviewMath
 import com.subcolab.android.player.VideoFramePreviewExtractor
 import com.subcolab.android.ui.theme.SubcolabColors
-import kotlinx.coroutines.Dispatchers
+import com.subcolab.android.util.rememberCachedImageBitmap
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -445,18 +442,7 @@ fun PlayerScreen(
 
         // Audio-Only Music Track Cover Art View
         if (jobState.activeIsAudioOnly) {
-            val coverBitmap by produceState<ImageBitmap?>(
-                initialValue = null,
-                key1 = jobState.activeCoverArtPath,
-                key2 = jobState.activePackId,
-            ) {
-                val path = jobState.activeCoverArtPath
-                value = if (!path.isNullOrBlank()) {
-                    withContext(Dispatchers.IO) {
-                        runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
-                    }
-                } else null
-            }
+            val coverBitmap = rememberCachedImageBitmap(jobState.activeCoverArtPath, maxSizePx = 512)
 
             Box(
                 modifier = Modifier

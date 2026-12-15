@@ -11,19 +11,23 @@ data class CacheSweepResult(
 
 /**
  * Cleans up partial yt-dlp/ffmpeg files on cancellation/completion and sweeps orphaned
- * cacheDir temp artifacts older than 24 hours on app launch without ever touching
- * vaulted files (.subcolab_vault), shared_media, or saved settings.
+ * cacheDir / externalCacheDir temp artifacts + enforces a bounded cache ceiling on app launch
+ * and idle cycles without ever touching user downloads, vault (.subcolab_vault), shared_media,
+ * saved thumbnails (filesDir/thumbs), logs (.subcolab_logs), or AI/yt-dlp model directories.
  */
 object TempCacheSweeper {
 
     private const val TAG = "TempCacheSweeper"
     const val DEFAULT_ORPHAN_AGE_MS = 24L * 60L * 60L * 1000L
+    const val DEFAULT_WORK_DIR_ORPHAN_AGE_MS = 6L * 60L * 60L * 1000L
+    const val DEFAULT_MAX_CACHE_BYTES = 128L * 1024L * 1024L
 
     private val PROTECTED_ENTRY_NAMES = setOf(
         ".nomedia",
         ".subcolab_vault",
         "shared_media",
         ".subcolab_data",
+        ".subcolab_logs",
         "subcolab_settings",
         "subcolab_settings.xml",
         "subcolab_vault_pin_encrypted",
@@ -33,9 +37,35 @@ object TempCacheSweeper {
         "subcolab_colab_auth_encrypted",
         "subcolab_colab_auth_encrypted.xml",
         "shared_prefs",
+        "datastore",
         "youtubedl-android",
+        "whisper_models",
+        "models",
+        "model_cache",
+        "hf_cache",
+        "huggingface",
+        "thumbs",
         "cookies.txt",
         "mpv_fonts",
+    )
+
+    private val TEMP_WORK_DIR_PREFIXES = listOf(
+        "dl_mp4_",
+        "relay_",
+        "chunks_",
+        "direct_",
+        "pack_audio_",
+        "resume_",
+        "redl_mp4_",
+        "local_audio_",
+        "retrans_",
+        "extract_audio_",
+        "gemini_work_",
+        "whisper_lyrics_",
+        "retag_",
+        "relay_fallback_",
+        "audio_art_cache",
+        "scrub_preview_",
     )
 
     private val FORMAT_INTERMEDIATE_REGEX = Regex("""^.+\.f\d{1,5}(\.[a-z0-9]{1,6})?$""", RegexOption.IGNORE_CASE)
@@ -47,7 +77,14 @@ object TempCacheSweeper {
         return lower.startsWith("subcolab_settings") ||
             lower.startsWith("subcolab_vault_pin") ||
             lower.startsWith("subcolab_gemini_encrypted") ||
-            lower.startsWith("subcolab_colab_auth")
+            lower.startsWith("subcolab_colab_auth") ||
+            lower == "youtubedl-android" ||
+            lower.contains("whisper_model")
+    }
+
+    fun isTempWorkEntryName(name: String): Boolean {
+        val lower = name.trim().lowercase()
+        return TEMP_WORK_DIR_PREFIXES.any { lower.startsWith(it) }
     }
 
     fun isCanonicalPathInside(parentDir: File, candidate: File): Boolean {
@@ -180,39 +217,72 @@ object TempCacheSweeper {
         context: Context,
         nowMs: Long = System.currentTimeMillis(),
         maxAgeMs: Long = DEFAULT_ORPHAN_AGE_MS,
+        tempWorkDirMaxAgeMs: Long = DEFAULT_WORK_DIR_ORPHAN_AGE_MS,
+        maxTotalCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
         extraProtectedDirs: List<File> = emptyList(),
     ): CacheSweepResult {
         val protectedDirs = buildList {
             add(File(context.filesDir, ".subcolab_vault"))
             add(File(context.filesDir, ".subcolab_data"))
             add(File(context.filesDir, ".subcolab_data/shared_media"))
+            add(File(context.filesDir, ".subcolab_logs"))
             add(File(context.filesDir, "shared_prefs"))
+            add(File(context.filesDir, "datastore"))
+            add(File(context.filesDir, "thumbs"))
+            add(File(context.filesDir, "youtubedl-android"))
+            add(File(context.filesDir, "mpv_fonts"))
+            add(File(context.filesDir, "whisper_models"))
+            add(File(context.filesDir, "models"))
             addAll(extraProtectedDirs)
         }
-        val result = sweepOrphanedDirectoryTree(
+        val internalResult = sweepOrphanedDirectoryTree(
             rootCacheDir = context.cacheDir,
             nowMs = nowMs,
             maxAgeMs = maxAgeMs,
+            tempWorkDirMaxAgeMs = tempWorkDirMaxAgeMs,
+            maxTotalBytes = maxTotalCacheBytes,
             protectedDirs = protectedDirs,
         )
-        if (result.deletedFiles > 0 || result.deletedDirs > 0) {
-            val kb = result.freedBytes / 1024L
+        val externalCache = runCatching { context.externalCacheDir }.getOrNull()
+        val externalResult = if (externalCache != null && externalCache.absolutePath != context.cacheDir.absolutePath) {
+            sweepOrphanedDirectoryTree(
+                rootCacheDir = externalCache,
+                nowMs = nowMs,
+                maxAgeMs = maxAgeMs,
+                tempWorkDirMaxAgeMs = tempWorkDirMaxAgeMs,
+                maxTotalBytes = maxTotalCacheBytes / 2L,
+                protectedDirs = protectedDirs,
+            )
+        } else {
+            CacheSweepResult()
+        }
+
+        val totalFiles = internalResult.deletedFiles + externalResult.deletedFiles
+        val totalDirs = internalResult.deletedDirs + externalResult.deletedDirs
+        val totalBytes = internalResult.freedBytes + externalResult.freedBytes
+        val combined = CacheSweepResult(totalFiles, totalDirs, totalBytes)
+        if (totalFiles > 0 || totalDirs > 0) {
+            val kb = totalBytes / 1024L
             AppLogger.i(
                 TAG,
-                "Startup cacheDir sweep removed ${result.deletedFiles} files & ${result.deletedDirs} dirs (${kb} KB freed)",
+                "Cache sweep removed $totalFiles files & $totalDirs dirs (${kb} KB freed)",
             )
         }
-        return result
+        return combined
     }
 
     /**
      * Pure JVM-testable directory tree sweep strictly confined within [rootCacheDir].
-     * Never deletes `.nomedia`, vaulted files, `shared_media`, or saved settings directories.
+     * Enforces age thresholds (including faster cleanup for orphaned temp workDirs) AND a byte ceiling
+     * while never touching protected folders (`youtubedl-android`, `.subcolab_vault`, `shared_media`,
+     * `thumbs`, `.subcolab_logs`, `whisper_models`, `models`, saved settings, or active job dirs).
      */
     fun sweepOrphanedDirectoryTree(
         rootCacheDir: File,
         nowMs: Long = System.currentTimeMillis(),
         maxAgeMs: Long = DEFAULT_ORPHAN_AGE_MS,
+        tempWorkDirMaxAgeMs: Long = DEFAULT_WORK_DIR_ORPHAN_AGE_MS,
+        maxTotalBytes: Long = DEFAULT_MAX_CACHE_BYTES,
         protectedDirs: List<File> = emptyList(),
     ): CacheSweepResult {
         if (!rootCacheDir.exists() || !rootCacheDir.isDirectory) return CacheSweepResult()
@@ -232,22 +302,24 @@ object TempCacheSweeper {
             }
         }
 
-        fun sweepDir(dir: File, isRoot: Boolean) {
+        fun sweepDir(dir: File, inTempWorkSubtree: Boolean) {
             val children = dir.listFiles() ?: return
             for (child in children) {
                 if (isProtectedNode(child)) continue
+                val effectiveWorkTemp = inTempWorkSubtree || isTempWorkEntryName(child.name)
+                val ageLimit = if (effectiveWorkTemp) minOf(maxAgeMs, tempWorkDirMaxAgeMs) else maxAgeMs
                 if (child.isDirectory) {
                     val dirModMs = child.lastModified()
-                    sweepDir(child, isRoot = false)
+                    sweepDir(child, inTempWorkSubtree = effectiveWorkTemp)
                     val remaining = child.listFiles()?.filterNot { it.name == ".nomedia" }.orEmpty()
-                    if (remaining.isEmpty() && isOrphanedCacheEntryEligible(child.name, dirModMs, nowMs, maxAgeMs)) {
+                    if (remaining.isEmpty() && isOrphanedCacheEntryEligible(child.name, dirModMs, nowMs, ageLimit)) {
                         runCatching { File(child, ".nomedia").delete() }
                         if (runCatching { child.delete() }.getOrDefault(false)) {
                             deletedDirs++
                         }
                     }
                 } else if (child.isFile) {
-                    if (isOrphanedCacheEntryEligible(child.name, child.lastModified(), nowMs, maxAgeMs)) {
+                    if (isOrphanedCacheEntryEligible(child.name, child.lastModified(), nowMs, ageLimit)) {
                         val size = child.length().coerceAtLeast(0L)
                         if (runCatching { child.delete() }.getOrDefault(false)) {
                             deletedFiles++
@@ -256,12 +328,40 @@ object TempCacheSweeper {
                     }
                 }
             }
-            if (!isRoot) {
-                // Keep directory handle check clean
+        }
+
+        sweepDir(rootCanonical, inTempWorkSubtree = false)
+
+        // Enforce cache byte cap by evicting oldest remaining non-protected files if still oversized
+        if (maxTotalBytes > 0L) {
+            val remainingFiles = ArrayList<File>()
+            fun collectEvictable(dir: File) {
+                val children = dir.listFiles() ?: return
+                for (child in children) {
+                    if (isProtectedNode(child)) continue
+                    if (child.isDirectory) {
+                        collectEvictable(child)
+                    } else if (child.isFile) {
+                        remainingFiles.add(child)
+                    }
+                }
+            }
+            collectEvictable(rootCanonical)
+            var currentBytes = remainingFiles.sumOf { it.length().coerceAtLeast(0L) }
+            if (currentBytes > maxTotalBytes) {
+                remainingFiles.sortBy { it.lastModified() }
+                for (candidate in remainingFiles) {
+                    if (currentBytes <= maxTotalBytes) break
+                    val size = candidate.length().coerceAtLeast(0L)
+                    if (runCatching { candidate.delete() }.getOrDefault(false)) {
+                        currentBytes = (currentBytes - size).coerceAtLeast(0L)
+                        deletedFiles++
+                        freedBytes += size
+                    }
+                }
             }
         }
 
-        sweepDir(rootCanonical, isRoot = true)
         return CacheSweepResult(
             deletedFiles = deletedFiles,
             deletedDirs = deletedDirs,
