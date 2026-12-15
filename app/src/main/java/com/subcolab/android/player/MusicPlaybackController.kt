@@ -53,8 +53,10 @@ class MusicPlaybackController(
 
     companion object {
         private const val TAG = "MusicPlaybackCtrl"
-        private const val PODCAST_CHECKPOINT_INTERVAL_MS = 15_000L
-        private const val PODCAST_AUTO_REWIND_MS = 2_500L
+        @androidx.annotation.VisibleForTesting
+        internal const val PODCAST_CHECKPOINT_INTERVAL_MS = 15_000L
+        @androidx.annotation.VisibleForTesting
+        internal const val PODCAST_AUTO_REWIND_MS = 2_500L
         private const val TICK_LYRICS_FG_MS = 300L
         private const val TICK_ACTIVE_UI_MS = 1_000L
         private const val TICK_IDLE_BG_MS = 60_000L

@@ -53,6 +53,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
@@ -85,7 +86,6 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -418,7 +418,7 @@ fun AudioPlayerTabContent(
                     AudioBrowseMode.RECENT -> Icons.Rounded.History
                     AudioBrowseMode.ALL_SONGS -> Icons.Rounded.LibraryMusic
                     AudioBrowseMode.FOLDERS -> Icons.Rounded.Folder
-                    AudioBrowseMode.PLAYLISTS -> Icons.Rounded.QueueMusic
+                    AudioBrowseMode.PLAYLISTS -> Icons.AutoMirrored.Rounded.QueueMusic
                     AudioBrowseMode.ARTISTS -> Icons.Rounded.Person
                 }
                 val containerColor by animateColorAsState(
@@ -703,7 +703,7 @@ fun AudioPlayerTabContent(
                                 AudioGroupBucketRow(
                                     title = pl.name,
                                     subtitle = "${plTracks.size} song${if (plTracks.size == 1) "" else "s"}",
-                                    icon = Icons.Rounded.QueueMusic,
+                                    icon = Icons.AutoMirrored.Rounded.QueueMusic,
                                     accentColor = SubcolabColors.AccentPlaylists,
                                     onOpen = { selectedPlaylistId = pl.id },
                                     onPlayAll = { if (plTracks.isNotEmpty()) onPlayAllTracks(plTracks) },
