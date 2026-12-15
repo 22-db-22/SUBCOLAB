@@ -9,9 +9,14 @@ import com.subcolab.android.model.GeminiRegistryCache
 import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.PodcastResumeState
 import com.subcolab.android.util.AppLogger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -123,9 +128,23 @@ class AppPrivateStateStore(private val context: Context) {
                 0L
             }
         }
+
+        fun primaryStableKey(keys: Set<String>): String? {
+            if (keys.isEmpty()) return null
+            return keys.firstOrNull { it.startsWith("pack:") }
+                ?: keys.firstOrNull { it.startsWith("canon:") }
+                ?: keys.firstOrNull { it.startsWith("id:") }
+                ?: keys.firstOrNull { it.startsWith("uri:") }
+                ?: keys.first()
+        }
     }
 
     private val lock = Any()
+    private val diskWriteLock = Any()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+
     private val json = Json {
         ignoreUnknownKeys = true
         coerceInputValues = true
@@ -216,23 +235,39 @@ class AppPrivateStateStore(private val context: Context) {
 
     private fun saveLibraryPrefs(state: LibraryPrefsState) {
         _libraryPrefs.value = state
-        runCatching {
-            privateRootDir.mkdirs()
-            val tmp = File(privateRootDir, "$LIBRARY_PREFS_FILE.tmp")
-            tmp.writeText(json.encodeToString(state), Charsets.UTF_8)
-            if (!tmp.renameTo(libraryPrefsFile)) {
-                tmp.copyTo(libraryPrefsFile, overwrite = true)
-                tmp.delete()
+        persistScope.launch {
+            writeLibraryPrefsToDisk(_libraryPrefs.value)
+        }
+    }
+
+    fun flushLibraryPrefsBlocking() {
+        val snapshot = synchronized(lock) { _libraryPrefs.value }
+        writeLibraryPrefsToDisk(snapshot)
+    }
+
+    private fun writeLibraryPrefsToDisk(state: LibraryPrefsState) {
+        synchronized(diskWriteLock) {
+            runCatching {
+                privateRootDir.mkdirs()
+                val tmp = File(privateRootDir, "$LIBRARY_PREFS_FILE.tmp")
+                tmp.writeText(json.encodeToString(state), Charsets.UTF_8)
+                if (!tmp.renameTo(libraryPrefsFile)) {
+                    tmp.copyTo(libraryPrefsFile, overwrite = true)
+                    tmp.delete()
+                }
+            }.onFailure { err ->
+                AppLogger.w(TAG, "Failed saving library prefs: ${err.message}")
             }
-        }.onFailure { err ->
-            AppLogger.w(TAG, "Failed saving library prefs: ${err.message}")
         }
     }
 
     private fun updateLibraryPrefs(transform: (LibraryPrefsState) -> LibraryPrefsState) {
         synchronized(lock) {
-            val next = transform(_libraryPrefs.value)
-            saveLibraryPrefs(next)
+            val current = _libraryPrefs.value
+            val next = transform(current)
+            if (next != current) {
+                saveLibraryPrefs(next)
+            }
         }
     }
 
@@ -320,33 +355,149 @@ class AppPrivateStateStore(private val context: Context) {
         return keys.firstNotNullOfOrNull { map[it] }
     }
 
-    fun savePodcastResume(keys: Set<String>, positionMs: Long, durationMs: Long) {
+    fun touchPodcastPlayed(keys: Set<String>, durationMs: Long) {
         if (keys.isEmpty()) return
-        val validPos = resolveValidResumePositionMs(positionMs, durationMs)
         val now = System.currentTimeMillis()
         updateLibraryPrefs { cur ->
             val nextMap = cur.podcastResume.toMutableMap()
-            if (validPos <= 0L) {
-                keys.forEach { nextMap.remove(it) }
-            } else {
-                val entry = PodcastResumeState(
+            val existing = keys.firstNotNullOfOrNull { nextMap[it] }
+            val canonicalKey = primaryStableKey(keys) ?: return@updateLibraryPrefs cur
+            keys.forEach { nextMap.remove(it) }
+            nextMap[canonicalKey] = PodcastResumeState(
+                positionMs = existing?.positionMs ?: 0L,
+                durationMs = maxOf(existing?.durationMs ?: 0L, durationMs.coerceAtLeast(0L)),
+                updatedAtMs = now,
+                completed = existing?.completed ?: false,
+            )
+            trimPodcastResumeMap(nextMap)
+            cur.copy(podcastResume = nextMap)
+        }
+    }
+
+    fun savePodcastResume(keys: Set<String>, positionMs: Long, durationMs: Long) {
+        if (keys.isEmpty()) return
+        val safePos = positionMs.coerceAtLeast(0L)
+        val safeDur = durationMs.coerceAtLeast(0L)
+        val isCompletedPos = safeDur > 0L && (
+            (safePos.toFloat() / safeDur.toFloat()) >= PODCAST_COMPLETE_THRESHOLD ||
+                (safeDur > 30_000L && (safeDur - safePos) < PODCAST_RESUME_MIN_REMAINING_MS)
+            )
+        val validPos = resolveValidResumePositionMs(safePos, safeDur)
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val nextMap = cur.podcastResume.toMutableMap()
+            val existing = keys.firstNotNullOfOrNull { nextMap[it] }
+            val canonicalKey = primaryStableKey(keys) ?: return@updateLibraryPrefs cur
+            keys.forEach { nextMap.remove(it) }
+            if (isCompletedPos) {
+                nextMap[canonicalKey] = PodcastResumeState(
+                    positionMs = 0L,
+                    durationMs = safeDur,
+                    updatedAtMs = now,
+                    completed = true,
+                )
+            } else if (validPos > 0L) {
+                nextMap[canonicalKey] = PodcastResumeState(
                     positionMs = validPos,
-                    durationMs = durationMs.coerceAtLeast(0L),
+                    durationMs = maxOf(existing?.durationMs ?: 0L, safeDur),
+                    updatedAtMs = now,
+                    completed = false,
+                )
+            } else if (existing != null) {
+                nextMap[canonicalKey] = existing.copy(
+                    durationMs = maxOf(existing.durationMs, safeDur),
                     updatedAtMs = now,
                 )
-                // Store under primary stable key (canon or pack or id) + track keys for fast lookup
-                val canonicalKey = keys.firstOrNull { it.startsWith("pack:") }
-                    ?: keys.firstOrNull { it.startsWith("canon:") }
-                    ?: keys.first()
-                // Clear aliases first to keep map bounded
-                keys.forEach { nextMap.remove(it) }
-                nextMap[canonicalKey] = entry
-                if (nextMap.size > 400) {
-                    val oldest = nextMap.entries.sortedBy { it.value.updatedAtMs }.take(nextMap.size - 350)
-                    oldest.forEach { nextMap.remove(it.key) }
-                }
             }
+            trimPodcastResumeMap(nextMap)
             cur.copy(podcastResume = nextMap)
+        }
+    }
+
+    fun markPodcastCompleted(keys: Set<String>, durationMs: Long) {
+        if (keys.isEmpty()) return
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val nextMap = cur.podcastResume.toMutableMap()
+            val existing = keys.firstNotNullOfOrNull { nextMap[it] }
+            val canonicalKey = primaryStableKey(keys) ?: return@updateLibraryPrefs cur
+            keys.forEach { nextMap.remove(it) }
+            nextMap[canonicalKey] = PodcastResumeState(
+                positionMs = 0L,
+                durationMs = maxOf(existing?.durationMs ?: 0L, durationMs.coerceAtLeast(0L)),
+                updatedAtMs = now,
+                completed = true,
+            )
+            trimPodcastResumeMap(nextMap)
+            cur.copy(podcastResume = nextMap)
+        }
+    }
+
+    fun resetPodcastProgress(keys: Set<String>) {
+        if (keys.isEmpty()) return
+        updateLibraryPrefs { cur ->
+            if (keys.none { it in cur.podcastResume }) return@updateLibraryPrefs cur
+            val nextMap = cur.podcastResume.toMutableMap()
+            keys.forEach { nextMap.remove(it) }
+            cur.copy(podcastResume = nextMap)
+        }
+    }
+
+    fun recordTrackPlayed(track: AudioTrackItem) {
+        val keys = buildTrackMatchKeys(track)
+        val canonical = primaryStableKey(keys) ?: return
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val nextRecent = cur.recentTracks.toMutableMap()
+            keys.forEach { nextRecent.remove(it) }
+            nextRecent[canonical] = now
+            if (nextRecent.size > 200) {
+                val oldest = nextRecent.entries.sortedBy { it.value }.take(nextRecent.size - 160)
+                oldest.forEach { nextRecent.remove(it.key) }
+            }
+            val nextRemoved = cur.removedRecentKeys.toMutableSet()
+            nextRemoved.removeAll(keys)
+            cur.copy(
+                recentTracks = nextRecent,
+                removedRecentKeys = nextRemoved,
+            )
+        }
+    }
+
+    fun removeTrackFromRecent(track: AudioTrackItem) {
+        val keys = buildTrackMatchKeys(track)
+        if (keys.isEmpty()) return
+        updateLibraryPrefs { cur ->
+            val nextRecent = cur.recentTracks.toMutableMap()
+            keys.forEach { nextRecent.remove(it) }
+            val nextRemoved = (cur.removedRecentKeys + keys).toList().takeLast(400).toSet()
+            cur.copy(
+                recentTracks = nextRecent,
+                removedRecentKeys = nextRemoved,
+            )
+        }
+    }
+
+    fun setPodcastPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.5f)
+        updateLibraryPrefs { cur ->
+            if (kotlin.math.abs(cur.podcastPlaybackSpeed - clamped) < 0.01f) cur
+            else cur.copy(podcastPlaybackSpeed = clamped)
+        }
+    }
+
+    fun setMusicPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.5f)
+        updateLibraryPrefs { cur ->
+            if (kotlin.math.abs(cur.musicPlaybackSpeed - clamped) < 0.01f) cur
+            else cur.copy(musicPlaybackSpeed = clamped)
+        }
+    }
+
+    private fun trimPodcastResumeMap(map: MutableMap<String, PodcastResumeState>) {
+        if (map.size > 400) {
+            val oldest = map.entries.sortedBy { it.value.updatedAtMs }.take(map.size - 350)
+            oldest.forEach { map.remove(it.key) }
         }
     }
 

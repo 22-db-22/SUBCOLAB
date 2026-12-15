@@ -1,7 +1,6 @@
 package com.subcolab.android.ui.screens
 
 import android.content.Intent
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -9,8 +8,10 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -83,6 +84,11 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Podcasts
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -127,7 +133,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -135,9 +140,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -169,6 +173,7 @@ import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MediaClipDraftState
 import com.subcolab.android.model.MusicPlaybackState
+import com.subcolab.android.model.PodcastResumeState
 import com.subcolab.android.model.QueuePaginationHelpers
 import com.subcolab.android.model.SavePackStatus
 import com.subcolab.android.model.SavedPack
@@ -182,9 +187,11 @@ import com.subcolab.android.ui.components.ClipSectionSelector
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.UrlUnwrapper
+import com.subcolab.android.util.rememberCachedImageBitmap
 import com.subcolab.android.vault.VaultHideOutcome
 import com.subcolab.android.vault.VaultPinCrypto
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -235,10 +242,15 @@ fun HomeScreen(
     onCancelQueuedOffer: (queueId: String) -> Unit = {},
     onTranslateTabVisible: () -> Unit = {},
     audioTracks: List<AudioTrackItem> = emptyList(),
+    recentAudioTracks: List<AudioTrackItem> = emptyList(),
+    podcastResumeStates: Map<String, PodcastResumeState> = emptyMap(),
+    podcastPositionsMs: Map<String, Long> = emptyMap(),
     musicState: MusicPlaybackState = MusicPlaybackState(),
+    liveMusicPositionMsFlow: StateFlow<Long>? = null,
     trackLyricsStates: Map<String, TrackLyricsState> = emptyMap(),
     audioScanStatus: AudioScanStatus = AudioScanStatus(),
     openAudioTabSignal: Int = 0,
+    openPodcastsTabSignal: Int = 0,
     onPlayAudioTrack: (AudioTrackItem, List<AudioTrackItem>) -> Unit = { _, _ -> },
     onPlayAllAudioTracks: (List<AudioTrackItem>) -> Unit = {},
     onPlayNextAudio: (AudioTrackItem) -> Unit = {},
@@ -253,6 +265,7 @@ fun HomeScreen(
     onToggleMusicShuffle: () -> Unit = {},
     onCycleMusicRepeat: () -> Unit = {},
     onSetMusicSpeed: (Float) -> Unit = {},
+    onSetPodcastPlaybackSpeed: (Float) -> Unit = {},
     onStopMusic: () -> Unit = {},
     onCreatePlaylist: (String, List<String>) -> AudioPlaylist? = { _, _ -> null },
     onRenamePlaylist: (String, String) -> Boolean = { _, _ -> false },
@@ -278,6 +291,9 @@ fun HomeScreen(
     onImportLocalOrSharedAudioUri: suspend (Uri) -> AudioTrackItem? = { null },
     onMoveTrackToPodcasts: (AudioTrackItem) -> Unit = {},
     onRemoveTrackFromPodcasts: (AudioTrackItem) -> Unit = {},
+    onRemoveTrackFromRecent: (AudioTrackItem) -> Unit = {},
+    onMarkPodcastAsPlayed: (AudioTrackItem) -> Unit = {},
+    onResetPodcastProgress: (AudioTrackItem) -> Unit = {},
     onHideAudioTrack: (AudioTrackItem) -> Unit = {},
     onEditAudioTrackMetadata: (track: AudioTrackItem, title: String, artist: String?, album: String?, year: String?, renameFile: Boolean) -> Boolean = { _, _, _, _, _, _ -> false },
     customModels: List<ColabModelRecipe> = emptyList(),
@@ -331,12 +347,16 @@ fun HomeScreen(
         else visible.sortedByDescending { it.effectiveId == hl }
     }
 
+    val musicTrackCount = remember(audioTracks) { audioTracks.count { !it.isPodcast } }
+    val podcastTrackCount = remember(audioTracks) { audioTracks.count { it.isPodcast } }
+
     val hasCancelledTab = cancelledOrErrorPacks.isNotEmpty()
-    val pageCount = if (hasCancelledTab) 4 else 3
+    val pageCount = if (hasCancelledTab) 5 else 4
     val cancelledTabIdx = if (hasCancelledTab) 0 else -1
     val generalTabIdx = if (hasCancelledTab) 1 else 0
     val videosTabIdx = if (hasCancelledTab) 2 else 1
-    val audioTabIdx = if (hasCancelledTab) 3 else 2
+    val podcastsTabIdx = if (hasCancelledTab) 3 else 2
+    val audioTabIdx = if (hasCancelledTab) 4 else 3
 
     val pagerState = rememberPagerState(initialPage = generalTabIdx, pageCount = { pageCount })
     var prevHasCancelledTab by remember { mutableStateOf(hasCancelledTab) }
@@ -344,9 +364,9 @@ fun HomeScreen(
         if (hasCancelledTab != prevHasCancelledTab) {
             val cur = pagerState.currentPage
             val target = if (hasCancelledTab) {
-                (cur + 1).coerceIn(1, 3)
+                (cur + 1).coerceIn(1, 4)
             } else {
-                (cur - 1).coerceIn(0, 2)
+                (cur - 1).coerceIn(0, 3)
             }
             prevHasCancelledTab = hasCancelledTab
             pagerState.scrollToPage(target)
@@ -355,7 +375,7 @@ fun HomeScreen(
 
     var prewarmRequestedForTranslate by remember { mutableStateOf(false) }
     LaunchedEffect(pagerState.currentPage, hasCancelledTab) {
-        onAudioTabSelectedChange(pagerState.currentPage == audioTabIdx)
+        onAudioTabSelectedChange(pagerState.currentPage == audioTabIdx || pagerState.currentPage == podcastsTabIdx)
         if (pagerState.currentPage == generalTabIdx && !prewarmRequestedForTranslate) {
             prewarmRequestedForTranslate = true
             onTranslateTabVisible()
@@ -364,6 +384,11 @@ fun HomeScreen(
     LaunchedEffect(openAudioTabSignal) {
         if (openAudioTabSignal > 0 && pagerState.currentPage != audioTabIdx) {
             pagerState.animateScrollToPage(audioTabIdx)
+        }
+    }
+    LaunchedEffect(openPodcastsTabSignal) {
+        if (openPodcastsTabSignal > 0 && pagerState.currentPage != podcastsTabIdx) {
+            pagerState.animateScrollToPage(podcastsTabIdx)
         }
     }
     LaunchedEffect(openVideosTabSignal) {
@@ -687,95 +712,60 @@ fun HomeScreen(
                     },
                 )
 
-                val tabIndicatorColor = when (pagerState.currentPage) {
+                val targetIndicatorColor = when (pagerState.currentPage) {
                     cancelledTabIdx -> SubcolabColors.DangerRed
-                    videosTabIdx -> SubcolabColors.GpuCyan
-                    audioTabIdx -> SubcolabColors.SagePrimary
-                    else -> SubcolabColors.SubtitleYellow
+                    videosTabIdx -> SubcolabColors.AccentVideos
+                    podcastsTabIdx -> SubcolabColors.AccentPodcasts
+                    audioTabIdx -> SubcolabColors.AccentAudio
+                    else -> SubcolabColors.AccentGeneral
                 }
+                val tabIndicatorColor by animateColorAsState(
+                    targetValue = targetIndicatorColor,
+                    animationSpec = tween(200),
+                    label = "home_tab_indicator_color",
+                )
                 val tabsContent: @Composable () -> Unit = {
                     if (hasCancelledTab) {
-                        Tab(
+                        HomeTopTabItem(
                             selected = pagerState.currentPage == cancelledTabIdx,
+                            label = "Errors (${cancelledOrErrorPacks.size})",
+                            icon = Icons.Rounded.ErrorOutline,
+                            accentColor = SubcolabColors.DangerRed,
+                            compactVertical = false,
                             onClick = { coroutineScope.launch { pagerState.animateScrollToPage(cancelledTabIdx) } },
-                            text = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(Icons.Default.ErrorOutline, contentDescription = null, modifier = Modifier.size(14.dp))
-                                    Text(
-                                        text = "Canceled / Error (${cancelledOrErrorPacks.size})",
-                                        fontSize = 11.sp,
-                                        fontWeight = if (pagerState.currentPage == cancelledTabIdx) FontWeight.Bold else FontWeight.Medium,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                    )
-                                }
-                            },
-                            selectedContentColor = SubcolabColors.DangerRed,
-                            unselectedContentColor = SubcolabColors.TextSecondary,
                         )
                     }
-                    Tab(
+                    HomeTopTabItem(
                         selected = pagerState.currentPage == generalTabIdx,
+                        label = "General",
+                        icon = Icons.Rounded.AutoAwesome,
+                        accentColor = SubcolabColors.AccentGeneral,
+                        compactVertical = !hasCancelledTab,
                         onClick = { coroutineScope.launch { pagerState.animateScrollToPage(generalTabIdx) } },
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Text(
-                                    text = "General",
-                                    fontWeight = if (pagerState.currentPage == generalTabIdx) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        },
-                        selectedContentColor = SubcolabColors.SubtitleYellow,
-                        unselectedContentColor = SubcolabColors.TextSecondary,
                     )
-                    Tab(
+                    HomeTopTabItem(
                         selected = pagerState.currentPage == videosTabIdx,
+                        label = if (videoPacks.isNotEmpty()) "Videos (${videoPacks.size})" else "Videos",
+                        icon = Icons.Rounded.VideoLibrary,
+                        accentColor = SubcolabColors.AccentVideos,
+                        compactVertical = !hasCancelledTab,
                         onClick = { coroutineScope.launch { pagerState.animateScrollToPage(videosTabIdx) } },
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Icon(Icons.Default.VideoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Text(
-                                    text = if (videoPacks.isNotEmpty()) "Videos (${videoPacks.size})" else "Videos",
-                                    fontWeight = if (pagerState.currentPage == videosTabIdx) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        },
-                        selectedContentColor = SubcolabColors.GpuCyan,
-                        unselectedContentColor = SubcolabColors.TextSecondary,
                     )
-                    Tab(
+                    HomeTopTabItem(
+                        selected = pagerState.currentPage == podcastsTabIdx,
+                        label = if (podcastTrackCount > 0) "Podcasts ($podcastTrackCount)" else "Podcasts",
+                        icon = Icons.Rounded.Podcasts,
+                        accentColor = SubcolabColors.AccentPodcasts,
+                        compactVertical = !hasCancelledTab,
+                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(podcastsTabIdx) } },
+                    )
+                    HomeTopTabItem(
                         selected = pagerState.currentPage == audioTabIdx,
+                        label = if (musicTrackCount > 0) "Audio ($musicTrackCount)" else "Audio",
+                        icon = Icons.Rounded.MusicNote,
+                        accentColor = SubcolabColors.AccentAudio,
+                        compactVertical = !hasCancelledTab,
                         onClick = { coroutineScope.launch { pagerState.animateScrollToPage(audioTabIdx) } },
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Icon(Icons.Default.MusicNote, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Text(
-                                    text = if (audioTracks.isNotEmpty()) "Audio (${audioTracks.size})" else "Audio",
-                                    fontWeight = if (pagerState.currentPage == audioTabIdx) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        },
-                        selectedContentColor = SubcolabColors.SagePrimary,
-                        unselectedContentColor = SubcolabColors.TextSecondary,
                     )
                 }
 
@@ -827,6 +817,7 @@ fun HomeScreen(
             if (musicState.isActiveSession) {
                 MusicMiniPlayerBar(
                     musicState = musicState,
+                    livePositionMsFlow = liveMusicPositionMsFlow,
                     onTogglePlayPause = onToggleMusicPlayPause,
                     onNext = onNextMusic,
                     onStop = onStopMusic,
@@ -1035,8 +1026,52 @@ fun HomeScreen(
                     onCancelJob = onCancelJob,
                 )
 
+                podcastsTabIdx -> PodcastsTabContent(
+                    audioTracks = audioTracks,
+                    podcastResumeStates = podcastResumeStates,
+                    podcastPositionsMs = podcastPositionsMs,
+                    podcastPlaybackSpeed = libraryPrefs.podcastPlaybackSpeed,
+                    musicState = musicState,
+                    livePositionMsFlow = liveMusicPositionMsFlow,
+                    trackLyricsStates = trackLyricsStates,
+                    audioScanStatus = audioScanStatus,
+                    isDownloadJobRunning = isRunning,
+                    activeRunningPackId = jobState.activePackId?.takeIf { isRunning },
+                    onPlayTrack = onPlayAudioTrack,
+                    onTogglePlayPause = onToggleMusicPlayPause,
+                    onPlayNext = onPlayNextAudio,
+                    onAddToQueue = onAddAudioToQueue,
+                    onDownloadVideoForPack = onDownloadVideoForAudioTrack,
+                    onEditTrackMetadata = onEditAudioTrackMetadata,
+                    onDeleteTrack = onDeleteAudioTrack,
+                    onResolveLyricsQuery = onResolveLyricsQuery,
+                    onLoadTrackLyricsState = onLoadTrackLyricsState,
+                    onSearchLyricsOnline = onSearchLyricsOnline,
+                    onSetActiveLyricsVariant = onSetActiveLyricsVariant,
+                    onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+                    onStopWhisperLyrics = onStopWhisperLyrics,
+                    onDeleteTrackLyrics = onDeleteTrackLyrics,
+                    onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
+                    onRemoveFromPodcasts = onRemoveTrackFromPodcasts,
+                    onHideTrack = onHideAudioTrack,
+                    onMarkAsPlayed = onMarkPodcastAsPlayed,
+                    onResetProgress = onResetPodcastProgress,
+                    onSetPodcastSpeed = onSetPodcastPlaybackSpeed,
+                    onOpenNowPlayingSheet = { tabIdx ->
+                        nowPlayingInitialTab = tabIdx
+                        coroutineScope.launch {
+                            sheetReveal.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 360f))
+                        }
+                    },
+                    onBrowseAudioTab = {
+                        coroutineScope.launch { pagerState.animateScrollToPage(audioTabIdx) }
+                    },
+                    onRescanAudio = onRescanAudioLibrary,
+                )
+
                 else -> AudioPlayerTabContent(
                     audioTracks = audioTracks,
+                    recentTracks = recentAudioTracks,
                     playlists = jobState.playlists,
                     musicState = musicState,
                     trackLyricsStates = trackLyricsStates,
@@ -1066,6 +1101,7 @@ fun HomeScreen(
                     onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
                     onMoveToPodcasts = onMoveTrackToPodcasts,
                     onRemoveFromPodcasts = onRemoveTrackFromPodcasts,
+                    onRemoveFromRecent = onRemoveTrackFromRecent,
                     onHideTrack = onHideAudioTrack,
                     onToggleShuffleAndPlayAll = { tracks ->
                         if (!musicState.isShuffle) onToggleMusicShuffle()
@@ -1099,6 +1135,7 @@ fun HomeScreen(
             ) {
                 NowPlayingSheetDialog(
                     musicState = musicState,
+                    livePositionMsFlow = liveMusicPositionMsFlow,
                     trackLyricsStates = trackLyricsStates,
                     initialTab = nowPlayingInitialTab,
                     sheetRevealFraction = sheetReveal.value,
@@ -3391,18 +3428,7 @@ private fun VideosTabContent(
                     }
                 }
 
-                val thumbBitmap by produceState<ImageBitmap?>(
-                    initialValue = null,
-                    key1 = pack.thumbnailPath,
-                    key2 = pack.effectiveId,
-                ) {
-                    val path = pack.thumbnailPath
-                    value = if (!path.isNullOrBlank()) {
-                        withContext(Dispatchers.IO) {
-                            runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
-                        }
-                    } else null
-                }
+                val thumbBitmap = rememberCachedImageBitmap(pack.thumbnailPath, maxSizePx = 280)
 
                 Card(
                     modifier = Modifier
@@ -4920,3 +4946,98 @@ private fun HomePreFilterToggleRow(
         )
     }
 }
+
+@Composable
+private fun HomeTopTabItem(
+    selected: Boolean,
+    label: String,
+    icon: ImageVector,
+    accentColor: Color,
+    compactVertical: Boolean,
+    onClick: () -> Unit,
+) {
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) accentColor else SubcolabColors.TextSecondary,
+        animationSpec = tween(200),
+        label = "home_tab_content_color",
+    )
+    val pillBackground by animateColorAsState(
+        targetValue = if (selected) accentColor.copy(alpha = 0.16f) else Color.Transparent,
+        animationSpec = tween(200),
+        label = "home_tab_pill_bg",
+    )
+    val pillBorder by animateColorAsState(
+        targetValue = if (selected) accentColor.copy(alpha = 0.40f) else Color.Transparent,
+        animationSpec = tween(200),
+        label = "home_tab_pill_border",
+    )
+
+    Tab(
+        selected = selected,
+        onClick = onClick,
+        selectedContentColor = accentColor,
+        unselectedContentColor = SubcolabColors.TextSecondary,
+    ) {
+        if (compactVertical) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 3.dp, vertical = 5.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(pillBackground)
+                    .padding(horizontal = 4.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = label,
+                        tint = contentColor,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    Text(
+                        text = label,
+                        fontSize = 10.5.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        color = contentColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        } else {
+            Surface(
+                color = pillBackground,
+                shape = RoundedCornerShape(10.dp),
+                border = if (selected) BorderStroke(1.dp, pillBorder) else null,
+                modifier = Modifier.padding(horizontal = 3.dp, vertical = 6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = label,
+                        tint = contentColor,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    Text(
+                        text = label,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        color = contentColor,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+    }
+}
+

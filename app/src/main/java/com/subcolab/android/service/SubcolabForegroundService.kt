@@ -9,7 +9,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -25,16 +24,19 @@ import com.subcolab.android.R
 import com.subcolab.android.SubcolabApp
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.util.AppLogger
+import com.subcolab.android.util.ImageBitmapCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
 
 class ReadyDismissReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
@@ -146,6 +148,7 @@ class SubcolabForegroundService : Service() {
     private var overlayDismissedForBg = false
     private var lastRearmSeq = 0L
     private var lastMusicNotifSignature: String? = null
+    private var musicNotifJob: Job? = null
     private var cachedArtPath: String? = null
     private var cachedArtBitmap: Bitmap? = null
     private var mediaSessionCompat: MediaSessionCompat? = null
@@ -289,27 +292,26 @@ class SubcolabForegroundService : Service() {
             },
         )
 
-        // Observe foreground/Audio-tab state + playback state to drive FloatingMusicOverlay cleanly:
-        // Closing with (X) keeps it dismissed in background (even across track changes or share sheets),
-        // and returning to the Audio tab / re-initiating playback re-arms it for the next Home press.
+        // Observe foreground/Audio-tab state + playback activity to drive FloatingMusicOverlay cleanly
+        // without collecting full position ticks when in-app, disabled, or dismissed.
+        @OptIn(ExperimentalCoroutinesApi::class)
         serviceScope.launch {
-            val musicAndFloatingPrefs = combine(
-                app.musicController.state,
-                app.settingsRepository.settings
-                    .map { it.floatingBarOpacity to it.floatingMusicBarEnabled }
-                    .distinctUntilChanged(),
-            ) { musicState, (opacity, barEnabled) ->
-                Triple(musicState, opacity, barEnabled)
-            }
+            val musicActivePairFlow = app.musicController.state
+                .map { it.isActiveSession to it.isPlaying }
+                .distinctUntilChanged()
+            val floatingPrefsFlow = app.settingsRepository.settings
+                .map { it.floatingBarOpacity to it.floatingMusicBarEnabled }
+                .distinctUntilChanged()
+
             combine(
                 SubcolabApp.isAppInForegroundFlow,
                 SubcolabApp.isMainActivityForegroundFlow,
                 SubcolabApp.isAudioTabSelectedFlow,
                 SubcolabApp.floatingBarRearmSeq,
-                musicAndFloatingPrefs,
-            ) { inFg, mainInFg, audioTabSelected, rearmSeq, (musicState, opacity, barEnabled) ->
-                OverlayUiTrigger(inFg, mainInFg, audioTabSelected, rearmSeq, musicState, opacity, barEnabled)
-            }.collect { (inFg, mainInFg, audioTabSelected, rearmSeq, musicState, opacity, barEnabled) ->
+                combine(floatingPrefsFlow, musicActivePairFlow) { prefs, activePair -> prefs to activePair },
+            ) { inFg, mainInFg, audioTabSelected, rearmSeq, (prefs, activePair) ->
+                val (opacity, barEnabled) = prefs
+                val (isActive, isPlaying) = activePair
                 floatingMusicOverlay.updateOpacity(opacity)
                 if (mainInFg && audioTabSelected) {
                     overlayDismissedForBg = false
@@ -318,36 +320,34 @@ class SubcolabForegroundService : Service() {
                     lastRearmSeq = rearmSeq
                     overlayDismissedForBg = false
                 }
-                if (!musicState.isActiveSession) {
+                if (!isActive) {
                     overlayDismissedForBg = false
                 }
-
-                if (inFg || !barEnabled) {
-                    if (floatingMusicOverlay.isShowing) {
-                        floatingMusicOverlay.dismiss()
-                    }
-                } else if (
+                !inFg &&
+                    barEnabled &&
                     !overlayDismissedForBg &&
-                    Settings.canDrawOverlays(this@SubcolabForegroundService) &&
-                    (musicState.isPlaying || (floatingMusicOverlay.isShowing && musicState.isActiveSession))
-                ) {
-                    floatingMusicOverlay.showOrUpdate(musicState)
-                } else if (floatingMusicOverlay.isShowing) {
-                    floatingMusicOverlay.dismiss()
-                }
+                    isActive &&
+                    (isPlaying || floatingMusicOverlay.isShowing)
             }
+                .distinctUntilChanged()
+                .flatMapLatest { shouldShow ->
+                    if (shouldShow) {
+                        app.musicController.state
+                    } else {
+                        flowOf(null)
+                    }
+                }
+                .collect { musicState ->
+                    if (musicState == null || !Settings.canDrawOverlays(this@SubcolabForegroundService)) {
+                        if (floatingMusicOverlay.isShowing) {
+                            floatingMusicOverlay.dismiss()
+                        }
+                    } else {
+                        floatingMusicOverlay.showOrUpdate(musicState)
+                    }
+                }
         }
     }
-
-    private data class OverlayUiTrigger(
-        val inFg: Boolean,
-        val mainInFg: Boolean,
-        val audioTabSelected: Boolean,
-        val rearmSeq: Long,
-        val musicState: MusicPlaybackState,
-        val opacity: Float,
-        val floatingBarEnabled: Boolean,
-    )
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as SubcolabApp
@@ -407,6 +407,8 @@ class SubcolabForegroundService : Service() {
 
     private fun handleMusicStateUpdate(app: SubcolabApp, musicState: MusicPlaybackState) {
         if (!musicState.isActiveSession) {
+            musicNotifJob?.cancel()
+            lastMusicNotifSignature = null
             floatingMusicOverlay.dismiss()
             cancelMusicNotification(this)
             stopServiceIfIdle(app)
@@ -414,12 +416,21 @@ class SubcolabForegroundService : Service() {
         }
 
         val track = musicState.currentTrack
-        val sig = "${track?.id}|${track?.title}|${musicState.isPlaying}|${musicState.isShuffle}|${musicState.queue.size}|${musicState.currentIndex}"
-        val artPath = track?.coverArtPath
+        val downloadBusy = app.coordinator.hasActiveJob() || app.coordinator.hasQueuedJobs()
+        val sig = "${track?.id}|${track?.title}|${track?.artist}|${track?.coverArtPath}|" +
+            "${musicState.isPlaying}|${musicState.isPaused}|${musicState.isShuffle}|${musicState.repeatMode}|" +
+            "${musicState.queue.size}|${musicState.currentIndex}|$downloadBusy"
 
-        serviceScope.launch {
+        if (sig == lastMusicNotifSignature) {
+            updateMediaSessionPlaybackStateOnly(musicState)
+            return
+        }
+        lastMusicNotifSignature = sig
+
+        val artPath = track?.coverArtPath
+        musicNotifJob?.cancel()
+        musicNotifJob = serviceScope.launch {
             val artBmp = resolveArtBitmap(artPath)
-            val downloadBusy = app.coordinator.hasActiveJob() || app.coordinator.hasQueuedJobs()
             val notif = buildMusicNotification(musicState, artBmp)
 
             if (musicState.isPlaying && !downloadBusy) {
@@ -428,11 +439,8 @@ class SubcolabForegroundService : Service() {
                 if (!downloadBusy && !musicState.isPlaying) {
                     stopForeground(STOP_FOREGROUND_DETACH)
                 }
-                if (sig != lastMusicNotifSignature) {
-                    notificationManager.notify(NOTIFICATION_MUSIC_ID, notif)
-                }
+                notificationManager.notify(NOTIFICATION_MUSIC_ID, notif)
             }
-            lastMusicNotifSignature = sig
         }
     }
 
@@ -442,25 +450,10 @@ class SubcolabForegroundService : Service() {
             cachedArtBitmap = null
             return null
         }
-        if (artPath == cachedArtPath && cachedArtBitmap != null) {
+        if (artPath == cachedArtPath && cachedArtBitmap?.isRecycled == false) {
             return cachedArtBitmap
         }
-        val decoded = withContext(Dispatchers.IO) {
-            runCatching {
-                val file = File(artPath)
-                if (!file.exists()) return@runCatching null
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(file.absolutePath, bounds)
-                var sample = 1
-                while (bounds.outWidth / sample > 256 || bounds.outHeight / sample > 256) {
-                    sample *= 2
-                }
-                BitmapFactory.decodeFile(
-                    file.absolutePath,
-                    BitmapFactory.Options().apply { inSampleSize = sample },
-                )
-            }.getOrNull()
-        }
+        val decoded = ImageBitmapCache.loadBitmap(artPath, maxSizePx = 256)
         cachedArtPath = artPath
         cachedArtBitmap = decoded
         return decoded
@@ -543,12 +536,7 @@ class SubcolabForegroundService : Service() {
         return builder.build()
     }
 
-    private fun updateMediaSessionState(
-        state: MusicPlaybackState,
-        artBitmap: Bitmap?,
-        title: String,
-        subtitle: String,
-    ) {
+    private fun updateMediaSessionPlaybackStateOnly(state: MusicPlaybackState) {
         val session = mediaSessionCompat ?: return
         runCatching {
             val pbState = when {
@@ -569,17 +557,29 @@ class SubcolabForegroundService : Service() {
                     .setState(pbState, state.positionMs.coerceAtLeast(0L), state.playbackSpeed)
                     .build(),
             )
+            session.isActive = state.isActiveSession
+        }
+    }
+
+    private fun updateMediaSessionState(
+        state: MusicPlaybackState,
+        artBitmap: Bitmap?,
+        title: String,
+        subtitle: String,
+    ) {
+        val session = mediaSessionCompat ?: return
+        updateMediaSessionPlaybackStateOnly(state)
+        runCatching {
             val dur = state.durationMs.coerceAtLeast(state.currentTrack?.durationMs ?: 0L).coerceAtLeast(0L)
             val metaBuilder = MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
                 .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, subtitle)
                 .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, state.currentTrack?.album ?: "SUBCOLAB")
                 .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, dur)
-            if (artBitmap != null) {
+            if (artBitmap != null && !artBitmap.isRecycled) {
                 metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artBitmap)
             }
             session.setMetadata(metaBuilder.build())
-            session.isActive = state.isActiveSession
         }
     }
 
@@ -624,9 +624,16 @@ class SubcolabForegroundService : Service() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val app = application as? SubcolabApp
+        app?.musicController?.flushPodcastCheckpoint(flushDisk = true)
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         AppLogger.i(TAG, "onDestroy")
         val app = application as SubcolabApp
+        app.musicController.flushPodcastCheckpoint(flushDisk = true)
         app.coordinator.detachServiceCallbacks()
         app.musicController.clearServiceCallbacks()
         floatingMusicOverlay.dismiss()

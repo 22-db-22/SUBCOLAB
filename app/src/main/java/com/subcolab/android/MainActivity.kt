@@ -85,8 +85,8 @@ import com.subcolab.android.ui.screens.SettingsScreen
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.ui.theme.SubcolabTheme
 import com.subcolab.android.ui.theme.isSubcolabDarkTheme
-
 import com.subcolab.android.vault.VaultOriginalDeleteResult
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 class MainActivity : ComponentActivity() {
 
@@ -334,8 +334,15 @@ class MainActivity : ComponentActivity() {
                         val playerJobState by viewModel.playerState.collectAsState()
                         val liveSrtRevision by viewModel.liveSrtRevision.collectAsState()
                         val playerSrtRevision by viewModel.playerSrtRevision.collectAsState()
-                        val musicState by viewModel.musicState.collectAsState()
+                        val musicState by remember(viewModel) {
+                            viewModel.musicState.distinctUntilChanged { old, new ->
+                                old.copy(positionMs = 0L) == new.copy(positionMs = 0L)
+                            }
+                        }.collectAsState(initial = viewModel.musicState.value)
                         val audioTracks by viewModel.audioTracks.collectAsState()
+                        val recentAudioTracks by viewModel.recentAudioTracks.collectAsState()
+                        val podcastResumeStates by viewModel.podcastResumeStates.collectAsState()
+                        val podcastPositionsMs by viewModel.podcastPositionsMs.collectAsState()
                         val audioScanStatus by viewModel.audioScanStatus.collectAsState()
                         val trackLyricsStates by viewModel.trackLyricsStates.collectAsState()
                         val libraryPrefs by viewModel.libraryPrefs.collectAsState()
@@ -522,7 +529,11 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onTranslateTabVisible = {},
                                     audioTracks = audioTracks,
+                                    recentAudioTracks = recentAudioTracks,
+                                    podcastResumeStates = podcastResumeStates,
+                                    podcastPositionsMs = podcastPositionsMs,
                                     musicState = musicState,
+                                    liveMusicPositionMsFlow = viewModel.musicPositionMs,
                                     trackLyricsStates = trackLyricsStates,
                                     audioScanStatus = audioScanStatus,
                                     openAudioTabSignal = openAudioTabSignal,
@@ -546,6 +557,7 @@ class MainActivity : ComponentActivity() {
                                     onToggleMusicShuffle = viewModel::toggleMusicShuffle,
                                     onCycleMusicRepeat = viewModel::cycleMusicRepeat,
                                     onSetMusicSpeed = viewModel::setMusicSpeed,
+                                    onSetPodcastPlaybackSpeed = viewModel::setPodcastPlaybackSpeed,
                                     onStopMusic = viewModel::stopMusic,
                                     onCreatePlaylist = viewModel::createPlaylist,
                                     onRenamePlaylist = viewModel::renamePlaylist,
@@ -574,6 +586,9 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onMoveTrackToPodcasts = viewModel::moveTrackToPodcasts,
                                     onRemoveTrackFromPodcasts = viewModel::removeTrackFromPodcasts,
+                                    onRemoveTrackFromRecent = viewModel::removeTrackFromRecent,
+                                    onMarkPodcastAsPlayed = viewModel::markPodcastAsPlayed,
+                                    onResetPodcastProgress = viewModel::resetPodcastProgress,
                                     onHideAudioTrack = viewModel::hideAudioTrack,
                                     onEditAudioTrackMetadata = viewModel::editAudioTrackMetadata,
                                     customModels = customModels,

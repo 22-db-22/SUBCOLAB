@@ -2,7 +2,6 @@ package com.subcolab.android.service
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.graphics.PorterDuff
 import android.graphics.drawable.GradientDrawable
@@ -21,11 +20,17 @@ import android.widget.SeekBar
 import android.widget.TextView
 import com.subcolab.android.MainActivity
 import com.subcolab.android.R
+import com.subcolab.android.SubcolabApp
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.RepeatMode
 import com.subcolab.android.player.MusicPlaybackController
 import com.subcolab.android.util.AppLogger
-import java.io.File
+import com.subcolab.android.util.ImageBitmapCache
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 /**
@@ -56,6 +61,9 @@ class FloatingMusicOverlay(
     private var repeatBtn: ImageButton? = null
     private var playPauseBtn: ImageButton? = null
 
+    private val overlayScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var artLoadJob: Job? = null
+
     private var currentOpacityFraction: Float = 0.92f
     private var isUserSeeking = false
     private var lastArtPath: String? = null
@@ -82,6 +90,9 @@ class FloatingMusicOverlay(
     }
 
     fun dismiss() {
+        artLoadJob?.cancel()
+        artLoadJob = null
+        SubcolabApp.setFloatingOverlayVisible(false)
         val view = rootView ?: return
         rootView = null
         containerBgDrawable = null
@@ -372,7 +383,9 @@ class FloatingMusicOverlay(
             windowManager.addView(root, params)
             rootView = root
             layoutParams = params
+            SubcolabApp.setFloatingOverlayVisible(true)
         }.onFailure { err ->
+            SubcolabApp.setFloatingOverlayVisible(false)
             AppLogger.w(TAG, "Failed to attach floating music overlay: ${err.message}")
         }
     }
@@ -413,14 +426,34 @@ class FloatingMusicOverlay(
         val artPath = track.coverArtPath
         if (artPath != lastArtPath) {
             lastArtPath = artPath
-            val bmp = if (!artPath.isNullOrBlank() && File(artPath).exists()) {
-                runCatching { BitmapFactory.decodeFile(artPath) }.getOrNull()
-            } else null
-            artView?.let { iv ->
-                if (bmp != null) {
+            artLoadJob?.cancel()
+            val cached = ImageBitmapCache.getCachedBitmap(artPath, maxSizePx = 160)
+            if (cached != null && !cached.isRecycled) {
+                artView?.let { iv ->
                     iv.clearColorFilter()
-                    iv.setImageBitmap(bmp)
-                } else {
+                    iv.setImageBitmap(cached)
+                }
+            } else if (!artPath.isNullOrBlank()) {
+                artView?.let { iv ->
+                    iv.setImageResource(R.drawable.ic_stat_subcolab)
+                    iv.setColorFilter(0xFF38BDF8.toInt(), PorterDuff.Mode.SRC_IN)
+                }
+                artLoadJob = overlayScope.launch {
+                    val bmp = ImageBitmapCache.loadBitmap(artPath, maxSizePx = 160)
+                    if (lastArtPath == artPath && rootView != null) {
+                        artView?.let { iv ->
+                            if (bmp != null && !bmp.isRecycled) {
+                                iv.clearColorFilter()
+                                iv.setImageBitmap(bmp)
+                            } else {
+                                iv.setImageResource(R.drawable.ic_stat_subcolab)
+                                iv.setColorFilter(0xFF38BDF8.toInt(), PorterDuff.Mode.SRC_IN)
+                            }
+                        }
+                    }
+                }
+            } else {
+                artView?.let { iv ->
                     iv.setImageResource(R.drawable.ic_stat_subcolab)
                     iv.setColorFilter(0xFF38BDF8.toInt(), PorterDuff.Mode.SRC_IN)
                 }

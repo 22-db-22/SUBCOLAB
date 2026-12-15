@@ -698,6 +698,7 @@ data class PodcastResumeState(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val updatedAtMs: Long = 0L,
+    val completed: Boolean = false,
 )
 
 @Serializable
@@ -715,6 +716,10 @@ data class LibraryPrefsState(
     val podcastResume: Map<String, PodcastResumeState> = emptyMap(),
     val dismissedBannerIds: Set<String> = emptySet(),
     val metadataOverrides: Map<String, AudioMetadataOverride> = emptyMap(),
+    val recentTracks: Map<String, Long> = emptyMap(),
+    val removedRecentKeys: Set<String> = emptySet(),
+    val podcastPlaybackSpeed: Float = 1.0f,
+    val musicPlaybackSpeed: Float = 1.0f,
 )
 
 data class StructuredVideoCue(
@@ -1063,6 +1068,7 @@ data class AudioTrackItem(
     val isPodcast: Boolean = false,
     val resumePositionMs: Long = 0L,
     val lastPlayedAtMs: Long = 0L,
+    val isPodcastCompleted: Boolean = false,
     val matchKeys: Set<String> = emptySet(),
 ) {
     val hasLyrics: Boolean
@@ -1083,11 +1089,11 @@ data class AudioScanStatus(
 )
 
 enum class AudioBrowseMode(val label: String) {
+    RECENT("Recent"),
     ALL_SONGS("All Songs"),
     FOLDERS("Folders"),
     PLAYLISTS("Playlists"),
     ARTISTS("Artists"),
-    PODCASTS("Podcasts"),
 }
 
 enum class RepeatMode {

@@ -32,6 +32,7 @@ import com.subcolab.android.model.MediaClipSection
 import com.subcolab.android.model.MediaDeleteOutcome
 import com.subcolab.android.model.ModelRole
 import com.subcolab.android.model.MusicPlaybackState
+import com.subcolab.android.model.PodcastResumeState
 import com.subcolab.android.model.ProcessingEngine
 import com.subcolab.android.model.SavedAudioFolder
 import com.subcolab.android.model.SavedPack
@@ -57,6 +58,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
@@ -82,6 +84,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val liveSrtRevision: StateFlow<Long> = coordinator.liveSrtRevision
     val playerSrtRevision: StateFlow<Long> = coordinator.playerSrtRevision
     val musicState: StateFlow<MusicPlaybackState> = musicController.state
+    val musicPositionMs: StateFlow<Long> = musicController.state
+        .map { it.positionMs }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Lazily, musicController.state.value.positionMs)
     val authState: StateFlow<AuthUiState> = authManager.authState
     val settings: StateFlow<AppSettings> = settingsRepo.settings
     val libraryPrefs: StateFlow<LibraryPrefsState> = app.privateStateStore.libraryPrefs
@@ -106,20 +112,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _audioScanStatus = MutableStateFlow(AudioScanStatus())
     val audioScanStatus: StateFlow<AudioScanStatus> = _audioScanStatus.asStateFlow()
 
-    val audioTracks: StateFlow<List<AudioTrackItem>> = combine(
-        coordinator.state.map { it.savedPacks }.distinctUntilChanged(),
+    private val rawAudioTracks: StateFlow<List<AudioTrackItem>> = combine(
+        coordinator.state
+            .map { state ->
+                state.savedPacks.filter { !it.isHiddenInVault && !it.isCancelled && !it.isError && it.hasAudioTrack }
+            }
+            .distinctUntilChanged(),
         settingsRepo.settings.map { it.customAudioFolders }.distinctUntilChanged(),
-        app.privateStateStore.libraryPrefs,
         audioRescanSignal,
-    ) { packs, folders, prefs, _ ->
-        Triple(packs, folders, prefs)
-    }.mapLatest { (packs, folders, prefs) ->
+    ) { packs, folders, _ ->
+        packs to folders
+    }.mapLatest { (packs, folders) ->
         _audioScanStatus.value = AudioScanStatus(
             isScanning = true,
             message = "Scanning audio folders...",
             trackCount = _audioScanStatus.value.trackCount,
         )
-        val tracks = AudioLibraryScanner.buildUnifiedAudioLibrary(app, packs, folders, prefs)
+        val tracks = AudioLibraryScanner.scanRawAudioLibrary(app, packs, folders)
         _audioScanStatus.value = AudioScanStatus(
             isScanning = false,
             message = "Scanned ${tracks.size} audio track${if (tracks.size == 1) "" else "s"}",
@@ -127,6 +136,90 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         tracks
     }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    private val structuralLibraryPrefs = app.privateStateStore.libraryPrefs
+        .map { Triple(it.podcastKeys, it.hiddenAudioKeys, it.metadataOverrides) }
+        .distinctUntilChanged()
+
+    val audioTracks: StateFlow<List<AudioTrackItem>> = combine(
+        rawAudioTracks,
+        structuralLibraryPrefs,
+    ) { rawTracks, (podcastKeys, hiddenKeys, metadataOverrides) ->
+        AudioLibraryScanner.applyLibraryPrefsAndFilter(
+            tracks = rawTracks,
+            libraryPrefs = LibraryPrefsState(
+                podcastKeys = podcastKeys,
+                hiddenAudioKeys = hiddenKeys,
+                metadataOverrides = metadataOverrides,
+            ),
+        )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    val podcastResumeStates: StateFlow<Map<String, PodcastResumeState>> = combine(
+        audioTracks,
+        app.privateStateStore.libraryPrefs.map { it.podcastResume }.distinctUntilChanged(),
+    ) { tracks, resumeMap ->
+        if (resumeMap.isEmpty()) return@combine emptyMap()
+        val out = LinkedHashMap<String, PodcastResumeState>()
+        for (track in tracks) {
+            if (!track.isPodcast) continue
+            val keys = track.matchKeys.ifEmpty { AppPrivateStateStore.buildTrackMatchKeys(track) }
+            val state = keys.firstNotNullOfOrNull { resumeMap[it] } ?: continue
+            out[track.id] = state
+        }
+        out
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyMap())
+
+    val podcastPositionsMs: StateFlow<Map<String, Long>> = combine(
+        audioTracks,
+        podcastResumeStates,
+    ) { tracks, resumeStates ->
+        if (resumeStates.isEmpty()) return@combine emptyMap()
+        val out = LinkedHashMap<String, Long>(resumeStates.size)
+        for (track in tracks) {
+            if (!track.isPodcast) continue
+            val resume = resumeStates[track.id] ?: continue
+            if (resume.completed) {
+                out[track.id] = 0L
+            } else {
+                val effectiveDur = maxOf(track.durationMs, resume.durationMs)
+                val validPos = AppPrivateStateStore.resolveValidResumePositionMs(resume.positionMs, effectiveDur)
+                if (validPos > 0L) {
+                    out[track.id] = validPos
+                }
+            }
+        }
+        out
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyMap())
+
+    val recentAudioTracks: StateFlow<List<AudioTrackItem>> = combine(
+        audioTracks,
+        app.privateStateStore.libraryPrefs
+            .map { it.recentTracks to it.removedRecentKeys }
+            .distinctUntilChanged(),
+    ) { tracks, (recentMap, removedKeys) ->
+        if (recentMap.isEmpty()) return@combine emptyList()
+        tracks.mapNotNull { track ->
+            if (track.isPodcast) return@mapNotNull null
+            val keys = track.matchKeys.ifEmpty { AppPrivateStateStore.buildTrackMatchKeys(track) }
+            if (keys.any { it in removedKeys }) return@mapNotNull null
+            val playedAt = keys.mapNotNull { recentMap[it] }.maxOrNull() ?: 0L
+            if (playedAt <= 0L) return@mapNotNull null
+            track.copy(lastPlayedAtMs = playedAt)
+        }.sortedWith(
+            compareByDescending<AudioTrackItem> { it.lastPlayedAtMs }
+                .thenByDescending { it.createdAtMs }
+                .thenBy { it.title.lowercase() },
+        )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     private val initialUrl = if (coordinator.state.value.mode == WorkflowMode.LOCAL_VIDEO_SUBTITLES) {
         ""
@@ -589,6 +682,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         musicController.setPlaybackSpeed(speed)
     }
 
+    fun setPodcastPlaybackSpeed(speed: Float) {
+        musicController.setPodcastPlaybackSpeed(speed)
+    }
+
     fun stopMusic() {
         musicController.stopAndClear()
     }
@@ -630,18 +727,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun moveTrackToPodcasts(track: AudioTrackItem) {
         app.privateStateStore.setTrackPodcast(track, true)
-        rescanAudioLibrary()
     }
 
     fun removeTrackFromPodcasts(track: AudioTrackItem) {
         app.privateStateStore.setTrackPodcast(track, false)
-        rescanAudioLibrary()
+    }
+
+    fun removeTrackFromRecent(track: AudioTrackItem) {
+        app.privateStateStore.removeTrackFromRecent(track)
+    }
+
+    fun markPodcastAsPlayed(track: AudioTrackItem) {
+        val keys = track.matchKeys.ifEmpty { AppPrivateStateStore.buildTrackMatchKeys(track) }
+        val activeState = musicController.state.value
+        val cur = activeState.currentTrack
+        val isActiveTrack = cur != null && (cur.id == track.id || cur.uriString == track.uriString)
+        val dur = if (isActiveTrack) maxOf(activeState.durationMs, track.durationMs) else track.durationMs
+        app.privateStateStore.markPodcastCompleted(keys, dur)
+        if (isActiveTrack && !activeState.isPlaying) {
+            musicController.seekTo(0L)
+        }
+    }
+
+    fun resetPodcastProgress(track: AudioTrackItem) {
+        val keys = track.matchKeys.ifEmpty { AppPrivateStateStore.buildTrackMatchKeys(track) }
+        app.privateStateStore.resetPodcastProgress(keys)
+        val activeState = musicController.state.value
+        val cur = activeState.currentTrack
+        if (cur != null && (cur.id == track.id || cur.uriString == track.uriString)) {
+            musicController.seekTo(0L)
+        }
     }
 
     fun hideAudioTrack(track: AudioTrackItem) {
         app.privateStateStore.hideAudioTrack(track)
         musicController.removeHiddenTrackMatching(AppPrivateStateStore.buildTrackMatchKeys(track))
-        rescanAudioLibrary()
     }
 
     fun dismissBannerEvent(eventId: String?) {
@@ -1073,11 +1193,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun restoreHiddenAudioTracks(): Int {
-        val cleared = app.privateStateStore.unhideAllAudioTracks()
-        if (cleared > 0) {
-            rescanAudioLibrary()
-        }
-        return cleared
+        return app.privateStateStore.unhideAllAudioTracks()
     }
 
     fun restoreQuickTipsAndBanners() {
