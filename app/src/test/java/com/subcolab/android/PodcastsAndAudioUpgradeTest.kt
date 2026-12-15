@@ -177,7 +177,9 @@ class PodcastsAndAudioUpgradeTest {
         assertEquals(28 * 1024 * 1024, ImageBitmapCache.computeBoundedCacheSizeBytes(512L * 1024 * 1024))
 
         assertEquals(1, ImageBitmapCache.calculateInSampleSize(240, 240, 240))
-        assertEquals(4, ImageBitmapCache.calculateInSampleSize(2000, 2000, 200))
+        assertEquals(4, ImageBitmapCache.calculateInSampleSize(1000, 1000, 200))
+        assertEquals(8, ImageBitmapCache.calculateInSampleSize(2000, 2000, 200))
+        assertEquals(8, ImageBitmapCache.calculateInSampleSize(3000, 1000, 200))
         assertEquals(1, ImageBitmapCache.calculateInSampleSize(0, 0, 200))
     }
 }
