@@ -113,10 +113,8 @@ import com.subcolab.android.player.ScrubPreviewMath
 import com.subcolab.android.player.VideoFramePreviewExtractor
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.rememberCachedImageBitmap
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt

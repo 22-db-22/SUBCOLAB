@@ -147,7 +147,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) { rawTracks, (podcastKeys, hiddenKeys, metadataOverrides) ->
         AudioLibraryScanner.applyLibraryPrefsAndFilter(
             tracks = rawTracks,
-            libraryPrefs = LibraryPrefsState(
+            prefs = LibraryPrefsState(
                 podcastKeys = podcastKeys,
                 hiddenAudioKeys = hiddenKeys,
                 metadataOverrides = metadataOverrides,
