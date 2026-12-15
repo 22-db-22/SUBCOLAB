@@ -222,6 +222,63 @@ object MediaStoreSaver {
         }
     }
 
+    /**
+     * Saves a plain text diagnostic log file directly into the user's public `Downloads/` folder
+     * via `MediaStore.Downloads` on Android 10+ (API 29+) with zero storage permission prompts.
+     * On older Android versions returns null if legacy public Download directory isn't writable so
+     * callers can seamlessly trigger a SAF `ACTION_CREATE_DOCUMENT` save dialog.
+     */
+    fun savePublicDownloadTextFile(
+        context: Context,
+        fileName: String,
+        content: String,
+        mimeType: String = "text/plain",
+    ): SavedMediaResult? {
+        if (content.isBlank()) return null
+        val cleanName = fileName.trim().ifBlank { "subcolab_logs.txt" }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val resolver = context.contentResolver
+                val relPath = Environment.DIRECTORY_DOWNLOADS
+                val finalName = findAvailableMediaStoreFileName(
+                    resolver = resolver,
+                    collectionUri = MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    relPath = relPath,
+                    targetFileName = cleanName,
+                )
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, finalName)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                    put(MediaStore.Downloads.RELATIVE_PATH, relPath)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        out.write(content.toByteArray(Charsets.UTF_8))
+                    } ?: throw IllegalStateException("Failed to open Downloads output stream for $finalName")
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, doneValues, null, null)
+                    SavedMediaResult("Downloads/$finalName", uri.toString())
+                } catch (t: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw t
+                }
+            }.getOrNull()
+        } else {
+            runCatching {
+                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (!downloadsDir.exists()) downloadsDir.mkdirs()
+                val out = resolveUniqueLegacyFile(downloadsDir, cleanName)
+                out.writeText(content, Charsets.UTF_8)
+                MediaScannerConnection.scanFile(context, arrayOf(out.absolutePath), arrayOf(mimeType), null)
+                SavedMediaResult("Downloads/${out.name}", Uri.fromFile(out).toString())
+            }.getOrNull()
+        }
+    }
+
     fun saveBinaryFile(
         context: Context,
         sourceFile: File,

@@ -189,18 +189,28 @@ class HiddenVaultManager(
         }
 
         // Also archive external EN/ORIG subtitle URIs if present and distinct
-        if ("en" !in vaultSubMap && !pack.enSrtUriString.isNullOrBlank()) {
-            runCatching {
-                val destEn = File(itemDir, "sub_en.srt")
-                copyUriToTargetVerified(Uri.parse(pack.enSrtUriString), destEn)
-                vaultSubMap["en"] = destEn.absolutePath
+        if ("en" !in vaultSubMap) {
+            val enSourceUri = pack.enAssUriString?.takeIf { it.isNotBlank() }
+                ?: pack.enSrtUriString?.takeIf { it.isNotBlank() }
+            val enDestExt = if (!pack.enAssUriString.isNullOrBlank()) "ass" else "srt"
+            if (enSourceUri != null) {
+                runCatching {
+                    val destEn = File(itemDir, "sub_en.$enDestExt")
+                    copyUriToTargetVerified(Uri.parse(enSourceUri), destEn)
+                    vaultSubMap["en"] = destEn.absolutePath
+                }
             }
         }
-        if ("orig" !in vaultSubMap && !pack.origSrtUriString.isNullOrBlank()) {
-            runCatching {
-                val destOrig = File(itemDir, "sub_orig.srt")
-                copyUriToTargetVerified(Uri.parse(pack.origSrtUriString), destOrig)
-                vaultSubMap["orig"] = destOrig.absolutePath
+        if ("orig" !in vaultSubMap) {
+            val origSourceUri = pack.origAssUriString?.takeIf { it.isNotBlank() }
+                ?: pack.origSrtUriString?.takeIf { it.isNotBlank() }
+            val origDestExt = if (!pack.origAssUriString.isNullOrBlank()) "ass" else "srt"
+            if (origSourceUri != null) {
+                runCatching {
+                    val destOrig = File(itemDir, "sub_orig.$origDestExt")
+                    copyUriToTargetVerified(Uri.parse(origSourceUri), destOrig)
+                    vaultSubMap["orig"] = destOrig.absolutePath
+                }
             }
         }
 
@@ -232,8 +242,8 @@ class HiddenVaultManager(
             if (VaultPathSecurity.isSubtitleFileName(entryName)) {
                 extraPublicFolderSubUris.add(entryUri.toString())
                 val lowerName = entryName.lowercase()
-                val alreadyArchived = (lowerName.endsWith(".en.srt") && "en" in vaultSubMap) ||
-                    (lowerName.endsWith(".orig.srt") && "orig" in vaultSubMap)
+                val alreadyArchived = ((lowerName.endsWith(".en.srt") || lowerName.endsWith(".en.ass")) && "en" in vaultSubMap) ||
+                    ((lowerName.endsWith(".orig.srt") || lowerName.endsWith(".orig.ass")) && "orig" in vaultSubMap)
                 if (!alreadyArchived) {
                     val safeSubName = VaultPathSecurity.sanitizeVaultFileName("pub_${idx}_$entryName", "pub_$idx.srt")
                     val destPub = File(itemDir, safeSubName)
@@ -405,7 +415,7 @@ class HiddenVaultManager(
                         MediaStoreSaver.saveTextFile(
                             context = context,
                             fileName = VaultPathSecurity.sanitizeVaultFileName(cleanName, f.name),
-                            mimeType = "application/x-subrip",
+                            mimeType = if (cleanName.endsWith(".ass", true)) "text/plain" else "application/x-subrip",
                             content = content,
                             subfolder = subfolder,
                             overwriteExisting = false,

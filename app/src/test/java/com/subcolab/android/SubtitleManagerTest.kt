@@ -154,5 +154,29 @@ class SubtitleManagerTest {
         assertEquals(2, mgr.cueCount())
         assertTrue(mgr.buildSrtContent().contains("Hello & welcome!"))
     }
+
+    @Test
+    fun `ass export embeds unified player yellow style from app settings`() {
+        val mgr = SubtitleManager()
+        listOf(
+            "@@SUBCOLAB_SRT_BEGIN@@ 1000",
+            "1",
+            "00:00:01,000 --> 00:00:03,500",
+            "Styled yellow cue",
+            "@@SUBCOLAB_SRT_END@@",
+        ).forEach { mgr.processLine(it) }
+
+        val boxedStyle = AssSubtitleStyle.fromAppSettings(
+            subtitleFontSize = 46,
+            subtitleBorderSize = 3,
+            subtitleBoxEnabled = true,
+        )
+        assertEquals("&H0000FFFF", boxedStyle.primaryColorAss)
+        assertEquals(3, boxedStyle.borderStyle)
+
+        val ass = mgr.buildAssContent(title = "Styled Test", style = boxedStyle)
+        assertTrue(ass.contains("Style: Default,Roboto,54,&H0000FFFF"))
+        assertTrue(ass.contains("Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,Styled yellow cue"))
+    }
 }
 

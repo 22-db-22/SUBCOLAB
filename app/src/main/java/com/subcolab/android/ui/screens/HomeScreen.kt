@@ -8,6 +8,7 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
@@ -161,6 +162,7 @@ import com.subcolab.android.media.LocalAudioExtractor
 import com.subcolab.android.model.AiModelCatalog
 import com.subcolab.android.model.AppSettings
 import com.subcolab.android.model.AudioPlaylist
+import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.BatchItemStatus
@@ -174,15 +176,19 @@ import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MediaClipDraftState
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.PodcastResumeState
+import com.subcolab.android.model.ProcessingEngine
 import com.subcolab.android.model.QueuePaginationHelpers
 import com.subcolab.android.model.SavePackStatus
 import com.subcolab.android.model.SavedPack
 import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.model.TrackLyricsState
+import com.subcolab.android.model.VideoFormatOption
+import com.subcolab.android.model.VideoFormatTier
 import com.subcolab.android.model.WhisperLanguages
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
+import com.subcolab.android.ui.FormatProbeUiState
 import com.subcolab.android.ui.components.ClipSectionSelector
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.MediaStoreSaver
@@ -213,7 +219,13 @@ fun HomeScreen(
     onStartWatchNowJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onStartDownloadJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onStartDirectVideoJob: (maxHeight: Int) -> Unit = {},
-    onStartDirectAudioJob: () -> Unit = {},
+    onStartDirectAudioJob: (AudioQualityPreference?) -> Unit = {},
+    formatProbeState: FormatProbeUiState = FormatProbeUiState.Idle,
+    onProbeFormats: () -> Unit = {},
+    onSetProcessingEngine: (ProcessingEngine) -> Unit = {},
+    onSetSubtitleQualityMode: (SubtitleQualityMode) -> Unit = {},
+    onSetTranscribeModel: (String) -> Unit = {},
+    onSetTranslateModel: (String) -> Unit = {},
     onPickLocalVideo: (Uri) -> Unit,
     onClearLocalVideo: () -> Unit,
     onStartLocalVideoJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
@@ -234,7 +246,7 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     onOpenColabAuthSettings: () -> Unit = onOpenSettings,
     onOpenDebugLogs: () -> Unit = {},
-    onCopyAllLogs: () -> String = { "" },
+    onDownloadLogsTxt: () -> Unit = {},
     onDismissLastCrash: () -> Unit = {},
     onDismissQuickTips: () -> Unit = {},
     onRemoveQueuedJob: (queueId: String) -> Unit = {},
@@ -883,6 +895,12 @@ fun HomeScreen(
                     onStartDownloadJob = onStartDownloadJob,
                     onStartDirectVideoJob = onStartDirectVideoJob,
                     onStartDirectAudioJob = onStartDirectAudioJob,
+                    formatProbeState = formatProbeState,
+                    onProbeFormats = onProbeFormats,
+                    onSetProcessingEngine = onSetProcessingEngine,
+                    onSetSubtitleQualityMode = onSetSubtitleQualityMode,
+                    onSetTranscribeModel = onSetTranscribeModel,
+                    onSetTranslateModel = onSetTranslateModel,
                     onPickLocalVideo = { localVideoPicker.launch(arrayOf("video/*", "audio/*")) },
                     onClearLocalVideo = onClearLocalVideo,
                     onStartLocalVideoJob = onStartLocalVideoJob,
@@ -894,9 +912,7 @@ fun HomeScreen(
                     onOpenSettings = onOpenSettings,
                     onOpenColabAuthSettings = onOpenColabAuthSettings,
                     onOpenDebugLogs = onOpenDebugLogs,
-                    onCopyAllLogs = {
-                        clipboard.setText(AnnotatedString(onCopyAllLogs()))
-                    },
+                    onDownloadLogsTxt = onDownloadLogsTxt,
                     onPasteClipboard = {
                         clipboard.getText()?.text?.let { pasted ->
                             onUrlChange(UrlUnwrapper.extractAndUnwrap(pasted))
@@ -1345,7 +1361,7 @@ fun HomeScreen(
                     Text(
                         text = when {
                             alsoDeleteFromStorage && targetPack.hasSubtitles ->
-                                "Original video and external subtitle files (.srt/.ass/.vtt) will be permanently deleted from device storage."
+                                "Original video and external subtitle files (.ass) will be permanently deleted from device storage."
                             alsoDeleteFromStorage ->
                                 "Original video file will be permanently deleted from device storage."
                             else ->
@@ -1639,6 +1655,39 @@ private fun SwipeDismissibleBanner(
     )
 }
 
+private enum class GeneralActionMode {
+    SUBTITLES,
+    DIRECT_MEDIA,
+}
+
+private data class GeneralQuickLangChip(
+    val code: String,
+    val label: String,
+    val weight: Float,
+)
+
+private val GENERAL_QUICK_LANG_CHIPS = listOf(
+    GeneralQuickLangChip("auto", "Auto", 0.78f),
+    GeneralQuickLangChip("zh", "Chinese", 1.06f),
+    GeneralQuickLangChip("ko", "Korean", 1.00f),
+    GeneralQuickLangChip("ja", "Japanese", 1.16f),
+)
+
+private val GENERAL_DEFAULT_VIDEO_OPTIONS = VideoFormatTier.entries.map { tier ->
+    VideoFormatOption(tier = tier, actualHeight = tier.maxHeight, hintText = null)
+}
+
+private data class GeneralAudioQualityChip(
+    val pref: AudioQualityPreference,
+    val label: String,
+)
+
+private val GENERAL_AUDIO_QUALITY_CHIPS = listOf(
+    GeneralAudioQualityChip(AudioQualityPreference.BEST_OVERALL, "Best Audio"),
+    GeneralAudioQualityChip(AudioQualityPreference.BEST_OPUS, "Best Opus"),
+    GeneralAudioQualityChip(AudioQualityPreference.BEST_MP3, "Best MP3"),
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GeneralTabContent(
@@ -1662,7 +1711,13 @@ private fun GeneralTabContent(
     onStartWatchNowJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onStartDownloadJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onStartDirectVideoJob: (maxHeight: Int) -> Unit,
-    onStartDirectAudioJob: () -> Unit,
+    onStartDirectAudioJob: (AudioQualityPreference?) -> Unit,
+    formatProbeState: FormatProbeUiState,
+    onProbeFormats: () -> Unit,
+    onSetProcessingEngine: (ProcessingEngine) -> Unit,
+    onSetSubtitleQualityMode: (SubtitleQualityMode) -> Unit,
+    onSetTranscribeModel: (String) -> Unit,
+    onSetTranslateModel: (String) -> Unit,
     onPickLocalVideo: () -> Unit,
     onClearLocalVideo: () -> Unit,
     onStartLocalVideoJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
@@ -1674,7 +1729,7 @@ private fun GeneralTabContent(
     onOpenSettings: () -> Unit,
     onOpenColabAuthSettings: () -> Unit = onOpenSettings,
     onOpenDebugLogs: () -> Unit,
-    onCopyAllLogs: () -> Unit,
+    onDownloadLogsTxt: () -> Unit,
     onPasteClipboard: () -> Unit,
     onDismissLastCrash: () -> Unit,
     onDismissQuickTips: () -> Unit,
@@ -1689,6 +1744,11 @@ private fun GeneralTabContent(
     var quickTipsExpanded by remember { mutableStateOf(true) }
     var fallbackDismissedKey by remember { mutableStateOf<String?>(null) }
     var visibleQueuedCount by remember { mutableIntStateOf(QueuePaginationHelpers.PAGE_SIZE) }
+    var selectedActionMode by remember { mutableStateOf<GeneralActionMode?>(null) }
+    var selectedDirectVideoHeight by remember { mutableIntStateOf(VideoFormatTier.BEST.maxHeight) }
+    var selectedDirectAudioPref by remember(settings.audioQualityPreference) {
+        mutableStateOf(settings.audioQualityPreference)
+    }
     var linkCleanAudio by remember(settings.cleanAudio) { mutableStateOf(settings.cleanAudio) }
     var linkVocalBoost by remember(settings.defaultVocalBoost) { mutableStateOf(settings.defaultVocalBoost) }
     var linkHighPrecisionBeam by remember(settings.defaultHighPrecisionBeam) { mutableStateOf(settings.defaultHighPrecisionBeam) }
@@ -1774,13 +1834,13 @@ private fun GeneralTabContent(
                                 Text("View Crash & Logs", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                             }
                             OutlinedButton(
-                                onClick = onCopyAllLogs,
+                                onClick = onDownloadLogsTxt,
                                 shape = RoundedCornerShape(10.dp),
                                 border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.6f)),
                             ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = null, tint = SubcolabColors.TextPrimary, modifier = Modifier.size(14.dp))
+                                Icon(Icons.Default.Download, contentDescription = null, tint = SubcolabColors.TextPrimary, modifier = Modifier.size(14.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Copy All Logs", color = SubcolabColors.TextPrimary, fontSize = 12.sp)
+                                Text("Download .txt", color = SubcolabColors.TextPrimary, fontSize = 12.sp)
                             }
                         }
                     }
@@ -2427,7 +2487,7 @@ private fun GeneralTabContent(
                         val modeLabel = when (item.mode) {
                             WorkflowMode.WATCH_NOW -> "Watch Now"
                             WorkflowMode.DOWNLOAD_AND_TRANSLATE -> "Download"
-                            WorkflowMode.DIRECT_VIDEO_ONLY -> "Video ${item.videoMaxHeight}p"
+                            WorkflowMode.DIRECT_VIDEO_ONLY -> if (item.videoMaxHeight <= 0) "Best Video" else "Video ${item.videoMaxHeight}p"
                             WorkflowMode.DIRECT_AUDIO_ONLY -> "Audio Music"
                             WorkflowMode.LOCAL_VIDEO_SUBTITLES -> "Local Video"
                         }
@@ -2477,37 +2537,38 @@ private fun GeneralTabContent(
             }
         }
 
-        // Card 1: Paste Video Link (with integrated Spoken Language selector)
+        // Card 1: Compact URL Input + Single-Row Language + 2 Progressive-Disclosure Mode Cards
+        val (_, clipError) = clipDraft.resolve()
+        val isCustomLangSelected = GENERAL_QUICK_LANG_CHIPS.none { it.code.equals(selectedLang, ignoreCase = true) }
+        val normalizedInputUrl = UrlUnwrapper.extractAndUnwrap(urlInput).trim()
+        val activeProbeSuccess = (formatProbeState as? FormatProbeUiState.Success)
+            ?.takeIf { it.url == normalizedInputUrl }
+        val probedVideoOptions = activeProbeSuccess?.formats?.videoFormatOptions?.takeIf { it.isNotEmpty() }
+            ?: GENERAL_DEFAULT_VIDEO_OPTIONS
+
+        LaunchedEffect(probedVideoOptions) {
+            if (probedVideoOptions.none { it.tier.maxHeight == selectedDirectVideoHeight }) {
+                selectedDirectVideoHeight = probedVideoOptions.firstOrNull()?.tier?.maxHeight ?: VideoFormatTier.BEST.maxHeight
+            }
+        }
+
         Card(
             colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
             border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
             shape = RoundedCornerShape(18.dp),
         ) {
             Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = "1. Paste Video Link",
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    text = "Watch Now live-streams smoothly with adaptive audio-only subtitle chunks. Download saves a full <=${settings.defaultVideoMaxHeight}p MP4 quietly in the background.",
-                    fontSize = 12.sp,
-                    color = SubcolabColors.TextSecondary,
-                )
+                // Compact single-line URL input (clean, no cluttered hint inside)
                 OutlinedTextField(
                     value = urlInput,
                     onValueChange = onUrlChange,
                     modifier = Modifier.fillMaxWidth(),
-                    placeholder = {
-                        Text(
-                            "Paste Dailymotion, Bilibili, Vimeo, TikTok, or YouTube URL (or Share -> SUBCOLAB)",
-                            fontSize = 13.sp,
-                            color = SubcolabColors.TextSecondary,
-                        )
-                    },
+                    placeholder = null,
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = SubcolabColors.SubtitleYellow,
                         unfocusedBorderColor = SubcolabColors.BorderSubtle,
@@ -2532,19 +2593,20 @@ private fun GeneralTabContent(
                             }
                             IconButton(
                                 onClick = onPasteClipboard,
-                                modifier = Modifier.size(38.dp),
+                                modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.ContentPaste,
                                     contentDescription = "Paste URL",
                                     tint = SubcolabColors.GpuCyan,
+                                    modifier = Modifier.size(19.dp),
                                 )
                             }
                         }
                     },
                 )
 
-                // Spoken Language selector integrated directly below URL input
+                // Single-Row Spoken Language selector (Auto, Chinese, Korean, Japanese)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2552,223 +2614,693 @@ private fun GeneralTabContent(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "Spoken Language -> English",
-                            fontSize = 13.sp,
+                            text = "Language",
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = SubcolabColors.TextPrimary,
                         )
-                        TextButton(
-                            onClick = onOpenAllLanguages,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("All ~99", color = SubcolabColors.GpuCyan, fontSize = 12.sp)
-                        }
-                    }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        WhisperLanguages.quickChips.forEach { lang ->
-                            val isSelected = selectedLang.equals(lang.code, ignoreCase = true)
-                            FilterChip(
-                                selected = isSelected,
-                                onClick = { onSelectLang(lang.code) },
-                                label = {
+                            if (isCustomLangSelected) {
+                                Surface(
+                                    color = SubcolabColors.GpuCyanDark,
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
                                     Text(
-                                        text = if (lang.code == "auto") "auto (Default)" else "${lang.code} • ${lang.name}",
-                                        fontSize = 12.sp,
+                                        text = selectedLang,
+                                        color = SubcolabColors.GpuCyan,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                     )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clickable(onClick = onOpenAllLanguages)
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = null,
+                                    tint = SubcolabColors.GpuCyan,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("All ~99", color = SubcolabColors.GpuCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        GENERAL_QUICK_LANG_CHIPS.forEach { chip ->
+                            val isSelected = selectedLang.equals(chip.code, ignoreCase = true)
+                            Surface(
+                                onClick = { onSelectLang(chip.code) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelected) SubcolabColors.SubtitleYellowDark else SubcolabColors.SurfaceElevated,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) SubcolabColors.SubtitleYellow else SubcolabColors.BorderSubtle.copy(alpha = 0.65f),
+                                ),
+                                modifier = Modifier
+                                    .weight(chip.weight)
+                                    .height(34.dp),
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 2.dp),
+                                ) {
+                                    Text(
+                                        text = chip.label,
+                                        color = if (isSelected) SubcolabColors.SubtitleYellow else SubcolabColors.TextPrimary,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Option 1: Download / Watch + Subtitles (Progressive Disclosure Card)
+                val option1Expanded = selectedActionMode == GeneralActionMode.SUBTITLES
+                Surface(
+                    color = if (option1Expanded) SubcolabColors.SurfaceElevated else SubcolabColors.SurfaceElevated.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (option1Expanded) SubcolabColors.SubtitleYellow.copy(alpha = 0.85f) else SubcolabColors.BorderSubtle.copy(alpha = 0.7f),
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedActionMode = if (option1Expanded) null else GeneralActionMode.SUBTITLES
                                 },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = SubcolabColors.SubtitleYellowDark,
-                                    selectedLabelColor = SubcolabColors.SubtitleYellow,
-                                    containerColor = SubcolabColors.SurfaceElevated,
-                                    labelColor = SubcolabColors.TextPrimary,
-                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                tint = SubcolabColors.SubtitleYellow,
+                                modifier = Modifier.size(18.dp),
                             )
-                        }
-                        if (WhisperLanguages.quickChips.none { it.code.equals(selectedLang, ignoreCase = true) }) {
-                            FilterChip(
-                                selected = true,
-                                onClick = onOpenAllLanguages,
-                                label = { Text("Selected: $selectedLang", fontSize = 12.sp) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = SubcolabColors.GpuCyanDark,
-                                    selectedLabelColor = SubcolabColors.GpuCyan,
-                                ),
-                            )
-                        }
-                    }
-                }
-
-                val beamApplicable = AiModelCatalog.isWhisperBeamSearchApplicable(
-                    asrModelId = settings.transcribeModelId.ifBlank { settings.modelId },
-                    processingEngine = settings.processingEngine,
-                    customModels = customModels,
-                )
-                HomeAudioPreFiltersSection(
-                    cleanAudio = linkCleanAudio,
-                    onCleanAudioChange = { linkCleanAudio = it },
-                    vocalBoost = linkVocalBoost,
-                    onVocalBoostChange = { linkVocalBoost = it },
-                    highPrecisionBeam = linkHighPrecisionBeam,
-                    onHighPrecisionBeamChange = { linkHighPrecisionBeam = it },
-                    beamApplicable = beamApplicable,
-                )
-
-                val (_, clipError) = clipDraft.resolve()
-                ClipSectionSelector(
-                    draft = clipDraft,
-                    onDraftChange = onClipDraftChange,
-                )
-
-                if (isRunning) {
-                    Text(
-                        text = "Job active — tapping Download or Watch Now adds this link to Queued No. ${jobState.queuedJobs.size + 1}.",
-                        fontSize = 11.sp,
-                        color = SubcolabColors.GpuCyan,
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            onStartDownloadJob(linkCleanAudio, linkVocalBoost, linkHighPrecisionBeam)
-                        },
-                        enabled = urlInput.isNotBlank() && clipError == null,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 56.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, SubcolabColors.SkyAccent.copy(alpha = 0.8f)),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 7.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.Download,
-                            contentDescription = null,
-                            tint = SubcolabColors.SkyTextStrong,
-                            modifier = Modifier.size(17.dp),
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Column(horizontalAlignment = Alignment.Start) {
                             Text(
-                                text = "Download",
-                                color = SubcolabColors.SkyTextStrong,
+                                text = "Download / Watch + Subtitles",
+                                color = if (option1Expanded) SubcolabColors.SubtitleYellow else SubcolabColors.TextPrimary,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                            Text(
-                                text = "(Video + Translated Subs)",
-                                color = SubcolabColors.SkyTextStrong.copy(alpha = 0.85f),
-                                fontSize = 9.sp,
+                                fontSize = 14.sp,
+                                modifier = Modifier.weight(1f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            Icon(
+                                imageVector = if (option1Expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = SubcolabColors.TextSecondary,
+                            )
                         }
-                    }
 
-                    Button(
-                        onClick = {
-                            onStartWatchNowJob(linkCleanAudio, linkVocalBoost, linkHighPrecisionBeam)
-                        },
-                        enabled = urlInput.isNotBlank() && clipError == null,
-                        modifier = Modifier
-                            .weight(1.1f)
-                            .heightIn(min = 56.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 7.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SubcolabColors.SagePrimary,
-                            contentColor = Color.White,
-                        ),
-                    ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Column(horizontalAlignment = Alignment.Start) {
-                            Text(
-                                text = "Watch Now",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                            Text(
-                                text = "(With Translated Subs)",
-                                color = Color.White.copy(alpha = 0.9f),
-                                fontSize = 9.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        AnimatedVisibility(visible = option1Expanded) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.45f))
+
+                                // Processing Engine selector
+                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Text(
+                                        text = "AI Engine",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SubcolabColors.TextPrimary,
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        val engineChips = listOf(
+                                            ProcessingEngine.AUTO_GEMINI_THEN_COLAB to "Auto",
+                                            ProcessingEngine.GEMINI_ONLY to "Gemini Only",
+                                            ProcessingEngine.COLAB_ONLY to "Colab Only",
+                                        )
+                                        engineChips.forEach { (engine, label) ->
+                                            val sel = settings.processingEngine == engine
+                                            Surface(
+                                                onClick = { onSetProcessingEngine(engine) },
+                                                shape = RoundedCornerShape(9.dp),
+                                                color = if (sel) SubcolabColors.GpuCyanDark else SubcolabColors.SurfaceDark,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (sel) SubcolabColors.GpuCyan else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
+                                                ),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(30.dp),
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                                                    Text(
+                                                        text = label,
+                                                        color = if (sel) SubcolabColors.GpuCyan else SubcolabColors.TextPrimary,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Subtitle Quality Mode (Fast vs Quality)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    SubtitleQualityMode.entries.forEach { mode ->
+                                        val sel = settings.subtitleQualityMode == mode
+                                        Surface(
+                                            onClick = { onSetSubtitleQualityMode(mode) },
+                                            shape = RoundedCornerShape(9.dp),
+                                            color = if (sel) SubcolabColors.SagePrimary.copy(alpha = 0.22f) else SubcolabColors.SurfaceDark,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (sel) SubcolabColors.SagePrimary else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
+                                            ),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(30.dp),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                                                Text(
+                                                    text = mode.label,
+                                                    color = if (sel) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Transcribe (ASR) Model picker
+                                val normAsrId = AiModelCatalog.normalizeAsrModelId(
+                                    settings.transcribeModelId.ifBlank { settings.modelId },
+                                    customModels,
+                                    includeWhisperJav = settings.whisperJavUnlocked,
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = "Transcribe (ASR) Model",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SubcolabColors.TextPrimary,
+                                    )
+                                    AiModelCatalog.transcribeModels(
+                                        customModels,
+                                        includeWhisperJav = settings.whisperJavUnlocked,
+                                        whisperJavVersion = settings.whisperJavVersion,
+                                    ).chunked(2).forEach { rowModels ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            rowModels.forEach { recipe ->
+                                                val sel = normAsrId.equals(recipe.id, ignoreCase = true)
+                                                val shortName = recipe.displayName
+                                                    .replace("Systran ", "")
+                                                    .replace("Faster-Whisper ", "FW ")
+                                                val chipLabel = if (recipe.version.isNotBlank()) {
+                                                    "$shortName v${recipe.version.removePrefix("v")}"
+                                                } else {
+                                                    shortName
+                                                }
+                                                Surface(
+                                                    onClick = { onSetTranscribeModel(recipe.id) },
+                                                    shape = RoundedCornerShape(9.dp),
+                                                    color = if (sel) SubcolabColors.SubtitleYellowDark else SubcolabColors.SurfaceDark,
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (sel) SubcolabColors.SubtitleYellow else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
+                                                    ),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(32.dp),
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
+                                                        Text(
+                                                            text = chipLabel,
+                                                            color = if (sel) SubcolabColors.SubtitleYellow else SubcolabColors.TextPrimary,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            if (rowModels.size == 1) Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+
+                                // Translate Model picker (if custom translators exist and ASR isn't direct Gemini audio)
+                                if (AiModelCatalog.hasCustomTranslateModels(customModels) &&
+                                    !AiModelCatalog.isGeminiAsr(normAsrId, customModels)
+                                ) {
+                                    val normTransId = AiModelCatalog.normalizeTranslateModelId(settings.translateModelId, customModels)
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            text = "Translate Model",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = SubcolabColors.TextPrimary,
+                                        )
+                                        AiModelCatalog.translateModels(customModels).chunked(2).forEach { rowModels ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                rowModels.forEach { recipe ->
+                                                    val sel = normTransId.equals(recipe.id, ignoreCase = true)
+                                                    Surface(
+                                                        onClick = { onSetTranslateModel(recipe.id) },
+                                                        shape = RoundedCornerShape(9.dp),
+                                                        color = if (sel) SubcolabColors.GpuCyanDark else SubcolabColors.SurfaceDark,
+                                                        border = BorderStroke(
+                                                            1.dp,
+                                                            if (sel) SubcolabColors.GpuCyan else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
+                                                        ),
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .height(32.dp),
+                                                    ) {
+                                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
+                                                            Text(
+                                                                text = recipe.displayName.replace(" (GGUF Q4_K_M)", "").replace(" Distilled", ""),
+                                                                color = if (sel) SubcolabColors.GpuCyan else SubcolabColors.TextPrimary,
+                                                                fontSize = 10.sp,
+                                                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                if (rowModels.size == 1) Spacer(modifier = Modifier.weight(1f))
+                                            }
+                                        }
+                                    }
+                                }
+
+                                val beamApplicable = AiModelCatalog.isWhisperBeamSearchApplicable(
+                                    asrModelId = normAsrId,
+                                    processingEngine = settings.processingEngine,
+                                    customModels = customModels,
+                                )
+                                HomeAudioPreFiltersSection(
+                                    cleanAudio = linkCleanAudio,
+                                    onCleanAudioChange = { linkCleanAudio = it },
+                                    vocalBoost = linkVocalBoost,
+                                    onVocalBoostChange = { linkVocalBoost = it },
+                                    highPrecisionBeam = linkHighPrecisionBeam,
+                                    onHighPrecisionBeamChange = { linkHighPrecisionBeam = it },
+                                    beamApplicable = beamApplicable,
+                                )
+
+                                ClipSectionSelector(
+                                    draft = clipDraft,
+                                    onDraftChange = onClipDraftChange,
+                                    compact = true,
+                                )
+
+                                if (isRunning) {
+                                    Text(
+                                        text = "Job active — tapping Download or Watch Now adds this link to Queued No. ${jobState.queuedJobs.size + 1}.",
+                                        fontSize = 11.sp,
+                                        color = SubcolabColors.GpuCyan,
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onStartDownloadJob(linkCleanAudio, linkVocalBoost, linkHighPrecisionBeam)
+                                        },
+                                        enabled = urlInput.isNotBlank() && clipError == null,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, SubcolabColors.SkyAccent.copy(alpha = 0.8f)),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Download,
+                                            contentDescription = null,
+                                            tint = SubcolabColors.SkyTextStrong,
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Download",
+                                            color = SubcolabColors.SkyTextStrong,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+
+                                    Button(
+                                        onClick = {
+                                            onStartWatchNowJob(linkCleanAudio, linkVocalBoost, linkHighPrecisionBeam)
+                                        },
+                                        enabled = urlInput.isNotBlank() && clipError == null,
+                                        modifier = Modifier
+                                            .weight(1.05f)
+                                            .height(48.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = SubcolabColors.SagePrimary,
+                                            contentColor = Color.White,
+                                        ),
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Watch Now",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
 
-                // Direct Phone-Network Media Save Row (Video + Audio OR Audio-Only Music Track, zero Colab)
-                Row(
+                // Option 2: Download Only -> Video / Audio (Progressive Disclosure Card)
+                val option2Expanded = selectedActionMode == GeneralActionMode.DIRECT_MEDIA
+                Surface(
+                    color = if (option2Expanded) SubcolabColors.SurfaceElevated else SubcolabColors.SurfaceElevated.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (option2Expanded) SubcolabColors.GpuCyan.copy(alpha = 0.85f) else SubcolabColors.BorderSubtle.copy(alpha = 0.7f),
+                    ),
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    OutlinedButton(
-                        onClick = { onStartDirectVideoJob(settings.defaultVideoMaxHeight) },
-                        enabled = urlInput.isNotBlank() && clipError == null,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 42.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.65f)),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Videocam,
-                            contentDescription = null,
-                            tint = SubcolabColors.GpuCyan,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = "Video (No Sub)",
-                            color = SubcolabColors.GpuCyan,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedActionMode = if (option2Expanded) null else GeneralActionMode.DIRECT_MEDIA
+                                },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = null,
+                                tint = SubcolabColors.GpuCyan,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Download Only → Video / Audio",
+                                color = if (option2Expanded) SubcolabColors.GpuCyan else SubcolabColors.TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Icon(
+                                imageVector = if (option2Expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = SubcolabColors.TextSecondary,
+                            )
+                        }
 
-                    OutlinedButton(
-                        onClick = onStartDirectAudioJob,
-                        enabled = urlInput.isNotBlank() && clipError == null,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 42.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, SubcolabColors.SagePrimary.copy(alpha = 0.7f)),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.MusicNote,
-                            contentDescription = null,
-                            tint = SubcolabColors.SagePrimary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = "Audio (Music)",
-                            color = SubcolabColors.SagePrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        AnimatedVisibility(visible = option2Expanded) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.45f))
+
+                                ClipSectionSelector(
+                                    draft = clipDraft,
+                                    onDraftChange = onClipDraftChange,
+                                    compact = true,
+                                )
+
+                                // Check Formats button + inline probe status
+                                val isCheckingFormats = formatProbeState is FormatProbeUiState.Loading
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "Video Formats (+ Audio)",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SubcolabColors.TextPrimary,
+                                    )
+                                    OutlinedButton(
+                                        onClick = onProbeFormats,
+                                        enabled = !isCheckingFormats,
+                                        shape = RoundedCornerShape(9.dp),
+                                        border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.7f)),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(30.dp),
+                                    ) {
+                                        if (isCheckingFormats) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(13.dp),
+                                                color = SubcolabColors.GpuCyan,
+                                                strokeWidth = 2.dp,
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Checking...", color = SubcolabColors.GpuCyan, fontSize = 11.sp)
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.Refresh,
+                                                contentDescription = null,
+                                                tint = SubcolabColors.GpuCyan,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = if (activeProbeSuccess != null) "Recheck Formats" else "Check Formats",
+                                                color = SubcolabColors.GpuCyan,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (formatProbeState is FormatProbeUiState.Error) {
+                                    Text(
+                                        text = formatProbeState.message,
+                                        color = SubcolabColors.DangerRed,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+
+                                // Video Format Tiers (Best Video / 1080p / 720p / 360p filtered strictly if probed)
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        probedVideoOptions.forEach { option ->
+                                            val sel = selectedDirectVideoHeight == option.tier.maxHeight
+                                            Surface(
+                                                onClick = { selectedDirectVideoHeight = option.tier.maxHeight },
+                                                shape = RoundedCornerShape(9.dp),
+                                                color = if (sel) SubcolabColors.GpuCyanDark else SubcolabColors.SurfaceDark,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (sel) SubcolabColors.GpuCyan else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
+                                                ),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(34.dp),
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 3.dp)) {
+                                                    Text(
+                                                        text = option.tier.label,
+                                                        color = if (sel) SubcolabColors.GpuCyan else SubcolabColors.TextPrimary,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    probedVideoOptions
+                                        .firstOrNull { it.tier.maxHeight == selectedDirectVideoHeight }
+                                        ?.hintText
+                                        ?.let { hint ->
+                                            Text(
+                                                text = "Detected stream: $hint (with audio)",
+                                                color = SubcolabColors.GpuCyan,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                }
+
+                                // Audio-Only Quality Options (Best Audio / Best Opus / Best MP3)
+                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Text(
+                                        text = "Audio-Only Quality",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SubcolabColors.TextPrimary,
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        GENERAL_AUDIO_QUALITY_CHIPS.forEach { chip ->
+                                            val sel = selectedDirectAudioPref == chip.pref
+                                            Surface(
+                                                onClick = { selectedDirectAudioPref = chip.pref },
+                                                shape = RoundedCornerShape(9.dp),
+                                                color = if (sel) SubcolabColors.SagePrimary.copy(alpha = 0.22f) else SubcolabColors.SurfaceDark,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (sel) SubcolabColors.SagePrimary else SubcolabColors.BorderSubtle.copy(alpha = 0.6f),
+                                                ),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(32.dp),
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 3.dp)) {
+                                                    Text(
+                                                        text = chip.label,
+                                                        color = if (sel) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    activeProbeSuccess?.formats?.audioFormats?.firstOrNull()?.let { topAudio ->
+                                        Text(
+                                            text = "Top audio stream: ${topAudio.label}",
+                                            color = SubcolabColors.TextSecondary,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+
+                                if (isRunning) {
+                                    Text(
+                                        text = "Job active — tapping Download Video or Download Audio adds this link to Queued No. ${jobState.queuedJobs.size + 1}.",
+                                        fontSize = 11.sp,
+                                        color = SubcolabColors.GpuCyan,
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { onStartDirectVideoJob(selectedDirectVideoHeight) },
+                                        enabled = urlInput.isNotBlank() && clipError == null,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(46.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.75f)),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Videocam,
+                                            contentDescription = null,
+                                            tint = SubcolabColors.GpuCyan,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Download Video",
+                                            color = SubcolabColors.GpuCyan,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+
+                                    Button(
+                                        onClick = { onStartDirectAudioJob(selectedDirectAudioPref) },
+                                        enabled = urlInput.isNotBlank() && clipError == null,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(46.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = SubcolabColors.SagePrimary,
+                                            contentColor = Color.White,
+                                        ),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.MusicNote,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Download Audio",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4713,7 +5245,7 @@ private fun SubtitleOptionsDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Include Original Language Subtitles", fontSize = 13.sp, color = SubcolabColors.TextPrimary)
-                        Text("Also transcribe & save original-language .srt/.ass/.vtt", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
+                        Text("Also transcribe & save original-language .ass", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
                     }
                     Switch(
                         checked = includeOriginal,

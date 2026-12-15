@@ -11,6 +11,7 @@ import com.subcolab.android.colab.HuggingFaceModelResolver
 import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.media.AudioLibraryScanner
 import com.subcolab.android.media.ExtractedTrackQuery
+import com.subcolab.android.media.InspectedMediaFormats
 import com.subcolab.android.media.LocalAudioExtractor
 import com.subcolab.android.media.LyricsResolver
 import com.subcolab.android.model.AiModelCatalog
@@ -46,7 +47,9 @@ import com.subcolab.android.service.LocalVideoImportResult
 import com.subcolab.android.service.SubcolabForegroundService
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.MediaStoreSaver
+import com.subcolab.android.util.SavedMediaResult
 import com.subcolab.android.util.SubtitleManager
+import com.subcolab.android.util.UrlUnwrapper
 import com.subcolab.android.vault.VaultHideOutcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -68,6 +71,13 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+
+sealed interface FormatProbeUiState {
+    data object Idle : FormatProbeUiState
+    data object Loading : FormatProbeUiState
+    data class Success(val url: String, val formats: InspectedMediaFormats) : FormatProbeUiState
+    data class Error(val message: String) : FormatProbeUiState
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -253,8 +263,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _clipDraft.update(transform)
     }
 
+    private val _formatProbeState = MutableStateFlow<FormatProbeUiState>(FormatProbeUiState.Idle)
+    val formatProbeState: StateFlow<FormatProbeUiState> = _formatProbeState.asStateFlow()
+    private var formatProbeJob: Job? = null
+
     fun setUrlInput(raw: String) {
+        val prev = _urlInput.value
         _urlInput.value = raw
+        if (raw.trim() != prev.trim()) {
+            formatProbeJob?.cancel()
+            _formatProbeState.value = FormatProbeUiState.Idle
+        }
+    }
+
+    fun probeFormatsForUrl(rawUrl: String = _urlInput.value) {
+        val cleanUrl = UrlUnwrapper.extractAndUnwrap(rawUrl).trim()
+        if (!UrlUnwrapper.isValidVideoUrl(cleanUrl)) {
+            _formatProbeState.value = FormatProbeUiState.Error("Paste a valid video or audio URL first.")
+            return
+        }
+        formatProbeJob?.cancel()
+        _formatProbeState.value = FormatProbeUiState.Loading
+        formatProbeJob = viewModelScope.launch {
+            coordinator.inspectFormatsForUrl(cleanUrl)
+                .onSuccess { inspected ->
+                    _formatProbeState.value = FormatProbeUiState.Success(url = cleanUrl, formats = inspected)
+                }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    _formatProbeState.value = FormatProbeUiState.Error(err.message ?: "Format check failed.")
+                }
+        }
     }
 
     fun setSelectedLang(langCodeOrName: String) {
@@ -347,7 +386,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun startDirectAudioJob() {
+    fun startDirectAudioJob(audioQualityOverride: AudioQualityPreference? = null) {
         coordinator.startUrlJob(
             rawUrl = _urlInput.value,
             sourceLang = _selectedLang.value,
@@ -355,6 +394,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             fromExternalShare = false,
             reusePreviousCache = false,
             clipSection = validatedClipSectionOrNull(),
+            audioQualityOverride = audioQualityOverride,
         )
     }
 
@@ -1129,6 +1169,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun prepareNewLink() {
+        formatProbeJob?.cancel()
+        _formatProbeState.value = FormatProbeUiState.Idle
         _urlInput.value = ""
         _selectedLocalVideoUri.value = null
         _selectedLocalVideoName.value = null
@@ -1571,4 +1613,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun buildFullLogReport(): String = AppLogger.buildFullReport()
+
+    fun exportLogsAsTxt(): SavedMediaResult? {
+        val report = AppLogger.buildFullReport()
+        val fileName = AppLogger.buildExportFileName()
+        return MediaStoreSaver.savePublicDownloadTextFile(app, fileName, report)
+    }
+
+    fun writeLogReportToUri(uri: Uri): Boolean {
+        return runCatching {
+            val report = AppLogger.buildFullReport()
+            app.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(report.toByteArray(Charsets.UTF_8))
+            } ?: return@runCatching false
+            true
+        }.getOrDefault(false)
+    }
 }

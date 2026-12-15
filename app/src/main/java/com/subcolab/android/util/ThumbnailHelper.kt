@@ -162,10 +162,39 @@ object ThumbnailHelper {
     fun cacheCardThumbFromFile(context: Context, packId: String, coverJpegFile: File): String? {
         if (!coverJpegFile.exists() || coverJpegFile.length() == 0L) return null
         val cardFile = thumbFileFor(context, packId)
-        val bmp = BitmapFactory.decodeFile(coverJpegFile.absolutePath) ?: return null
+        val bmp = decodeSampledBitmapFromFile(coverJpegFile, MAX_THUMB_WIDTH) ?: return null
         return if (saveScaledBitmap(bmp, cardFile, maxWidth = MAX_THUMB_WIDTH)) {
             cardFile.absolutePath
         } else null
+    }
+
+    private fun computeThumbSampleSize(outWidth: Int, outHeight: Int, maxDimPx: Int): Int {
+        if (outWidth <= 0 || outHeight <= 0 || maxDimPx <= 0) return 1
+        var sample = 1
+        while (outWidth / sample > maxDimPx * 2 || outHeight / sample > maxDimPx * 2) {
+            sample *= 2
+        }
+        return sample.coerceAtLeast(1)
+    }
+
+    private fun decodeSampledBitmapFromFile(file: File, maxDimPx: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = computeThumbSampleSize(bounds.outWidth, bounds.outHeight, maxDimPx)
+        }
+        return BitmapFactory.decodeFile(file.absolutePath, opts)
+    }
+
+    private fun decodeSampledBitmapFromBytes(bytes: ByteArray, maxDimPx: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = computeThumbSampleSize(bounds.outWidth, bounds.outHeight, maxDimPx)
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
 
     fun decodeJpegDimensions(file: File): Pair<Int, Int> {
@@ -203,7 +232,7 @@ object ThumbnailHelper {
                 if (!resp.isSuccessful) return@use false
                 val bytes = resp.body?.bytes() ?: return@use false
                 if (bytes.isEmpty()) return@use false
-                val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@use false
+                val decoded = decodeSampledBitmapFromBytes(bytes, maxWidth) ?: return@use false
                 saveScaledBitmap(decoded, destFile, maxWidth)
             }
         }.getOrDefault(false)
@@ -448,9 +477,10 @@ object ThumbnailHelper {
         destFile: File,
         maxWidth: Int = MAX_THUMB_WIDTH,
     ): Boolean {
+        var scaled: Bitmap? = null
         return try {
             destFile.parentFile?.mkdirs()
-            val scaled = if (bitmap.width > maxWidth && bitmap.height > 0) {
+            val outBmp = if (bitmap.width > maxWidth && bitmap.height > 0) {
                 val targetHeight = ((bitmap.height.toFloat() / bitmap.width.toFloat()) * maxWidth)
                     .toInt()
                     .coerceAtLeast(1)
@@ -458,15 +488,21 @@ object ThumbnailHelper {
             } else {
                 bitmap
             }
+            scaled = outBmp
             FileOutputStream(destFile).use { out ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                outBmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
             }
-            if (scaled !== bitmap) scaled.recycle()
-            bitmap.recycle()
             destFile.exists() && destFile.length() > 0L
         } catch (_: Throwable) {
-            runCatching { bitmap.recycle() }
             false
+        } finally {
+            val s = scaled
+            if (s != null && s !== bitmap && !s.isRecycled) {
+                runCatching { s.recycle() }
+            }
+            if (!bitmap.isRecycled) {
+                runCatching { bitmap.recycle() }
+            }
         }
     }
 

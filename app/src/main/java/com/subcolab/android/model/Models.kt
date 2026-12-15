@@ -213,6 +213,31 @@ enum class AudioQualityPreference(
     ),
 }
 
+enum class VideoFormatTier(
+    val maxHeight: Int,
+    val label: String,
+) {
+    BEST(maxHeight = 0, label = "Best Video"),
+    H1080(maxHeight = 1080, label = "1080p"),
+    H720(maxHeight = 720, label = "720p"),
+    H360(maxHeight = 360, label = "360p");
+
+    companion object {
+        fun fromHeight(maxHeight: Int): VideoFormatTier = when {
+            maxHeight <= 0 || maxHeight > 1080 -> BEST
+            maxHeight >= 1080 -> H1080
+            maxHeight >= 720 -> H720
+            else -> H360
+        }
+    }
+}
+
+data class VideoFormatOption(
+    val tier: VideoFormatTier,
+    val actualHeight: Int,
+    val hintText: String? = null,
+)
+
 enum class JobPhase {
     IDLE,
     BOOTING_GPU,
@@ -913,6 +938,7 @@ data class QueuedJobItem(
     val playlistItemTotal: Int = 0,
     val enqueuedAtMs: Long = System.currentTimeMillis(),
     val clipSection: MediaClipSection? = null,
+    val audioQualityOverride: AudioQualityPreference? = null,
 )
 
 data class ReadyQueuedOffer(
@@ -1011,8 +1037,10 @@ data class SavedPack(
     val hasSubtitles: Boolean
         get() = (cueCount > 0 || origCueCount > 0) && (
             !srtDisplayPath.isNullOrBlank() ||
+                !enAssUriString.isNullOrBlank() ||
                 !internalEnSrtPath.isNullOrBlank() ||
                 !origSrtDisplayPath.isNullOrBlank() ||
+                !origAssUriString.isNullOrBlank() ||
                 !internalOrigSrtPath.isNullOrBlank() ||
                 vaultSubtitlePaths.isNotEmpty()
             )

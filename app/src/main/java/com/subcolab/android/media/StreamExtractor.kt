@@ -6,6 +6,8 @@ import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.MediaClipSection
 import com.subcolab.android.model.SubtitleCue
 import com.subcolab.android.model.VideoChunkInfo
+import com.subcolab.android.model.VideoFormatOption
+import com.subcolab.android.model.VideoFormatTier
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.TempCacheSweeper
 import com.subcolab.android.util.ThumbnailHelper
@@ -94,6 +96,7 @@ data class InspectedMediaFormats(
     val httpHeaders: Map<String, String> = emptyMap(),
     val audioFormats: List<AudioFormatOption> = emptyList(),
     val videoHeights: List<Int> = emptyList(),
+    val videoFormatOptions: List<VideoFormatOption> = emptyList(),
     val manualSubtitles: List<SubtitleTrackCandidate> = emptyList(),
 )
 
@@ -457,6 +460,7 @@ class StreamExtractor(private val appContext: Context? = null) {
                 val pureAudio = ArrayList<AudioFormatOption>()
                 val muxedAudio = ArrayList<AudioFormatOption>()
                 val heightSet = sortedSetOf<Int>()
+                val rawVideoStreams = ArrayList<RawVideoStreamMeta>()
                 var frameVideoUrl: String? = null
                 var frameVideoHeight = Int.MAX_VALUE
 
@@ -475,6 +479,18 @@ class StreamExtractor(private val appContext: Context? = null) {
                     val hasVideo = height > 0 || (vcodec.isNotBlank() && vcodec != "none")
                     if (hasVideo && height in 144..4320) {
                         heightSet.add(height)
+                        val vbrOrTbr = f["vbr"]?.jsonPrimitive?.doubleOrNull
+                            ?: f["tbr"]?.jsonPrimitive?.doubleOrNull
+                            ?: 0.0
+                        val vSizeBytes = f["filesize"]?.jsonPrimitive?.longOrNull
+                            ?: f["filesize_approx"]?.jsonPrimitive?.longOrNull
+                        rawVideoStreams.add(
+                            RawVideoStreamMeta(
+                                height = height,
+                                tbrKbps = vbrOrTbr,
+                                filesizeBytes = vSizeBytes,
+                            ),
+                        )
                         if (fUrl != null && (frameVideoUrl == null || (height in 360..720 && height < frameVideoHeight))) {
                             frameVideoUrl = fUrl
                             frameVideoHeight = height
@@ -552,6 +568,21 @@ class StreamExtractor(private val appContext: Context? = null) {
                     frameVideoUrl = root["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
                 }
 
+                val rootHeight = root["height"]?.jsonPrimitive?.intOrNull ?: 0
+                if (heightSet.isEmpty() && rootHeight in 144..4320) {
+                    heightSet.add(rootHeight)
+                    rawVideoStreams.add(
+                        RawVideoStreamMeta(
+                            height = rootHeight,
+                            tbrKbps = root["tbr"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+                            filesizeBytes = root["filesize"]?.jsonPrimitive?.longOrNull
+                                ?: root["filesize_approx"]?.jsonPrimitive?.longOrNull,
+                        ),
+                    )
+                }
+
+                val videoOptions = buildAvailableVideoFormatOptions(rawVideoStreams)
+
                 InspectedMediaFormats(
                     title = title,
                     artist = artist,
@@ -563,9 +594,112 @@ class StreamExtractor(private val appContext: Context? = null) {
                     httpHeaders = topHeaders,
                     audioFormats = rankedAudio,
                     videoHeights = heightSet.toList(),
+                    videoFormatOptions = videoOptions,
                     manualSubtitles = manualSubs,
                 )
             }.getOrNull()
+        }
+
+        private data class RawVideoStreamMeta(
+            val height: Int,
+            val tbrKbps: Double = 0.0,
+            val filesizeBytes: Long? = null,
+        )
+
+        private fun formatVideoHint(stream: RawVideoStreamMeta?, includeHeight: Boolean): String? {
+            if (stream == null) return null
+            val parts = ArrayList<String>(2)
+            if (includeHeight && stream.height > 0) {
+                parts.add(if (stream.height >= 2160) "4K" else "${stream.height}p")
+            }
+            val sizeBytes = stream.filesizeBytes
+            when {
+                sizeBytes != null && sizeBytes > 0L -> {
+                    parts.add(String.format(Locale.US, "~%.0f MB", sizeBytes / (1024.0 * 1024.0)))
+                }
+                stream.tbrKbps > 0.0 -> {
+                    val mbps = stream.tbrKbps / 1000.0
+                    if (mbps >= 1.0) {
+                        parts.add(String.format(Locale.US, "%.1f Mbps", mbps))
+                    } else {
+                        parts.add("${stream.tbrKbps.toInt()} kbps")
+                    }
+                }
+            }
+            return parts.takeIf { it.isNotEmpty() }?.joinToString(" • ")
+        }
+
+        private fun buildAvailableVideoFormatOptions(streams: List<RawVideoStreamMeta>): List<VideoFormatOption> {
+            if (streams.isEmpty()) return emptyList()
+            val maxStream = streams.maxWithOrNull(
+                compareBy<RawVideoStreamMeta> { it.height }
+                    .thenBy { it.tbrKbps }
+                    .thenBy { it.filesizeBytes ?: 0L },
+            ) ?: return emptyList()
+            val maxH = maxStream.height
+            val options = ArrayList<VideoFormatOption>(4)
+            options.add(
+                VideoFormatOption(
+                    tier = VideoFormatTier.BEST,
+                    actualHeight = maxH,
+                    hintText = formatVideoHint(maxStream, includeHeight = true),
+                ),
+            )
+
+            fun bestStreamNear(targetMaxHeight: Int, minAcceptable: Int): RawVideoStreamMeta? =
+                streams.filter { it.height in minAcceptable..(targetMaxHeight + 40) }
+                    .maxWithOrNull(
+                        compareBy<RawVideoStreamMeta> { it.height }
+                            .thenBy { it.tbrKbps }
+                            .thenBy { it.filesizeBytes ?: 0L },
+                    )
+
+            if (maxH >= 1000) {
+                val s1080 = bestStreamNear(1080, 960)
+                options.add(
+                    VideoFormatOption(
+                        tier = VideoFormatTier.H1080,
+                        actualHeight = s1080?.height ?: 1080,
+                        hintText = formatVideoHint(s1080, includeHeight = false),
+                    ),
+                )
+            }
+            if (maxH >= 680) {
+                val s720 = bestStreamNear(720, 640)
+                options.add(
+                    VideoFormatOption(
+                        tier = VideoFormatTier.H720,
+                        actualHeight = s720?.height ?: 720,
+                        hintText = formatVideoHint(s720, includeHeight = false),
+                    ),
+                )
+            }
+            if (maxH >= 340) {
+                val s360 = bestStreamNear(360, 300)
+                options.add(
+                    VideoFormatOption(
+                        tier = VideoFormatTier.H360,
+                        actualHeight = s360?.height ?: 360,
+                        hintText = formatVideoHint(s360, includeHeight = false),
+                    ),
+                )
+            }
+            return options
+        }
+
+        fun videoFormatFallbacks(maxHeight: Int): List<String> {
+            return if (maxHeight <= 0) {
+                listOf(
+                    "bestvideo[vcodec!^=av01]+bestaudio/bestvideo+bestaudio/best[vcodec!=none][acodec!=none]",
+                    "best[vcodec!=none][acodec!=none]/18/best/worst",
+                )
+            } else {
+                val h = maxHeight.coerceIn(360, 4320)
+                listOf(
+                    "bestvideo[height<=$h][vcodec!^=av01]+bestaudio/bestvideo[height<=$h]+bestaudio/best[height<=$h][vcodec!=none][acodec!=none]",
+                    "best[height<=$h][vcodec!=none][acodec!=none]/18/best/worst",
+                )
+            }
         }
 
         fun extractManualSubtitles(subObj: JsonObject?): List<SubtitleTrackCandidate> {
@@ -1089,18 +1223,28 @@ class StreamExtractor(private val appContext: Context? = null) {
     ): ResolvedStreamInfo? = withContext(Dispatchers.IO) {
         waitForAnyPendingUpdate()
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
-        val h = maxHeight.coerceIn(360, 1080)
         val isYt = isYouTubeUrl(url)
-        val primaryFmt = "bestvideo[height<=$h][vcodec!^=av01]+bestaudio/" +
-            "bestvideo[height<=$h]+bestaudio/" +
-            "best[height<=$h][vcodec!=none][acodec!=none]/18/best"
+        val primaryFmt = if (maxHeight <= 0) {
+            "bestvideo[vcodec!^=av01]+bestaudio/bestvideo+bestaudio/best[vcodec!=none][acodec!=none]/18/best"
+        } else {
+            val h = maxHeight.coerceIn(360, 4320)
+            "bestvideo[height<=$h][vcodec!^=av01]+bestaudio/" +
+                "bestvideo[height<=$h]+bestaudio/" +
+                "best[height<=$h][vcodec!=none][acodec!=none]/18/best"
+        }
+        val secondaryNonYtFmt = if (maxHeight <= 0) {
+            "bestvideo+bestaudio/best"
+        } else {
+            val h = maxHeight.coerceIn(360, 4320)
+            "bestvideo[height<=$h]+bestaudio/best[height<=$h]/best"
+        }
         val attempts = if (isYt) {
             (clientsOverride?.ifEmpty { null } ?: FAST_CLIENTS)
                 .map { ResolveAttempt(client = it, forceIpv4 = true, desktopUa = false, fmt = primaryFmt) }
         } else {
             listOf(
                 ResolveAttempt(client = "default", forceIpv4 = true, desktopUa = false, fmt = primaryFmt),
-                ResolveAttempt(client = "default", forceIpv4 = false, desktopUa = true, fmt = "bestvideo[height<=$h]+bestaudio/best[height<=$h]/best"),
+                ResolveAttempt(client = "default", forceIpv4 = false, desktopUa = true, fmt = secondaryNonYtFmt),
             )
         }
 
@@ -2479,7 +2623,8 @@ class StreamExtractor(private val appContext: Context? = null) {
             throw IllegalArgumentException("Invalid clip section range: ${clipSection.displaySummary()}")
         }
         val sectionArg = clipSection?.toYtDlpSectionArg()
-        val h = maxHeight.coerceIn(360, 1080)
+        val hLabel = if (maxHeight <= 0) "Best" else "${maxHeight.coerceIn(360, 4320)}p"
+        val normalizedMaxHeight = if (maxHeight <= 0) 0 else maxHeight.coerceIn(360, 4320)
         val ctx = appContext
         if (sectionArg != null && ctx != null) {
             val proxyResult = try {
@@ -2488,7 +2633,7 @@ class StreamExtractor(private val appContext: Context? = null) {
                     url = url,
                     outputMp4 = outputMp4,
                     cookiesFile = cookiesFile,
-                    maxHeight = h,
+                    maxHeight = normalizedMaxHeight,
                     processId = processId,
                     clipSection = clipSection!!,
                     onTransferProgress = onTransferProgress,
@@ -2509,10 +2654,7 @@ class StreamExtractor(private val appContext: Context? = null) {
         val isYt = isYouTubeUrl(url)
         val clients = if (isYt) FAST_CLIENTS else listOf("default")
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
-        val formatFallbacks = listOf(
-            "bestvideo[height<=$h][vcodec!^=av01]+bestaudio/bestvideo[height<=$h]+bestaudio/best[height<=$h][vcodec!=none][acodec!=none]",
-            "best[height<=$h][vcodec!=none][acodec!=none]/18/best/worst",
-        )
+        val formatFallbacks = videoFormatFallbacks(normalizedMaxHeight)
 
         var currentPlan = SmartDownloadExecutor.buildInitialPlan(
             url = url,
@@ -2545,7 +2687,7 @@ class StreamExtractor(private val appContext: Context? = null) {
                 TAG,
                 "Starting MP4 download attempt=${currentPlan.attemptNumber}/${SmartDownloadExecutor.MAX_ATTEMPTS} " +
                     "mode=${currentPlan.downloaderMode} N=${currentPlan.streamCount} continue=${currentPlan.useContinue} " +
-                    "client=$client maxH=$h ipv4=${currentPlan.forceIpv4} ua=${currentPlan.desktopUa} section=${sectionArg ?: "full"}",
+                    "client=$client target=$hLabel ipv4=${currentPlan.forceIpv4} ua=${currentPlan.desktopUa} section=${sectionArg ?: "full"}",
             )
 
             val result = runCatching {
@@ -2651,7 +2793,7 @@ class StreamExtractor(private val appContext: Context? = null) {
                     )
                 }
                 TempCacheSweeper.cleanupPartialDownloadSiblings(outputMp4, deleteTargetToo = true)
-                throw lastError ?: IllegalStateException("Failed to download <=${h}p MP4.")
+                throw lastError ?: IllegalStateException("Failed to download $hLabel MP4.")
             }
 
             if (isYt && (diagnosis == DownloadErrorDiagnosis.EXPIRED_SIGNED_URL || partBytes == 0L)) {
@@ -2669,7 +2811,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             currentPlan = nextPlan
         }
         TempCacheSweeper.cleanupPartialDownloadSiblings(outputMp4, deleteTargetToo = true)
-        throw lastError ?: IllegalStateException("Failed to download <=${h}p MP4.")
+        throw lastError ?: IllegalStateException("Failed to download $hLabel MP4.")
     }
 
     /**
@@ -3086,6 +3228,7 @@ class StreamExtractor(private val appContext: Context? = null) {
         year: String?,
         sourceUrl: String,
         preferMp3: Boolean = false,
+        preferOpus: Boolean = false,
     ): File = withContext(Dispatchers.IO) {
         outputDir.mkdirs()
         val hasCover = coverJpegFile != null && coverJpegFile.exists() && coverJpegFile.length() > 0L
@@ -3099,13 +3242,14 @@ class StreamExtractor(private val appContext: Context? = null) {
             val log = proc.inputStream.bufferedReader().readText()
             val rc = proc.waitFor()
             if (rc != 0 || !targetOut.exists() || targetOut.length() == 0L) {
+                runCatching { targetOut.delete() }
                 AppLogger.w(TAG, "FFmpeg audio package rc=$rc for ${targetOut.name}: ${log.takeLast(300)}")
                 return false
             }
             return true
         }
 
-        // Case 0: Explicit MP3 preference requested in Settings -> encode 320k MP3 with ID3v2.3 cover art
+        // Case 0: Explicit MP3 preference requested -> encode 320k MP3 with ID3v2.3 cover art
         if (preferMp3 && rawExt != "mp3") {
             val mp3Out = File(outputDir, "$baseFileName.mp3")
             val mp3MetaArgs = buildList {
@@ -3141,6 +3285,50 @@ class StreamExtractor(private val appContext: Context? = null) {
             }
             if (runFfmpegCmd(mp3PlainArgs, mp3Out)) {
                 return@withContext mp3Out
+            }
+        }
+
+        // Case 0b: Explicit Opus preference when source isn't already WebM/Opus/Ogg -> encode 192k Ogg Opus
+        if (preferOpus && rawExt !in setOf("webm", "opus", "ogg", "oga")) {
+            val outOpus = File(outputDir, "$baseFileName.opus")
+            val metaFile = File(outputDir, "${baseFileName}_opus_meta.txt")
+            try {
+                val picB64 = if (hasCover) {
+                    val bytes = coverJpegFile!!.readBytes()
+                    val (w, h) = ThumbnailHelper.decodeJpegDimensions(coverJpegFile)
+                    buildFlacPictureBlockBase64(bytes, w, h)
+                } else null
+                metaFile.writeText(
+                    buildFfmetadataContent(title, artist, cleanAlbum, year, cleanComment, picB64),
+                    Charsets.UTF_8,
+                )
+                val opusEncodeArgs = buildList {
+                    addAll(
+                        listOf(
+                            "-nostdin", "-y", "-hide_banner", "-loglevel", "warning",
+                            "-i", rawAudioFile.absolutePath,
+                            "-f", "ffmetadata", "-i", metaFile.absolutePath,
+                            "-map", "0:a:0",
+                            "-map_metadata", "1",
+                            "-map_metadata:s:a", "1:s:0",
+                            "-metadata:s:a:0", "title=$title",
+                            "-metadata:s:a:0", "album=$cleanAlbum",
+                            "-metadata:s:a:0", "comment=$cleanComment",
+                        ),
+                    )
+                    if (!artist.isNullOrBlank()) {
+                        add("-metadata:s:a:0"); add("artist=$artist")
+                    }
+                    if (!year.isNullOrBlank()) {
+                        add("-metadata:s:a:0"); add("date=$year")
+                    }
+                    addAll(listOf("-c:a", "libopus", "-b:a", "192k", outOpus.absolutePath))
+                }
+                if (runFfmpegCmd(opusEncodeArgs, outOpus)) {
+                    return@withContext outOpus
+                }
+            } finally {
+                runCatching { metaFile.delete() }
             }
         }
 

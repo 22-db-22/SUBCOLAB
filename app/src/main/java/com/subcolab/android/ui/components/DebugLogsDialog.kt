@@ -20,8 +20,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -39,8 +39,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -48,18 +46,18 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.subcolab.android.ui.theme.SubcolabColors
+import com.subcolab.android.util.SavedMediaResult
 
 @Composable
 fun DebugLogsDialog(
     lastCrashText: String?,
     debugLogs: List<String>,
-    onCopyAllLogs: () -> String,
+    onDownloadLogsTxt: () -> SavedMediaResult?,
     onClearLastCrash: () -> Unit,
     onClearLogs: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val clipboard = LocalClipboardManager.current
-    var copied by remember { mutableStateOf(false) }
+    var savedResult by remember { mutableStateOf<SavedMediaResult?>(null) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -88,7 +86,7 @@ fun DebugLogsDialog(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Last Crash & Debug Logs",
+                        text = "Last Crash & Event Logs",
                         style = MaterialTheme.typography.titleLarge,
                         modifier = Modifier.weight(1f),
                     )
@@ -101,16 +99,14 @@ fun DebugLogsDialog(
                     }
                 }
 
-                // Action Bar: Copy All Logs + Clear
+                // Action Bar: Download .txt + Clear
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Button(
                         onClick = {
-                            val report = onCopyAllLogs()
-                            clipboard.setText(AnnotatedString(report))
-                            copied = true
+                            savedResult = onDownloadLogsTxt()
                         },
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(
@@ -120,13 +116,13 @@ fun DebugLogsDialog(
                         shape = RoundedCornerShape(12.dp),
                     ) {
                         Icon(
-                            imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                            imageVector = if (savedResult != null) Icons.Default.Check else Icons.Default.Download,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (copied) "Copied All Logs!" else "Copy All Logs",
+                            text = if (savedResult != null) "Saved .txt!" else "Download Log (.txt)",
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp,
                         )
@@ -135,7 +131,7 @@ fun DebugLogsDialog(
                     OutlinedButton(
                         onClick = {
                             onClearLogs()
-                            copied = false
+                            savedResult = null
                         },
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
@@ -149,6 +145,15 @@ fun DebugLogsDialog(
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Clear", color = SubcolabColors.TextSecondary, fontSize = 12.sp)
                     }
+                }
+
+                savedResult?.let { saved ->
+                    Text(
+                        text = "Saved to ${saved.displayPath}",
+                        color = SubcolabColors.SagePrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
 
                 Column(
@@ -200,7 +205,7 @@ fun DebugLogsDialog(
                     HorizontalDivider(color = SubcolabColors.BorderSubtle)
 
                     Text(
-                        text = "Live Event Log (${debugLogs.size} entries)",
+                        text = "Event & Error Log (${debugLogs.size} entries)",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = SubcolabColors.GpuCyan,
@@ -220,7 +225,7 @@ fun DebugLogsDialog(
                         ) {
                             Text(
                                 text = if (debugLogs.isEmpty()) {
-                                    "No log events recorded yet."
+                                    "No error or milestone log events recorded yet."
                                 } else {
                                     debugLogs.asReversed().joinToString("\n")
                                 },
