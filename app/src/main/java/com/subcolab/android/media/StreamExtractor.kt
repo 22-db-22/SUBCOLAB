@@ -924,7 +924,11 @@ class StreamExtractor(private val appContext: Context? = null) {
             return map
         }
 
-        internal fun startFfmpegProcess(context: Context, args: List<String>): Process {
+        private fun buildFfmpegProcessBuilder(
+            context: Context,
+            args: List<String>,
+            redirectErrorStream: Boolean,
+        ): ProcessBuilder {
             com.subcolab.android.SubcolabApp.ensureDownloadEnginesInitializedBlocking(context)
             val nativeDir = context.applicationInfo.nativeLibraryDir
             val ffmpegBin = File(nativeDir, "libffmpeg.so")
@@ -934,7 +938,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             val cmd = ArrayList<String>(args.size + 1)
             cmd.add(ffmpegBin.absolutePath)
             cmd.addAll(args)
-            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+            val pb = ProcessBuilder(cmd).redirectErrorStream(redirectErrorStream)
             val env = pb.environment()
             val extraLd = buildFfmpegLdLibraryPath(context)
             val prevLd = env["LD_LIBRARY_PATH"]
@@ -950,8 +954,14 @@ class StreamExtractor(private val appContext: Context? = null) {
                 loggedFfmpegLdPath = true
                 AppLogger.i(TAG, "libffmpeg.so LD_LIBRARY_PATH=$finalLd")
             }
-            return pb.start()
+            return pb
         }
+
+        internal fun startFfmpegProcess(context: Context, args: List<String>): Process =
+            buildFfmpegProcessBuilder(context, args, redirectErrorStream = true).start()
+
+        internal fun startFfmpegProcessSeparateStreams(context: Context, args: List<String>): Process =
+            buildFfmpegProcessBuilder(context, args, redirectErrorStream = false).start()
 
         internal suspend fun runFfmpegCancellable(context: Context, args: List<String>): Int =
             withContext(Dispatchers.IO) {

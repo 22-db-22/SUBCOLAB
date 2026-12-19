@@ -73,6 +73,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.subcolab.android.media.ClipMediaInfo
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.SettingsTarget
 import com.subcolab.android.model.WorkflowMode
@@ -357,6 +358,10 @@ class MainActivity : ComponentActivity() {
                         val audioTracks by viewModel.audioTracks.collectAsState()
                         val videoPodcastTracks by viewModel.videoPodcastTracks.collectAsState()
                         val podcastFolders by viewModel.podcastFolders.collectAsState()
+                        val videoFolders by viewModel.videoFolders.collectAsState()
+                        val jobLaneStatus = remember(jobState.phase, jobState.activePackId, batchSubtitleState.isRunning) {
+                            app.coordinator.getJobLaneStatus()
+                        }
                         val recentAudioTracks by viewModel.recentAudioTracks.collectAsState()
                         val podcastResumeStates by viewModel.podcastResumeStates.collectAsState()
                         val podcastPositionsMs by viewModel.podcastPositionsMs.collectAsState()
@@ -682,11 +687,17 @@ class MainActivity : ComponentActivity() {
                                     },
                                     videoPodcastTracks = videoPodcastTracks,
                                     podcastFolders = podcastFolders,
-                                    onCreatePodcastFolder = { name, initialKeys ->
-                                        viewModel.createPodcastFolder(name, initialKeys)
+                                    videoFolders = videoFolders,
+                                    isLocalDownloadActive = jobLaneStatus.isLocalDownloadActive,
+                                    isColabJobActive = jobLaneStatus.isColabJobActive,
+                                    onCreatePodcastFolder = { name, initialKeys, parentFolderId ->
+                                        viewModel.createPodcastFolder(name, initialKeys, parentFolderId)
                                     },
                                     onRenamePodcastFolder = { folderId, newName ->
                                         viewModel.renamePodcastFolder(folderId, newName)
+                                    },
+                                    onMovePodcastFolder = { folderId, targetParentId ->
+                                        viewModel.movePodcastFolder(folderId, targetParentId)
                                     },
                                     onDeletePodcastFolder = { folderId ->
                                         viewModel.deletePodcastFolder(folderId)
@@ -699,6 +710,27 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onSetItemPodcastFolders = { itemKey, folderIds ->
                                         viewModel.setItemPodcastFolders(itemKey, folderIds)
+                                    },
+                                    onCreateVideoFolder = { name, initialPackIds, parentFolderId ->
+                                        viewModel.createVideoFolder(name, initialPackIds, parentFolderId)
+                                    },
+                                    onRenameVideoFolder = { folderId, newName ->
+                                        viewModel.renameVideoFolder(folderId, newName)
+                                    },
+                                    onMoveVideoFolder = { folderId, targetParentId ->
+                                        viewModel.moveVideoFolder(folderId, targetParentId)
+                                    },
+                                    onDeleteVideoFolder = { folderId ->
+                                        viewModel.deleteVideoFolder(folderId)
+                                    },
+                                    onAddItemsToVideoFolder = { folderId, packIds ->
+                                        viewModel.addItemsToVideoFolder(folderId, packIds)
+                                    },
+                                    onRemoveItemFromVideoFolder = { folderId, packId ->
+                                        viewModel.removeItemFromVideoFolder(folderId, packId)
+                                    },
+                                    onSetItemVideoFolders = { packId, folderIds ->
+                                        viewModel.setItemVideoFolders(packId, folderIds)
                                     },
                                     onPlayVideoPodcast = { packId ->
                                         if (viewModel.openSavedPackInPlayer(packId)) {
@@ -717,9 +749,9 @@ class MainActivity : ComponentActivity() {
                                     onToggleVideoPackPodcast = { pack, isPodcast ->
                                         viewModel.setVideoPackPodcast(pack.effectiveId, isPodcast)
                                         val msg = if (isPodcast) {
-                                            "Added \"${pack.displayName}\" to Podcasts"
+                                            "Moved \"${pack.displayName}\" to Podcasts"
                                         } else {
-                                            "Removed from Podcasts (file kept in Videos)"
+                                            "Moved \"${pack.displayName}\" back to Videos"
                                         }
                                         Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                                     },
@@ -737,6 +769,28 @@ class MainActivity : ComponentActivity() {
                                             durationMs = pack.durationMs,
                                         )
                                     },
+                                    onOpenMultipleVideosInFfmpegEditor = { packs ->
+                                        val clips = packs.mapNotNull { pack ->
+                                            val uriStr = pack.mp4UriString?.takeIf { it.isNotBlank() }
+                                                ?: pack.internalVideoPath?.takeIf { it.isNotBlank() }
+                                                ?: pack.sourceUrl.takeIf { pack.isLocalVideo && it.isNotBlank() }
+                                                ?: return@mapNotNull null
+                                            ClipMediaInfo(
+                                                uriString = uriStr,
+                                                filePath = pack.internalVideoPath,
+                                                displayName = pack.displayName,
+                                                isVideo = true,
+                                                durationMs = pack.durationMs,
+                                            )
+                                        }
+                                        if (clips.isNotEmpty()) {
+                                            FFmpegEditorActivity.launchMultiple(
+                                                context = this@MainActivity,
+                                                clips = clips,
+                                                startInMergeMode = clips.size >= 2,
+                                            )
+                                        }
+                                    },
                                     onOpenAudioInFfmpegEditor = { track ->
                                         FFmpegEditorActivity.launch(
                                             context = this@MainActivity,
@@ -746,6 +800,32 @@ class MainActivity : ComponentActivity() {
                                             isVideo = track.isVideo,
                                             durationMs = track.durationMs,
                                         )
+                                    },
+                                    onOpenMultipleAudiosInFfmpegEditor = { tracks ->
+                                        val hasVideo = tracks.any { it.isVideo }
+                                        val hasAudio = tracks.any { !it.isVideo }
+                                        if (hasVideo && hasAudio) {
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                "Select either all videos or all audio tracks for FFmpeg Editor.",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        } else if (tracks.isNotEmpty()) {
+                                            val clips = tracks.map { tr ->
+                                                ClipMediaInfo(
+                                                    uriString = tr.uriString,
+                                                    filePath = tr.filePath,
+                                                    displayName = tr.title,
+                                                    isVideo = tr.isVideo,
+                                                    durationMs = tr.durationMs,
+                                                )
+                                            }
+                                            FFmpegEditorActivity.launchMultiple(
+                                                context = this@MainActivity,
+                                                clips = clips,
+                                                startInMergeMode = clips.size >= 2,
+                                            )
+                                        }
                                     },
                                     onEnqueueBatchUrl = { url, mode, videoMaxHeight, audioQuality ->
                                         app.coordinator.startUrlJob(

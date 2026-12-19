@@ -83,9 +83,25 @@ class SubcolabForegroundService : Service() {
         private const val NOTIFICATION_PROGRESS_ID = 1001
         const val NOTIFICATION_READY_ID = 1002
         const val NOTIFICATION_MUSIC_ID = 1003
+        private const val NOTIFICATION_IDLE_COLAB_ID = 1004
         private const val NOTIFICATION_QUEUED_BASE_ID = 1100
 
         private val activeQueuedNotificationIds = mutableSetOf<Int>()
+
+        fun postQuietInfoNotification(context: Context, title: String, body: String) {
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val notif = NotificationCompat.Builder(context, SubcolabApp.CHANNEL_PROGRESS_ID)
+                    .setSmallIcon(R.drawable.ic_stat_subcolab)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setSilent(true)
+                    .setAutoCancel(true)
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .build()
+                nm.notify(NOTIFICATION_IDLE_COLAB_ID, notif)
+            }
+        }
 
         fun startMusicService(context: Context) {
             runCatching {

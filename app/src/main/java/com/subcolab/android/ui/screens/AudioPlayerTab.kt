@@ -71,9 +71,12 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Podcasts
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
@@ -214,6 +217,7 @@ fun AudioPlayerTabContent(
     onOpenSettingsForFolders: () -> Unit,
     onRescanAudio: () -> Unit,
     onOpenInFfmpegEditor: (AudioTrackItem) -> Unit = {},
+    onOpenMultipleInFfmpegEditor: (List<AudioTrackItem>) -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -223,6 +227,8 @@ fun AudioPlayerTabContent(
     var selectedPlaylistId by remember(playlists) { mutableStateOf<String?>(null) }
     var selectedArtistKey by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
+    var isSelectMode by remember { mutableStateOf(false) }
+    var selectedTrackIds by remember { mutableStateOf<List<String>>(emptyList()) }
 
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var renameTargetPlaylist by remember { mutableStateOf<AudioPlaylist?>(null) }
@@ -534,6 +540,35 @@ fun AudioPlayerTabContent(
                 Text("Playlist", color = SubcolabColors.GpuCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
             }
 
+            if (displayedTracks.isNotEmpty()) {
+                OutlinedButton(
+                    onClick = {
+                        if (isSelectMode) {
+                            isSelectMode = false
+                            selectedTrackIds = emptyList()
+                        } else {
+                            isSelectMode = true
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    border = BorderStroke(1.dp, if (isSelectMode) SubcolabColors.BorderSubtle else SubcolabColors.GpuCyan.copy(alpha = 0.6f)),
+                ) {
+                    if (!isSelectMode) {
+                        Icon(Icons.Default.SelectAll, contentDescription = null, tint = SubcolabColors.GpuCyan, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                    }
+                    Text(
+                        text = if (isSelectMode) "Cancel" else "Select",
+                        color = if (isSelectMode) SubcolabColors.TextPrimary else SubcolabColors.GpuCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+
             if (musicState.isActiveSession) {
                 OutlinedButton(
                     onClick = { onOpenNowPlayingSheet(2) },
@@ -794,6 +829,7 @@ fun AudioPlayerTabContent(
                     ) {
                         items(displayedTracks, key = { it.id }) { track ->
                             val isCurrent = musicState.currentTrack?.id == track.id
+                            val isSelected = track.id in selectedTrackIds
                             val rowContent: @Composable () -> Unit = {
                                 CompactAudioTrackRow(
                                     track = track,
@@ -803,7 +839,19 @@ fun AudioPlayerTabContent(
                                     isDownloadJobRunning = isDownloadJobRunning,
                                     activeRunningPackId = activeRunningPackId,
                                     accentColor = activeSubTabAccent,
-                                    onClick = { onPlayTrack(track, displayedTracks) },
+                                    isSelectMode = isSelectMode,
+                                    isSelected = isSelected,
+                                    onClick = {
+                                        if (isSelectMode) {
+                                            selectedTrackIds = if (isSelected) {
+                                                selectedTrackIds - track.id
+                                            } else {
+                                                selectedTrackIds + track.id
+                                            }
+                                        } else {
+                                            onPlayTrack(track, displayedTracks)
+                                        }
+                                    },
                                     onPlayNext = {
                                         onPlayNext(track)
                                         Toast.makeText(context, "Playing next: ${track.title}", Toast.LENGTH_SHORT).show()
@@ -855,7 +903,7 @@ fun AudioPlayerTabContent(
                                 )
                             }
 
-                            if (isRecentMode) {
+                            if (isRecentMode && !isSelectMode) {
                                 val dismissState = rememberSwipeToDismissBoxState(
                                     confirmValueChange = { value ->
                                         if (value == SwipeToDismissBoxValue.EndToStart) {
@@ -898,6 +946,67 @@ fun AudioPlayerTabContent(
                             }
                         }
                         item { Spacer(modifier = Modifier.height(76.dp)) }
+                    }
+                }
+            }
+        }
+
+        if (isSelectMode && selectedTrackIds.isNotEmpty()) {
+            Surface(
+                color = SubcolabColors.SurfaceDark,
+                tonalElevation = 6.dp,
+                border = BorderStroke(1.dp, SubcolabColors.SagePrimary.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${selectedTrackIds.size} track${if (selectedTrackIds.size == 1) "" else "s"} selected",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = SubcolabColors.TextPrimary,
+                        )
+                        Text(
+                            text = if (selectedTrackIds.size == 1) "Opens in Cut mode" else "Opens in Merge mode in selected order",
+                            fontSize = 11.sp,
+                            color = SubcolabColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            val ordered = selectedTrackIds.mapNotNull { id -> tracksById[id] }
+                            if (ordered.isNotEmpty()) {
+                                isSelectMode = false
+                                selectedTrackIds = emptyList()
+                                onOpenMultipleInFfmpegEditor(ordered)
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SubcolabColors.SagePrimary,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCut,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Edit in FFmpeg",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                        )
                     }
                 }
             }
@@ -1285,6 +1394,8 @@ private fun CompactAudioTrackRow(
     isDownloadJobRunning: Boolean,
     activeRunningPackId: String? = null,
     accentColor: Color = SubcolabColors.SagePrimary,
+    isSelectMode: Boolean = false,
+    isSelected: Boolean = false,
     onClick: () -> Unit,
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
@@ -1310,11 +1421,19 @@ private fun CompactAudioTrackRow(
 
     Surface(
         onClick = onClick,
-        color = if (isCurrent) accentColor.copy(alpha = 0.14f) else SubcolabColors.SurfaceDark,
+        color = when {
+            isSelectMode && isSelected -> SubcolabColors.SagePrimary.copy(alpha = 0.22f)
+            isCurrent -> accentColor.copy(alpha = 0.14f)
+            else -> SubcolabColors.SurfaceDark
+        },
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(
-            1.dp,
-            if (isCurrent) accentColor.copy(alpha = 0.7f) else SubcolabColors.BorderSubtle.copy(alpha = 0.7f),
+            if (isSelectMode && isSelected) 1.5.dp else 1.dp,
+            when {
+                isSelectMode && isSelected -> SubcolabColors.SagePrimary
+                isCurrent -> accentColor.copy(alpha = 0.7f)
+                else -> SubcolabColors.BorderSubtle.copy(alpha = 0.7f)
+            },
         ),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -1326,6 +1445,14 @@ private fun CompactAudioTrackRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (isSelectMode) {
+                    Icon(
+                        imageVector = if (isSelected) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                        contentDescription = if (isSelected) "Selected" else "Not selected",
+                        tint = if (isSelected) SubcolabColors.SagePrimary else SubcolabColors.TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
                 // Square 46dp Cover Art
                 Box(
                     modifier = Modifier

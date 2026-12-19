@@ -93,11 +93,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.subcolab.android.media.AudioLibraryScanner
 import com.subcolab.android.media.ClipMediaInfo
+import com.subcolab.android.media.CutSegment
 import com.subcolab.android.media.FfmpegCutMergeEngine
 import com.subcolab.android.media.FfmpegEditOutcome
 import com.subcolab.android.media.MergeCompatibilityResult
+import com.subcolab.android.media.ValidatedCutSegment
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.ui.theme.SubcolabTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -117,6 +120,11 @@ class FFmpegEditorActivity : ComponentActivity() {
         const val EXTRA_DISPLAY_NAME = "extra_display_name"
         const val EXTRA_IS_VIDEO = "extra_is_video"
         const val EXTRA_DURATION_MS = "extra_duration_ms"
+        const val EXTRA_URIS = "extra_uris"
+        const val EXTRA_FILE_PATHS = "extra_file_paths"
+        const val EXTRA_DISPLAY_NAMES = "extra_display_names"
+        const val EXTRA_DURATIONS_MS = "extra_durations_ms"
+        const val EXTRA_START_IN_MERGE = "extra_start_in_merge"
 
         fun launch(
             context: Context,
@@ -135,6 +143,40 @@ class FFmpegEditorActivity : ComponentActivity() {
             }
             context.startActivity(intent)
         }
+
+        fun launchMultiple(
+            context: Context,
+            clips: List<ClipMediaInfo>,
+            startInMergeMode: Boolean = clips.size >= 2,
+        ) {
+            if (clips.isEmpty()) return
+            if (clips.size == 1 && !startInMergeMode) {
+                val c = clips.first()
+                launch(
+                    context = context,
+                    uriString = c.uriString,
+                    filePath = c.filePath,
+                    displayName = c.displayName,
+                    isVideo = c.isVideo,
+                    durationMs = c.durationMs,
+                )
+                return
+            }
+            val first = clips.first()
+            val intent = Intent(context, FFmpegEditorActivity::class.java).apply {
+                putExtra(EXTRA_URI, first.uriString)
+                putExtra(EXTRA_FILE_PATH, first.filePath)
+                putExtra(EXTRA_DISPLAY_NAME, first.displayName)
+                putExtra(EXTRA_IS_VIDEO, first.isVideo)
+                putExtra(EXTRA_DURATION_MS, first.durationMs)
+                putStringArrayListExtra(EXTRA_URIS, ArrayList(clips.map { it.uriString }))
+                putStringArrayListExtra(EXTRA_FILE_PATHS, ArrayList(clips.map { it.filePath.orEmpty() }))
+                putStringArrayListExtra(EXTRA_DISPLAY_NAMES, ArrayList(clips.map { it.displayName }))
+                putExtra(EXTRA_DURATIONS_MS, clips.map { it.durationMs }.toLongArray())
+                putExtra(EXTRA_START_IN_MERGE, startInMergeMode)
+            }
+            context.startActivity(intent)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -144,8 +186,28 @@ class FFmpegEditorActivity : ComponentActivity() {
         val initialName = intent?.getStringExtra(EXTRA_DISPLAY_NAME).orEmpty().ifBlank { "Media" }
         val isVideo = intent?.getBooleanExtra(EXTRA_IS_VIDEO, false) ?: false
         val initialDurationMs = intent?.getLongExtra(EXTRA_DURATION_MS, 0L) ?: 0L
+        val startInMerge = intent?.getBooleanExtra(EXTRA_START_IN_MERGE, false) ?: false
 
-        if (initialUri.isBlank() && initialPath.isNullOrBlank()) {
+        val multiUris = intent?.getStringArrayListExtra(EXTRA_URIS).orEmpty()
+        val multiPaths = intent?.getStringArrayListExtra(EXTRA_FILE_PATHS).orEmpty()
+        val multiNames = intent?.getStringArrayListExtra(EXTRA_DISPLAY_NAMES).orEmpty()
+        val multiDurations = intent?.getLongArrayExtra(EXTRA_DURATIONS_MS)
+
+        val initialBatchClips = if (multiUris.isNotEmpty()) {
+            multiUris.mapIndexed { idx, uriStr ->
+                ClipMediaInfo(
+                    uriString = uriStr,
+                    filePath = multiPaths.getOrNull(idx)?.takeIf { it.isNotBlank() },
+                    displayName = multiNames.getOrNull(idx)?.takeIf { it.isNotBlank() } ?: "Clip ${idx + 1}",
+                    isVideo = isVideo,
+                    durationMs = multiDurations?.getOrNull(idx) ?: 0L,
+                )
+            }
+        } else {
+            emptyList()
+        }
+
+        if (initialBatchClips.isEmpty() && initialUri.isBlank() && initialPath.isNullOrBlank()) {
             Toast.makeText(this, "No media file selected.", Toast.LENGTH_SHORT).show()
             finish()
             return
@@ -158,11 +220,13 @@ class FFmpegEditorActivity : ComponentActivity() {
             SubcolabTheme(themeMode = themeMode) {
                 FFmpegEditorScreen(
                     app = app,
-                    initialUri = initialUri,
-                    initialPath = initialPath,
+                    initialUri = initialUri.ifBlank { initialBatchClips.firstOrNull()?.uriString.orEmpty() },
+                    initialPath = initialPath ?: initialBatchClips.firstOrNull()?.filePath,
                     initialName = initialName,
                     isVideo = isVideo,
                     initialDurationMs = initialDurationMs,
+                    initialBatchClips = initialBatchClips,
+                    startInMergeMode = startInMerge || initialBatchClips.size >= 2,
                     onClose = { finish() },
                 )
             }
@@ -187,12 +251,14 @@ private fun FFmpegEditorScreen(
     initialName: String,
     isVideo: Boolean,
     initialDurationMs: Long,
+    initialBatchClips: List<ClipMediaInfo>,
+    startInMergeMode: Boolean,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Cut, 1 = Merge
+    var selectedTab by remember { mutableIntStateOf(if (startInMergeMode) 1 else 0) } // 0 = Cut, 1 = Merge
     var primaryClip by remember {
         mutableStateOf(
             ClipMediaInfo(
@@ -207,12 +273,25 @@ private fun FFmpegEditorScreen(
     val mergeClips = remember { mutableStateListOf<ClipMediaInfo>() }
     var isInspecting by remember { mutableStateOf(true) }
 
-    // Cut inputs
-    var startText by remember { mutableStateOf("00:00:00") }
-    var endText by remember {
-        mutableStateOf(if (initialDurationMs > 0L) FfmpegCutMergeEngine.formatMsToHms(initialDurationMs) else "")
+    // Multi-segment Cut inputs
+    val cutSegments = remember {
+        mutableStateListOf(
+            CutSegment(
+                startRaw = "00:00:00",
+                endRaw = if (initialDurationMs > 0L) FfmpegCutMergeEngine.formatMsToHms(initialDurationMs) else "",
+            ),
+        )
     }
     var exactCut by remember { mutableStateOf(false) }
+
+    // Optional custom output filename for Merge mode
+    var mergeCustomStem by remember { mutableStateOf("") }
+
+    // Custom naming dialogs for Cut mode exports
+    var pendingPartsDialogSegments by remember { mutableStateOf<List<ValidatedCutSegment>?>(null) }
+    val pendingPartsNames = remember { mutableStateListOf<String>() }
+    var pendingMergeSegmentsDialog by remember { mutableStateOf<List<ValidatedCutSegment>?>(null) }
+    var pendingMergeSegmentsStem by remember { mutableStateOf("") }
 
     // Playback preview state
     var previewPosMs by remember { mutableLongStateOf(0L) }
@@ -226,31 +305,90 @@ private fun FFmpegEditorScreen(
     var libraryCandidates by remember { mutableStateOf<List<LibraryPickerCandidate>>(emptyList()) }
     var isLoadingLibrary by remember { mutableStateOf(false) }
 
-    // Execution state
+    // Execution state — explicit boolean prevents stuck 99% progress bar on error/cancel
     var activeJob by remember { mutableStateOf<Job?>(null) }
+    var isJobRunning by remember { mutableStateOf(false) }
     var jobStatus by remember { mutableStateOf("") }
     var jobProgress by remember { mutableFloatStateOf(0f) }
-    var lastOutcome by remember { mutableStateOf<FfmpegEditOutcome?>(null) }
+    var lastOutcomes by remember { mutableStateOf<List<FfmpegEditOutcome>>(emptyList()) }
     var lastError by remember { mutableStateOf<String?>(null) }
 
-    val isRunning = activeJob?.isActive == true
+    val isRunning = isJobRunning
 
-    // Inspect initial clip once
-    LaunchedEffect(initialUri, initialPath) {
-        isInspecting = true
-        val inspected = FfmpegCutMergeEngine.inspectClip(
-            context = context,
-            uriString = initialUri.ifBlank { Uri.fromFile(java.io.File(initialPath!!)).toString() },
-            filePath = initialPath,
-            displayName = initialName,
-            isVideo = isVideo,
-        )
-        primaryClip = inspected
-        if (mergeClips.isEmpty()) {
-            mergeClips.add(inspected)
+    fun launchEditorJob(initialStatus: String, block: suspend () -> Unit) {
+        if (isJobRunning) return
+        lastOutcomes = emptyList()
+        lastError = null
+        jobProgress = 0f
+        jobStatus = initialStatus
+        isJobRunning = true
+        app.coordinator.setFfmpegJobActive(true)
+        val launched = scope.launch {
+            try {
+                block()
+            } catch (_: CancellationException) {
+                jobProgress = 0f
+                jobStatus = "Cancelled"
+                lastError = "Cancelled"
+            } catch (t: Throwable) {
+                jobProgress = 0f
+                lastError = t.message ?: "FFmpeg operation failed"
+            } finally {
+                isJobRunning = false
+                activeJob = null
+                app.coordinator.setFfmpegJobActive(false)
+            }
         }
-        if (endText.isBlank() && inspected.durationMs > 0L) {
-            endText = FfmpegCutMergeEngine.formatMsToHms(inspected.durationMs)
+        activeJob = launched
+    }
+
+    // Inspect initial clip(s) once
+    LaunchedEffect(initialUri, initialPath, initialBatchClips.size) {
+        isInspecting = true
+        if (initialBatchClips.isNotEmpty()) {
+            val inspectedList = ArrayList<ClipMediaInfo>(initialBatchClips.size)
+            for (seed in initialBatchClips) {
+                val safeUri = seed.uriString.ifBlank {
+                    seed.filePath?.let { Uri.fromFile(java.io.File(it)).toString() }.orEmpty()
+                }
+                if (safeUri.isBlank()) continue
+                val info = FfmpegCutMergeEngine.inspectClip(
+                    context = context,
+                    uriString = safeUri,
+                    filePath = seed.filePath,
+                    displayName = seed.displayName,
+                    isVideo = seed.isVideo,
+                )
+                inspectedList.add(info)
+            }
+            if (inspectedList.isNotEmpty()) {
+                primaryClip = inspectedList.first()
+                if (mergeClips.isEmpty()) {
+                    mergeClips.addAll(inspectedList)
+                }
+                if (cutSegments.size == 1 && cutSegments[0].endRaw.isBlank() && primaryClip.durationMs > 0L) {
+                    cutSegments[0] = cutSegments[0].copy(
+                        endRaw = FfmpegCutMergeEngine.formatMsToHms(primaryClip.durationMs),
+                    )
+                }
+            }
+        } else {
+            val inspected = FfmpegCutMergeEngine.inspectClip(
+                context = context,
+                uriString = initialUri.ifBlank { Uri.fromFile(java.io.File(initialPath!!)).toString() },
+                filePath = initialPath,
+                displayName = initialName,
+                isVideo = isVideo,
+            )
+            primaryClip = inspected
+            if (mergeClips.isEmpty()) {
+                mergeClips.add(inspected)
+            }
+            if (cutSegments.size == 1 && cutSegments[0].endRaw.isBlank() && inspected.durationMs > 0L) {
+                cutSegments[0] = cutSegments[0].copy(
+                    endRaw = FfmpegCutMergeEngine.formatMsToHms(inspected.durationMs),
+                )
+            }
         }
         isInspecting = false
     }
@@ -284,6 +422,8 @@ private fun FFmpegEditorScreen(
             isPreviewPlaying = false
             activeJob?.cancel()
             activeJob = null
+            isJobRunning = false
+            app.coordinator.setFfmpegJobActive(false)
             videoViewRef?.let { runCatching { it.stopPlayback() } }
             videoViewRef = null
             libraryCandidates = emptyList()
@@ -553,39 +693,164 @@ private fun FFmpegEditorScreen(
                         }
                     }
 
-                    // Timestamp Inputs
+                    // Multi-Segment Cut List
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            OutlinedTextField(
-                                value = startText,
-                                onValueChange = { startText = it },
-                                label = { Text("Start (HH:MM:SS)", fontSize = 11.sp) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            TextButton(
-                                onClick = { startText = FfmpegCutMergeEngine.formatMsToHms(previewPosMs) },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                            ) {
-                                Text("Use current", fontSize = 11.sp, color = SubcolabColors.GpuCyan)
-                            }
+                        Text(
+                            text = if (cutSegments.size == 1) "Cut Segment" else "Cut Segments (${cutSegments.size})",
+                            color = SubcolabColors.TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val lastEnd = cutSegments.lastOrNull()?.endRaw
+                                    ?.takeIf { FfmpegCutMergeEngine.parseTimestampToMs(it) != null }
+                                    ?: FfmpegCutMergeEngine.formatMsToHms(previewPosMs)
+                                val defaultEnd = if (primaryClip.durationMs > 0L) {
+                                    FfmpegCutMergeEngine.formatMsToHms(primaryClip.durationMs)
+                                } else {
+                                    ""
+                                }
+                                cutSegments.add(CutSegment(startRaw = lastEnd, endRaw = defaultEnd))
+                            },
+                            enabled = !isRunning,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Add Segment", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                         }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            OutlinedTextField(
-                                value = endText,
-                                onValueChange = { endText = it },
-                                label = { Text("End (HH:MM:SS)", fontSize = 11.sp) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            TextButton(
-                                onClick = { endText = FfmpegCutMergeEngine.formatMsToHms(previewPosMs) },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    }
+
+                    cutSegments.forEachIndexed { idx, seg ->
+                        val (_, segErr) = FfmpegCutMergeEngine.validateCutRange(
+                            startRaw = seg.startRaw,
+                            endRaw = seg.endRaw,
+                            durationMs = primaryClip.durationMs,
+                        )
+                        Surface(
+                            color = SubcolabColors.SurfaceDark,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (segErr != null && seg.endRaw.isNotBlank()) SubcolabColors.DangerRed.copy(alpha = 0.6f)
+                                else SubcolabColors.BorderSubtle,
+                            ),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text("Use current", fontSize = 11.sp, color = SubcolabColors.GpuCyan)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = if (cutSegments.size == 1) "Range" else "Part #${idx + 1}",
+                                        color = SubcolabColors.GpuCyan,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                    )
+                                    if (cutSegments.size > 1) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            IconButton(
+                                                onClick = {
+                                                    if (idx > 0) {
+                                                        val item = cutSegments.removeAt(idx)
+                                                        cutSegments.add(idx - 1, item)
+                                                    }
+                                                },
+                                                enabled = !isRunning && idx > 0,
+                                                modifier = Modifier.size(28.dp),
+                                            ) {
+                                                Icon(Icons.Default.ArrowUpward, contentDescription = "Move up", modifier = Modifier.size(16.dp))
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    if (idx < cutSegments.lastIndex) {
+                                                        val item = cutSegments.removeAt(idx)
+                                                        cutSegments.add(idx + 1, item)
+                                                    }
+                                                },
+                                                enabled = !isRunning && idx < cutSegments.lastIndex,
+                                                modifier = Modifier.size(28.dp),
+                                            ) {
+                                                Icon(Icons.Default.ArrowDownward, contentDescription = "Move down", modifier = Modifier.size(16.dp))
+                                            }
+                                            IconButton(
+                                                onClick = { cutSegments.removeAt(idx) },
+                                                enabled = !isRunning,
+                                                modifier = Modifier.size(28.dp),
+                                            ) {
+                                                Icon(Icons.Default.Delete, contentDescription = "Remove segment", tint = SubcolabColors.DangerRed, modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        OutlinedTextField(
+                                            value = seg.startRaw,
+                                            onValueChange = { newVal ->
+                                                cutSegments[idx] = seg.copy(startRaw = newVal)
+                                            },
+                                            label = { Text("Start (HH:MM:SS)", fontSize = 10.5.sp) },
+                                            singleLine = true,
+                                            enabled = !isRunning,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                cutSegments[idx] = seg.copy(
+                                                    startRaw = FfmpegCutMergeEngine.formatMsToHms(previewPosMs),
+                                                )
+                                            },
+                                            enabled = !isRunning,
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                        ) {
+                                            Text("Use current", fontSize = 10.5.sp, color = SubcolabColors.GpuCyan)
+                                        }
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        OutlinedTextField(
+                                            value = seg.endRaw,
+                                            onValueChange = { newVal ->
+                                                cutSegments[idx] = seg.copy(endRaw = newVal)
+                                            },
+                                            label = { Text("End (HH:MM:SS)", fontSize = 10.5.sp) },
+                                            singleLine = true,
+                                            enabled = !isRunning,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                cutSegments[idx] = seg.copy(
+                                                    endRaw = FfmpegCutMergeEngine.formatMsToHms(previewPosMs),
+                                                )
+                                            },
+                                            enabled = !isRunning,
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                        ) {
+                                            Text("Use current", fontSize = 10.5.sp, color = SubcolabColors.GpuCyan)
+                                        }
+                                    }
+                                }
+
+                                if (segErr != null && seg.endRaw.isNotBlank()) {
+                                    Text(text = segErr, color = SubcolabColors.DangerRed, fontSize = 11.sp)
+                                }
                             }
                         }
                     }
@@ -625,57 +890,75 @@ private fun FFmpegEditorScreen(
                         }
                     }
 
-                    val (validRange, rangeErr) = FfmpegCutMergeEngine.validateCutRange(
-                        startRaw = startText,
-                        endRaw = endText,
+                    val (validatedSegments, allSegsErr) = FfmpegCutMergeEngine.validateCutSegments(
+                        segments = cutSegments.toList(),
                         durationMs = primaryClip.durationMs,
                     )
-                    if (rangeErr != null && endText.isNotBlank()) {
-                        Text(text = rangeErr, color = SubcolabColors.DangerRed, fontSize = 11.5.sp)
+                    if (allSegsErr != null && cutSegments.any { it.endRaw.isNotBlank() }) {
+                        Text(text = allSegsErr, color = SubcolabColors.DangerRed, fontSize = 11.5.sp)
                     }
 
-                    Button(
-                        onClick = {
-                            val range = validRange ?: run {
-                                Toast.makeText(context, rangeErr ?: "Check Start & End timestamps.", Toast.LENGTH_SHORT).show()
-                                return@Button
-                            }
-                            lastOutcome = null
-                            lastError = null
-                            jobProgress = 0f
-                            jobStatus = "Starting cut..."
-                            activeJob = scope.launch {
-                                val res = FfmpegCutMergeEngine.executeCut(
-                                    context = context,
-                                    clip = primaryClip,
-                                    startMs = range.first,
-                                    endMs = range.second,
-                                    exactReencode = exactCut,
-                                    onStatus = { jobStatus = it },
-                                    onProgress = { jobProgress = it },
-                                )
-                                res.onSuccess { outcome ->
-                                    lastOutcome = outcome
-                                    if (!outcome.isVideo) {
-                                        app.coordinator.refreshLocalMediaPacksAfterPermissionGrant()
-                                    }
-                                    Toast.makeText(context, "Saved to ${outcome.savedMedia.displayPath}", Toast.LENGTH_LONG).show()
-                                }.onFailure { err ->
-                                    lastError = err.message ?: "Cut failed"
-                                }
-                            }
-                        },
-                        enabled = !isRunning && !isInspecting && validRange != null,
+                    val baseStem = primaryClip.displayName.substringBeforeLast('.').ifBlank { "SUBCOLAB_Media" }
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = SubcolabColors.SagePrimary),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(Icons.Default.ContentCut, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (exactCut) "Exact Cut & Save" else "Instant Cut & Save",
-                            fontWeight = FontWeight.Bold,
-                        )
+                        Button(
+                            onClick = {
+                                val segs = validatedSegments ?: run {
+                                    Toast.makeText(context, allSegsErr ?: "Check segment timestamps.", Toast.LENGTH_SHORT).show()
+                                    return@Button
+                                }
+                                pendingPartsNames.clear()
+                                segs.forEachIndexed { i, s ->
+                                    val defaultName = if (segs.size == 1) "${baseStem}_cut" else "${baseStem}_part${i + 1}"
+                                    pendingPartsNames.add(s.customStem.ifBlank { defaultName })
+                                }
+                                pendingPartsDialogSegments = segs
+                            },
+                            enabled = !isRunning && !isInspecting && validatedSegments != null,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = SubcolabColors.SagePrimary),
+                        ) {
+                            Icon(Icons.Default.ContentCut, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (cutSegments.size == 1) "Save Cut" else "Create All Parts",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        if (cutSegments.size >= 2) {
+                            OutlinedButton(
+                                onClick = {
+                                    val segs = validatedSegments ?: run {
+                                        Toast.makeText(context, allSegsErr ?: "Check segment timestamps.", Toast.LENGTH_SHORT).show()
+                                        return@OutlinedButton
+                                    }
+                                    pendingMergeSegmentsStem = "${baseStem}_merged"
+                                    pendingMergeSegmentsDialog = segs
+                                },
+                                enabled = !isRunning && !isInspecting && validatedSegments != null,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, SubcolabColors.GpuCyan),
+                            ) {
+                                Icon(Icons.Default.MergeType, contentDescription = null, tint = SubcolabColors.GpuCyan, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Merge Segments",
+                                    color = SubcolabColors.GpuCyan,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                 } else {
                     // ---- MERGE MODE ----
@@ -781,6 +1064,19 @@ private fun FFmpegEditorScreen(
                         }
                     }
 
+                    if (mergeClips.size >= 2) {
+                        val defaultMergePlaceholder = "${mergeClips.first().displayName.substringBeforeLast('.')}_merged"
+                        OutlinedTextField(
+                            value = mergeCustomStem,
+                            onValueChange = { mergeCustomStem = it },
+                            label = { Text("Output filename (optional)", fontSize = 11.sp) },
+                            placeholder = { Text(defaultMergePlaceholder, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            singleLine = true,
+                            enabled = !isRunning,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
                     // Compatibility status banner
                     when (val compat = compatibility) {
                         is MergeCompatibilityResult.NotEnoughClips -> {
@@ -814,23 +1110,25 @@ private fun FFmpegEditorScreen(
                             }
                             Button(
                                 onClick = {
-                                    lastOutcome = null
-                                    lastError = null
-                                    jobProgress = 0f
-                                    jobStatus = "Starting lossless merge..."
                                     val snapshot = mergeClips.toList()
-                                    activeJob = scope.launch {
+                                    val stemOverride = mergeCustomStem.trim().ifBlank { null }
+                                    launchEditorJob("Starting lossless merge...") {
                                         FfmpegCutMergeEngine.executeMerge(
                                             context = context,
                                             clips = snapshot,
                                             isVideo = isVideo,
                                             reencodeIfNeeded = false,
+                                            customFileStem = stemOverride,
                                             onStatus = { jobStatus = it },
                                             onProgress = { jobProgress = it },
                                         ).onSuccess { outcome ->
-                                            lastOutcome = outcome
+                                            lastOutcomes = listOf(outcome)
+                                            if (!outcome.isVideo) {
+                                                app.coordinator.refreshLocalMediaPacksAfterPermissionGrant()
+                                            }
                                             Toast.makeText(context, "Saved to ${outcome.savedMedia.displayPath}", Toast.LENGTH_LONG).show()
                                         }.onFailure { err ->
+                                            jobProgress = 0f
                                             lastError = err.message ?: "Merge failed"
                                         }
                                     }
@@ -880,23 +1178,25 @@ private fun FFmpegEditorScreen(
                             }
                             Button(
                                 onClick = {
-                                    lastOutcome = null
-                                    lastError = null
-                                    jobProgress = 0f
-                                    jobStatus = "Preparing re-encode & merge..."
                                     val snapshot = mergeClips.toList()
-                                    activeJob = scope.launch {
+                                    val stemOverride = mergeCustomStem.trim().ifBlank { null }
+                                    launchEditorJob("Preparing re-encode & merge...") {
                                         FfmpegCutMergeEngine.executeMerge(
                                             context = context,
                                             clips = snapshot,
                                             isVideo = isVideo,
                                             reencodeIfNeeded = true,
+                                            customFileStem = stemOverride,
                                             onStatus = { jobStatus = it },
                                             onProgress = { jobProgress = it },
                                         ).onSuccess { outcome ->
-                                            lastOutcome = outcome
+                                            lastOutcomes = listOf(outcome)
+                                            if (!outcome.isVideo) {
+                                                app.coordinator.refreshLocalMediaPacksAfterPermissionGrant()
+                                            }
                                             Toast.makeText(context, "Saved to ${outcome.savedMedia.displayPath}", Toast.LENGTH_LONG).show()
                                         }.onFailure { err ->
+                                            jobProgress = 0f
                                             lastError = err.message ?: "Re-encode & merge failed"
                                         }
                                     }
@@ -966,7 +1266,7 @@ private fun FFmpegEditorScreen(
                     }
                 }
 
-                lastOutcome?.let { outcome ->
+                if (lastOutcomes.isNotEmpty()) {
                     Surface(
                         color = SubcolabColors.SuccessGreen.copy(alpha = 0.14f),
                         shape = RoundedCornerShape(12.dp),
@@ -978,9 +1278,20 @@ private fun FFmpegEditorScreen(
                                 .padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Text("Saved!", color = SubcolabColors.SuccessGreen, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            Text(outcome.savedMedia.displayPath, color = SubcolabColors.TextPrimary, fontSize = 12.sp)
-                            Text("Mode: ${outcome.encoderSummary}", color = SubcolabColors.TextSecondary, fontSize = 11.sp)
+                            Text(
+                                text = if (lastOutcomes.size == 1) "Saved!" else "Saved ${lastOutcomes.size} parts!",
+                                color = SubcolabColors.SuccessGreen,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                            )
+                            lastOutcomes.forEach { outcome ->
+                                Text(outcome.savedMedia.displayPath, color = SubcolabColors.TextPrimary, fontSize = 11.5.sp)
+                            }
+                            Text(
+                                text = "Mode: ${lastOutcomes.first().encoderSummary}",
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 11.sp,
+                            )
                         }
                     }
                 }
@@ -1118,6 +1429,177 @@ private fun FFmpegEditorScreen(
                     enabled = selectedIds.isNotEmpty(),
                 ) {
                     Text("Add (${selectedIds.size})")
+                }
+            },
+        )
+    }
+
+    // Editable filename dialog for Save Cut / Create All Parts
+    pendingPartsDialogSegments?.let { segs ->
+        val outExt = if (isVideo) "mp4" else primaryClip.containerExt.ifBlank { "m4a" }
+        val baseStem = primaryClip.displayName.substringBeforeLast('.').ifBlank { "SUBCOLAB_Media" }
+        AlertDialog(
+            onDismissRequest = { pendingPartsDialogSegments = null },
+            containerColor = SubcolabColors.SurfaceDark,
+            title = {
+                Text(
+                    text = if (segs.size == 1) "Name Cut Output" else "Name All ${segs.size} Parts",
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 320.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    itemsIndexed(segs) { idx, seg ->
+                        val nameVal = pendingPartsNames.getOrElse(idx) {
+                            if (segs.size == 1) "${baseStem}_cut" else "${baseStem}_part${idx + 1}"
+                        }
+                        OutlinedTextField(
+                            value = nameVal,
+                            onValueChange = { updated ->
+                                if (idx in pendingPartsNames.indices) {
+                                    pendingPartsNames[idx] = updated
+                                }
+                            },
+                            label = {
+                                Text(
+                                    text = "Part #${idx + 1} (${FfmpegCutMergeEngine.formatMsToCompact(seg.startMs)}–${FfmpegCutMergeEngine.formatMsToCompact(seg.endMs)}) .$outExt",
+                                    fontSize = 10.5.sp,
+                                )
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPartsDialogSegments = null }) { Text("Cancel") }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val namedSegments = segs.mapIndexed { idx, seg ->
+                            val fallback = if (segs.size == 1) "${baseStem}_cut" else "${baseStem}_part${idx + 1}"
+                            val chosenStem = FfmpegCutMergeEngine.sanitizeCustomFileStem(
+                                pendingPartsNames.getOrElse(idx) { fallback },
+                                fallback,
+                            )
+                            seg.copy(customStem = chosenStem)
+                        }
+                        pendingPartsDialogSegments = null
+                        if (namedSegments.size == 1) {
+                            val single = namedSegments.first()
+                            launchEditorJob("Starting cut...") {
+                                FfmpegCutMergeEngine.executeCut(
+                                    context = context,
+                                    clip = primaryClip,
+                                    startMs = single.startMs,
+                                    endMs = single.endMs,
+                                    exactReencode = exactCut,
+                                    customFileStem = single.customStem,
+                                    onStatus = { jobStatus = it },
+                                    onProgress = { jobProgress = it },
+                                ).onSuccess { outcome ->
+                                    lastOutcomes = listOf(outcome)
+                                    if (!outcome.isVideo) {
+                                        app.coordinator.refreshLocalMediaPacksAfterPermissionGrant()
+                                    }
+                                    Toast.makeText(context, "Saved to ${outcome.savedMedia.displayPath}", Toast.LENGTH_LONG).show()
+                                }.onFailure { err ->
+                                    jobProgress = 0f
+                                    lastError = err.message ?: "Cut failed"
+                                }
+                            }
+                        } else {
+                            launchEditorJob("Creating ${namedSegments.size} parts...") {
+                                FfmpegCutMergeEngine.executeCutMultipleParts(
+                                    context = context,
+                                    clip = primaryClip,
+                                    segments = namedSegments,
+                                    exactReencode = exactCut,
+                                    onStatus = { jobStatus = it },
+                                    onProgress = { jobProgress = it },
+                                ).onSuccess { outcomes ->
+                                    lastOutcomes = outcomes
+                                    if (!isVideo) {
+                                        app.coordinator.refreshLocalMediaPacksAfterPermissionGrant()
+                                    }
+                                    Toast.makeText(context, "Saved ${outcomes.size} parts!", Toast.LENGTH_LONG).show()
+                                }.onFailure { err ->
+                                    jobProgress = 0f
+                                    lastError = err.message ?: "Failed to create parts"
+                                }
+                            }
+                        }
+                    },
+                ) {
+                    Text(if (segs.size == 1) "Save Cut" else "Create All")
+                }
+            },
+        )
+    }
+
+    // Editable single filename dialog for Merge Segments
+    pendingMergeSegmentsDialog?.let { segs ->
+        val outExt = if (isVideo) "mp4" else primaryClip.containerExt.ifBlank { "m4a" }
+        val baseStem = primaryClip.displayName.substringBeforeLast('.').ifBlank { "SUBCOLAB_Media" }
+        AlertDialog(
+            onDismissRequest = { pendingMergeSegmentsDialog = null },
+            containerColor = SubcolabColors.SurfaceDark,
+            title = { Text("Name Merged File", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Cuts ${segs.size} segments in order and joins them into one .$outExt file.",
+                        color = SubcolabColors.TextSecondary,
+                        fontSize = 12.sp,
+                    )
+                    OutlinedTextField(
+                        value = pendingMergeSegmentsStem,
+                        onValueChange = { pendingMergeSegmentsStem = it },
+                        label = { Text("Filename (.$outExt)", fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingMergeSegmentsDialog = null }) { Text("Cancel") }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val safeStem = FfmpegCutMergeEngine.sanitizeCustomFileStem(
+                            pendingMergeSegmentsStem,
+                            "${baseStem}_merged",
+                        )
+                        pendingMergeSegmentsDialog = null
+                        launchEditorJob("Cutting & merging ${segs.size} segments...") {
+                            FfmpegCutMergeEngine.executeCutAndMergeSegments(
+                                context = context,
+                                clip = primaryClip,
+                                segments = segs,
+                                outputStem = safeStem,
+                                exactReencode = exactCut,
+                                onStatus = { jobStatus = it },
+                                onProgress = { jobProgress = it },
+                            ).onSuccess { outcome ->
+                                lastOutcomes = listOf(outcome)
+                                if (!outcome.isVideo) {
+                                    app.coordinator.refreshLocalMediaPacksAfterPermissionGrant()
+                                }
+                                Toast.makeText(context, "Saved to ${outcome.savedMedia.displayPath}", Toast.LENGTH_LONG).show()
+                            }.onFailure { err ->
+                                jobProgress = 0f
+                                lastError = err.message ?: "Merge segments failed"
+                            }
+                        }
+                    },
+                ) {
+                    Text("Merge & Save")
                 }
             },
         )

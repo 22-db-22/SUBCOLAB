@@ -63,6 +63,7 @@ import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.SavedMediaResult
 import com.subcolab.android.util.SubtitleManager
 import com.subcolab.android.util.TempCacheSweeper
+import kotlinx.coroutines.delay
 import com.subcolab.android.util.ThumbnailHelper
 import com.subcolab.android.util.UrlUnwrapper
 import com.subcolab.android.util.WorkerEvent
@@ -248,9 +249,13 @@ class SubcolabCoordinator(
             onNotifyProgress = { title, body, ongoing ->
                 updateNotification(title, body, ongoing)
             },
-            onBatchStarted = { startForegroundServiceSafe() },
+            onBatchStarted = {
+                cancelIdleColabShutdownTimer()
+                startForegroundServiceSafe()
+            },
             onBatchFinished = {
                 persistSession(wasCompletedOverride = false)
+                scheduleIdleColabShutdownIfConnected()
             },
             onLog = { msg -> appendLog(msg) },
         )
@@ -314,6 +319,79 @@ class SubcolabCoordinator(
         }
     }
 
+    @Volatile
+    private var ffmpegJobActive: Boolean = false
+    private var idleColabShutdownJob: Job? = null
+    private val colabIdleTimeoutMs = 10L * 60L * 1000L
+
+    fun setFfmpegJobActive(active: Boolean) {
+        ffmpegJobActive = active
+    }
+
+    fun isFfmpegJobActive(): Boolean = ffmpegJobActive
+
+    fun isLocalDownloadActive(): Boolean {
+        val st = _state.value
+        val activePhase = st.phase in setOf(
+            JobPhase.BOOTING_GPU,
+            JobPhase.LOADING_MODEL,
+            JobPhase.EXTRACTING_STREAM,
+            JobPhase.TRANSLATING,
+            JobPhase.SAVING_PACK,
+        )
+        val isDirectMode = st.mode == WorkflowMode.DIRECT_VIDEO_ONLY ||
+            st.mode == WorkflowMode.DIRECT_AUDIO_ONLY
+        return isDirectMode && (activeJob?.isActive == true || activePhase)
+    }
+
+    fun isColabJobActive(): Boolean {
+        if (batchQueueManager.isBatchRunning()) return true
+        val st = _state.value
+        val activePhase = st.phase in setOf(
+            JobPhase.BOOTING_GPU,
+            JobPhase.LOADING_MODEL,
+            JobPhase.EXTRACTING_STREAM,
+            JobPhase.TRANSLATING,
+            JobPhase.SAVING_PACK,
+        )
+        val isDirectMode = st.mode == WorkflowMode.DIRECT_VIDEO_ONLY ||
+            st.mode == WorkflowMode.DIRECT_AUDIO_ONLY
+        return !isDirectMode && (activeJob?.isActive == true || activePhase)
+    }
+
+    fun getJobLaneStatus(): com.subcolab.android.model.JobLaneStatus {
+        val localActive = isLocalDownloadActive()
+        return com.subcolab.android.model.JobLaneStatus(
+            isLocalDownloadActive = localActive,
+            isColabJobActive = isColabJobActive(),
+            isFfmpegJobActive = ffmpegJobActive,
+            activeLocalDownloadPackId = if (localActive) _state.value.activePackId else null,
+        )
+    }
+
+    private fun cancelIdleColabShutdownTimer() {
+        idleColabShutdownJob?.cancel()
+        idleColabShutdownJob = null
+    }
+
+    fun scheduleIdleColabShutdownIfConnected() {
+        cancelIdleColabShutdownTimer()
+        if (colabClient.activeSession == null || isColabJobActive()) return
+        idleColabShutdownJob = scope.launch {
+            delay(colabIdleTimeoutMs)
+            if (colabClient.activeSession != null && !isColabJobActive()) {
+                AppLogger.i(TAG, "Idle Colab T4 session closed after 10 min inactivity.")
+                runCatching { colabClient.unassignActiveRuntime() }
+                resetGpuWarmState()
+                SubcolabForegroundService.postQuietInfoNotification(
+                    appContext,
+                    "SUBCOLAB — Colab T4 Closed",
+                    "Idle Colab T4 session closed after 10 min",
+                )
+            }
+        }
+    }
+
     fun hasActiveJob(): Boolean {
         val phase = _state.value.phase
         return activeJob?.isActive == true ||
@@ -336,9 +414,15 @@ class SubcolabCoordinator(
                 gpuRuntimeLabel = "${session.accelerator} • ${session.endpoint.take(10)}",
             )
         }
+        if (isColabJobActive()) {
+            cancelIdleColabShutdownTimer()
+        } else {
+            scheduleIdleColabShutdownIfConnected()
+        }
     }
 
     fun resetGpuWarmState() {
+        cancelIdleColabShutdownTimer()
         mutateState {
             it.copy(
                 isGpuWarm = false,
@@ -2551,6 +2635,26 @@ class SubcolabCoordinator(
         val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: return
         if (pack.isHiddenInVault && !hiddenVaultManager.isVaultUnlocked.value) return
 
+        val lanes = getJobLaneStatus()
+        if (!lanes.canStartColabSubtitles(listOf(packId))) {
+            AppLogger.w(TAG, "Cannot start subtitle job right now (colabBusy=${lanes.isColabJobActive}, downloadingPack=${lanes.activeLocalDownloadPackId}).")
+            return
+        }
+
+        cancelIdleColabShutdownTimer()
+        // If a local/batch yt-dlp download is currently running on a different item,
+        // dispatch this subtitle request on the independent Colab batch lane so we
+        // NEVER cancel or overwrite the active download.
+        if (lanes.isLocalDownloadActive) {
+            AppLogger.i(TAG, "Local download active — running subtitle job for ${pack.displayName} on independent Colab lane.")
+            batchQueueManager.startBatch(
+                savedPacks = _state.value.savedPacks,
+                requestedPackIds = listOf(packId),
+                options = options,
+            )
+            return
+        }
+
         val settings = settingsRepo.settings.value
         val customs = privateStateStore.customModels.value
         AppLogger.i(
@@ -2565,7 +2669,11 @@ class SubcolabCoordinator(
         activeJob?.cancel()
         closeLiveStreamProxy()
         activeJob = scope.launch {
-            runPackSubtitleGeneration(jobToken, pack, options)
+            try {
+                runPackSubtitleGeneration(jobToken, pack, options)
+            } finally {
+                scheduleIdleColabShutdownIfConnected()
+            }
         }
     }
 
@@ -2573,19 +2681,31 @@ class SubcolabCoordinator(
         packIds: List<String>,
         options: SubtitleRetranslateOptions,
     ): Boolean {
-        if (hasActiveJob()) {
-            AppLogger.w(TAG, "Cannot start batch subtitle job while another job is active.")
+        val lanes = getJobLaneStatus()
+        if (lanes.isColabJobActive) {
+            AppLogger.w(TAG, "Cannot start batch subtitle job while another Colab subtitle job is active.")
             return false
         }
+        val filteredIds = if (lanes.isLocalDownloadActive && !lanes.activeLocalDownloadPackId.isNullOrBlank()) {
+            packIds.filterNot { it == lanes.activeLocalDownloadPackId }
+        } else {
+            packIds
+        }
+        if (filteredIds.isEmpty()) {
+            AppLogger.w(TAG, "Selected file is currently downloading; wait for download to finish.")
+            return false
+        }
+        cancelIdleColabShutdownTimer()
         return batchQueueManager.startBatch(
             savedPacks = _state.value.savedPacks,
-            requestedPackIds = packIds,
+            requestedPackIds = filteredIds,
             options = options,
         )
     }
 
     fun retryFailedBatchSubtitles(): Boolean {
-        if (hasActiveJob()) return false
+        if (isColabJobActive()) return false
+        cancelIdleColabShutdownTimer()
         return batchQueueManager.retryFailed(_state.value.savedPacks)
     }
 
@@ -3451,6 +3571,7 @@ class SubcolabCoordinator(
     }
 
     fun stopT4Gpu() {
+        cancelIdleColabShutdownTimer()
         activeJobToken.incrementAndGet()
         cancelAllPlaylistExpansions()
         streamExtractor.cancelAllActiveProcesses()

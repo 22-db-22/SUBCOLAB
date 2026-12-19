@@ -334,9 +334,70 @@ LANG_ALIASES = {
 
 
 _PRINT_LOCK = threading.Lock()
+_COLAB_IDLE_TIMEOUT_SEC = float(os.environ.get("SUBCOLAB_IDLE_TIMEOUT_SEC", "600") or "600")
+_COLAB_IDLE_POLL_SEC = 30.0
+
+
+def _get_idle_state() -> dict:
+    st = globals().get("_SUBCOLAB_IDLE_STATE")
+    if not isinstance(st, dict):
+        st = {
+            "last_activity_ts": time.time(),
+            "is_job_running": False,
+            "watchdog_started": False,
+            "lock": threading.Lock(),
+        }
+        globals()["_SUBCOLAB_IDLE_STATE"] = st
+    return st
+
+
+def touch_colab_activity() -> None:
+    st = _get_idle_state()
+    with st["lock"]:
+        st["last_activity_ts"] = time.time()
+
+
+def _set_colab_job_running(running: bool) -> None:
+    st = _get_idle_state()
+    with st["lock"]:
+        st["is_job_running"] = bool(running)
+        st["last_activity_ts"] = time.time()
+
+
+def _colab_idle_watchdog_loop() -> None:
+    while True:
+        time.sleep(_COLAB_IDLE_POLL_SEC)
+        st = _get_idle_state()
+        with st["lock"]:
+            is_running = bool(st.get("is_job_running", False))
+            idle_sec = time.time() - float(st.get("last_activity_ts", time.time()))
+        if not is_running and idle_sec >= _COLAB_IDLE_TIMEOUT_SEC:
+            try:
+                from google.colab import runtime  # type: ignore
+                runtime.unassign()
+                return
+            except Exception:
+                # Clean fallback if runtime.unassign() is unavailable in this environment
+                try:
+                    os.kill(os.getppid(), signal.SIGTERM)
+                except Exception:
+                    os._exit(0)
+                return
+
+
+def _ensure_idle_watchdog_started() -> None:
+    st = _get_idle_state()
+    with st["lock"]:
+        if st.get("watchdog_started"):
+            return
+        st["watchdog_started"] = True
+        st["last_activity_ts"] = time.time()
+    t = threading.Thread(target=_colab_idle_watchdog_loop, name="subcolab-idle-watchdog", daemon=True)
+    t.start()
 
 
 def emit_line(line: str) -> None:
+    touch_colab_activity()
     with _PRINT_LOCK:
         print(line, flush=True)
 
@@ -3878,6 +3939,9 @@ def main() -> None:
 
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
 
+    _ensure_idle_watchdog_started()
+    _set_colab_job_running(True)
+
     try:
         if DOWNLOAD_MP4_ONLY:
             download_mp4_export(VIDEO_URL, EXPORT_MP4_PATH, MAX_HEIGHT)
@@ -3948,6 +4012,7 @@ def main() -> None:
         raise
     finally:
         hb_stop.set()
+        _set_colab_job_running(False)
         for p in (raw_audio, wav_audio):
             if p and os.path.isfile(p):
                 try:

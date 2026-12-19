@@ -151,6 +151,21 @@ object MpvCodecProfile {
             (prefix.contains("mediacodec", ignoreCase = true) && message.contains("NULL", ignoreCase = true)) ||
             (prefix.contains("ffmpeg/video", ignoreCase = true) && message.contains("Both surface and native_window are NULL", ignoreCase = true))
     }
+
+    /**
+     * Never enable `mediacodec-copy` before a valid Android Surface is attached;
+     * otherwise FFmpeg emits `Both surface and native_window are NULL`.
+     */
+    fun resolveHwdecOption(
+        profile: VideoDecodeProfile,
+        hasValidSurface: Boolean,
+    ): String {
+        return if (profile == VideoDecodeProfile.HARDWARE_COPY && hasValidSurface) {
+            "mediacodec-copy"
+        } else {
+            "no"
+        }
+    }
 }
 
 class MpvPlayerController(private val context: Context) {
@@ -460,14 +475,14 @@ class MpvPlayerController(private val context: Context) {
             val fontsDir = prepareMpvFontsDir()
             val primaryOk = tryInitMpv(
                 fontsDir = fontsDir,
-                hwdecMode = "mediacodec-copy",
+                hwdecMode = "no",
             )
             if (!primaryOk) {
-                AppLogger.w(TAG, "Retrying libmpv init with hwdec=auto-safe fallback")
+                AppLogger.w(TAG, "Retrying libmpv init with safe software fallback")
                 runCatching { MPVLib.destroy() }
                 val fallbackOk = tryInitMpv(
                     fontsDir = fontsDir,
-                    hwdecMode = "auto-safe",
+                    hwdecMode = "no",
                 )
                 if (!fallbackOk) {
                     return
@@ -499,7 +514,9 @@ class MpvPlayerController(private val context: Context) {
             setOpt("gpu-context", "android")
             setOpt("gpu-api", "opengl")
             setOpt("opengl-es", "yes")
-            setOpt("hwdec", hwdecMode)
+            // Defer hardware MediaCodec activation until attachSurfaceInternalLocked provides a valid Surface
+            // to prevent `mediacodec: Both surface and native_window are NULL`.
+            setOpt("hwdec", "no")
             setOpt("hwdec-codecs", "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1")
             // Keep OpenGL texture memory minimal to prevent Mali/Samsung OUT_OF_MEMORY on rotation
             setOpt("vd-lavc-dr", "no")
@@ -563,21 +580,23 @@ class MpvPlayerController(private val context: Context) {
 
     private fun applyDecodeProfileLocked(profile: MpvCodecProfile.VideoDecodeProfile) {
         currentDecodeProfile = profile
+        val hasValidSurface = isSurfaceAttached && (attachedSurfaceRef?.isValid == true || pendingSurface?.isValid == true)
+        val hwdecVal = MpvCodecProfile.resolveHwdecOption(profile, hasValidSurface)
         runCatching {
-            when (profile) {
-                MpvCodecProfile.VideoDecodeProfile.SOFTWARE_FFMPEG -> {
+            when {
+                hwdecVal == "no" -> {
                     MPVLib.setPropertyString("hwdec", "no")
                     MPVLib.setPropertyString("vd-lavc-threads", "4")
                     MPVLib.setPropertyString("vd-lavc-fast", "no")
                 }
-                MpvCodecProfile.VideoDecodeProfile.HARDWARE_COPY -> {
-                    MPVLib.setPropertyString("hwdec", "mediacodec-copy")
+                else -> {
+                    MPVLib.setPropertyString("hwdec", hwdecVal)
                     MPVLib.setPropertyString("vd-lavc-threads", "0")
                     MPVLib.setPropertyString("vd-lavc-fast", "yes")
                 }
             }
         }.onFailure { err ->
-            AppLogger.w(TAG, "applyDecodeProfileLocked($profile) failed", err)
+            AppLogger.w(TAG, "applyDecodeProfileLocked($profile, hwdec=$hwdecVal) failed", err)
         }
     }
 
@@ -736,7 +755,10 @@ class MpvPlayerController(private val context: Context) {
             MPVLib.setPropertyString("vo", "gpu")
             attachedSurfaceRef = surface
             isSurfaceAttached = true
-            AppLogger.i(TAG, "Surface attached (${width}x${height}, vo=gpu)")
+            if (currentDecodeProfile == MpvCodecProfile.VideoDecodeProfile.HARDWARE_COPY && !hwdecNoRetried) {
+                applyDecodeProfileLocked(MpvCodecProfile.VideoDecodeProfile.HARDWARE_COPY)
+            }
+            AppLogger.i(TAG, "Surface attached (${width}x${height}, vo=gpu, hwdec=${MpvCodecProfile.resolveHwdecOption(currentDecodeProfile, hasValidSurface = !hwdecNoRetried)})")
             if (wasLoadedBeforeAttach) {
                 // Force immediate frame redraw after rotation / PiP return so screen never stays black
                 runCatching { MPVLib.command(arrayOf("seek", "0", "relative+exact")) }
@@ -763,8 +785,9 @@ class MpvPlayerController(private val context: Context) {
             isSurfaceAttached = false
             if (!isCreated || activeController !== this) return
             runMpvSafe("detachSurface") {
-                // CRITICAL: Disable GPU VO BEFORE detaching Android Surface so EGL textures
-                // are cleanly torn down (prevents OpenGL OUT_OF_MEMORY & black screen on rotation).
+                // CRITICAL: Drop hardware decoder & GPU VO BEFORE detaching Android Surface so
+                // MediaCodec never sees a NULL surface and EGL textures tear down cleanly.
+                runCatching { MPVLib.setPropertyString("hwdec", "no") }
                 runCatching { MPVLib.setPropertyString("vo", "null") }
                 runCatching { MPVLib.setPropertyString("force-window", "no") }
                 MPVLib.detachSurface()

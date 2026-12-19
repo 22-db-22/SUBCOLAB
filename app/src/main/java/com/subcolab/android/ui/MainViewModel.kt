@@ -229,6 +229,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .distinctUntilChanged()
             .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
+    val videoFolders: StateFlow<List<com.subcolab.android.model.PodcastFolder>> =
+        app.privateStateStore.libraryPrefs
+            .map { it.videoFolders }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
     val podcastResumeStates: StateFlow<Map<String, PodcastResumeState>> = combine(
         audioTracks,
         videoPodcastTracks,
@@ -854,12 +860,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun createPodcastFolder(
         name: String,
         initialItemKeys: List<String> = emptyList(),
+        parentFolderId: String? = null,
     ): com.subcolab.android.model.PodcastFolder? {
-        return app.privateStateStore.createPodcastFolder(name, initialItemKeys)
+        return app.privateStateStore.createPodcastFolder(name, initialItemKeys, parentFolderId)
     }
 
     fun renamePodcastFolder(folderId: String, newName: String): Boolean {
         return app.privateStateStore.renamePodcastFolder(folderId, newName)
+    }
+
+    fun movePodcastFolder(folderId: String, targetParentId: String?): Boolean {
+        return app.privateStateStore.movePodcastFolder(folderId, targetParentId)
     }
 
     fun deletePodcastFolder(folderId: String) {
@@ -880,6 +891,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun reorderPodcastFolderItems(folderId: String, orderedKeys: List<String>) {
         app.privateStateStore.reorderPodcastFolderItems(folderId, orderedKeys)
+    }
+
+    fun createVideoFolder(
+        name: String,
+        initialItemKeys: List<String> = emptyList(),
+        parentFolderId: String? = null,
+    ): com.subcolab.android.model.PodcastFolder? {
+        return app.privateStateStore.createVideoFolder(name, initialItemKeys, parentFolderId)
+    }
+
+    fun renameVideoFolder(folderId: String, newName: String): Boolean {
+        return app.privateStateStore.renameVideoFolder(folderId, newName)
+    }
+
+    fun moveVideoFolder(folderId: String, targetParentId: String?): Boolean {
+        return app.privateStateStore.moveVideoFolder(folderId, targetParentId)
+    }
+
+    fun deleteVideoFolder(folderId: String) {
+        app.privateStateStore.deleteVideoFolder(folderId)
+    }
+
+    fun addItemsToVideoFolder(folderId: String, itemKeys: List<String>) {
+        app.privateStateStore.addItemsToVideoFolder(folderId, itemKeys)
+    }
+
+    fun removeItemFromVideoFolder(folderId: String, itemKey: String) {
+        app.privateStateStore.removeItemFromVideoFolder(folderId, itemKey)
+    }
+
+    fun setItemVideoFolders(itemKey: String, folderIds: Set<String>) {
+        app.privateStateStore.setItemVideoFolders(itemKey, folderIds)
     }
 
     fun saveVideoPodcastResume(packId: String, positionMs: Long, durationMs: Long) {

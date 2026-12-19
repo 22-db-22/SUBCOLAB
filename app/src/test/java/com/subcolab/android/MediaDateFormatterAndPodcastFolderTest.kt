@@ -2,10 +2,13 @@ package com.subcolab.android
 
 import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.JobLaneStatus
 import com.subcolab.android.model.LibraryPrefsState
+import com.subcolab.android.model.MediaFolderTree
 import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.util.MediaDateFormatter
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -84,5 +87,53 @@ class MediaDateFormatterAndPodcastFolderTest {
         val prefs = LibraryPrefsState(podcastFolders = listOf(folder))
         assertEquals(1, prefs.podcastFolders.size)
         assertTrue(prefs.podcastFolders.first().name == "ancient_greek_and_religion")
+    }
+
+    @Test
+    fun mediaFolderTree_supportsNestingCyclePreventionBreadcrumbsAndReparentDelete() {
+        val root = PodcastFolder(id = "f_root", name = "History", itemKeys = listOf("v1"), parentFolderId = null)
+        val child = PodcastFolder(id = "f_child", name = "Ancient", itemKeys = listOf("v2"), parentFolderId = "f_root")
+        val grand = PodcastFolder(id = "f_grand", name = "Greece", itemKeys = listOf("v3"), parentFolderId = "f_child")
+        val tree = listOf(root, child, grand)
+
+        assertEquals(setOf("f_child", "f_grand"), MediaFolderTree.descendantIds(tree, "f_root"))
+        assertFalse(MediaFolderTree.canMoveFolderTo(tree, "f_root", "f_root"))
+        assertFalse(MediaFolderTree.canMoveFolderTo(tree, "f_root", "f_grand"))
+        assertTrue(MediaFolderTree.canMoveFolderTo(tree, "f_grand", null))
+        assertTrue(MediaFolderTree.canMoveFolderTo(tree, "f_grand", "f_root"))
+
+        assertEquals("History / Ancient / Greece", MediaFolderTree.breadcrumbLabel(tree, "f_grand"))
+        assertEquals(3, MediaFolderTree.totalItemCountIncludingDescendants(tree, "f_root"))
+
+        // Move grandchild directly under root
+        val moved = MediaFolderTree.moveFolder(tree, "f_grand", "f_root")
+        assertEquals("f_root", moved.first { it.id == "f_grand" }.parentFolderId)
+
+        // Delete child re-parents its children & items to parent (root) without deleting items
+        val deleted = MediaFolderTree.deleteFolderReparenting(tree, "f_child")
+        assertEquals(2, deleted.size)
+        val updatedRoot = deleted.first { it.id == "f_root" }
+        val updatedGrand = deleted.first { it.id == "f_grand" }
+        assertTrue("v2" in updatedRoot.itemKeys)
+        assertEquals("f_root", updatedGrand.parentFolderId)
+    }
+
+    @Test
+    fun jobLaneStatus_allowsColabSubtitlesDuringBackgroundLocalDownload() {
+        val downloadingOther = JobLaneStatus(
+            isLocalDownloadActive = true,
+            isColabJobActive = false,
+            isFfmpegJobActive = false,
+            activeLocalDownloadPackId = "pack_downloading",
+        )
+        assertTrue(downloadingOther.canStartColabSubtitles(listOf("pack_ready")))
+        assertFalse(downloadingOther.canStartColabSubtitles(listOf("pack_downloading")))
+
+        val colabBusy = JobLaneStatus(
+            isLocalDownloadActive = false,
+            isColabJobActive = true,
+        )
+        assertFalse(colabBusy.canStartColabSubtitles(listOf("pack_ready")))
+        assertTrue(colabBusy.canStartLocalDownload("pack_new"))
     }
 }

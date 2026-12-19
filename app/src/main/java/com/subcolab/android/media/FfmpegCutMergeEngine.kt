@@ -36,6 +36,8 @@ data class ClipMediaInfo(
     val audioChannels: Int = 0,
     val durationMs: Long = 0L,
     val sizeBytes: Long = 0L,
+    val hasVideoStream: Boolean = isVideo,
+    val hasAudioStream: Boolean = true,
 ) {
     fun shortSpecLabel(): String {
         val parts = ArrayList<String>(4)
@@ -54,14 +56,49 @@ sealed interface MergeCompatibilityResult {
     data class Mismatch(val reasons: List<String>) : MergeCompatibilityResult
 }
 
+data class CutSegment(
+    val id: String = UUID.randomUUID().toString(),
+    val startRaw: String = "00:00:00",
+    val endRaw: String = "",
+    val customStem: String = "",
+)
+
+data class ValidatedCutSegment(
+    val index: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val customStem: String,
+)
+
 data class AvailableFfmpegEncoders(
     val names: Set<String> = emptySet(),
 ) {
-    fun bestVideoEncoder(): Pair<String, List<String>> = when {
+    /**
+     * Picks the best available H.264/MPEG-4 video encoder.
+     * Complex `-filter_complex` concat re-encodes pass [preferSoftware] = true because
+     * `h264_mediacodec` frequently fails with exit code 187 on software filter-graph frames
+     * on several Android devices (including Samsung).
+     */
+    fun bestVideoEncoder(preferSoftware: Boolean = false): Pair<String, List<String>> = when {
+        preferSoftware && "libx264" in names -> "libx264" to listOf("-c:v", "libx264", "-preset", "ultrafast", "-crf", "23")
+        preferSoftware && "libopenh264" in names -> "libopenh264" to listOf("-c:v", "libopenh264", "-b:v", "2500k")
+        preferSoftware && "mpeg4" in names -> "mpeg4" to listOf("-c:v", "mpeg4", "-q:v", "4")
         "h264_mediacodec" in names -> "h264_mediacodec" to listOf("-c:v", "h264_mediacodec", "-b:v", "2500k")
         "libx264" in names -> "libx264" to listOf("-c:v", "libx264", "-preset", "ultrafast", "-crf", "23")
         "libopenh264" in names -> "libopenh264" to listOf("-c:v", "libopenh264", "-b:v", "2500k")
         else -> "mpeg4" to listOf("-c:v", "mpeg4", "-q:v", "4")
+    }
+
+    /** Fallback video encoder when the primary encoder fails at runtime. */
+    fun fallbackVideoEncoderAfter(failedEncoder: String): Pair<String, List<String>>? {
+        val candidates = listOf(
+            "libx264" to listOf("-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"),
+            "libopenh264" to listOf("-c:v", "libopenh264", "-b:v", "2500k"),
+            "mpeg4" to listOf("-c:v", "mpeg4", "-q:v", "4"),
+        )
+        return candidates.firstOrNull { (name, _) ->
+            name != failedEncoder && (name in names || name == "mpeg4")
+        }
     }
 
     fun bestAudioEncoder(preferredExt: String = "m4a"): Pair<String, List<String>> {
@@ -185,9 +222,81 @@ object FfmpegCutMergeEngine {
         if (startMs < 0L) return null to "Start time cannot be negative"
         if (endMs <= startMs) return null to "End time must be after Start time"
         if (durationMs > 0L && startMs >= durationMs) return null to "Start time exceeds file duration"
+        if (durationMs > 0L && endMs > durationMs + 500L) {
+            return null to "End time exceeds file duration (${formatMsToHms(durationMs)})"
+        }
         val clampedEnd = if (durationMs > 0L) minOf(endMs, durationMs) else endMs
         if (clampedEnd - startMs < 500L) return null to "Clip must be at least 0.5 seconds long"
         return (startMs to clampedEnd) to null
+    }
+
+    fun validateCutSegments(
+        segments: List<CutSegment>,
+        durationMs: Long,
+    ): Pair<List<ValidatedCutSegment>?, String?> {
+        if (segments.isEmpty()) return null to "Add at least one cut segment"
+        val validated = ArrayList<ValidatedCutSegment>(segments.size)
+        for ((idx, seg) in segments.withIndex()) {
+            val (range, err) = validateCutRange(seg.startRaw, seg.endRaw, durationMs)
+            if (range == null) {
+                return null to "Segment #${idx + 1}: ${err ?: "Invalid range"}"
+            }
+            validated.add(
+                ValidatedCutSegment(
+                    index = idx,
+                    startMs = range.first,
+                    endMs = range.second,
+                    customStem = seg.customStem,
+                ),
+            )
+        }
+        return validated to null
+    }
+
+    /**
+     * Strips forbidden filesystem characters (`/ \ : * ? " < > |` and control chars)
+     * and normalizes whitespace/dots so custom output names are safe on Android MediaStore.
+     */
+    fun sanitizeCustomFileStem(raw: String, fallback: String): String {
+        val forbidden = Regex("""[/\\:*?"<>|\u0000-\u001F]""")
+        val cleaned = raw
+            .replace(forbidden, "_")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+            .trim('.')
+            .take(80)
+        return cleaned.ifBlank {
+            fallback
+                .replace(forbidden, "_")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+                .trim('.')
+                .take(80)
+                .ifBlank { "SUBCOLAB_Media" }
+        }
+    }
+
+    /**
+     * Returns `<stem>.<ext>`, appending `_1`, `_2`, ... if the name collides
+     * case-insensitively with any entry in [existingNames].
+     */
+    fun resolveUniqueFileName(
+        desiredStem: String,
+        ext: String,
+        existingNames: Set<String>,
+    ): String {
+        val safeStem = sanitizeCustomFileStem(desiredStem, "SUBCOLAB_Media")
+        val cleanExt = ext.trim().trimStart('.').lowercase(Locale.US).ifBlank { "mp4" }
+        val lowerExisting = existingNames.mapTo(HashSet(existingNames.size)) { it.lowercase(Locale.US) }
+        val base = "$safeStem.$cleanExt"
+        if (base.lowercase(Locale.US) !in lowerExisting) return base
+        var n = 1
+        while (n < 10_000) {
+            val candidate = "${safeStem}_$n.$cleanExt"
+            if (candidate.lowercase(Locale.US) !in lowerExisting) return candidate
+            n++
+        }
+        return "${safeStem}_${UUID.randomUUID().toString().take(6)}.$cleanExt"
     }
 
     fun inspectCompatibility(clips: List<ClipMediaInfo>, isVideo: Boolean): MergeCompatibilityResult {
@@ -335,11 +444,15 @@ object FfmpegCutMergeEngine {
         targetWidth: Int,
         targetHeight: Int,
         encoders: AvailableFfmpegEncoders,
+        targetFps: Float = 30f,
+        clipInfos: List<ClipMediaInfo>? = null,
+        videoEncoderOverride: Pair<String, List<String>>? = null,
     ): List<String> {
         val count = inputPaths.size
         val outExt = outputPath.substringAfterLast('.', if (isVideo) "mp4" else "m4a").lowercase(Locale.US)
         val safeW = if (targetWidth > 0) (targetWidth / 2) * 2 else 1280
         val safeH = if (targetHeight > 0) (targetHeight / 2) * 2 else 720
+        val safeFps = if (targetFps in 10f..120f) targetFps.toInt().coerceIn(15, 60) else 30
 
         return buildList {
             addAll(listOf("-nostdin", "-y", "-hide_banner", "-loglevel", "warning"))
@@ -350,26 +463,44 @@ object FfmpegCutMergeEngine {
                 val filterParts = StringBuilder()
                 val concatInputs = StringBuilder()
                 for (i in 0 until count) {
+                    val info = clipInfos?.getOrNull(i)
+                    val hasAudio = info?.hasAudioStream != false
                     filterParts.append(
                         "[$i:v]scale=$safeW:$safeH:force_original_aspect_ratio=decrease," +
-                            "pad=$safeW:$safeH:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v$i];",
+                            "pad=$safeW:$safeH:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$safeFps,format=yuv420p,setpts=PTS-STARTPTS[v$i];",
                     )
-                    filterParts.append("[$i:a]aformat=sample_rates=48000:channel_layouts=stereo[a$i];")
+                    if (hasAudio) {
+                        filterParts.append(
+                            "[$i:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo," +
+                                "aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS[a$i];",
+                        )
+                    } else {
+                        val silenceDur = formatMsForFfmpeg((info?.durationMs ?: 1_000L).coerceAtLeast(100L))
+                        filterParts.append(
+                            "anullsrc=channel_layout=stereo:sample_rate=48000," +
+                                "atrim=0:$silenceDur,asetpts=PTS-STARTPTS[a$i];",
+                        )
+                    }
                     concatInputs.append("[v$i][a$i]")
                 }
                 filterParts.append("${concatInputs}concat=n=$count:v=1:a=1[vout][aout]")
                 addAll(listOf("-filter_complex", filterParts.toString()))
                 addAll(listOf("-map", "[vout]", "-map", "[aout]"))
-                val (_, vArgs) = encoders.bestVideoEncoder()
+                val (_, vArgs) = videoEncoderOverride ?: encoders.bestVideoEncoder(preferSoftware = true)
                 val (_, aArgs) = encoders.bestAudioEncoder("m4a")
                 addAll(vArgs)
+                addAll(listOf("-pix_fmt", "yuv420p"))
                 addAll(aArgs)
+                addAll(listOf("-max_muxing_queue_size", "1024"))
                 if (outExt == "mp4") addAll(listOf("-movflags", "+faststart"))
             } else {
                 val filterParts = StringBuilder()
                 val concatInputs = StringBuilder()
                 for (i in 0 until count) {
-                    filterParts.append("[$i:a]aformat=sample_rates=44100:channel_layouts=stereo[a$i];")
+                    filterParts.append(
+                        "[$i:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo," +
+                            "aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS[a$i];",
+                    )
                     concatInputs.append("[a$i]")
                 }
                 filterParts.append("${concatInputs}concat=n=$count:v=0:a=1[aout]")
@@ -377,6 +508,7 @@ object FfmpegCutMergeEngine {
                 addAll(listOf("-map", "[aout]"))
                 val (_, aArgs) = encoders.bestAudioEncoder(outExt)
                 addAll(aArgs)
+                addAll(listOf("-max_muxing_queue_size", "1024"))
             }
             addAll(listOf("-progress", "pipe:1", "-nostats", outputPath))
         }
@@ -419,8 +551,9 @@ object FfmpegCutMergeEngine {
         if (detected.names.isNotEmpty()) {
             cachedEncoders = detected
             val vEnc = detected.bestVideoEncoder().first
+            val vSoft = detected.bestVideoEncoder(preferSoftware = true).first
             val aEnc = detected.bestAudioEncoder().first
-            AppLogger.i(TAG, "Bundled ffmpeg encoders detected (${detected.names.size}); video=$vEnc audio=$aEnc")
+            AppLogger.i(TAG, "Bundled ffmpeg encoders detected (${detected.names.size}); video=$vEnc mergeVideo=$vSoft audio=$aEnc")
         }
         detected
     }
@@ -441,6 +574,9 @@ object FfmpegCutMergeEngine {
         var sampleRate = 0
         var channels = 0
         var sizeBytes = 0L
+        var sawExtractorTracks = false
+        var sawVideoTrack = false
+        var sawAudioTrack = false
 
         val uri = runCatching { Uri.parse(uriString) }.getOrNull()
         val localFile = filePath?.let { File(it) }?.takeIf { it.exists() && it.isFile }
@@ -482,34 +618,41 @@ object FfmpegCutMergeEngine {
                 uri != null && uri.scheme == "content" -> extractor.setDataSource(context, uri, null)
                 uri?.path != null -> extractor.setDataSource(uri.path!!)
             }
+            sawExtractorTracks = extractor.trackCount > 0
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("video/") && videoCodec == null) {
-                    videoCodec = mime.substringAfter('/')
-                    if (width == 0 && fmt.containsKey(MediaFormat.KEY_WIDTH)) {
-                        width = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                if (mime.startsWith("video/")) {
+                    sawVideoTrack = true
+                    if (videoCodec == null) {
+                        videoCodec = mime.substringAfter('/')
+                        if (width == 0 && fmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                            width = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                        }
+                        if (height == 0 && fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                            height = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                        }
+                        if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                            fps = runCatching { fmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() }
+                                .getOrElse { runCatching { fmt.getFloat(MediaFormat.KEY_FRAME_RATE) }.getOrDefault(0f) }
+                        }
+                        if (durationMs == 0L && fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                            durationMs = fmt.getLong(MediaFormat.KEY_DURATION) / 1_000L
+                        }
                     }
-                    if (height == 0 && fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
-                        height = fmt.getInteger(MediaFormat.KEY_HEIGHT)
-                    }
-                    if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                        fps = runCatching { fmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() }
-                            .getOrElse { runCatching { fmt.getFloat(MediaFormat.KEY_FRAME_RATE) }.getOrDefault(0f) }
-                    }
-                    if (durationMs == 0L && fmt.containsKey(MediaFormat.KEY_DURATION)) {
-                        durationMs = fmt.getLong(MediaFormat.KEY_DURATION) / 1_000L
-                    }
-                } else if (mime.startsWith("audio/") && audioCodec == null) {
-                    audioCodec = mime.substringAfter('/')
-                    if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                        sampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                    }
-                    if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                        channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                    }
-                    if (durationMs == 0L && fmt.containsKey(MediaFormat.KEY_DURATION)) {
-                        durationMs = fmt.getLong(MediaFormat.KEY_DURATION) / 1_000L
+                } else if (mime.startsWith("audio/")) {
+                    sawAudioTrack = true
+                    if (audioCodec == null) {
+                        audioCodec = mime.substringAfter('/')
+                        if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            sampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        }
+                        if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        }
+                        if (durationMs == 0L && fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                            durationMs = fmt.getLong(MediaFormat.KEY_DURATION) / 1_000L
+                        }
                     }
                 }
             }
@@ -534,6 +677,8 @@ object FfmpegCutMergeEngine {
             audioChannels = channels,
             durationMs = durationMs,
             sizeBytes = sizeBytes,
+            hasVideoStream = if (sawExtractorTracks) sawVideoTrack else isVideo,
+            hasAudioStream = if (sawExtractorTracks) sawAudioTrack else true,
         )
     }
 
@@ -565,14 +710,32 @@ object FfmpegCutMergeEngine {
         onProgress: (Float) -> Unit,
     ): Pair<Int, String> = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
-        val proc = StreamExtractor.startFfmpegProcess(context, args)
+        val proc = StreamExtractor.startFfmpegProcessSeparateStreams(context, args)
         val job = currentCoroutineContext()[Job]
         val cancelHandle = job?.invokeOnCompletion { cause ->
             if (cause != null) {
                 runCatching { proc.destroyForcibly() }
             }
         }
-        val tailLines = ArrayDeque<String>()
+        val stderrLines = ArrayDeque<String>()
+        val stderrThread = Thread({
+            runCatching {
+                proc.errorStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    for (line in lines) {
+                        val trimmed = line.trim()
+                        if (trimmed.isEmpty()) continue
+                        synchronized(stderrLines) {
+                            if (stderrLines.size >= 40) stderrLines.removeFirst()
+                            stderrLines.addLast(trimmed)
+                        }
+                    }
+                }
+            }
+        }, "ffmpeg-stderr-drain").apply {
+            isDaemon = true
+            start()
+        }
+        var sawPositiveProgress = false
         try {
             proc.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
                 for (line in lines) {
@@ -580,25 +743,30 @@ object FfmpegCutMergeEngine {
                         val rawUs = line.substringAfter('=').trim().toLongOrNull()
                         if (rawUs != null && rawUs >= 0L && expectedDurationMs > 0L) {
                             val outMs = rawUs / 1_000L
+                            if (outMs > 0L) sawPositiveProgress = true
                             val frac = (outMs.toFloat() / expectedDurationMs.toFloat()).coerceIn(0f, 0.99f)
                             onProgress(frac)
                         }
-                    } else if (line == "progress=end") {
+                    } else if (line == "progress=end" && sawPositiveProgress) {
+                        // Only advance close to completion when real media output was produced.
                         onProgress(0.99f)
-                    } else {
-                        if (tailLines.size >= 16) tailLines.removeFirst()
-                        tailLines.addLast(line)
                     }
                 }
             }
             val code = proc.waitFor()
+            runCatching { stderrThread.join(750L) }
             currentCoroutineContext().ensureActive()
-            code to tailLines.joinToString("\n")
+            val errorLog = synchronized(stderrLines) { stderrLines.joinToString("\n") }
+            if (code != 0) {
+                AppLogger.w(TAG, "FFmpeg exited with code $code: ${errorLog.takeLast(600)}")
+            }
+            code to errorLog
         } finally {
             cancelHandle?.dispose()
             if (proc.isAlive) {
                 runCatching { proc.destroyForcibly() }
             }
+            runCatching { stderrThread.join(250L) }
         }
     }
 
@@ -608,6 +776,7 @@ object FfmpegCutMergeEngine {
         startMs: Long,
         endMs: Long,
         exactReencode: Boolean,
+        customFileStem: String? = null,
         onStatus: (String) -> Unit,
         onProgress: (Float) -> Unit,
     ): Result<FfmpegEditOutcome> = withContext(Dispatchers.IO) {
@@ -627,7 +796,12 @@ object FfmpegCutMergeEngine {
             onStatus("Preparing source file...")
             val inputFile = stageClipToLocalFile(context, clip, workDir, 0)
             val outExt = if (clip.isVideo) "mp4" else clip.containerExt.ifBlank { "m4a" }
-            val outName = buildSafeOutputFileName(clip.displayName.substringBeforeLast('.'), "cut", outExt)
+            val defaultStem = "${clip.displayName.substringBeforeLast('.')}_cut"
+            val outName = if (!customFileStem.isNullOrBlank()) {
+                resolveUniqueFileName(customFileStem, outExt, emptySet())
+            } else {
+                buildSafeOutputFileName(clip.displayName.substringBeforeLast('.'), "cut", outExt)
+            }.ifBlank { buildSafeOutputFileName(defaultStem, "cut", outExt) }
             val outFile = File(workDir, outName)
 
             val encoders = if (exactReencode) detectAvailableEncoders(context) else AvailableFfmpegEncoders()
@@ -644,7 +818,8 @@ object FfmpegCutMergeEngine {
             onStatus(if (exactReencode) "Cutting accurately (re-encoding)..." else "Cutting losslessly (-c copy)...")
             val (code, logTail) = runFfmpegWithProgress(context, args, targetDurationMs, onProgress)
             if (code != 0 || !outFile.exists() || outFile.length() == 0L) {
-                throw IllegalStateException("FFmpeg cut failed (code $code): ${logTail.takeLast(220)}")
+                val reason = logTail.lineSequence().lastOrNull { it.isNotBlank() }?.take(220) ?: logTail.takeLast(220)
+                throw IllegalStateException("FFmpeg cut failed (code $code): $reason")
             }
 
             onStatus("Saving to ${if (clip.isVideo) "Movies/SUBCOLAB" else "Music/SUBCOLAB"}...")
@@ -672,11 +847,204 @@ object FfmpegCutMergeEngine {
         }
     }
 
+    suspend fun executeCutMultipleParts(
+        context: Context,
+        clip: ClipMediaInfo,
+        segments: List<ValidatedCutSegment>,
+        exactReencode: Boolean,
+        onStatus: (String) -> Unit,
+        onProgress: (Float) -> Unit,
+    ): Result<List<FfmpegEditOutcome>> = withContext(Dispatchers.IO) {
+        if (segments.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Add at least 1 segment to export."))
+        }
+        val workDir = File(context.cacheDir, "${TEMP_DIR_PREFIX}parts_${UUID.randomUUID().toString().take(8)}")
+        try {
+            val totalDurationMs = segments.sumOf { (it.endMs - it.startMs).coerceAtLeast(500L) }
+            val estBytes = if (clip.sizeBytes > 0L && clip.durationMs > 0L) {
+                (clip.sizeBytes * totalDurationMs / clip.durationMs).coerceAtLeast(4L * 1024L * 1024L)
+            } else {
+                48L * 1024L * 1024L
+            }
+            if (!hasEnoughStorage(context, estBytes * 2L)) {
+                return@withContext Result.failure(IllegalStateException("Not enough free storage to create all parts."))
+            }
+
+            workDir.mkdirs()
+            onStatus("Preparing source file...")
+            val inputFile = stageClipToLocalFile(context, clip, workDir, 0)
+            val outExt = if (clip.isVideo) "mp4" else clip.containerExt.ifBlank { "m4a" }
+            val baseStem = clip.displayName.substringBeforeLast('.')
+            val encoders = if (exactReencode) detectAvailableEncoders(context) else AvailableFfmpegEncoders()
+            val usedNames = HashSet<String>()
+            val outcomes = ArrayList<FfmpegEditOutcome>(segments.size)
+
+            for ((idx, seg) in segments.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                val segDurMs = (seg.endMs - seg.startMs).coerceAtLeast(500L)
+                val defaultStem = if (segments.size == 1) "${baseStem}_cut" else "${baseStem}_part${idx + 1}"
+                val desiredStem = seg.customStem.ifBlank { defaultStem }
+                val outName = resolveUniqueFileName(desiredStem, outExt, usedNames)
+                usedNames.add(outName)
+                val outFile = File(workDir, outName)
+
+                val args = buildCutArgs(
+                    inputPath = inputFile.absolutePath,
+                    outputPath = outFile.absolutePath,
+                    startMs = seg.startMs,
+                    endMs = seg.endMs,
+                    exactReencode = exactReencode,
+                    isVideo = clip.isVideo,
+                    encoders = encoders,
+                )
+                onStatus("Creating part ${idx + 1}/${segments.size}: $outName")
+                val baseProg = idx.toFloat() / segments.size.toFloat()
+                val spanProg = 1f / segments.size.toFloat()
+                val (code, logTail) = runFfmpegWithProgress(context, args, segDurMs) { frac ->
+                    onProgress((baseProg + frac * spanProg).coerceIn(0f, 0.99f))
+                }
+                if (code != 0 || !outFile.exists() || outFile.length() == 0L) {
+                    val reason = logTail.lineSequence().lastOrNull { it.isNotBlank() }?.take(220) ?: logTail.takeLast(220)
+                    throw IllegalStateException("Part #${idx + 1} failed (code $code): $reason")
+                }
+
+                val saved = saveEditedOutput(context, outFile, outName, outExt, clip.isVideo)
+                    ?: throw IllegalStateException("Failed to save part #${idx + 1} to media storage.")
+                runCatching { outFile.delete() }
+                val encLabel = if (!exactReencode) "stream-copy" else if (clip.isVideo) encoders.bestVideoEncoder().first else encoders.bestAudioEncoder(outExt).first
+                outcomes.add(
+                    FfmpegEditOutcome(
+                        savedMedia = saved,
+                        outputFileName = outName,
+                        isVideo = clip.isVideo,
+                        durationMs = segDurMs,
+                        usedReencode = exactReencode,
+                        encoderSummary = encLabel,
+                    ),
+                )
+            }
+            onProgress(1f)
+            Result.success(outcomes)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppLogger.w(TAG, "Create all parts failed: ${t.message}")
+            Result.failure(t)
+        } finally {
+            runCatching { workDir.deleteRecursively() }
+        }
+    }
+
+    suspend fun executeCutAndMergeSegments(
+        context: Context,
+        clip: ClipMediaInfo,
+        segments: List<ValidatedCutSegment>,
+        outputStem: String,
+        exactReencode: Boolean,
+        onStatus: (String) -> Unit,
+        onProgress: (Float) -> Unit,
+    ): Result<FfmpegEditOutcome> = withContext(Dispatchers.IO) {
+        if (segments.size < 2) {
+            return@withContext Result.failure(IllegalArgumentException("Add at least 2 segments to merge."))
+        }
+        val workDir = File(context.cacheDir, "${TEMP_DIR_PREFIX}cutmerge_${UUID.randomUUID().toString().take(8)}")
+        try {
+            val totalDurationMs = segments.sumOf { (it.endMs - it.startMs).coerceAtLeast(500L) }
+            val estBytes = if (clip.sizeBytes > 0L && clip.durationMs > 0L) {
+                (clip.sizeBytes * totalDurationMs / clip.durationMs).coerceAtLeast(4L * 1024L * 1024L)
+            } else {
+                48L * 1024L * 1024L
+            }
+            // Needs headroom for temp cut parts + final merged output.
+            if (!hasEnoughStorage(context, estBytes * 3L)) {
+                return@withContext Result.failure(IllegalStateException("Not enough free storage to cut and merge these segments."))
+            }
+
+            workDir.mkdirs()
+            onStatus("Preparing source file...")
+            val inputFile = stageClipToLocalFile(context, clip, workDir, 0)
+            val outExt = if (clip.isVideo) "mp4" else clip.containerExt.ifBlank { "m4a" }
+            val encoders = if (exactReencode) detectAvailableEncoders(context) else AvailableFfmpegEncoders()
+            val partFiles = ArrayList<File>(segments.size)
+
+            for ((idx, seg) in segments.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                val segDurMs = (seg.endMs - seg.startMs).coerceAtLeast(500L)
+                val partFile = File(workDir, "seg_${idx + 1}.$outExt")
+                val args = buildCutArgs(
+                    inputPath = inputFile.absolutePath,
+                    outputPath = partFile.absolutePath,
+                    startMs = seg.startMs,
+                    endMs = seg.endMs,
+                    exactReencode = exactReencode,
+                    isVideo = clip.isVideo,
+                    encoders = encoders,
+                )
+                onStatus("Cutting segment ${idx + 1}/${segments.size}...")
+                val baseProg = (idx.toFloat() / segments.size.toFloat()) * 0.7f
+                val spanProg = (1f / segments.size.toFloat()) * 0.7f
+                val (code, logTail) = runFfmpegWithProgress(context, args, segDurMs) { frac ->
+                    onProgress((baseProg + frac * spanProg).coerceIn(0f, 0.7f))
+                }
+                if (code != 0 || !partFile.exists() || partFile.length() == 0L) {
+                    val reason = logTail.lineSequence().lastOrNull { it.isNotBlank() }?.take(220) ?: logTail.takeLast(220)
+                    throw IllegalStateException("Segment #${idx + 1} cut failed (code $code): $reason")
+                }
+                partFiles.add(partFile)
+            }
+
+            currentCoroutineContext().ensureActive()
+            val baseStem = clip.displayName.substringBeforeLast('.')
+            val outName = resolveUniqueFileName(
+                desiredStem = outputStem.ifBlank { "${baseStem}_merged" },
+                ext = outExt,
+                existingNames = emptySet(),
+            )
+            val outFile = File(workDir, outName)
+            val concatList = File(workDir, "concat_segments.txt")
+            concatList.writeText(buildConcatListContent(partFiles.map { it.absolutePath }), Charsets.UTF_8)
+
+            onStatus("Merging ${segments.size} segments...")
+            val concatArgs = buildConcatCopyArgs(concatList.absolutePath, outFile.absolutePath, clip.isVideo)
+            val (mergeCode, mergeLog) = runFfmpegWithProgress(context, concatArgs, totalDurationMs) { frac ->
+                onProgress((0.7f + frac * 0.28f).coerceIn(0.7f, 0.99f))
+            }
+            if (mergeCode != 0 || !outFile.exists() || outFile.length() == 0L) {
+                val reason = mergeLog.lineSequence().lastOrNull { it.isNotBlank() }?.take(220) ?: mergeLog.takeLast(220)
+                throw IllegalStateException("Segment merge failed (code $mergeCode): $reason")
+            }
+
+            onStatus("Saving to ${if (clip.isVideo) "Movies/SUBCOLAB" else "Music/SUBCOLAB"}...")
+            val saved = saveEditedOutput(context, outFile, outName, outExt, clip.isVideo)
+                ?: throw IllegalStateException("Failed to save merged file to media storage.")
+            onProgress(1f)
+            val encLabel = if (!exactReencode) "stream-copy" else if (clip.isVideo) encoders.bestVideoEncoder().first else encoders.bestAudioEncoder(outExt).first
+            Result.success(
+                FfmpegEditOutcome(
+                    savedMedia = saved,
+                    outputFileName = outName,
+                    isVideo = clip.isVideo,
+                    durationMs = totalDurationMs,
+                    usedReencode = exactReencode,
+                    encoderSummary = encLabel,
+                ),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppLogger.w(TAG, "Cut & merge segments failed: ${t.message}")
+            Result.failure(t)
+        } finally {
+            runCatching { workDir.deleteRecursively() }
+        }
+    }
+
     suspend fun executeMerge(
         context: Context,
         clips: List<ClipMediaInfo>,
         isVideo: Boolean,
         reencodeIfNeeded: Boolean,
+        customFileStem: String? = null,
         onStatus: (String) -> Unit,
         onProgress: (Float) -> Unit,
     ): Result<FfmpegEditOutcome> = withContext(Dispatchers.IO) {
@@ -707,32 +1075,81 @@ object FfmpegCutMergeEngine {
 
             val totalDurationMs = clips.sumOf { it.durationMs.coerceAtLeast(0L) }
             val outExt = if (isVideo) "mp4" else clips.first().containerExt.ifBlank { "m4a" }
-            val outName = buildSafeOutputFileName(clips.first().displayName.substringBeforeLast('.'), "merged", outExt)
+            val outName = if (!customFileStem.isNullOrBlank()) {
+                resolveUniqueFileName(customFileStem, outExt, emptySet())
+            } else {
+                buildSafeOutputFileName(clips.first().displayName.substringBeforeLast('.'), "merged", outExt)
+            }
             val outFile = File(workDir, outName)
 
             val shouldReencode = reencodeIfNeeded && compat is MergeCompatibilityResult.Mismatch
             val encoders = if (shouldReencode) detectAvailableEncoders(context) else AvailableFfmpegEncoders()
-            val args = if (!shouldReencode) {
+            var usedVideoEncoder = "stream-copy"
+
+            val (code, logTail) = if (!shouldReencode) {
                 val concatList = File(workDir, "concat_list.txt")
                 concatList.writeText(buildConcatListContent(stagedPaths), Charsets.UTF_8)
-                buildConcatCopyArgs(concatList.absolutePath, outFile.absolutePath, isVideo)
+                val args = buildConcatCopyArgs(concatList.absolutePath, outFile.absolutePath, isVideo)
+                onStatus("Merging losslessly (-c copy)...")
+                runFfmpegWithProgress(context, args, totalDurationMs, onProgress)
             } else {
                 val targetW = clips.firstOrNull { it.width > 0 }?.width ?: 1280
                 val targetH = clips.firstOrNull { it.height > 0 }?.height ?: 720
-                buildConcatReencodeArgs(stagedPaths, outFile.absolutePath, isVideo, targetW, targetH, encoders)
+                val targetFps = clips.firstOrNull { it.fps in 10f..120f }?.fps ?: 30f
+                val primaryEncoder = if (isVideo) encoders.bestVideoEncoder(preferSoftware = true) else null
+                usedVideoEncoder = primaryEncoder?.first ?: encoders.bestAudioEncoder(outExt).first
+
+                val args = buildConcatReencodeArgs(
+                    inputPaths = stagedPaths,
+                    outputPath = outFile.absolutePath,
+                    isVideo = isVideo,
+                    targetWidth = targetW,
+                    targetHeight = targetH,
+                    encoders = encoders,
+                    targetFps = targetFps,
+                    clipInfos = clips,
+                    videoEncoderOverride = primaryEncoder,
+                )
+                onStatus("Re-encoding & merging clips ($usedVideoEncoder)...")
+                val firstResult = runFfmpegWithProgress(context, args, totalDurationMs, onProgress)
+                if (firstResult.first != 0 && isVideo && primaryEncoder != null) {
+                    val fallbackEncoder = encoders.fallbackVideoEncoderAfter(primaryEncoder.first)
+                    if (fallbackEncoder != null) {
+                        currentCoroutineContext().ensureActive()
+                        runCatching { outFile.delete() }
+                        onProgress(0f)
+                        usedVideoEncoder = fallbackEncoder.first
+                        AppLogger.w(TAG, "Merge encoder ${primaryEncoder.first} failed (code ${firstResult.first}); retrying with ${fallbackEncoder.first}")
+                        onStatus("Retrying merge with ${fallbackEncoder.first}...")
+                        val retryArgs = buildConcatReencodeArgs(
+                            inputPaths = stagedPaths,
+                            outputPath = outFile.absolutePath,
+                            isVideo = isVideo,
+                            targetWidth = targetW,
+                            targetHeight = targetH,
+                            encoders = encoders,
+                            targetFps = targetFps,
+                            clipInfos = clips,
+                            videoEncoderOverride = fallbackEncoder,
+                        )
+                        runFfmpegWithProgress(context, retryArgs, totalDurationMs, onProgress)
+                    } else {
+                        firstResult
+                    }
+                } else {
+                    firstResult
+                }
             }
 
-            onStatus(if (shouldReencode) "Re-encoding & merging clips..." else "Merging losslessly (-c copy)...")
-            val (code, logTail) = runFfmpegWithProgress(context, args, totalDurationMs, onProgress)
             if (code != 0 || !outFile.exists() || outFile.length() == 0L) {
-                throw IllegalStateException("FFmpeg merge failed (code $code): ${logTail.takeLast(220)}")
+                val reason = logTail.lineSequence().lastOrNull { it.isNotBlank() }?.take(240) ?: logTail.takeLast(240)
+                throw IllegalStateException("FFmpeg merge failed (code $code): $reason")
             }
 
             onStatus("Saving to ${if (isVideo) "Movies/SUBCOLAB" else "Music/SUBCOLAB"}...")
             val saved = saveEditedOutput(context, outFile, outName, outExt, isVideo)
                 ?: throw IllegalStateException("Failed to save merged file to media storage.")
             onProgress(1f)
-            val encLabel = if (!shouldReencode) "stream-copy" else if (isVideo) encoders.bestVideoEncoder().first else encoders.bestAudioEncoder(outExt).first
             Result.success(
                 FfmpegEditOutcome(
                     savedMedia = saved,
@@ -740,7 +1157,7 @@ object FfmpegCutMergeEngine {
                     isVideo = isVideo,
                     durationMs = totalDurationMs,
                     usedReencode = shouldReencode,
-                    encoderSummary = encLabel,
+                    encoderSummary = usedVideoEncoder,
                 ),
             )
         } catch (ce: CancellationException) {

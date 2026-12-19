@@ -65,4 +65,43 @@ class AppLoggerTest {
         val name = AppLogger.buildExportFileName(1_700_000_000_000L)
         assertTrue(Regex("""^subcolab_logs_\d{8}_\d{6}\.txt$""").matches(name))
     }
+
+    @Test
+    fun logDeduplicator_suppressesBurstWarningsErrorsAndFlushesSummary() {
+        val dedup = AppLogger.LogDeduplicator(windowMs = 5_000L)
+
+        // First warning emits immediately
+        val d1 = dedup.offer("W", "MpvPlayer", "Both surface and native_window are NULL", 1_000L)
+        assertTrue(d1.emitCurrent)
+        assertEquals(null, d1.emitSummary)
+
+        // Repeated warnings within window are suppressed
+        val d2 = dedup.offer("W", "MpvPlayer", "Both surface and native_window are NULL", 1_500L)
+        assertFalse(d2.emitCurrent)
+        assertEquals(null, d2.emitSummary)
+        val d3 = dedup.offer("W", "MpvPlayer", "Both surface and native_window are NULL", 2_000L)
+        assertFalse(d3.emitCurrent)
+        assertEquals(null, d3.emitSummary)
+
+        // Different message/level flushes summary of suppressed count=2
+        val d4 = dedup.offer("I", "MpvPlayer", "Surface attached", 2_100L)
+        assertTrue(d4.emitCurrent)
+        assertNotNull(d4.emitSummary)
+        assertEquals(2, d4.emitSummary!!.suppressedCount)
+
+        // Info entries are never deduplicated
+        val d5 = dedup.offer("I", "MpvPlayer", "Surface attached", 2_200L)
+        assertTrue(d5.emitCurrent)
+        assertEquals(null, d5.emitSummary)
+
+        // Window expiry allows re-emitting the same error with summary flush
+        val e1 = dedup.offer("E", "FFmpeg", "code 187", 10_000L)
+        assertTrue(e1.emitCurrent)
+        val e2 = dedup.offer("E", "FFmpeg", "code 187", 11_000L)
+        assertFalse(e2.emitCurrent)
+        val e3 = dedup.offer("E", "FFmpeg", "code 187", 16_000L)
+        assertTrue(e3.emitCurrent)
+        assertNotNull(e3.emitSummary)
+        assertEquals(1, e3.emitSummary!!.suppressedCount)
+    }
 }

@@ -31,15 +31,78 @@ object AppLogger {
     const val MAX_SINGLE_FILE_BYTES = 750_000L
     const val MAX_LOG_AGE_MS = 5L * 24L * 60L * 60L * 1000L
 
+    const val DEDUP_WINDOW_MS = 5_000L
+
     private const val CRASH_FILE_NAME = "last_crash.txt"
     private const val LOG_DIR_NAME = ".subcolab_logs"
     private const val LOG_FILE_NAME = "app_events.log"
     private const val LOG_BACKUP_FILE_NAME = "app_events.log.1"
     private const val ENTRY_DELIMITER = "\n---LOG_END---\n"
 
+    /**
+     * Pure JVM-testable burst/consecutive deduplicator for noisy warning/error logs
+     * (e.g. repeated FFmpeg/libmpv decoder frame errors). Zero threads or timers.
+     */
+    internal class LogDeduplicator(private val windowMs: Long = DEDUP_WINDOW_MS) {
+        data class Pending(
+            val level: String,
+            val tag: String,
+            val message: String,
+            val firstTimestampMs: Long,
+            var lastTimestampMs: Long,
+            var suppressedCount: Int,
+        )
+
+        data class Decision(
+            val emitSummary: Pending? = null,
+            val emitCurrent: Boolean = true,
+        )
+
+        private var pending: Pending? = null
+
+        fun shouldDedupLevel(level: String): Boolean = level == "W" || level == "E"
+
+        fun offer(level: String, tag: String, message: String, nowMs: Long): Decision {
+            val cur = pending
+            if (cur != null && shouldDedupLevel(level) &&
+                cur.level == level && cur.tag == tag && cur.message == message &&
+                (nowMs - cur.firstTimestampMs) <= windowMs
+            ) {
+                cur.suppressedCount++
+                cur.lastTimestampMs = nowMs
+                return Decision(emitSummary = null, emitCurrent = false)
+            }
+            val flushed = cur?.takeIf { it.suppressedCount > 0 }
+            pending = if (shouldDedupLevel(level)) {
+                Pending(
+                    level = level,
+                    tag = tag,
+                    message = message,
+                    firstTimestampMs = nowMs,
+                    lastTimestampMs = nowMs,
+                    suppressedCount = 0,
+                )
+            } else {
+                null
+            }
+            return Decision(emitSummary = flushed, emitCurrent = true)
+        }
+
+        fun flush(): Pending? {
+            val flushed = pending?.takeIf { it.suppressedCount > 0 }
+            pending = null
+            return flushed
+        }
+
+        fun reset() {
+            pending = null
+        }
+    }
+
     private val lock = Any()
     private val diskLock = Any()
     private val ringBuffer = ArrayDeque<String>(MAX_ENTRIES + 1)
+    private val deduplicator = LogDeduplicator()
     private val crashHandlerInstalled = AtomicBoolean(false)
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -150,6 +213,7 @@ object AppLogger {
 
     fun clearLogs() {
         synchronized(lock) {
+            deduplicator.reset()
             ringBuffer.clear()
             _logs.value = emptyList()
         }
@@ -170,6 +234,7 @@ object AppLogger {
     }
 
     fun buildFullReport(): String {
+        flushPendingDedupSummary()
         val snapshotLogs = loadCombinedPersistedAndLiveEntries()
         val crash = _lastCrashText.value
         val deviceLine = runCatching { "${Build.MANUFACTURER} ${Build.MODEL}" }.getOrDefault("Unknown")
@@ -262,19 +327,62 @@ object AppLogger {
         return keptReversed.asReversed()
     }
 
-    private fun appendEntry(level: String, tag: String, message: String) {
-        val entry = formatLogEntry(level = level, tag = tag, message = message)
+    private fun pushFormattedEntryLocked(entry: String) {
+        while (ringBuffer.size >= MAX_ENTRIES) {
+            ringBuffer.removeFirst()
+        }
+        ringBuffer.addLast(entry)
+    }
+
+    private fun flushPendingDedupSummary() {
+        val summaryEntry: String
         synchronized(lock) {
-            while (ringBuffer.size >= MAX_ENTRIES) {
-                ringBuffer.removeFirst()
-            }
-            ringBuffer.addLast(entry)
+            val flushed = deduplicator.flush() ?: return
+            summaryEntry = formatLogEntry(
+                level = flushed.level,
+                tag = flushed.tag,
+                message = "${flushed.message} (repeated ${flushed.suppressedCount} more time${if (flushed.suppressedCount == 1) "" else "s"})",
+                timestampMs = flushed.lastTimestampMs,
+            )
+            pushFormattedEntryLocked(summaryEntry)
             _logs.value = ringBuffer.toList()
         }
         val dir = logDir
         if (dir != null) {
             persistScope.launch {
-                appendEntryToDisk(dir, entry)
+                appendEntryToDisk(dir, summaryEntry)
+            }
+        }
+    }
+
+    private fun appendEntry(level: String, tag: String, message: String) {
+        val nowMs = System.currentTimeMillis()
+        val entriesToPersist = ArrayList<String>(2)
+        synchronized(lock) {
+            val decision = deduplicator.offer(level, tag, message, nowMs)
+            decision.emitSummary?.let { flushed ->
+                val summary = formatLogEntry(
+                    level = flushed.level,
+                    tag = flushed.tag,
+                    message = "${flushed.message} (repeated ${flushed.suppressedCount} more time${if (flushed.suppressedCount == 1) "" else "s"})",
+                    timestampMs = flushed.lastTimestampMs,
+                )
+                pushFormattedEntryLocked(summary)
+                entriesToPersist.add(summary)
+            }
+            if (decision.emitCurrent) {
+                val entry = formatLogEntry(level = level, tag = tag, message = message, timestampMs = nowMs)
+                pushFormattedEntryLocked(entry)
+                entriesToPersist.add(entry)
+            }
+            if (entriesToPersist.isNotEmpty()) {
+                _logs.value = ringBuffer.toList()
+            }
+        }
+        val dir = logDir
+        if (dir != null && entriesToPersist.isNotEmpty()) {
+            persistScope.launch {
+                entriesToPersist.forEach { appendEntryToDisk(dir, it) }
             }
         }
     }

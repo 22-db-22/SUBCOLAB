@@ -739,6 +739,7 @@ data class PodcastFolder(
     val id: String,
     val name: String,
     val itemKeys: List<String> = emptyList(),
+    val parentFolderId: String? = null,
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis(),
 )
@@ -755,7 +756,141 @@ data class LibraryPrefsState(
     val podcastPlaybackSpeed: Float = 1.0f,
     val musicPlaybackSpeed: Float = 1.0f,
     val podcastFolders: List<PodcastFolder> = emptyList(),
+    val videoFolders: List<PodcastFolder> = emptyList(),
 )
+
+/**
+ * Pure JVM-testable nested virtual folder tree helpers shared by BOTH `Videos` and `Podcasts`.
+ * Enforces cycle prevention, safe parent re-parenting on delete, and breadcrumb path resolution.
+ */
+object MediaFolderTree {
+    fun descendantIds(folders: List<PodcastFolder>, folderId: String): Set<String> {
+        val childrenByParent = folders.groupBy { it.parentFolderId }
+        val result = LinkedHashSet<String>()
+        val queue = ArrayDeque<String>()
+        queue.add(folderId)
+        while (queue.isNotEmpty()) {
+            val cur = queue.removeFirst()
+            for (child in childrenByParent[cur].orEmpty()) {
+                if (child.id != folderId && result.add(child.id)) {
+                    queue.add(child.id)
+                }
+            }
+        }
+        return result
+    }
+
+    fun canMoveFolderTo(
+        folders: List<PodcastFolder>,
+        folderId: String,
+        targetParentId: String?,
+    ): Boolean {
+        if (folders.none { it.id == folderId }) return false
+        if (targetParentId == null) return true
+        if (targetParentId == folderId) return false
+        if (folders.none { it.id == targetParentId }) return false
+        return targetParentId !in descendantIds(folders, folderId)
+    }
+
+    fun moveFolder(
+        folders: List<PodcastFolder>,
+        folderId: String,
+        targetParentId: String?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<PodcastFolder> {
+        if (!canMoveFolderTo(folders, folderId, targetParentId)) return folders
+        val existing = folders.firstOrNull { it.id == folderId } ?: return folders
+        if (existing.parentFolderId == targetParentId) return folders
+        return folders.map { folder ->
+            if (folder.id == folderId) {
+                folder.copy(parentFolderId = targetParentId, updatedAtMs = nowMs)
+            } else {
+                folder
+            }
+        }
+    }
+
+    /**
+     * Removes [folderId] only; re-parents its direct child folders and item keys to
+     * `deleted.parentFolderId` (or tab root when null). Never deletes media files.
+     */
+    fun deleteFolderReparenting(
+        folders: List<PodcastFolder>,
+        folderId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<PodcastFolder> {
+        val target = folders.firstOrNull { it.id == folderId } ?: return folders
+        val nextParentId = target.parentFolderId?.takeIf { pid -> pid != folderId && folders.any { it.id == pid } }
+        return folders
+            .filterNot { it.id == folderId }
+            .map { folder ->
+                when {
+                    folder.parentFolderId == folderId -> {
+                        folder.copy(parentFolderId = nextParentId, updatedAtMs = nowMs)
+                    }
+                    nextParentId != null && folder.id == nextParentId && target.itemKeys.isNotEmpty() -> {
+                        val merged = (folder.itemKeys + target.itemKeys).distinct()
+                        if (merged.size == folder.itemKeys.size) folder
+                        else folder.copy(itemKeys = merged, updatedAtMs = nowMs)
+                    }
+                    else -> folder
+                }
+            }
+    }
+
+    fun childrenOf(folders: List<PodcastFolder>, parentFolderId: String?): List<PodcastFolder> {
+        val existingIds = folders.mapTo(HashSet(folders.size)) { it.id }
+        return if (parentFolderId == null) {
+            folders.filter { it.parentFolderId == null || it.parentFolderId !in existingIds }
+        } else {
+            folders.filter { it.parentFolderId == parentFolderId }
+        }
+    }
+
+    fun breadcrumbPath(folders: List<PodcastFolder>, folderId: String?): List<PodcastFolder> {
+        if (folderId.isNullOrBlank()) return emptyList()
+        val byId = folders.associateBy { it.id }
+        val chain = ArrayList<PodcastFolder>()
+        val visited = HashSet<String>()
+        var curId: String? = folderId
+        while (!curId.isNullOrBlank() && visited.add(curId)) {
+            val node = byId[curId] ?: break
+            chain.add(node)
+            curId = node.parentFolderId
+        }
+        return chain.asReversed()
+    }
+
+    fun breadcrumbLabel(folders: List<PodcastFolder>, folderId: String?): String =
+        breadcrumbPath(folders, folderId).joinToString(" / ") { it.name }
+
+    fun allReferencedItemKeys(folders: List<PodcastFolder>): Set<String> {
+        if (folders.isEmpty()) return emptySet()
+        val out = HashSet<String>()
+        for (folder in folders) {
+            out.addAll(folder.itemKeys)
+        }
+        return out
+    }
+
+    fun totalItemCountIncludingDescendants(
+        folders: List<PodcastFolder>,
+        folderId: String,
+        validItemKeys: Set<String>? = null,
+    ): Int {
+        val ids = descendantIds(folders, folderId) + folderId
+        val items = HashSet<String>()
+        for (folder in folders) {
+            if (folder.id !in ids) continue
+            for (k in folder.itemKeys) {
+                if (validItemKeys == null || k in validItemKeys) {
+                    items.add(k)
+                }
+            }
+        }
+        return items.size
+    }
+}
 
 data class StructuredVideoCue(
     val startMs: Long,
@@ -1574,4 +1709,30 @@ data class AppSettings(
             6 -> 6
             else -> 8
         }
+}
+
+/**
+ * Independent execution lanes so local/batch `yt-dlp` downloads never block Colab GPU
+ * subtitle generation (and vice versa) unless targeting the exact same downloading file.
+ */
+data class JobLaneStatus(
+    val isLocalDownloadActive: Boolean = false,
+    val isColabJobActive: Boolean = false,
+    val isFfmpegJobActive: Boolean = false,
+    val activeLocalDownloadPackId: String? = null,
+) {
+    val anyActive: Boolean
+        get() = isLocalDownloadActive || isColabJobActive || isFfmpegJobActive
+
+    fun canStartColabSubtitles(targetPackIds: Collection<String> = emptyList()): Boolean {
+        if (isColabJobActive) return false
+        val dlId = activeLocalDownloadPackId?.takeIf { it.isNotBlank() }
+        if (isLocalDownloadActive && dlId != null && dlId in targetPackIds) return false
+        return true
+    }
+
+    fun canStartLocalDownload(targetPackId: String? = null): Boolean {
+        if (!isLocalDownloadActive) return true
+        return false
+    }
 }

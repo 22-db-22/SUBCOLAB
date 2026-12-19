@@ -2,6 +2,7 @@ package com.subcolab.android
 
 import com.subcolab.android.media.AvailableFfmpegEncoders
 import com.subcolab.android.media.ClipMediaInfo
+import com.subcolab.android.media.CutSegment
 import com.subcolab.android.media.FfmpegCutMergeEngine
 import com.subcolab.android.media.MergeCompatibilityResult
 import org.junit.Assert.assertEquals
@@ -125,5 +126,86 @@ class FfmpegCutMergeEngineTest {
         assertTrue(args.contains("-c"))
         assertTrue(args.contains("copy"))
         assertFalse(args.contains("-filter_complex"))
+    }
+
+    @Test
+    fun buildConcatReencodeArgs_normalizesMixedVp9OpusAndH264AacAndSynthesizesMissingAudio() {
+        val vp9Opus = ClipMediaInfo(
+            uriString = "file:///vp9.webm",
+            displayName = "vp9.webm",
+            isVideo = true,
+            containerExt = "webm",
+            videoCodec = "vp9",
+            audioCodec = "opus",
+            width = 1920,
+            height = 1080,
+            fps = 29.97f,
+            durationMs = 10_000L,
+            hasVideoStream = true,
+            hasAudioStream = true,
+        )
+        val silentH264 = ClipMediaInfo(
+            uriString = "file:///silent.mp4",
+            displayName = "silent.mp4",
+            isVideo = true,
+            containerExt = "mp4",
+            videoCodec = "avc",
+            audioCodec = null,
+            width = 1280,
+            height = 720,
+            fps = 30f,
+            durationMs = 5_500L,
+            hasVideoStream = true,
+            hasAudioStream = false,
+        )
+        val args = FfmpegCutMergeEngine.buildConcatReencodeArgs(
+            inputPaths = listOf("/tmp/vp9.webm", "/tmp/silent.mp4"),
+            outputPath = "/tmp/merged.mp4",
+            isVideo = true,
+            targetWidth = 1280,
+            targetHeight = 720,
+            encoders = AvailableFfmpegEncoders(setOf("h264_mediacodec", "libx264", "aac")),
+            targetFps = 30f,
+            clipInfos = listOf(vp9Opus, silentH264),
+        )
+        val fcIdx = args.indexOf("-filter_complex")
+        assertTrue(fcIdx >= 0)
+        val filterGraph = args[fcIdx + 1]
+        assertTrue(filterGraph.contains("setsar=1,fps=30,format=yuv420p,setpts=PTS-STARTPTS[v0]"))
+        assertTrue(filterGraph.contains("aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS[a0]"))
+        assertTrue(filterGraph.contains("anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:5.500,asetpts=PTS-STARTPTS[a1]"))
+        assertTrue(filterGraph.contains("[v0][a0][v1][a1]concat=n=2:v=1:a=1[vout][aout]"))
+        // Complex concat re-encodes prefer software libx264 over h264_mediacodec
+        assertTrue(args.contains("libx264"))
+        assertFalse(args.contains("h264_mediacodec"))
+        assertTrue(args.contains("-max_muxing_queue_size"))
+        assertTrue(args.contains("1024"))
+        assertTrue(args.contains("+faststart"))
+    }
+
+    @Test
+    fun validateCutSegments_andCustomFilenameSanitizationAndDedup() {
+        val good = listOf(
+            CutSegment(startRaw = "00:00", endRaw = "00:10"),
+            CutSegment(startRaw = "00:15", endRaw = "00:30"),
+        )
+        val (validated, err) = FfmpegCutMergeEngine.validateCutSegments(good, durationMs = 60_000L)
+        assertNull(err)
+        assertEquals(2, validated!!.size)
+
+        val bad = listOf(
+            CutSegment(startRaw = "00:00", endRaw = "00:10"),
+            CutSegment(startRaw = "00:20", endRaw = "01:15"),
+        )
+        val (badRes, badErr) = FfmpegCutMergeEngine.validateCutSegments(bad, durationMs = 60_000L)
+        assertNull(badRes)
+        assertTrue(badErr!!.contains("Segment #2"))
+
+        assertEquals("clip_a_b_c", FfmpegCutMergeEngine.sanitizeCustomFileStem("""clip:a/b*c""", "fallback"))
+        assertEquals("safe_fallback", FfmpegCutMergeEngine.sanitizeCustomFileStem("   ///   ", "safe_fallback"))
+
+        val existing = setOf("Intro.mp4", "intro_1.mp4")
+        assertEquals("Intro_2.mp4", FfmpegCutMergeEngine.resolveUniqueFileName("Intro", "mp4", existing))
+        assertEquals("Outro.m4a", FfmpegCutMergeEngine.resolveUniqueFileName("Outro", ".M4A", existing))
     }
 }
