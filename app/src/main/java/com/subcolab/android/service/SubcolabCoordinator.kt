@@ -3483,6 +3483,78 @@ class SubcolabCoordinator(
         }
     }
 
+    /**
+     * Skips only the currently running download item: terminates its active `yt-dlp` subprocess,
+     * cleans temporary `.part`/`.aria2` files for that item, marks it skipped, and immediately
+     * advances to the next queued item.
+     */
+    fun skipCurrentDownload() {
+        if (batchQueueManager.isBatchRunning() && activeJob?.isActive != true) {
+            batchQueueManager.skipCurrent()
+            return
+        }
+        val activePackIdSnapshot = _state.value.activePackId
+        val activeSlugSnapshot = _state.value.titleSlug
+        preserveActiveJobPackAsCancelled(
+            overrideErrorSummary = "Skipped by user",
+        )
+        val skippedToken = activeJobToken.incrementAndGet()
+        streamExtractor.cancelProcess("save_mp4")
+        streamExtractor.cancelProcess("save_audio")
+        streamExtractor.cancelProcess("inspect_formats")
+        streamExtractor.cancelProcess("resolve_stream")
+        streamExtractor.cancelProcess("relay_audio")
+        activeJob?.cancel()
+        activeJob = null
+        closeLiveStreamProxy()
+
+        // Clean partial temp files strictly for this skipped download on IO thread.
+        scope.launch(Dispatchers.IO) {
+            val prefixes = listOfNotNull(
+                activePackIdSnapshot?.takeIf { it.isNotBlank() },
+                activeSlugSnapshot?.takeIf { it.length >= 6 },
+            )
+            runCatching {
+                TempCacheSweeper.cleanupDownloadWorkDirPartials(
+                    dir = appContext.cacheDir,
+                    prefixes = prefixes,
+                )
+            }
+        }
+
+        val hasNextQueued = _state.value.queuedJobs.isNotEmpty()
+        mutateState { st ->
+            st.copy(
+                phase = JobPhase.CANCELLED,
+                statusMessage = if (hasNextQueued) "Item skipped — starting next queued job..." else "Download skipped",
+                detailMessage = "Partial files cleaned. You can retry it anytime from the Errors tab.",
+                translationProgressText = null,
+                activePackId = null,
+                activeJobQueueId = null,
+                isActiveJobQueued = false,
+                playableVideoSource = st.playableVideoSource?.takeUnless { src -> src.startsWith("http") },
+                playableAudioSource = null,
+                isLiveStreaming = false,
+                playableChunks = emptyList(),
+                isStitching = false,
+                isChunkDownloadComplete = false,
+                chunkDownloadStatus = null,
+                isPlayerReady = false,
+                isReadyPromptVisible = false,
+                downloadPercent = -1,
+                downloadSpeedText = null,
+                downloadEtaText = null,
+                bannerEventId = newBannerEventId(),
+            )
+        }
+        persistSession(wasCompletedOverride = false)
+        if (hasNextQueued) {
+            scope.launch {
+                startNextQueuedJobIfAny(skippedToken, null)
+            }
+        }
+    }
+
     fun cancelAllJobs() {
         batchQueueManager.cancelBatch()
         preserveActiveJobPackAsCancelled()
@@ -3668,6 +3740,38 @@ class SubcolabCoordinator(
         }
     }
 
+    fun collectVideoUploadDates(): Map<String, String> {
+        return _state.value.savedPacks.mapNotNull { pack ->
+            val date = pack.uploadDate?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            pack.effectiveId to date
+        }.toMap(LinkedHashMap())
+    }
+
+    fun applyRestoredVideoUploadDates(dates: Map<String, String>, replaceExisting: Boolean): Int {
+        if (dates.isEmpty()) return 0
+        var updatedCount = 0
+        mutateState { current ->
+            val nextPacks = current.savedPacks.map { pack ->
+                val incoming = dates[pack.effectiveId]?.trim()?.takeIf { it.isNotEmpty() }
+                if (incoming != null && (replaceExisting || pack.uploadDate.isNullOrBlank())) {
+                    if (pack.uploadDate != incoming) {
+                        updatedCount++
+                        pack.copy(uploadDate = incoming)
+                    } else {
+                        pack
+                    }
+                } else {
+                    pack
+                }
+            }
+            if (updatedCount > 0) current.copy(savedPacks = nextPacks) else current
+        }
+        if (updatedCount > 0) {
+            persistSession()
+        }
+        return updatedCount
+    }
+
     private fun upsertSavedPack(updatedPack: SavedPack) {
         mutateState { current ->
             val filtered = current.savedPacks.filterNot {
@@ -3749,6 +3853,7 @@ class SubcolabCoordinator(
     private fun preserveActiveJobPackAsCancelled(
         overridePackId: String? = null,
         overrideTitle: String? = null,
+        overrideErrorSummary: String? = null,
     ) {
         val cur = _state.value
         val isLocal = cur.mode == WorkflowMode.LOCAL_VIDEO_SUBTITLES
@@ -3791,7 +3896,7 @@ class SubcolabCoordinator(
             thumbnailPath = resolvedThumb ?: existing?.thumbnailPath,
             isCancelled = true,
             isError = false,
-            errorSummary = null,
+            errorSummary = overrideErrorSummary,
         )
         upsertSavedPack(cancelledPack)
         ensurePackThumbnail(packId)

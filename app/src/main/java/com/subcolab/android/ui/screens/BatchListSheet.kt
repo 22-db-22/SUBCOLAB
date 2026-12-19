@@ -109,6 +109,8 @@ fun BatchListSheetDialog(
     var activeJob by remember { mutableStateOf<PersistedBatchListJob?>(null) }
     var isWorking by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("") }
+    var activeItemId by remember { mutableStateOf<String?>(null) }
+    val skippedItemIds = remember { mutableSetOf<String>() }
     var runnerJob by remember { mutableStateOf<Job?>(null) }
 
     // Restore persisted batch job for resume/retry
@@ -126,6 +128,8 @@ fun BatchListSheetDialog(
     // Zero-idle cleanup: cancel any running search and drop in-memory candidates/input when closed
     DisposableEffect(Unit) {
         onDispose {
+            activeItemId?.let { BatchListEngine.cancelProcessForItem(it) }
+            activeItemId = null
             runnerJob?.cancel()
             runnerJob = null
             activeJob?.let { BatchListEngine.saveJob(context, it) }
@@ -189,6 +193,7 @@ fun BatchListSheetDialog(
         runnerJob?.cancel()
         runnerJob = scope.launch {
             isWorking = true
+            skippedItemIds.clear()
             var cur = seedJob
             persistAndSet(cur)
             val total = cur.items.size
@@ -223,6 +228,7 @@ fun BatchListSheetDialog(
                     continue
                 }
 
+                activeItemId = item.id
                 statusText = if (item.isDirectUrl) {
                     "Probing ${idx + 1}/$total: ${item.title}"
                 } else {
@@ -234,6 +240,16 @@ fun BatchListSheetDialog(
                     requestedMode = cur.outputMode,
                     addPoliteDelay = idx > 0 && !item.isDirectUrl,
                 )
+                if (item.id in skippedItemIds) {
+                    val skippedUpdated = item.copy(
+                        status = BatchListItemStatus.SKIPPED,
+                        failureReason = "Skipped by user",
+                    )
+                    cur = cur.copy(items = cur.items.toMutableList().apply { set(idx, skippedUpdated) })
+                    persistAndSet(cur)
+                    activeItemId = null
+                    continue
+                }
                 val resolvedItem = item.copy(
                     title = resolution.probedTitle?.takeIf { it.isNotBlank() } ?: item.title,
                     resolvedOutputMode = resolution.resolvedMode,
@@ -288,7 +304,9 @@ fun BatchListSheetDialog(
                 }
                 cur = cur.copy(items = cur.items.toMutableList().apply { set(idx, updated) })
                 persistAndSet(cur)
+                activeItemId = null
             }
+            activeItemId = null
             isWorking = false
             statusText = ""
         }
@@ -522,6 +540,7 @@ fun BatchListSheetDialog(
                     val downloaded = currentJob.items.filter { it.status == BatchListItemStatus.DOWNLOADED }
                     val needsReview = currentJob.items.filter { it.status == BatchListItemStatus.NEEDS_REVIEW }
                     val failed = currentJob.items.filter { it.status == BatchListItemStatus.FAILED }
+                    val manualSkipped = currentJob.items.filter { it.status == BatchListItemStatus.SKIPPED }
                     val skipped = currentJob.items.filter { it.status == BatchListItemStatus.DUPLICATE_SKIPPED }
                     val readyCount = currentJob.items.count { it.status == BatchListItemStatus.READY && it.selected }
                     val pendingCount = currentJob.items.count { it.status == BatchListItemStatus.PENDING && it.selected }
@@ -532,23 +551,51 @@ fun BatchListSheetDialog(
                     ) {
                         SummaryStatBadge("Queued", downloaded.size, SubcolabColors.SuccessGreen, Modifier.weight(1f))
                         SummaryStatBadge("Review", needsReview.size, SubcolabColors.SubtitleYellow, Modifier.weight(1f))
-                        SummaryStatBadge("Skipped", skipped.size, SubcolabColors.GpuCyan, Modifier.weight(1f))
+                        SummaryStatBadge("Skipped", skipped.size + manualSkipped.size, SubcolabColors.GpuCyan, Modifier.weight(1f))
                         SummaryStatBadge("Failed", failed.size, SubcolabColors.DangerRed, Modifier.weight(1f))
                     }
 
                     if (isWorking && statusText.isNotBlank()) {
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
                             Text(
                                 text = statusText,
                                 color = SubcolabColors.GpuCyan,
                                 fontSize = 11.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
+                            val curActiveId = activeItemId
+                            if (curActiveId != null) {
+                                TextButton(
+                                    onClick = {
+                                        skippedItemIds.add(curActiveId)
+                                        BatchListEngine.cancelProcessForItem(curActiveId)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(26.dp),
+                                ) {
+                                    Text("Skip", fontSize = 11.sp, color = SubcolabColors.SubtitleYellow, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            TextButton(
+                                onClick = {
+                                    activeItemId?.let { BatchListEngine.cancelProcessForItem(it) }
+                                    activeItemId = null
+                                    runnerJob?.cancel()
+                                    isWorking = false
+                                    statusText = ""
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(26.dp),
+                            ) {
+                                Text("Cancel", fontSize = 11.sp, color = SubcolabColors.DangerRed, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
 
@@ -617,16 +664,26 @@ fun BatchListSheetDialog(
                                 )
                             }
                         }
-                        if (failed.isNotEmpty()) {
+                        if (failed.isNotEmpty() || manualSkipped.isNotEmpty()) {
                             OutlinedButton(
-                                onClick = { startSearchAndQueue(currentJob, setOf(BatchListItemStatus.FAILED)) },
+                                onClick = {
+                                    startSearchAndQueue(
+                                        currentJob,
+                                        setOf(BatchListItemStatus.FAILED, BatchListItemStatus.SKIPPED),
+                                    )
+                                },
                                 enabled = !isWorking,
                                 shape = RoundedCornerShape(10.dp),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                             ) {
                                 Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Retry Failed", fontSize = 11.sp)
+                                Text(
+                                    if (failed.isNotEmpty() && manualSkipped.isNotEmpty()) "Retry"
+                                    else if (manualSkipped.isNotEmpty()) "Retry Skipped"
+                                    else "Retry Failed",
+                                    fontSize = 11.sp,
+                                )
                             }
                         }
                         OutlinedButton(
@@ -682,7 +739,8 @@ private fun BatchItemCard(
         BatchListItemStatus.DOWNLOADED -> SubcolabColors.SuccessGreen.copy(alpha = 0.5f)
         BatchListItemStatus.NEEDS_REVIEW -> SubcolabColors.SubtitleYellow.copy(alpha = 0.6f)
         BatchListItemStatus.FAILED -> SubcolabColors.DangerRed.copy(alpha = 0.55f)
-        BatchListItemStatus.DUPLICATE_SKIPPED -> SubcolabColors.GpuCyan.copy(alpha = 0.45f)
+        BatchListItemStatus.DUPLICATE_SKIPPED,
+        BatchListItemStatus.SKIPPED -> SubcolabColors.GpuCyan.copy(alpha = 0.45f)
         else -> SubcolabColors.BorderSubtle
     }
     Surface(
@@ -725,6 +783,10 @@ private fun BatchItemCard(
                         onClick = onForceRedownload,
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                     ) { Text("Re-get", fontSize = 10.5.sp, color = SubcolabColors.GpuCyan) }
+                    BatchListItemStatus.SKIPPED -> TextButton(
+                        onClick = onForceRedownload,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    ) { Text("Retry", fontSize = 10.5.sp, color = SubcolabColors.SubtitleYellow) }
                     BatchListItemStatus.NEEDS_REVIEW -> Icon(Icons.Default.Warning, contentDescription = null, tint = SubcolabColors.SubtitleYellow, modifier = Modifier.size(16.dp))
                     BatchListItemStatus.FAILED -> Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = SubcolabColors.DangerRed, modifier = Modifier.size(16.dp))
                     else -> Unit

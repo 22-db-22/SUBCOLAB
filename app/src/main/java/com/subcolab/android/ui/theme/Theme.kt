@@ -39,6 +39,7 @@ data class SubcolabPalette(
     val accentFolders: Color,
     val accentPlaylists: Color,
     val accentArtists: Color,
+    val accentFfmpeg: Color,
 )
 
 private val LightPalette = SubcolabPalette(
@@ -63,6 +64,7 @@ private val LightPalette = SubcolabPalette(
     accentFolders = Color(0xFFD97706),
     accentPlaylists = Color(0xFF2563EB),
     accentArtists = Color(0xFFDB2777),
+    accentFfmpeg = Color(0xFFEA580C),
 )
 
 private val DarkPalette = SubcolabPalette(
@@ -87,6 +89,7 @@ private val DarkPalette = SubcolabPalette(
     accentFolders = Color(0xFFF59E0B),
     accentPlaylists = Color(0xFF60A5FA),
     accentArtists = Color(0xFFF472B6),
+    accentFfmpeg = Color(0xFFFB923C),
 )
 
 private val SoftDarkPalette = SubcolabPalette(
@@ -111,6 +114,7 @@ private val SoftDarkPalette = SubcolabPalette(
     accentFolders = Color(0xFFFFB74D),
     accentPlaylists = Color(0xFF7AA7FA),
     accentArtists = Color(0xFFF08CAE),
+    accentFfmpeg = Color(0xFFF49D60),
 )
 
 private val LocalSubcolabPalette = staticCompositionLocalOf { SoftDarkPalette }
@@ -140,6 +144,7 @@ object SubcolabColors {
     val AccentFolders: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentFolders
     val AccentPlaylists: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentPlaylists
     val AccentArtists: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentArtists
+    val AccentFfmpeg: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentFfmpeg
 
     // Cinema Player Exception (always cinema-black + high-contrast yellow subtitles regardless of Light/Dark mode)
     val CinemaBackground = Color(0xFF000000)

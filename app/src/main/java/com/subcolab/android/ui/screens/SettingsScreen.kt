@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -66,6 +67,7 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -180,6 +182,8 @@ fun SettingsScreen(
     onRescanAudioLibrary: () -> Unit = {},
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit = {},
     onRestoreHiddenAudioTracks: () -> Int = { 0 },
+    onExportLayoutBackupToUri: (Uri) -> Boolean = { false },
+    onImportLayoutBackupFromUri: (Uri, Boolean) -> Result<String> = { _, _ -> Result.failure(UnsupportedOperationException()) },
     onRestoreQuickTipsAndBanners: () -> Unit = {},
     onOpenDebugLogs: () -> Unit = {},
     onDownloadLogsTxt: () -> Unit = {},
@@ -224,7 +228,27 @@ fun SettingsScreen(
     var audioFolderStatusMsg by remember { mutableStateOf<String?>(null) }
     var restoreTipsMsg by remember { mutableStateOf<String?>(null) }
     var restoreHiddenMsg by remember { mutableStateOf<String?>(null) }
+    var layoutBackupStatusMsg by remember { mutableStateOf<String?>(null) }
+    var pendingImportLayoutUri by remember { mutableStateOf<Uri?>(null) }
     var vaultStatusMsg by remember { mutableStateOf<String?>(null) }
+
+    val exportLayoutLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri != null) {
+            val ok = onExportLayoutBackupToUri(uri)
+            val msg = if (ok) "Exported library layout (.json)" else "Could not write layout backup file."
+            layoutBackupStatusMsg = msg
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+    val importLayoutLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            pendingImportLayoutUri = uri
+        }
+    }
 
     var geminiKeyInput by remember { mutableStateOf("") }
     var showGeminiKeyPlaintext by remember { mutableStateOf(false) }
@@ -760,6 +784,13 @@ fun SettingsScreen(
                                                     "No hidden tracks found."
                                                 }
                                             },
+                                            layoutBackupStatusMsg = layoutBackupStatusMsg,
+                                            onExportLayoutClick = {
+                                                exportLayoutLauncher.launch("subcolab_layout_backup.json")
+                                            },
+                                            onImportLayoutClick = {
+                                                importLayoutLauncher.launch(arrayOf("application/json", "text/plain"))
+                                            },
                                         )
                                     }
                                 }
@@ -860,6 +891,58 @@ fun SettingsScreen(
                 showLanguagePicker = false
             },
             onDismiss = { showLanguagePicker = false },
+        )
+    }
+
+    pendingImportLayoutUri?.let { importUri ->
+        AlertDialog(
+            onDismissRequest = { pendingImportLayoutUri = null },
+            containerColor = SubcolabColors.SurfaceDark,
+            titleContentColor = SubcolabColors.TextPrimary,
+            textContentColor = SubcolabColors.TextSecondary,
+            title = { Text("Import Library Layout", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Merge keeps your existing folders, podcast links, and resume progress while adding entries from the backup. " +
+                        "Replace overwrites only layout metadata (never deletes media files or API keys).",
+                    fontSize = 12.5.sp,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingImportLayoutUri = null
+                        val res = onImportLayoutBackupFromUri(importUri, false)
+                        val msg = res.getOrElse { it.message ?: "Could not import backup." }
+                        layoutBackupStatusMsg = msg
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SubcolabColors.SagePrimary,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Text("Merge (Safe)")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            pendingImportLayoutUri = null
+                            val res = onImportLayoutBackupFromUri(importUri, true)
+                            val msg = res.getOrElse { it.message ?: "Could not import backup." }
+                            layoutBackupStatusMsg = msg
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        },
+                    ) {
+                        Text("Replace", color = SubcolabColors.DangerRed)
+                    }
+                    TextButton(onClick = { pendingImportLayoutUri = null }) {
+                        Text("Cancel", color = SubcolabColors.TextSecondary)
+                    }
+                }
+            },
         )
     }
 
@@ -2412,6 +2495,9 @@ private fun AudioAndLibrarySectionContent(
     onRescanAudioLibrary: () -> Unit,
     onTogglePodcastResume: (Boolean) -> Unit,
     onRestoreHiddenTracks: () -> Unit,
+    layoutBackupStatusMsg: String? = null,
+    onExportLayoutClick: () -> Unit = {},
+    onImportLayoutClick: () -> Unit = {},
 ) {
     if ("audio_quality" in visibleKeys) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2591,6 +2677,44 @@ private fun AudioAndLibrarySectionContent(
                 border = BorderStroke(1.dp, SubcolabColors.SagePrimary.copy(alpha = 0.7f)),
             ) {
                 Text("Restore Hidden Tracks", color = SubcolabColors.SagePrimary, fontSize = 12.sp)
+            }
+        }
+    }
+
+    if ("layout_backup" in visibleKeys) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Library Layout Backup (.json)",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SubcolabColors.TextPrimary,
+            )
+            Text(
+                text = "Exports organization metadata only: nested folders, podcast links, saved upload dates, and resume progress. No media files or API keys.",
+                color = SubcolabColors.TextSecondary,
+                fontSize = 11.sp,
+            )
+            layoutBackupStatusMsg?.let { msg ->
+                val isErr = msg.startsWith("Could not") || msg.startsWith("Malformed") || msg.startsWith("Invalid") || msg.startsWith("Unsupported") || msg.startsWith("Missing")
+                Text(
+                    text = msg,
+                    color = if (isErr) SubcolabColors.DangerRed else SubcolabColors.SuccessGreen,
+                    fontSize = 11.sp,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = onExportLayoutClick,
+                    border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.65f)),
+                ) {
+                    Text("Export Layout", color = SubcolabColors.GpuCyan, fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = onImportLayoutClick,
+                    border = BorderStroke(1.dp, SubcolabColors.SagePrimary.copy(alpha = 0.7f)),
+                ) {
+                    Text("Import Layout", color = SubcolabColors.SagePrimary, fontSize = 12.sp)
+                }
             }
         }
     }

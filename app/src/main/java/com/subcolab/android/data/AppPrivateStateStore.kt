@@ -6,6 +6,9 @@ import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.GeminiModelCooldown
 import com.subcolab.android.model.GeminiRegistryCache
+import com.subcolab.android.model.LibraryLayoutBackup
+import com.subcolab.android.model.LibraryLayoutBackupCodec
+import com.subcolab.android.model.LibraryLayoutImportSummary
 import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.PodcastResumeState
@@ -856,6 +859,32 @@ class AppPrivateStateStore(private val context: Context) {
             if (cur.dismissedBannerIds.isEmpty()) return@updateLibraryPrefs cur
             cur.copy(dismissedBannerIds = emptySet())
         }
+    }
+
+    fun exportLayoutBackupJson(videoUploadDates: Map<String, String>): String {
+        val backup = LibraryLayoutBackupCodec.buildBackup(
+            prefs = _libraryPrefs.value,
+            videoUploadDates = videoUploadDates,
+        )
+        return LibraryLayoutBackupCodec.encode(backup)
+    }
+
+    fun importLayoutBackupJson(
+        rawJson: String,
+        replaceExisting: Boolean,
+    ): Result<Pair<LibraryLayoutBackup, LibraryLayoutImportSummary>> {
+        val parsed = LibraryLayoutBackupCodec.parseValidated(rawJson).getOrElse { err ->
+            return Result.failure(err)
+        }
+        updateLibraryPrefs { cur ->
+            if (replaceExisting) {
+                LibraryLayoutBackupCodec.replaceWith(cur, parsed)
+            } else {
+                LibraryLayoutBackupCodec.mergeInto(cur, parsed)
+            }
+        }
+        val summary = LibraryLayoutBackupCodec.buildSummary(parsed, replaceExisting)
+        return Result.success(parsed to summary)
     }
 
     private fun loadGeminiRegistry(): GeminiRegistryCache {

@@ -84,6 +84,7 @@ enum class BatchListItemStatus {
     DOWNLOADED,
     NEEDS_REVIEW,
     DUPLICATE_SKIPPED,
+    SKIPPED,
     FAILED,
 }
 
@@ -728,6 +729,7 @@ object BatchListEngine {
         val downloaded = job.items.filter { it.status == BatchListItemStatus.DOWNLOADED }
         val review = job.items.filter { it.status == BatchListItemStatus.NEEDS_REVIEW }
         val skipped = job.items.filter { it.status == BatchListItemStatus.DUPLICATE_SKIPPED }
+        val skippedManual = job.items.filter { it.status == BatchListItemStatus.SKIPPED }
         val failed = job.items.filter { it.status == BatchListItemStatus.FAILED }
 
         sb.appendLine("DOWNLOADED (${downloaded.size})")
@@ -757,6 +759,14 @@ object BatchListEngine {
             sb.appendLine("  ${it.number}. ${it.title}")
         }
         sb.appendLine()
+
+        if (skippedManual.isNotEmpty()) {
+            sb.appendLine("SKIPPED (${skippedManual.size})")
+            skippedManual.forEach { it ->
+                sb.appendLine("  ${it.number}. ${it.title}")
+            }
+            sb.appendLine()
+        }
 
         sb.appendLine("NOT FOUND / FAILED (${failed.size})")
         if (failed.isEmpty()) sb.appendLine("  (none)")
@@ -881,7 +891,7 @@ object BatchListEngine {
         }
 
         // Source 1: YouTube via yt-dlp ytsearch5
-        mergeCandidates(runYtDlpSearch(context, "ytsearch5:${item.query}", "YouTube"))
+        mergeCandidates(runYtDlpSearch(context, "ytsearch5:${item.query}", "YouTube", processKey = "batch_item_${item.id}"))
         if (all.values.any { it.score >= HIGH_CONFIDENCE_SCORE }) {
             return@withContext all.values.sortedByDescending { it.score }.take(5)
         }
@@ -891,13 +901,13 @@ object BatchListEngine {
         if (outputMode == BatchOutputMode.AUDIO || item.sourceHint == BatchSourceHint.YTM || item.sourceHint == BatchSourceHint.SC) {
             val secondaryPrefix = if (item.sourceHint == BatchSourceHint.SC) "scsearch5:" else "ytmsearch5:"
             val secondaryLabel = if (item.sourceHint == BatchSourceHint.SC) "SoundCloud" else "YT Music"
-            mergeCandidates(runYtDlpSearch(context, "$secondaryPrefix${item.query}", secondaryLabel))
+            mergeCandidates(runYtDlpSearch(context, "$secondaryPrefix${item.query}", secondaryLabel, processKey = "batch_item_${item.id}"))
             if (all.values.any { it.score >= HIGH_CONFIDENCE_SCORE }) {
                 return@withContext all.values.sortedByDescending { it.score }.take(5)
             }
             if (item.sourceHint != BatchSourceHint.SC && outputMode == BatchOutputMode.AUDIO) {
                 currentCoroutineContext().ensureActive()
-                mergeCandidates(runYtDlpSearch(context, "scsearch5:${item.query}", "SoundCloud"))
+                mergeCandidates(runYtDlpSearch(context, "scsearch5:${item.query}", "SoundCloud", processKey = "batch_item_${item.id}"))
             }
         }
 
@@ -920,9 +930,15 @@ object BatchListEngine {
      * Lightweight metadata probe for direct URLs (`yt-dlp --dump-json --no-download --no-playlist --no-warnings`).
      * Never downloads media bytes.
      */
+    fun cancelProcessForItem(itemId: String) {
+        val processKey = "batch_item_$itemId"
+        runCatching { YoutubeDL.getInstance().destroyProcessById(processKey) }
+    }
+
     suspend fun probeDirectUrlMetadata(
         context: Context?,
         url: String,
+        processKey: String? = null,
     ): BatchSearchCandidate? = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         val clean = trimUrlTrailingPunctuation(url)
@@ -947,7 +963,8 @@ object BatchListEngine {
                 addOption("--no-warnings")
                 addOption("--socket-timeout", "12")
             }
-            val resp = YoutubeDL.getInstance().execute(req, "batch_probe_${UUID.randomUUID().toString().take(8)}", null)
+            val effectiveId = processKey ?: "batch_probe_${UUID.randomUUID().toString().take(8)}"
+            val resp = YoutubeDL.getInstance().execute(req, effectiveId, null)
             val jsonLine = resp.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("{") }
                 ?: return@withContext null
             val obj = json.parseToJsonElement(jsonLine).jsonObject
@@ -1016,7 +1033,7 @@ object BatchListEngine {
         }
 
         if (item.isDirectUrl && !item.directUrl.isNullOrBlank()) {
-            val probed = probeDirectUrlMetadata(context, item.directUrl)
+            val probed = probeDirectUrlMetadata(context, item.directUrl, processKey = "batch_item_${item.id}")
             if (probed == null) {
                 // Keep direct link usable even if offline probe timed out; fallback hint matches initialMode
                 val fallbackCand = BatchSearchCandidate(
@@ -1095,7 +1112,12 @@ object BatchListEngine {
         )
     }
 
-    private fun runYtDlpSearch(context: Context?, spec: String, sourceLabel: String): List<BatchSearchCandidate> {
+    private fun runYtDlpSearch(
+        context: Context?,
+        spec: String,
+        sourceLabel: String,
+        processKey: String? = null,
+    ): List<BatchSearchCandidate> {
         return try {
             context?.let { com.subcolab.android.SubcolabApp.ensureDownloadEnginesInitializedBlocking(it) }
             val req = YoutubeDLRequest(spec).apply {
@@ -1104,7 +1126,8 @@ object BatchListEngine {
                 addOption("--no-playlist")
                 addOption("--no-warnings")
             }
-            val resp = YoutubeDL.getInstance().execute(req, "batch_search_${UUID.randomUUID().toString().take(8)}", null)
+            val effectiveId = processKey ?: "batch_search_${UUID.randomUUID().toString().take(8)}"
+            val resp = YoutubeDL.getInstance().execute(req, effectiveId, null)
             val lines = resp.out.lineSequence().map { it.trim() }.filter { it.startsWith("{") }
             val out = ArrayList<BatchSearchCandidate>()
             for (line in lines) {

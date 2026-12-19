@@ -9,6 +9,7 @@ import android.provider.OpenableColumns
 import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -72,8 +73,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -95,14 +96,12 @@ import com.subcolab.android.media.AudioLibraryScanner
 import com.subcolab.android.media.ClipMediaInfo
 import com.subcolab.android.media.CutSegment
 import com.subcolab.android.media.FfmpegCutMergeEngine
-import com.subcolab.android.media.FfmpegEditOutcome
+import com.subcolab.android.media.FfmpegResolutionPreset
 import com.subcolab.android.media.MergeCompatibilityResult
 import com.subcolab.android.media.ValidatedCutSegment
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.ui.theme.SubcolabTheme
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -284,8 +283,9 @@ private fun FFmpegEditorScreen(
     }
     var exactCut by remember { mutableStateOf(false) }
 
-    // Optional custom output filename for Merge mode
+    // Optional custom output filename & re-encode resolution preset for Merge mode
     var mergeCustomStem by remember { mutableStateOf("") }
+    var selectedResolutionPreset by remember { mutableStateOf(FfmpegResolutionPreset.P720) }
 
     // Custom naming dialogs for Cut mode exports
     var pendingPartsDialogSegments by remember { mutableStateOf<List<ValidatedCutSegment>?>(null) }
@@ -305,41 +305,28 @@ private fun FFmpegEditorScreen(
     var libraryCandidates by remember { mutableStateOf<List<LibraryPickerCandidate>>(emptyList()) }
     var isLoadingLibrary by remember { mutableStateOf(false) }
 
-    // Execution state — explicit boolean prevents stuck 99% progress bar on error/cancel
-    var activeJob by remember { mutableStateOf<Job?>(null) }
-    var isJobRunning by remember { mutableStateOf(false) }
-    var jobStatus by remember { mutableStateOf("") }
-    var jobProgress by remember { mutableFloatStateOf(0f) }
-    var lastOutcomes by remember { mutableStateOf<List<FfmpegEditOutcome>>(emptyList()) }
-    var lastError by remember { mutableStateOf<String?>(null) }
+    // Bind directly to app-scoped FfmpegJobManager so Back keeps jobs alive and reopening attaches cleanly
+    val ffmpegJobState by app.ffmpegJobManager.state.collectAsState()
+    val isRunning = ffmpegJobState.isRunning
+    val jobStatus = ffmpegJobState.statusText
+    val jobProgress = ffmpegJobState.progress
+    val lastOutcomes = ffmpegJobState.savedOutcomes
+    val lastError = ffmpegJobState.errorMessage
+    val thermalWarning = ffmpegJobState.thermalWarning
 
-    val isRunning = isJobRunning
-
-    fun launchEditorJob(initialStatus: String, block: suspend () -> Unit) {
-        if (isJobRunning) return
-        lastOutcomes = emptyList()
-        lastError = null
-        jobProgress = 0f
-        jobStatus = initialStatus
-        isJobRunning = true
-        app.coordinator.setFfmpegJobActive(true)
-        val launched = scope.launch {
-            try {
-                block()
-            } catch (_: CancellationException) {
-                jobProgress = 0f
-                jobStatus = "Cancelled"
-                lastError = "Cancelled"
-            } catch (t: Throwable) {
-                jobProgress = 0f
-                lastError = t.message ?: "FFmpeg operation failed"
-            } finally {
-                isJobRunning = false
-                activeJob = null
-                app.coordinator.setFfmpegJobActive(false)
-            }
+    fun closeEditorPreservingJob() {
+        if (isRunning) {
+            Toast.makeText(
+                context,
+                "Running in background — track progress in the FFmpeg tab",
+                Toast.LENGTH_LONG,
+            ).show()
         }
-        activeJob = launched
+        onClose()
+    }
+
+    BackHandler(enabled = true) {
+        closeEditorPreservingJob()
     }
 
     // Inspect initial clip(s) once
@@ -420,10 +407,6 @@ private fun FFmpegEditorScreen(
     DisposableEffect(Unit) {
         onDispose {
             isPreviewPlaying = false
-            activeJob?.cancel()
-            activeJob = null
-            isJobRunning = false
-            app.coordinator.setFfmpegJobActive(false)
             videoViewRef?.let { runCatching { it.stopPlayback() } }
             videoViewRef = null
             libraryCandidates = emptyList()
@@ -529,10 +512,7 @@ private fun FFmpegEditorScreen(
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = {
-                    activeJob?.cancel()
-                    onClose()
-                }) {
+                IconButton(onClick = { closeEditorPreservingJob() }) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = "Close editor",
@@ -1112,25 +1092,15 @@ private fun FFmpegEditorScreen(
                                 onClick = {
                                     val snapshot = mergeClips.toList()
                                     val stemOverride = mergeCustomStem.trim().ifBlank { null }
-                                    launchEditorJob("Starting lossless merge...") {
-                                        FfmpegCutMergeEngine.executeMerge(
-                                            context = context,
-                                            clips = snapshot,
-                                            isVideo = isVideo,
-                                            reencodeIfNeeded = false,
-                                            customFileStem = stemOverride,
-                                            onStatus = { jobStatus = it },
-                                            onProgress = { jobProgress = it },
-                                        ).onSuccess { outcome ->
-                                            lastOutcomes = listOf(outcome)
-                                            if (!outcome.isVideo) {
-                                                app.coordinator.refreshLocalMediaPacksAfterPermissionGrant()
-                                            }
-                                            Toast.makeText(context, "Saved to ${outcome.savedMedia.displayPath}", Toast.LENGTH_LONG).show()
-                                        }.onFailure { err ->
-                                            jobProgress = 0f
-                                            lastError = err.message ?: "Merge failed"
-                                        }
+                                    val started = app.ffmpegJobManager.startMergeJob(
+                                        clips = snapshot,
+                                        isVideo = isVideo,
+                                        reencodeIfNeeded = false,
+                                        customFileStem = stemOverride,
+                                        resolutionPreset = selectedResolutionPreset,
+                                    )
+                                    if (!started) {
+                                        Toast.makeText(context, "An FFmpeg job is already running.", Toast.LENGTH_SHORT).show()
                                     }
                                 },
                                 enabled = !isRunning && !isInspecting,
@@ -1153,7 +1123,7 @@ private fun FFmpegEditorScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
@@ -1174,31 +1144,67 @@ private fun FFmpegEditorScreen(
                                             fontSize = 11.sp,
                                         )
                                     }
+                                    if (isVideo) {
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = "Re-encode resolution (30fps, capped threads)",
+                                            color = SubcolabColors.TextSecondary,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            FfmpegResolutionPreset.entries.forEach { preset ->
+                                                val isSelected = selectedResolutionPreset == preset
+                                                Surface(
+                                                    onClick = { if (!isRunning) selectedResolutionPreset = preset },
+                                                    color = if (isSelected) {
+                                                        SubcolabColors.SubtitleYellow.copy(alpha = 0.25f)
+                                                    } else {
+                                                        SubcolabColors.SurfaceDark
+                                                    },
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (isSelected) SubcolabColors.SubtitleYellow else SubcolabColors.BorderSubtle,
+                                                    ),
+                                                    modifier = Modifier.weight(1f),
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier.padding(vertical = 6.dp, horizontal = 4.dp),
+                                                        contentAlignment = Alignment.Center,
+                                                    ) {
+                                                        Text(
+                                                            text = preset.label,
+                                                            color = if (isSelected) SubcolabColors.SubtitleYellow else SubcolabColors.TextSecondary,
+                                                            fontSize = 11.sp,
+                                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Button(
                                 onClick = {
                                     val snapshot = mergeClips.toList()
                                     val stemOverride = mergeCustomStem.trim().ifBlank { null }
-                                    launchEditorJob("Preparing re-encode & merge...") {
-                                        FfmpegCutMergeEngine.executeMerge(
-                                            context = context,
-                                            clips = snapshot,
-                                            isVideo = isVideo,
-                                            reencodeIfNeeded = true,
-                                            customFileStem = stemOverride,
-                                            onStatus = { jobStatus = it },
-                                            onProgress = { jobProgress = it },
-                                        ).onSuccess { outcome ->
-                                            lastOutcomes = listOf(outcome)
-                                            if (!outcome.isVideo) {
-                                                app.coordinator.refreshLocalMediaPacksAfterPermissionGrant()
-                                            }
-                                            Toast.makeText(context, "Saved to ${outcome.savedMedia.displayPath}", Toast.LENGTH_LONG).show()
-                                        }.onFailure { err ->
-                                            jobProgress = 0f
-                                            lastError = err.message ?: "Re-encode & merge failed"
-                                        }
+                                    val started = app.ffmpegJobManager.startMergeJob(
+                                        clips = snapshot,
+                                        isVideo = isVideo,
+                                        reencodeIfNeeded = true,
+                                        customFileStem = stemOverride,
+                                        resolutionPreset = selectedResolutionPreset,
+                                    )
+                                    if (!started) {
+                                        Toast.makeText(context, "An FFmpeg job is already running.", Toast.LENGTH_SHORT).show()
                                     }
                                 },
                                 enabled = !isRunning && !isInspecting,
@@ -1208,7 +1214,10 @@ private fun FFmpegEditorScreen(
                             ) {
                                 Icon(Icons.Default.MergeType, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Re-encode & Merge (slower)", fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = if (isVideo) "Re-encode & Merge (${selectedResolutionPreset.label})" else "Re-encode & Merge (slower)",
+                                    fontWeight = FontWeight.Bold,
+                                )
                             }
                         }
                     }
@@ -1239,9 +1248,17 @@ private fun FFmpegEditorScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1f),
                                 )
-                                TextButton(onClick = { activeJob?.cancel() }) {
+                                TextButton(onClick = { app.ffmpegJobManager.cancelCurrentJob() }) {
                                     Text("Cancel", color = SubcolabColors.DangerRed, fontWeight = FontWeight.Bold)
                                 }
+                            }
+                            thermalWarning?.let { warn ->
+                                Text(
+                                    text = warn,
+                                    color = SubcolabColors.SubtitleYellow,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
                             }
                             LinearProgressIndicator(
                                 progress = { jobProgress.coerceIn(0f, 1f) },
@@ -1492,46 +1509,26 @@ private fun FFmpegEditorScreen(
                         pendingPartsDialogSegments = null
                         if (namedSegments.size == 1) {
                             val single = namedSegments.first()
-                            launchEditorJob("Starting cut...") {
-                                FfmpegCutMergeEngine.executeCut(
-                                    context = context,
-                                    clip = primaryClip,
-                                    startMs = single.startMs,
-                                    endMs = single.endMs,
-                                    exactReencode = exactCut,
-                                    customFileStem = single.customStem,
-                                    onStatus = { jobStatus = it },
-                                    onProgress = { jobProgress = it },
-                                ).onSuccess { outcome ->
-                                    lastOutcomes = listOf(outcome)
-                                    if (!outcome.isVideo) {
-                                        app.coordinator.refreshLocalMediaPacksAfterPermissionGrant()
-                                    }
-                                    Toast.makeText(context, "Saved to ${outcome.savedMedia.displayPath}", Toast.LENGTH_LONG).show()
-                                }.onFailure { err ->
-                                    jobProgress = 0f
-                                    lastError = err.message ?: "Cut failed"
-                                }
+                            val started = app.ffmpegJobManager.startCutJob(
+                                clip = primaryClip,
+                                startMs = single.startMs,
+                                endMs = single.endMs,
+                                exactReencode = exactCut,
+                                customFileStem = single.customStem,
+                                resolutionPreset = selectedResolutionPreset,
+                            )
+                            if (!started) {
+                                Toast.makeText(context, "An FFmpeg job is already running.", Toast.LENGTH_SHORT).show()
                             }
                         } else {
-                            launchEditorJob("Creating ${namedSegments.size} parts...") {
-                                FfmpegCutMergeEngine.executeCutMultipleParts(
-                                    context = context,
-                                    clip = primaryClip,
-                                    segments = namedSegments,
-                                    exactReencode = exactCut,
-                                    onStatus = { jobStatus = it },
-                                    onProgress = { jobProgress = it },
-                                ).onSuccess { outcomes ->
-                                    lastOutcomes = outcomes
-                                    if (!isVideo) {
-                                        app.coordinator.refreshLocalMediaPacksAfterPermissionGrant()
-                                    }
-                                    Toast.makeText(context, "Saved ${outcomes.size} parts!", Toast.LENGTH_LONG).show()
-                                }.onFailure { err ->
-                                    jobProgress = 0f
-                                    lastError = err.message ?: "Failed to create parts"
-                                }
+                            val started = app.ffmpegJobManager.startMultiCutPartsJob(
+                                clip = primaryClip,
+                                segments = namedSegments,
+                                exactReencode = exactCut,
+                                resolutionPreset = selectedResolutionPreset,
+                            )
+                            if (!started) {
+                                Toast.makeText(context, "An FFmpeg job is already running.", Toast.LENGTH_SHORT).show()
                             }
                         }
                     },
@@ -1577,25 +1574,15 @@ private fun FFmpegEditorScreen(
                             "${baseStem}_merged",
                         )
                         pendingMergeSegmentsDialog = null
-                        launchEditorJob("Cutting & merging ${segs.size} segments...") {
-                            FfmpegCutMergeEngine.executeCutAndMergeSegments(
-                                context = context,
-                                clip = primaryClip,
-                                segments = segs,
-                                outputStem = safeStem,
-                                exactReencode = exactCut,
-                                onStatus = { jobStatus = it },
-                                onProgress = { jobProgress = it },
-                            ).onSuccess { outcome ->
-                                lastOutcomes = listOf(outcome)
-                                if (!outcome.isVideo) {
-                                    app.coordinator.refreshLocalMediaPacksAfterPermissionGrant()
-                                }
-                                Toast.makeText(context, "Saved to ${outcome.savedMedia.displayPath}", Toast.LENGTH_LONG).show()
-                            }.onFailure { err ->
-                                jobProgress = 0f
-                                lastError = err.message ?: "Merge segments failed"
-                            }
+                        val started = app.ffmpegJobManager.startCutAndMergeSegmentsJob(
+                            clip = primaryClip,
+                            segments = segs,
+                            outputStem = safeStem,
+                            exactReencode = exactCut,
+                            resolutionPreset = selectedResolutionPreset,
+                        )
+                        if (!started) {
+                            Toast.makeText(context, "An FFmpeg job is already running.", Toast.LENGTH_SHORT).show()
                         }
                     },
                 ) {

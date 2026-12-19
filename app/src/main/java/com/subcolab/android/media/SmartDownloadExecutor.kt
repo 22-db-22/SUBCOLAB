@@ -30,6 +30,7 @@ enum class SmartDownloaderMode {
 
 enum class DownloadErrorDiagnosis {
     FATAL_NO_RETRY,
+    RATE_LIMIT_OR_BOT_CHECK,
     PARALLEL_REJECT_OR_TIMEOUT,
     EXPIRED_SIGNED_URL,
     NETWORK_DROP,
@@ -63,7 +64,8 @@ class ResumableDownloadException(
 object SmartDownloadExecutor {
     private const val TAG = "SmartDownloadExecutor"
     const val MAX_ATTEMPTS = 5
-    const val MAX_NON_YT_STREAMS = 8
+    const val MAX_RATE_LIMIT_ATTEMPTS = 2
+    const val MAX_NON_YT_STREAMS = 4
     const val YOUTUBE_MAX_FRAGMENTS = 4
     private const val CONNECTIVITY_WAIT_TIMEOUT_MS = 60_000L
 
@@ -121,8 +123,8 @@ object SmartDownloadExecutor {
     }
 
     fun clampNonYoutubeStreams(requested: Int): Int = when {
-        requested <= 4 -> 4
-        requested <= 6 -> 6
+        requested <= 1 -> 1
+        requested <= 2 -> 2
         else -> MAX_NON_YT_STREAMS
     }
 
@@ -244,10 +246,19 @@ object SmartDownloadExecutor {
             lower.contains("invalid data found when processing input")
         if (is416OrCorrupt) return DownloadErrorDiagnosis.RANGE_OR_CORRUPT_416
 
-        // HTTP 429 or explicit parallel/aria2/TLS/fragment rejection -> Step down connections & resume
-        val isRateOrParallelReject = lower.contains("429") ||
+        // HTTP 429 / bot-check / captcha / non-resumed 403 -> fail fast after 1-2 short backoff retries
+        val isRateLimitOrBot = lower.contains("429") ||
             lower.contains("too many requests") ||
-            lower.contains("aria2c exited") ||
+            lower.contains("rate limit") ||
+            lower.contains("sign in to confirm") ||
+            lower.contains("not a bot") ||
+            lower.contains("captcha") ||
+            lower.contains("bot check") ||
+            (!hadDownloadedBytes && (lower.contains("http error 403") || lower.contains("status code 403")))
+        if (isRateLimitOrBot) return DownloadErrorDiagnosis.RATE_LIMIT_OR_BOT_CHECK
+
+        // Explicit parallel/aria2/TLS/fragment rejection -> Step down connections & resume
+        val isRateOrParallelReject = lower.contains("aria2c exited") ||
             lower.contains("external downloader") ||
             lower.contains("ssl") ||
             lower.contains("tls") ||
@@ -285,7 +296,7 @@ object SmartDownloadExecutor {
         if (isNetDrop) return DownloadErrorDiagnosis.NETWORK_DROP
 
         return if (isAuthOrGone) {
-            DownloadErrorDiagnosis.EXPIRED_SIGNED_URL
+            DownloadErrorDiagnosis.RATE_LIMIT_OR_BOT_CHECK
         } else {
             DownloadErrorDiagnosis.PARALLEL_REJECT_OR_TIMEOUT
         }
@@ -305,6 +316,24 @@ object SmartDownloadExecutor {
 
         return when (diagnosis) {
             DownloadErrorDiagnosis.FATAL_NO_RETRY -> null
+
+            DownloadErrorDiagnosis.RATE_LIMIT_OR_BOT_CHECK -> {
+                if (currentPlan.attemptNumber >= MAX_RATE_LIMIT_ATTEMPTS) return null
+                currentPlan.copy(
+                    attemptNumber = nextAttempt,
+                    downloaderMode = SmartDownloaderMode.YTDLP_NATIVE_CONCURRENT,
+                    streamCount = 1,
+                    useContinue = true,
+                    retries = 2,
+                    fragmentRetries = 2,
+                    retrySleep = "exp=2::8",
+                    forceIpv4 = true,
+                    cleanAria2ControlBeforeRun = currentPlan.downloaderMode == SmartDownloaderMode.ARIA2C_MULTI,
+                    cleanAllPartBeforeRun = false,
+                    waitForConnectivityBeforeRun = false,
+                    diagnosisReason = "HTTP 403/429 or bot check -> 1 short backoff retry before failing fast",
+                )
+            }
 
             DownloadErrorDiagnosis.RANGE_OR_CORRUPT_416 -> currentPlan.copy(
                 attemptNumber = nextAttempt,

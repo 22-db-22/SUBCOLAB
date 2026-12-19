@@ -16,6 +16,7 @@ import com.subcolab.android.gemini.GeminiModelRegistry
 import com.subcolab.android.gemini.SubtitleEngineRouter
 import com.subcolab.android.media.StreamExtractor
 import com.subcolab.android.player.MusicPlaybackController
+import com.subcolab.android.service.FfmpegJobManager
 import com.subcolab.android.service.SubcolabCoordinator
 import com.subcolab.android.service.SubcolabForegroundService
 import com.subcolab.android.util.AppLogger
@@ -131,6 +132,8 @@ class SubcolabApp : Application() {
         private set
     lateinit var coordinator: SubcolabCoordinator
         private set
+    lateinit var ffmpegJobManager: FfmpegJobManager
+        private set
     lateinit var musicController: MusicPlaybackController
         private set
 
@@ -184,6 +187,10 @@ class SubcolabApp : Application() {
         privateStateStore = AppPrivateStateStore(this)
         vaultPinStore = VaultPinStore(this)
         hiddenVaultManager = HiddenVaultManager(this, vaultPinStore)
+        com.subcolab.android.util.ImageBitmapCache.configureDiskCache(
+            cacheDir = cacheDir,
+            excludedRoots = listOf(hiddenVaultManager.vaultRootDir),
+        )
         authManager = ColabAuthManager(this)
         colabClient = ColabClient(authManager)
         geminiModelRegistry = GeminiModelRegistry(privateStateStore)
@@ -205,6 +212,11 @@ class SubcolabApp : Application() {
             privateStateStore = privateStateStore,
             subtitleEngineRouter = subtitleEngineRouter,
             hiddenVaultManager = hiddenVaultManager,
+        )
+        ffmpegJobManager = FfmpegJobManager(
+            appContext = this,
+            onJobActiveChanged = { active -> coordinator.setFfmpegJobActive(active) },
+            onLibraryRefreshNeeded = { coordinator.refreshLocalMediaPacksAfterPermissionGrant() },
         )
         musicController = MusicPlaybackController(this, privateStateStore, settingsRepository)
 

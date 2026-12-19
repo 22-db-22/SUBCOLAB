@@ -77,6 +77,7 @@ import com.subcolab.android.media.ClipMediaInfo
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.SettingsTarget
 import com.subcolab.android.model.WorkflowMode
+import com.subcolab.android.service.FfmpegJobStatus
 import com.subcolab.android.service.SubcolabForegroundService
 import com.subcolab.android.ui.MainViewModel
 import com.subcolab.android.ui.components.DebugLogsDialog
@@ -102,6 +103,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_SWITCH_QUEUE_ID = "com.subcolab.android.extra.SWITCH_QUEUE_ID"
         const val EXTRA_REQUEST_VIDEO_PERMISSION = "com.subcolab.android.extra.REQUEST_VIDEO_PERMISSION"
         const val EXTRA_PROMPT_IN_APP_PICKER_NAME = "com.subcolab.android.extra.PROMPT_IN_APP_PICKER_NAME"
+        const val EXTRA_OPEN_FFMPEG_TAB = "com.subcolab.android.extra.OPEN_FFMPEG_TAB"
 
         fun createOpenPlayerIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
@@ -148,12 +150,20 @@ class MainActivity : ComponentActivity() {
                 putExtra(EXTRA_SWITCH_QUEUE_ID, queueId)
             }
         }
+
+        fun createOpenFfmpegTabIntent(context: Context): Intent {
+            return Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_FFMPEG_TAB, true)
+            }
+        }
     }
 
     private val viewModel: MainViewModel by viewModels()
     private var openPlayerSignal by mutableStateOf(false)
     private var openAudioTabSignal by mutableIntStateOf(0)
     private var openVideosTabSignal by mutableIntStateOf(0)
+    private var openFfmpegTabSignal by mutableIntStateOf(0)
     private var preselectVideoPackIdsSignal by mutableStateOf<List<String>>(emptyList())
     private var promptInAppPickerNameSignal by mutableStateOf<String?>(null)
     private var switchQueueIdSignal by mutableStateOf<String?>(null)
@@ -376,6 +386,23 @@ class MainActivity : ComponentActivity() {
                         val lastCrashText by viewModel.lastCrashText.collectAsState()
                         val debugLogs by viewModel.debugLogs.collectAsState()
                         val formatProbeState by viewModel.formatProbeState.collectAsState()
+                        val ffmpegJobState by app.ffmpegJobManager.state.collectAsState()
+                        LaunchedEffect(ffmpegJobState.status, ffmpegJobState.completionSeq) {
+                            if (ffmpegJobState.status == FfmpegJobStatus.SUCCEEDED &&
+                                app.ffmpegJobManager.consumeCompletionEvent(ffmpegJobState.completionSeq)
+                            ) {
+                                val first = ffmpegJobState.savedOutcomes.firstOrNull()?.outputFileName
+                                    ?: ffmpegJobState.outputNames.firstOrNull()
+                                val msg = if (ffmpegJobState.savedOutcomes.size > 1) {
+                                    "FFmpeg saved ${ffmpegJobState.savedOutcomes.size} files"
+                                } else if (!first.isNullOrBlank()) {
+                                    "FFmpeg saved: $first"
+                                } else {
+                                    "FFmpeg job finished"
+                                }
+                                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                            }
+                        }
                         var showDebugLogsDialog by remember { mutableStateOf(false) }
                         var pendingSettingsTarget by remember { mutableStateOf(SettingsTarget.NONE) }
                         val handleDownloadLogsTxt: () -> SavedMediaResult? = {
@@ -498,6 +525,7 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onPrepareNewLink = viewModel::prepareNewLink,
                                     onCancelJob = viewModel::cancelCurrentJob,
+                                    onSkipCurrentJob = viewModel::skipCurrentDownload,
                                     onCancelAllJobs = viewModel::cancelAllJobs,
                                     onClearCancelledPacks = viewModel::clearCancelledAndErrorPacks,
                                     onResumeFailedPack = viewModel::resumeFailedPackDownload,
@@ -838,6 +866,26 @@ class MainActivity : ComponentActivity() {
                                             audioQualityOverride = audioQuality,
                                         )
                                     },
+                                    ffmpegJobState = ffmpegJobState,
+                                    openFfmpegTabSignal = openFfmpegTabSignal,
+                                    onCancelFfmpegJob = { app.ffmpegJobManager.cancelCurrentJob() },
+                                    onDismissFfmpegError = { app.ffmpegJobManager.dismissError() },
+                                    onOpenFfmpegEditorFromTab = {
+                                        val srcUri = ffmpegJobState.sourceUri
+                                            ?: ffmpegJobState.sourceFilePath
+                                        if (!srcUri.isNullOrBlank()) {
+                                            FFmpegEditorActivity.launch(
+                                                context = this@MainActivity,
+                                                uriString = srcUri,
+                                                filePath = ffmpegJobState.sourceFilePath,
+                                                displayName = ffmpegJobState.sourceDisplayName ?: "Media",
+                                                isVideo = ffmpegJobState.isVideo,
+                                                durationMs = ffmpegJobState.sourceDurationMs,
+                                            )
+                                        } else {
+                                            startActivity(Intent(this@MainActivity, FFmpegEditorActivity::class.java))
+                                        }
+                                    },
                                 )
                             }
 
@@ -920,6 +968,8 @@ class MainActivity : ComponentActivity() {
                                     onRescanAudioLibrary = viewModel::rescanAudioLibrary,
                                     onUpdateSettings = viewModel::updateSettings,
                                     onRestoreHiddenAudioTracks = { viewModel.restoreHiddenAudioTracks() },
+                                    onExportLayoutBackupToUri = viewModel::exportLibraryLayoutBackupToUri,
+                                    onImportLayoutBackupFromUri = viewModel::importLibraryLayoutBackupFromUri,
                                     onRestoreQuickTipsAndBanners = viewModel::restoreQuickTipsAndBanners,
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
                                     onDownloadLogsTxt = { handleDownloadLogsTxt(); Unit },
@@ -1079,6 +1129,8 @@ class MainActivity : ComponentActivity() {
                 requestVideoPermissionIfNeeded()
             }
             openVideosTabSignal++
+        } else if (intent.getBooleanExtra(EXTRA_OPEN_FFMPEG_TAB, false)) {
+            openFfmpegTabSignal++
         }
     }
 

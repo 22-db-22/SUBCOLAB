@@ -5,6 +5,8 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
 import android.os.StatFs
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.MediaStoreSaver
@@ -69,6 +71,12 @@ data class ValidatedCutSegment(
     val endMs: Long,
     val customStem: String,
 )
+
+enum class FfmpegResolutionPreset(val label: String) {
+    P720("720p"),
+    P480("480p"),
+    MATCH_FIRST("Match First"),
+}
 
 data class AvailableFfmpegEncoders(
     val names: Set<String> = emptySet(),
@@ -375,6 +383,37 @@ object FfmpegCutMergeEngine {
         }
     }
 
+    /**
+     * Computes safe re-encode `-threads` count to prevent CPU thermal spikes on phones.
+     * Always clamped to `2..3`.
+     */
+    fun computeSafeEncodeThreads(availableProcessors: Int): Int {
+        return (availableProcessors / 2).coerceIn(2, 3)
+    }
+
+    /**
+     * Resolves target even `(width, height)` for mismatched video re-encode & merge.
+     * Respects portrait vs landscape orientation from the first valid clip.
+     */
+    fun resolveReencodeDimensions(
+        preset: FfmpegResolutionPreset,
+        clips: List<ClipMediaInfo>,
+    ): Pair<Int, Int> {
+        val firstWithSize = clips.firstOrNull { it.width > 0 && it.height > 0 }
+        val srcW = firstWithSize?.width ?: 1280
+        val srcH = firstWithSize?.height ?: 720
+        val isPortrait = srcH > srcW
+
+        val rawPair = when (preset) {
+            FfmpegResolutionPreset.P720 -> if (isPortrait) 720 to 1280 else 1280 to 720
+            FfmpegResolutionPreset.P480 -> if (isPortrait) 480 to 854 else 854 to 480
+            FfmpegResolutionPreset.MATCH_FIRST -> srcW to srcH
+        }
+        val evenW = (rawPair.first / 2) * 2
+        val evenH = (rawPair.second / 2) * 2
+        return evenW.coerceAtLeast(160) to evenH.coerceAtLeast(160)
+    }
+
     fun buildCutArgs(
         inputPath: String,
         outputPath: String,
@@ -383,10 +422,12 @@ object FfmpegCutMergeEngine {
         exactReencode: Boolean,
         isVideo: Boolean,
         encoders: AvailableFfmpegEncoders,
+        encodeThreads: Int = computeSafeEncodeThreads(Runtime.getRuntime().availableProcessors()),
     ): List<String> {
         val startArg = formatMsForFfmpeg(startMs)
         val durationArg = formatMsForFfmpeg((endMs - startMs).coerceAtLeast(100L))
         val outExt = outputPath.substringAfterLast('.', if (isVideo) "mp4" else "m4a").lowercase(Locale.US)
+        val safeThreads = encodeThreads.coerceIn(1, 3)
 
         return if (!exactReencode) {
             buildList {
@@ -406,13 +447,14 @@ object FfmpegCutMergeEngine {
                 if (isVideo) {
                     val (_, vArgs) = encoders.bestVideoEncoder()
                     val (_, aArgs) = encoders.bestAudioEncoder("m4a")
+                    addAll(listOf("-threads", safeThreads.toString()))
                     addAll(vArgs)
                     addAll(listOf("-pix_fmt", "yuv420p"))
                     addAll(aArgs)
                     if (outExt == "mp4") addAll(listOf("-movflags", "+faststart"))
                 } else {
                     val (_, aArgs) = encoders.bestAudioEncoder(outExt)
-                    addAll(listOf("-vn"))
+                    addAll(listOf("-vn", "-threads", safeThreads.toString()))
                     addAll(aArgs)
                 }
                 addAll(listOf("-progress", "pipe:1", "-nostats", outputPath))
@@ -447,12 +489,14 @@ object FfmpegCutMergeEngine {
         targetFps: Float = 30f,
         clipInfos: List<ClipMediaInfo>? = null,
         videoEncoderOverride: Pair<String, List<String>>? = null,
+        encodeThreads: Int = computeSafeEncodeThreads(Runtime.getRuntime().availableProcessors()),
     ): List<String> {
         val count = inputPaths.size
         val outExt = outputPath.substringAfterLast('.', if (isVideo) "mp4" else "m4a").lowercase(Locale.US)
         val safeW = if (targetWidth > 0) (targetWidth / 2) * 2 else 1280
         val safeH = if (targetHeight > 0) (targetHeight / 2) * 2 else 720
         val safeFps = if (targetFps in 10f..120f) targetFps.toInt().coerceIn(15, 60) else 30
+        val safeThreads = encodeThreads.coerceIn(1, 3)
 
         return buildList {
             addAll(listOf("-nostdin", "-y", "-hide_banner", "-loglevel", "warning"))
@@ -488,6 +532,7 @@ object FfmpegCutMergeEngine {
                 addAll(listOf("-map", "[vout]", "-map", "[aout]"))
                 val (_, vArgs) = videoEncoderOverride ?: encoders.bestVideoEncoder(preferSoftware = true)
                 val (_, aArgs) = encoders.bestAudioEncoder("m4a")
+                addAll(listOf("-threads", safeThreads.toString()))
                 addAll(vArgs)
                 addAll(listOf("-pix_fmt", "yuv420p"))
                 addAll(aArgs)
@@ -506,6 +551,7 @@ object FfmpegCutMergeEngine {
                 filterParts.append("${concatInputs}concat=n=$count:v=0:a=1[aout]")
                 addAll(listOf("-filter_complex", filterParts.toString()))
                 addAll(listOf("-map", "[aout]"))
+                addAll(listOf("-threads", safeThreads.toString()))
                 val (_, aArgs) = encoders.bestAudioEncoder(outExt)
                 addAll(aArgs)
                 addAll(listOf("-max_muxing_queue_size", "1024"))
@@ -703,14 +749,37 @@ object FfmpegCutMergeEngine {
         return staged
     }
 
+    private fun checkThermalProtection(
+        checkThermal: Boolean,
+        thermalStatusProvider: (() -> Int)?,
+        onThermalWarning: ((String) -> Unit)?,
+    ) {
+        if (!checkThermal || thermalStatusProvider == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val status = runCatching { thermalStatusProvider() }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+        when {
+            status >= PowerManager.THERMAL_STATUS_SEVERE -> {
+                throw IllegalStateException("Paused safely — device temperature reached SEVERE thermal state. Let your phone cool down and retry.")
+            }
+            status >= PowerManager.THERMAL_STATUS_MODERATE -> {
+                onThermalWarning?.invoke("Device is warm — re-encode threads capped for thermal safety.")
+            }
+        }
+    }
+
     private suspend fun runFfmpegWithProgress(
         context: Context,
         args: List<String>,
         expectedDurationMs: Long,
+        checkThermal: Boolean = false,
+        onProcessStarted: ((Process) -> Unit)? = null,
+        thermalStatusProvider: (() -> Int)? = null,
+        onThermalWarning: ((String) -> Unit)? = null,
         onProgress: (Float) -> Unit,
     ): Pair<Int, String> = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
+        checkThermalProtection(checkThermal, thermalStatusProvider, onThermalWarning)
         val proc = StreamExtractor.startFfmpegProcessSeparateStreams(context, args)
+        onProcessStarted?.invoke(proc)
         val job = currentCoroutineContext()[Job]
         val cancelHandle = job?.invokeOnCompletion { cause ->
             if (cause != null) {
@@ -736,9 +805,17 @@ object FfmpegCutMergeEngine {
             start()
         }
         var sawPositiveProgress = false
+        var lastThermalCheckMs = System.currentTimeMillis()
         try {
             proc.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
                 for (line in lines) {
+                    if (checkThermal && thermalStatusProvider != null) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastThermalCheckMs >= 10_000L) {
+                            lastThermalCheckMs = now
+                            checkThermalProtection(true, thermalStatusProvider, onThermalWarning)
+                        }
+                    }
                     if (line.startsWith("out_time_us=") || line.startsWith("out_time_ms=")) {
                         val rawUs = line.substringAfter('=').trim().toLongOrNull()
                         if (rawUs != null && rawUs >= 0L && expectedDurationMs > 0L) {
@@ -779,6 +856,9 @@ object FfmpegCutMergeEngine {
         customFileStem: String? = null,
         onStatus: (String) -> Unit,
         onProgress: (Float) -> Unit,
+        onProcessStarted: ((Process) -> Unit)? = null,
+        thermalStatusProvider: (() -> Int)? = null,
+        onThermalWarning: ((String) -> Unit)? = null,
     ): Result<FfmpegEditOutcome> = withContext(Dispatchers.IO) {
         val workDir = File(context.cacheDir, "${TEMP_DIR_PREFIX}cut_${UUID.randomUUID().toString().take(8)}")
         try {
@@ -816,7 +896,16 @@ object FfmpegCutMergeEngine {
             )
 
             onStatus(if (exactReencode) "Cutting accurately (re-encoding)..." else "Cutting losslessly (-c copy)...")
-            val (code, logTail) = runFfmpegWithProgress(context, args, targetDurationMs, onProgress)
+            val (code, logTail) = runFfmpegWithProgress(
+                context = context,
+                args = args,
+                expectedDurationMs = targetDurationMs,
+                checkThermal = exactReencode,
+                onProcessStarted = onProcessStarted,
+                thermalStatusProvider = thermalStatusProvider,
+                onThermalWarning = onThermalWarning,
+                onProgress = onProgress,
+            )
             if (code != 0 || !outFile.exists() || outFile.length() == 0L) {
                 val reason = logTail.lineSequence().lastOrNull { it.isNotBlank() }?.take(220) ?: logTail.takeLast(220)
                 throw IllegalStateException("FFmpeg cut failed (code $code): $reason")
@@ -854,6 +943,9 @@ object FfmpegCutMergeEngine {
         exactReencode: Boolean,
         onStatus: (String) -> Unit,
         onProgress: (Float) -> Unit,
+        onProcessStarted: ((Process) -> Unit)? = null,
+        thermalStatusProvider: (() -> Int)? = null,
+        onThermalWarning: ((String) -> Unit)? = null,
     ): Result<List<FfmpegEditOutcome>> = withContext(Dispatchers.IO) {
         if (segments.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Add at least 1 segment to export."))
@@ -900,7 +992,15 @@ object FfmpegCutMergeEngine {
                 onStatus("Creating part ${idx + 1}/${segments.size}: $outName")
                 val baseProg = idx.toFloat() / segments.size.toFloat()
                 val spanProg = 1f / segments.size.toFloat()
-                val (code, logTail) = runFfmpegWithProgress(context, args, segDurMs) { frac ->
+                val (code, logTail) = runFfmpegWithProgress(
+                    context = context,
+                    args = args,
+                    expectedDurationMs = segDurMs,
+                    checkThermal = exactReencode,
+                    onProcessStarted = onProcessStarted,
+                    thermalStatusProvider = thermalStatusProvider,
+                    onThermalWarning = onThermalWarning,
+                ) { frac ->
                     onProgress((baseProg + frac * spanProg).coerceIn(0f, 0.99f))
                 }
                 if (code != 0 || !outFile.exists() || outFile.length() == 0L) {
@@ -943,6 +1043,9 @@ object FfmpegCutMergeEngine {
         exactReencode: Boolean,
         onStatus: (String) -> Unit,
         onProgress: (Float) -> Unit,
+        onProcessStarted: ((Process) -> Unit)? = null,
+        thermalStatusProvider: (() -> Int)? = null,
+        onThermalWarning: ((String) -> Unit)? = null,
     ): Result<FfmpegEditOutcome> = withContext(Dispatchers.IO) {
         if (segments.size < 2) {
             return@withContext Result.failure(IllegalArgumentException("Add at least 2 segments to merge."))
@@ -983,7 +1086,15 @@ object FfmpegCutMergeEngine {
                 onStatus("Cutting segment ${idx + 1}/${segments.size}...")
                 val baseProg = (idx.toFloat() / segments.size.toFloat()) * 0.7f
                 val spanProg = (1f / segments.size.toFloat()) * 0.7f
-                val (code, logTail) = runFfmpegWithProgress(context, args, segDurMs) { frac ->
+                val (code, logTail) = runFfmpegWithProgress(
+                    context = context,
+                    args = args,
+                    expectedDurationMs = segDurMs,
+                    checkThermal = exactReencode,
+                    onProcessStarted = onProcessStarted,
+                    thermalStatusProvider = thermalStatusProvider,
+                    onThermalWarning = onThermalWarning,
+                ) { frac ->
                     onProgress((baseProg + frac * spanProg).coerceIn(0f, 0.7f))
                 }
                 if (code != 0 || !partFile.exists() || partFile.length() == 0L) {
@@ -1006,7 +1117,12 @@ object FfmpegCutMergeEngine {
 
             onStatus("Merging ${segments.size} segments...")
             val concatArgs = buildConcatCopyArgs(concatList.absolutePath, outFile.absolutePath, clip.isVideo)
-            val (mergeCode, mergeLog) = runFfmpegWithProgress(context, concatArgs, totalDurationMs) { frac ->
+            val (mergeCode, mergeLog) = runFfmpegWithProgress(
+                context = context,
+                args = concatArgs,
+                expectedDurationMs = totalDurationMs,
+                onProcessStarted = onProcessStarted,
+            ) { frac ->
                 onProgress((0.7f + frac * 0.28f).coerceIn(0.7f, 0.99f))
             }
             if (mergeCode != 0 || !outFile.exists() || outFile.length() == 0L) {
@@ -1045,8 +1161,12 @@ object FfmpegCutMergeEngine {
         isVideo: Boolean,
         reencodeIfNeeded: Boolean,
         customFileStem: String? = null,
+        resolutionPreset: FfmpegResolutionPreset = FfmpegResolutionPreset.P720,
         onStatus: (String) -> Unit,
         onProgress: (Float) -> Unit,
+        onProcessStarted: ((Process) -> Unit)? = null,
+        thermalStatusProvider: (() -> Int)? = null,
+        onThermalWarning: ((String) -> Unit)? = null,
     ): Result<FfmpegEditOutcome> = withContext(Dispatchers.IO) {
         if (clips.size < 2) {
             return@withContext Result.failure(IllegalArgumentException("Add at least 2 clips to merge."))
@@ -1091,13 +1211,20 @@ object FfmpegCutMergeEngine {
                 concatList.writeText(buildConcatListContent(stagedPaths), Charsets.UTF_8)
                 val args = buildConcatCopyArgs(concatList.absolutePath, outFile.absolutePath, isVideo)
                 onStatus("Merging losslessly (-c copy)...")
-                runFfmpegWithProgress(context, args, totalDurationMs, onProgress)
+                runFfmpegWithProgress(
+                    context = context,
+                    args = args,
+                    expectedDurationMs = totalDurationMs,
+                    onProcessStarted = onProcessStarted,
+                    onProgress = onProgress,
+                )
             } else {
-                val targetW = clips.firstOrNull { it.width > 0 }?.width ?: 1280
-                val targetH = clips.firstOrNull { it.height > 0 }?.height ?: 720
-                val targetFps = clips.firstOrNull { it.fps in 10f..120f }?.fps ?: 30f
+                val (targetW, targetH) = resolveReencodeDimensions(resolutionPreset, clips)
+                // Default mismatched re-encodes to fast 30fps yuv420p for mobile speed & thermals.
+                val targetFps = 30f
                 val primaryEncoder = if (isVideo) encoders.bestVideoEncoder(preferSoftware = true) else null
                 usedVideoEncoder = primaryEncoder?.first ?: encoders.bestAudioEncoder(outExt).first
+                val safeThreads = computeSafeEncodeThreads(Runtime.getRuntime().availableProcessors())
 
                 val args = buildConcatReencodeArgs(
                     inputPaths = stagedPaths,
@@ -1109,9 +1236,19 @@ object FfmpegCutMergeEngine {
                     targetFps = targetFps,
                     clipInfos = clips,
                     videoEncoderOverride = primaryEncoder,
+                    encodeThreads = safeThreads,
                 )
-                onStatus("Re-encoding & merging clips ($usedVideoEncoder)...")
-                val firstResult = runFfmpegWithProgress(context, args, totalDurationMs, onProgress)
+                onStatus("Re-encoding & merging (${resolutionPreset.label}, $usedVideoEncoder)...")
+                val firstResult = runFfmpegWithProgress(
+                    context = context,
+                    args = args,
+                    expectedDurationMs = totalDurationMs,
+                    checkThermal = true,
+                    onProcessStarted = onProcessStarted,
+                    thermalStatusProvider = thermalStatusProvider,
+                    onThermalWarning = onThermalWarning,
+                    onProgress = onProgress,
+                )
                 if (firstResult.first != 0 && isVideo && primaryEncoder != null) {
                     val fallbackEncoder = encoders.fallbackVideoEncoderAfter(primaryEncoder.first)
                     if (fallbackEncoder != null) {
@@ -1120,7 +1257,7 @@ object FfmpegCutMergeEngine {
                         onProgress(0f)
                         usedVideoEncoder = fallbackEncoder.first
                         AppLogger.w(TAG, "Merge encoder ${primaryEncoder.first} failed (code ${firstResult.first}); retrying with ${fallbackEncoder.first}")
-                        onStatus("Retrying merge with ${fallbackEncoder.first}...")
+                        onStatus("Retrying merge with ${fallbackEncoder.first} (${resolutionPreset.label})...")
                         val retryArgs = buildConcatReencodeArgs(
                             inputPaths = stagedPaths,
                             outputPath = outFile.absolutePath,
@@ -1131,8 +1268,18 @@ object FfmpegCutMergeEngine {
                             targetFps = targetFps,
                             clipInfos = clips,
                             videoEncoderOverride = fallbackEncoder,
+                            encodeThreads = safeThreads,
                         )
-                        runFfmpegWithProgress(context, retryArgs, totalDurationMs, onProgress)
+                        runFfmpegWithProgress(
+                            context = context,
+                            args = retryArgs,
+                            expectedDurationMs = totalDurationMs,
+                            checkThermal = true,
+                            onProcessStarted = onProcessStarted,
+                            thermalStatusProvider = thermalStatusProvider,
+                            onThermalWarning = onThermalWarning,
+                            onProgress = onProgress,
+                        )
                     } else {
                         firstResult
                     }

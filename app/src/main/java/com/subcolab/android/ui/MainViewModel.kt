@@ -925,6 +925,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.privateStateStore.setItemVideoFolders(itemKey, folderIds)
     }
 
+    fun exportLibraryLayoutBackupToUri(uri: Uri): Boolean {
+        return runCatching {
+            val uploadDates = coordinator.collectVideoUploadDates()
+            val payload = app.privateStateStore.exportLayoutBackupJson(uploadDates)
+            app.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                out.write(payload.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } ?: return false
+            true
+        }.getOrElse { err ->
+            AppLogger.w("MainViewModel", "Failed exporting layout backup: ${err.message}")
+            false
+        }
+    }
+
+    fun importLibraryLayoutBackupFromUri(uri: Uri, replaceExisting: Boolean): Result<String> {
+        val raw = runCatching {
+            app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                ?: return Result.failure(IllegalArgumentException("Could not open selected backup file."))
+        }.getOrElse { err ->
+            return Result.failure(IllegalArgumentException("Could not read backup file: ${err.message}"))
+        }
+        val imported = app.privateStateStore.importLayoutBackupJson(raw, replaceExisting).getOrElse { err ->
+            return Result.failure(err)
+        }
+        val (backup, summary) = imported
+        coordinator.applyRestoredVideoUploadDates(backup.videoUploadDates, replaceExisting)
+        return Result.success(summary.toUserMessage())
+    }
+
     fun saveVideoPodcastResume(packId: String, positionMs: Long, durationMs: Long) {
         if (!app.privateStateStore.isVideoPackPodcast(packId)) return
         val keys = AppPrivateStateStore.buildVideoPackMatchKeys(packId)
@@ -1353,6 +1383,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelCurrentJob() {
         coordinator.cancelCurrentJob()
+    }
+
+    fun skipCurrentDownload() {
+        coordinator.skipCurrentDownload()
     }
 
     fun cancelAllJobs() {

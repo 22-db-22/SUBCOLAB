@@ -93,6 +93,7 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Podcasts
@@ -181,6 +182,8 @@ import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
 import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsVariant
+import com.subcolab.android.model.MainTab
+import com.subcolab.android.model.MainTabLayout
 import com.subcolab.android.model.MediaClipDraftState
 import com.subcolab.android.model.MediaFolderTree
 import com.subcolab.android.model.MusicPlaybackState
@@ -198,6 +201,8 @@ import com.subcolab.android.model.VideoFormatTier
 import com.subcolab.android.model.WhisperLanguages
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
+import com.subcolab.android.service.FfmpegJobState
+import com.subcolab.android.service.FfmpegJobStatus
 import com.subcolab.android.ui.FormatProbeUiState
 import com.subcolab.android.ui.components.ClipSectionSelector
 import com.subcolab.android.ui.theme.SubcolabColors
@@ -242,6 +247,7 @@ fun HomeScreen(
     onStartLocalVideoJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onPrepareNewLink: () -> Unit,
     onCancelJob: () -> Unit,
+    onSkipCurrentJob: () -> Unit = {},
     onCancelAllJobs: () -> Unit = {},
     onClearCancelledPacks: () -> Unit = {},
     onResumeFailedPack: (packId: String) -> Unit = {},
@@ -377,6 +383,11 @@ fun HomeScreen(
     onOpenAudioInFfmpegEditor: (AudioTrackItem) -> Unit = {},
     onOpenMultipleAudiosInFfmpegEditor: (List<AudioTrackItem>) -> Unit = {},
     onEnqueueBatchUrl: (url: String, mode: WorkflowMode, videoMaxHeight: Int, audioQuality: AudioQualityPreference) -> Unit = { _, _, _, _ -> },
+    ffmpegJobState: FfmpegJobState = FfmpegJobState(),
+    openFfmpegTabSignal: Int = 0,
+    onCancelFfmpegJob: () -> Unit = {},
+    onDismissFfmpegError: () -> Unit = {},
+    onOpenFfmpegEditorFromTab: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -403,49 +414,73 @@ fun HomeScreen(
     }
 
     val hasCancelledTab = cancelledOrErrorPacks.isNotEmpty()
-    val pageCount = if (hasCancelledTab) 5 else 4
-    val cancelledTabIdx = if (hasCancelledTab) 0 else -1
-    val generalTabIdx = if (hasCancelledTab) 1 else 0
-    val videosTabIdx = if (hasCancelledTab) 2 else 1
-    val podcastsTabIdx = if (hasCancelledTab) 3 else 2
-    val audioTabIdx = if (hasCancelledTab) 4 else 3
+    val showFfmpegTab = ffmpegJobState.isVisibleInTab
+    val visibleTabs = remember(hasCancelledTab, showFfmpegTab) {
+        MainTabLayout.computeVisibleTabs(
+            hasCancelledOrError = hasCancelledTab,
+            showFfmpegTab = showFfmpegTab,
+        )
+    }
 
-    val pagerState = rememberPagerState(initialPage = generalTabIdx, pageCount = { pageCount })
-    var prevHasCancelledTab by remember { mutableStateOf(hasCancelledTab) }
-    LaunchedEffect(hasCancelledTab) {
-        if (hasCancelledTab != prevHasCancelledTab) {
-            val cur = pagerState.currentPage
-            val target = if (hasCancelledTab) {
-                (cur + 1).coerceIn(1, 4)
-            } else {
-                (cur - 1).coerceIn(0, 3)
-            }
-            prevHasCancelledTab = hasCancelledTab
-            pagerState.scrollToPage(target)
+    var selectedTab by remember { mutableStateOf(MainTab.GENERAL) }
+    val pagerState = rememberPagerState(
+        initialPage = MainTabLayout.pageIndexOf(MainTab.GENERAL, visibleTabs),
+        pageCount = { visibleTabs.size },
+    )
+
+    // Keep selection pinned to the same MainTab enum whenever dynamic tabs appear/hide on the left.
+    LaunchedEffect(visibleTabs) {
+        val safeTab = MainTabLayout.resolveSafeSelectedTab(selectedTab, visibleTabs)
+        if (safeTab != selectedTab) {
+            selectedTab = safeTab
+        }
+        val targetIndex = MainTabLayout.pageIndexOf(safeTab, visibleTabs)
+        if (pagerState.currentPage != targetIndex) {
+            pagerState.scrollToPage(targetIndex)
+        }
+    }
+
+    LaunchedEffect(pagerState.currentPage, visibleTabs) {
+        val currentEnum = visibleTabs.getOrNull(pagerState.currentPage)
+        if (currentEnum != null && currentEnum != selectedTab) {
+            selectedTab = currentEnum
+        }
+    }
+
+    val navigateToTab: (MainTab) -> Unit = { tab ->
+        if (tab in visibleTabs) {
+            selectedTab = tab
+            val idx = MainTabLayout.pageIndexOf(tab, visibleTabs)
+            coroutineScope.launch { pagerState.animateScrollToPage(idx) }
         }
     }
 
     var prewarmRequestedForTranslate by remember { mutableStateOf(false) }
-    LaunchedEffect(pagerState.currentPage, hasCancelledTab) {
-        onAudioTabSelectedChange(pagerState.currentPage == audioTabIdx || pagerState.currentPage == podcastsTabIdx)
-        if (pagerState.currentPage == generalTabIdx && !prewarmRequestedForTranslate) {
+    LaunchedEffect(selectedTab) {
+        onAudioTabSelectedChange(selectedTab == MainTab.AUDIO || selectedTab == MainTab.PODCASTS)
+        if (selectedTab == MainTab.GENERAL && !prewarmRequestedForTranslate) {
             prewarmRequestedForTranslate = true
             onTranslateTabVisible()
         }
     }
     LaunchedEffect(openAudioTabSignal) {
-        if (openAudioTabSignal > 0 && pagerState.currentPage != audioTabIdx) {
-            pagerState.animateScrollToPage(audioTabIdx)
+        if (openAudioTabSignal > 0 && selectedTab != MainTab.AUDIO) {
+            navigateToTab(MainTab.AUDIO)
         }
     }
     LaunchedEffect(openPodcastsTabSignal) {
-        if (openPodcastsTabSignal > 0 && pagerState.currentPage != podcastsTabIdx) {
-            pagerState.animateScrollToPage(podcastsTabIdx)
+        if (openPodcastsTabSignal > 0 && selectedTab != MainTab.PODCASTS) {
+            navigateToTab(MainTab.PODCASTS)
         }
     }
     LaunchedEffect(openVideosTabSignal) {
-        if (openVideosTabSignal > 0 && pagerState.currentPage != videosTabIdx) {
-            pagerState.animateScrollToPage(videosTabIdx)
+        if (openVideosTabSignal > 0 && selectedTab != MainTab.VIDEOS) {
+            navigateToTab(MainTab.VIDEOS)
+        }
+    }
+    LaunchedEffect(openFfmpegTabSignal, showFfmpegTab) {
+        if (openFfmpegTabSignal > 0 && showFfmpegTab && selectedTab != MainTab.FFMPEG) {
+            navigateToTab(MainTab.FFMPEG)
         }
     }
 
@@ -482,8 +517,8 @@ fun HomeScreen(
         if (name != null) {
             activeInAppPickerPromptName = name
             onConsumePromptInAppPicker()
-            if (pagerState.currentPage != videosTabIdx) {
-                pagerState.animateScrollToPage(videosTabIdx)
+            if (selectedTab != MainTab.VIDEOS) {
+                navigateToTab(MainTab.VIDEOS)
             }
         }
     }
@@ -499,18 +534,18 @@ fun HomeScreen(
         }
     }
 
-    LaunchedEffect(preselectVideoPackIds, videosTabIdx) {
+    LaunchedEffect(preselectVideoPackIds) {
         if (preselectVideoPackIds.isNotEmpty()) {
             selectedBatchPackIds = preselectVideoPackIds.toSet()
             isBatchSelectMode = true
             onConsumePreselectVideoPackIds()
-            if (pagerState.currentPage != videosTabIdx) {
-                pagerState.animateScrollToPage(videosTabIdx)
+            if (selectedTab != MainTab.VIDEOS) {
+                navigateToTab(MainTab.VIDEOS)
             }
         }
     }
 
-    BackHandler(enabled = isBatchSelectMode && pagerState.currentPage == videosTabIdx) {
+    BackHandler(enabled = isBatchSelectMode && selectedTab == MainTab.VIDEOS) {
         isBatchSelectMode = false
         selectedBatchPackIds = emptySet()
     }
@@ -538,7 +573,7 @@ fun HomeScreen(
                     if (imported != null) {
                         onPlayAudioTrack(imported, listOf(imported))
                         Toast.makeText(context, "Added to Audio: ${imported.title}", Toast.LENGTH_SHORT).show()
-                        pagerState.animateScrollToPage(audioTabIdx)
+                        navigateToTab(MainTab.AUDIO)
                     } else {
                         Toast.makeText(context, "Could not open selected audio file", Toast.LENGTH_SHORT).show()
                     }
@@ -546,9 +581,7 @@ fun HomeScreen(
                     onImportLocalVideoToLibrary(uri) { imported ->
                         if (imported != null) {
                             Toast.makeText(context, "Opened in Videos: ${imported.displayName}", Toast.LENGTH_SHORT).show()
-                            coroutineScope.launch {
-                                pagerState.animateScrollToPage(videosTabIdx)
-                            }
+                            navigateToTab(MainTab.VIDEOS)
                         } else {
                             onRequestVideoPermission()
                             Toast.makeText(context, "Could not open selected video in place", Toast.LENGTH_SHORT).show()
@@ -590,34 +623,28 @@ fun HomeScreen(
                                 "Imported ${importedPacks.size} videos$audioNote — tap Get Subtitles to run batch.",
                                 Toast.LENGTH_SHORT,
                             ).show()
-                            coroutineScope.launch {
-                                pagerState.animateScrollToPage(videosTabIdx)
-                            }
+                            navigateToTab(MainTab.VIDEOS)
                         } else if (importedPacks.size == 1) {
                             Toast.makeText(
                                 context,
                                 "Opened in Videos: ${importedPacks.first().displayName}",
                                 Toast.LENGTH_SHORT,
                             ).show()
-                            coroutineScope.launch {
-                                pagerState.animateScrollToPage(videosTabIdx)
-                            }
+                            navigateToTab(MainTab.VIDEOS)
                         } else if (importedAudioCount > 0) {
                             Toast.makeText(
                                 context,
                                 "Added $importedAudioCount audio track(s) to Audio tab.",
                                 Toast.LENGTH_SHORT,
                             ).show()
-                            coroutineScope.launch {
-                                pagerState.animateScrollToPage(audioTabIdx)
-                            }
+                            navigateToTab(MainTab.AUDIO)
                         } else {
                             Toast.makeText(context, "Could not import selected media files", Toast.LENGTH_SHORT).show()
                         }
                     }
                 } else if (importedAudioCount > 0) {
                     Toast.makeText(context, "Added $importedAudioCount audio track(s) to Audio tab.", Toast.LENGTH_SHORT).show()
-                    pagerState.animateScrollToPage(audioTabIdx)
+                    navigateToTab(MainTab.AUDIO)
                 } else {
                     Toast.makeText(context, "Could not open selected files", Toast.LENGTH_SHORT).show()
                 }
@@ -773,71 +800,94 @@ fun HomeScreen(
                     },
                 )
 
-                val targetIndicatorColor = when (pagerState.currentPage) {
-                    cancelledTabIdx -> SubcolabColors.DangerRed
-                    videosTabIdx -> SubcolabColors.AccentVideos
-                    podcastsTabIdx -> SubcolabColors.AccentPodcasts
-                    audioTabIdx -> SubcolabColors.AccentAudio
-                    else -> SubcolabColors.AccentGeneral
+                val activeTabEnum = visibleTabs.getOrNull(pagerState.currentPage) ?: selectedTab
+                val targetIndicatorColor = when (activeTabEnum) {
+                    MainTab.CANCELLED_ERROR -> SubcolabColors.DangerRed
+                    MainTab.FFMPEG -> if (ffmpegJobState.status == FfmpegJobStatus.FAILED) {
+                        SubcolabColors.DangerRed
+                    } else {
+                        SubcolabColors.AccentFfmpeg
+                    }
+                    MainTab.VIDEOS -> SubcolabColors.AccentVideos
+                    MainTab.PODCASTS -> SubcolabColors.AccentPodcasts
+                    MainTab.AUDIO -> SubcolabColors.AccentAudio
+                    MainTab.GENERAL -> SubcolabColors.AccentGeneral
                 }
                 val tabIndicatorColor by animateColorAsState(
                     targetValue = targetIndicatorColor,
                     animationSpec = tween(200),
                     label = "home_tab_indicator_color",
                 )
+                val useScrollableTabs = visibleTabs.size > 4
                 val tabsContent: @Composable () -> Unit = {
-                    if (hasCancelledTab) {
-                        HomeTopTabItem(
-                            selected = pagerState.currentPage == cancelledTabIdx,
-                            label = "Errors (${cancelledOrErrorPacks.size})",
-                            icon = Icons.Rounded.ErrorOutline,
-                            accentColor = SubcolabColors.DangerRed,
-                            compactVertical = false,
-                            onClick = { coroutineScope.launch { pagerState.animateScrollToPage(cancelledTabIdx) } },
-                        )
+                    visibleTabs.forEach { tab ->
+                        when (tab) {
+                            MainTab.CANCELLED_ERROR -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.CANCELLED_ERROR,
+                                label = "Errors (${cancelledOrErrorPacks.size})",
+                                icon = Icons.Rounded.ErrorOutline,
+                                accentColor = SubcolabColors.DangerRed,
+                                compactVertical = false,
+                                onClick = { navigateToTab(MainTab.CANCELLED_ERROR) },
+                            )
+                            MainTab.FFMPEG -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.FFMPEG,
+                                label = if (ffmpegJobState.status == FfmpegJobStatus.FAILED) "FFmpeg !" else "FFmpeg",
+                                icon = Icons.Rounded.ContentCut,
+                                accentColor = if (ffmpegJobState.status == FfmpegJobStatus.FAILED) {
+                                    SubcolabColors.DangerRed
+                                } else {
+                                    SubcolabColors.AccentFfmpeg
+                                },
+                                compactVertical = false,
+                                showSpinner = ffmpegJobState.isRunning,
+                                onClick = { navigateToTab(MainTab.FFMPEG) },
+                            )
+                            MainTab.GENERAL -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.GENERAL,
+                                label = "General",
+                                icon = Icons.Rounded.AutoAwesome,
+                                accentColor = SubcolabColors.AccentGeneral,
+                                compactVertical = !useScrollableTabs,
+                                onClick = { navigateToTab(MainTab.GENERAL) },
+                            )
+                            MainTab.VIDEOS -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.VIDEOS,
+                                label = if (videoPacks.isNotEmpty()) "Videos (${videoPacks.size})" else "Videos",
+                                icon = Icons.Rounded.VideoLibrary,
+                                accentColor = SubcolabColors.AccentVideos,
+                                compactVertical = !useScrollableTabs,
+                                onClick = { navigateToTab(MainTab.VIDEOS) },
+                            )
+                            MainTab.PODCASTS -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.PODCASTS,
+                                label = if (podcastTrackCount > 0) "Podcasts ($podcastTrackCount)" else "Podcasts",
+                                icon = Icons.Rounded.Podcasts,
+                                accentColor = SubcolabColors.AccentPodcasts,
+                                compactVertical = !useScrollableTabs,
+                                onClick = { navigateToTab(MainTab.PODCASTS) },
+                            )
+                            MainTab.AUDIO -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.AUDIO,
+                                label = if (musicTrackCount > 0) "Audio ($musicTrackCount)" else "Audio",
+                                icon = Icons.Rounded.MusicNote,
+                                accentColor = SubcolabColors.AccentAudio,
+                                compactVertical = !useScrollableTabs,
+                                onClick = { navigateToTab(MainTab.AUDIO) },
+                            )
+                        }
                     }
-                    HomeTopTabItem(
-                        selected = pagerState.currentPage == generalTabIdx,
-                        label = "General",
-                        icon = Icons.Rounded.AutoAwesome,
-                        accentColor = SubcolabColors.AccentGeneral,
-                        compactVertical = !hasCancelledTab,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(generalTabIdx) } },
-                    )
-                    HomeTopTabItem(
-                        selected = pagerState.currentPage == videosTabIdx,
-                        label = if (videoPacks.isNotEmpty()) "Videos (${videoPacks.size})" else "Videos",
-                        icon = Icons.Rounded.VideoLibrary,
-                        accentColor = SubcolabColors.AccentVideos,
-                        compactVertical = !hasCancelledTab,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(videosTabIdx) } },
-                    )
-                    HomeTopTabItem(
-                        selected = pagerState.currentPage == podcastsTabIdx,
-                        label = if (podcastTrackCount > 0) "Podcasts ($podcastTrackCount)" else "Podcasts",
-                        icon = Icons.Rounded.Podcasts,
-                        accentColor = SubcolabColors.AccentPodcasts,
-                        compactVertical = !hasCancelledTab,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(podcastsTabIdx) } },
-                    )
-                    HomeTopTabItem(
-                        selected = pagerState.currentPage == audioTabIdx,
-                        label = if (musicTrackCount > 0) "Audio ($musicTrackCount)" else "Audio",
-                        icon = Icons.Rounded.MusicNote,
-                        accentColor = SubcolabColors.AccentAudio,
-                        compactVertical = !hasCancelledTab,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(audioTabIdx) } },
-                    )
                 }
 
-                if (hasCancelledTab) {
+                val safeSelectedIdx = pagerState.currentPage.coerceIn(0, (visibleTabs.size - 1).coerceAtLeast(0))
+                if (useScrollableTabs) {
                     ScrollableTabRow(
-                        selectedTabIndex = pagerState.currentPage.coerceIn(0, pageCount - 1),
+                        selectedTabIndex = safeSelectedIdx,
                         edgePadding = 8.dp,
                         containerColor = SubcolabColors.Obsidian,
                         contentColor = tabIndicatorColor,
                         indicator = { tabPositions ->
-                            val idx = pagerState.currentPage.coerceIn(0, (tabPositions.size - 1).coerceAtLeast(0))
+                            val idx = safeSelectedIdx.coerceIn(0, (tabPositions.size - 1).coerceAtLeast(0))
                             if (idx < tabPositions.size) {
                                 TabRowDefaults.SecondaryIndicator(
                                     modifier = Modifier.tabIndicatorOffset(tabPositions[idx]),
@@ -853,11 +903,11 @@ fun HomeScreen(
                     )
                 } else {
                     TabRow(
-                        selectedTabIndex = pagerState.currentPage.coerceIn(0, pageCount - 1),
+                        selectedTabIndex = safeSelectedIdx,
                         containerColor = SubcolabColors.Obsidian,
                         contentColor = tabIndicatorColor,
                         indicator = { tabPositions ->
-                            val idx = pagerState.currentPage.coerceIn(0, (tabPositions.size - 1).coerceAtLeast(0))
+                            val idx = safeSelectedIdx.coerceIn(0, (tabPositions.size - 1).coerceAtLeast(0))
                             if (idx < tabPositions.size) {
                                 TabRowDefaults.SecondaryIndicator(
                                     modifier = Modifier.tabIndicatorOffset(tabPositions[idx]),
@@ -908,18 +958,26 @@ fun HomeScreen(
     ) { padding ->
         HorizontalPager(
             state = pagerState,
+            key = { page -> visibleTabs.getOrElse(page) { MainTab.GENERAL }.name },
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
         ) { page ->
-            when (page) {
-                cancelledTabIdx -> CanceledErrorTabContent(
+            when (visibleTabs.getOrNull(page)) {
+                MainTab.CANCELLED_ERROR -> CanceledErrorTabContent(
                     packs = cancelledOrErrorPacks,
                     onClearAll = onClearCancelledPacks,
                     onResumeFailedPack = onResumeFailedPack,
                 )
 
-                generalTabIdx -> GeneralTabContent(
+                MainTab.FFMPEG -> FfmpegActiveTabContent(
+                    jobState = ffmpegJobState,
+                    onCancelJob = onCancelFfmpegJob,
+                    onDismissError = onDismissFfmpegError,
+                    onOpenEditor = onOpenFfmpegEditorFromTab,
+                )
+
+                MainTab.GENERAL -> GeneralTabContent(
                     urlInput = urlInput,
                     selectedLang = selectedLang,
                     selectedLocalVideoUri = selectedLocalVideoUri,
@@ -955,6 +1013,7 @@ fun HomeScreen(
                     onStartLocalVideoJob = onStartLocalVideoJob,
                     onPrepareNewLink = onPrepareNewLink,
                     onCancelJob = onCancelJob,
+                    onSkipCurrentJob = onSkipCurrentJob,
                     onCancelAllJobs = onCancelAllJobs,
                     onStopT4Gpu = onStopT4Gpu,
                     onOpenPlayer = onOpenPlayer,
@@ -974,13 +1033,14 @@ fun HomeScreen(
                     onSwitchToQueuedOffer = onSwitchToQueuedOffer,
                     onCancelQueuedOffer = onCancelQueuedOffer,
                     onJumpToDownloads = {
-                        val targetPage = if (jobState.mode == WorkflowMode.DIRECT_AUDIO_ONLY) audioTabIdx else videosTabIdx
-                        coroutineScope.launch { pagerState.animateScrollToPage(targetPage) }
+                        navigateToTab(
+                            if (jobState.mode == WorkflowMode.DIRECT_AUDIO_ONLY) MainTab.AUDIO else MainTab.VIDEOS,
+                        )
                     },
                     onOpenBatchList = { showBatchListSheet = true },
                 )
 
-                videosTabIdx -> VideosTabContent(
+                MainTab.VIDEOS -> VideosTabContent(
                     savedPacks = videoPacks,
                     videoFolders = videoFolders,
                     activePackId = jobState.activePackId,
@@ -1110,7 +1170,7 @@ fun HomeScreen(
                     onSetItemVideoFolders = onSetItemVideoFolders,
                 )
 
-                podcastsTabIdx -> PodcastsTabContent(
+                MainTab.PODCASTS -> PodcastsTabContent(
                     audioTracks = audioTracks,
                     videoPodcastTracks = videoPodcastTracks,
                     podcastFolders = podcastFolders,
@@ -1150,7 +1210,7 @@ fun HomeScreen(
                         }
                     },
                     onBrowseAudioTab = {
-                        coroutineScope.launch { pagerState.animateScrollToPage(audioTabIdx) }
+                        navigateToTab(MainTab.AUDIO)
                     },
                     onRescanAudio = onRescanAudioLibrary,
                     onPlayVideoPodcast = onPlayVideoPodcast,
@@ -1165,7 +1225,7 @@ fun HomeScreen(
                     onSetItemPodcastFolders = onSetItemPodcastFolders,
                 )
 
-                else -> AudioPlayerTabContent(
+                MainTab.AUDIO, null -> AudioPlayerTabContent(
                     audioTracks = audioTracks,
                     recentTracks = recentAudioTracks,
                     playlists = jobState.playlists,
@@ -1320,8 +1380,9 @@ fun HomeScreen(
             onEnqueueDownloadUrl = onEnqueueBatchUrl,
             onPlayDownloadedItem = { _, mode ->
                 showBatchListSheet = false
-                val targetPage = if (mode == com.subcolab.android.media.BatchOutputMode.AUDIO) audioTabIdx else videosTabIdx
-                coroutineScope.launch { pagerState.animateScrollToPage(targetPage) }
+                navigateToTab(
+                    if (mode == com.subcolab.android.media.BatchOutputMode.AUDIO) MainTab.AUDIO else MainTab.VIDEOS,
+                )
             },
             onDismiss = { showBatchListSheet = false },
         )
@@ -1838,6 +1899,7 @@ private fun GeneralTabContent(
     onStartLocalVideoJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onPrepareNewLink: () -> Unit,
     onCancelJob: () -> Unit,
+    onSkipCurrentJob: () -> Unit,
     onCancelAllJobs: () -> Unit,
     onStopT4Gpu: () -> Unit,
     onOpenPlayer: () -> Unit,
@@ -2472,7 +2534,7 @@ private fun GeneralTabContent(
                                     border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
                                 ) {
                                     Text(
-                                        text = "Cancel Job",
+                                        text = "Cancel",
                                         color = SubcolabColors.TextPrimary,
                                         maxLines = 1,
                                         softWrap = false,
@@ -2481,6 +2543,22 @@ private fun GeneralTabContent(
                                 }
                                 if (jobState.queuedJobs.isNotEmpty()) {
                                     OutlinedButton(
+                                        onClick = onSkipCurrentJob,
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.7f)),
+                                    ) {
+                                        Text(
+                                            text = "Skip",
+                                            color = SubcolabColors.SubtitleYellow,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    OutlinedButton(
                                         onClick = onCancelAllJobs,
                                         modifier = Modifier.weight(1f),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
@@ -2488,7 +2566,7 @@ private fun GeneralTabContent(
                                         border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.7f)),
                                     ) {
                                         Text(
-                                            text = "Cancel All",
+                                            text = "All",
                                             color = SubcolabColors.DangerRed,
                                             fontWeight = FontWeight.Bold,
                                             maxLines = 1,
@@ -6147,12 +6225,257 @@ private fun HomePreFilterToggleRow(
 }
 
 @Composable
+private fun FfmpegActiveTabContent(
+    jobState: FfmpegJobState,
+    onCancelJob: () -> Unit,
+    onDismissError: () -> Unit,
+    onOpenEditor: () -> Unit,
+) {
+    val isFailed = jobState.status == FfmpegJobStatus.FAILED
+    val accentColor = if (isFailed) SubcolabColors.DangerRed else SubcolabColors.AccentFfmpeg
+    val displayPercent = if (isFailed) 0 else (jobState.progress.coerceIn(0f, 1f) * 100f).toInt()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = if (isFailed) Icons.Rounded.ErrorOutline else Icons.Rounded.ContentCut,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Surface(
+                            color = accentColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.4f)),
+                        ) {
+                            Text(
+                                text = jobState.mode.badgeLabel,
+                                color = accentColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (isFailed) "Failed" else "$displayPercent%",
+                        color = accentColor,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+
+                if (jobState.isRunning) {
+                    LinearProgressIndicator(
+                        progress = { jobState.progress.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = accentColor,
+                        trackColor = SubcolabColors.Obsidian,
+                    )
+                }
+
+                val statusLabel = jobState.statusText.ifBlank {
+                    if (isFailed) "FFmpeg job failed" else "Processing media..."
+                }
+                Text(
+                    text = statusLabel,
+                    color = SubcolabColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+
+                if (!jobState.thermalWarning.isNullOrBlank()) {
+                    Surface(
+                        color = SubcolabColors.SubtitleYellow.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.45f)),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WarningAmber,
+                                contentDescription = null,
+                                tint = SubcolabColors.SubtitleYellow,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = jobState.thermalWarning,
+                                color = SubcolabColors.SubtitleYellow,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
+                }
+
+                if (isFailed && !jobState.errorMessage.isNullOrBlank()) {
+                    Surface(
+                        color = SubcolabColors.DangerRed.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.4f)),
+                    ) {
+                        Text(
+                            text = jobState.errorMessage,
+                            color = SubcolabColors.DangerRed,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+
+                if (jobState.outputNames.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            text = if (jobState.outputNames.size == 1) "Output" else "Outputs (${jobState.outputNames.size})",
+                            color = SubcolabColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        jobState.outputNames.take(8).forEach { name ->
+                            Text(
+                                text = name,
+                                color = SubcolabColors.TextPrimary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                if (jobState.clipLabels.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            text = if (jobState.clipLabels.size == 1) "Segment / Clip" else "Clips / Segments (${jobState.clipLabels.size})",
+                            color = SubcolabColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        jobState.clipLabels.take(10).forEachIndexed { idx, label ->
+                            Text(
+                                text = "${idx + 1}. $label",
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (jobState.clipLabels.size > 10) {
+                            Text(
+                                text = "+${jobState.clipLabels.size - 10} more",
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (jobState.isRunning) {
+                        OutlinedButton(
+                            onClick = onCancelJob,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.65f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                color = SubcolabColors.DangerRed,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                    if (isFailed) {
+                        OutlinedButton(
+                            onClick = onDismissError,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                        ) {
+                            Text(
+                                text = "Dismiss",
+                                color = SubcolabColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = onOpenEditor,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SubcolabColors.AccentFfmpeg,
+                            contentColor = SubcolabColors.Obsidian,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                    ) {
+                        Text(
+                            text = "Open Editor",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun HomeTopTabItem(
     selected: Boolean,
     label: String,
     icon: ImageVector,
     accentColor: Color,
     compactVertical: Boolean,
+    showSpinner: Boolean = false,
     onClick: () -> Unit,
 ) {
     val contentColor by animateColorAsState(
@@ -6218,17 +6541,25 @@ private fun HomeTopTabItem(
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = label,
-                        tint = contentColor,
-                        modifier = Modifier.size(17.dp),
-                    )
+                    if (showSpinner) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.8.dp,
+                            color = contentColor,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = label,
+                            tint = contentColor,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                     Text(
                         text = label,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         color = contentColor,
                         maxLines = 1,
