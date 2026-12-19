@@ -256,24 +256,24 @@ object FfmpegCutMergeEngine {
     /**
      * Strips forbidden filesystem characters (`/ \ : * ? " < > |` and control chars)
      * and normalizes whitespace/dots so custom output names are safe on Android MediaStore.
+     * Falls back to [fallback] if the input is blank or consists solely of separators/forbidden chars.
      */
     fun sanitizeCustomFileStem(raw: String, fallback: String): String {
         val forbidden = Regex("""[/\\:*?"<>|\u0000-\u001F]""")
-        val cleaned = raw
+        val whitespace = Regex("""\s+""")
+        fun normalize(value: String): String = value
             .replace(forbidden, "_")
-            .replace(Regex("""\s+"""), " ")
+            .replace(whitespace, " ")
             .trim()
-            .trim('.')
+            .trim { it == '.' || it.isWhitespace() }
             .take(80)
-        return cleaned.ifBlank {
-            fallback
-                .replace(forbidden, "_")
-                .replace(Regex("""\s+"""), " ")
-                .trim()
-                .trim('.')
-                .take(80)
-                .ifBlank { "SUBCOLAB_Media" }
-        }
+        fun isMeaningful(value: String): Boolean =
+            value.isNotBlank() && value.any { it.isLetterOrDigit() }
+
+        val cleaned = normalize(raw)
+        if (isMeaningful(cleaned)) return cleaned
+        val cleanedFallback = normalize(fallback)
+        return if (isMeaningful(cleanedFallback)) cleanedFallback else "SUBCOLAB_Media"
     }
 
     /**
