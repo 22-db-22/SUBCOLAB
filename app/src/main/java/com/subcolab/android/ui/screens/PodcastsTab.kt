@@ -514,7 +514,7 @@ fun PodcastsTabContent(
                             color = SubcolabColors.TextSecondary,
                             fontSize = 13.sp,
                         )
-                        if (q.isBlank() && activeFolder != null) {
+                        if (q.isBlank()) {
                             OutlinedButton(
                                 onClick = { addEpisodesFolderTarget = activeFolder },
                                 border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),

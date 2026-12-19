@@ -15,10 +15,11 @@ import java.util.Locale
  */
 object MediaDateFormatter {
 
-    private val COMPACT_DATE_REGEX = Regex("""\b(\d{4})(\d{2})(\d{2})\b""")
-    private val ISO_DATE_REGEX = Regex("""\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b""")
-    private val YEAR_ONLY_REGEX = Regex("""\b(19\d{2}|20\d{2}|21\d{2})\b""")
+    private val COMPACT_DATE_REGEX = Regex("""(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)""")
+    private val ISO_DATE_REGEX = Regex("""(?<!\d)(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)""")
+    private val YEAR_ONLY_REGEX = Regex("""(?<!\d)(19\d{2}|20\d{2}|21\d{2})(?!\d)""")
     private val DISPLAY_FORMAT = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US)
+    private val RFC_1123_FORMAT = DateTimeFormatter.RFC_1123_DATE_TIME.withLocale(Locale.US)
 
     /**
      * Normalizes yt-dlp metadata fields (`upload_date`, `release_date`, `timestamp`)
@@ -53,9 +54,17 @@ object MediaDateFormatter {
         runCatching {
             return Instant.parse(text).atZone(ZoneOffset.UTC).toLocalDate().toString()
         }
+        // ISO-8601 offset datetime like "2024-03-14T10:30:00+02:00"
+        runCatching {
+            return java.time.OffsetDateTime.parse(text)
+                .withOffsetSameInstant(ZoneOffset.UTC)
+                .toLocalDate()
+                .toString()
+        }
         // RFC 1123 like "Thu, 14 Mar 2024 10:30:00 +0000" or "GMT"
         runCatching {
-            return java.time.ZonedDateTime.parse(text, DateTimeFormatter.RFC_1123_DATE_TIME)
+            return java.time.ZonedDateTime.parse(text, RFC_1123_FORMAT)
+                .withZoneSameInstant(ZoneOffset.UTC)
                 .toLocalDate()
                 .toString()
         }
@@ -70,6 +79,12 @@ object MediaDateFormatter {
         if (text.isEmpty()) return null
         runCatching {
             return Instant.parse(text).atZone(ZoneOffset.UTC).toLocalDate().toString()
+        }
+        runCatching {
+            return java.time.OffsetDateTime.parse(text)
+                .withOffsetSameInstant(ZoneOffset.UTC)
+                .toLocalDate()
+                .toString()
         }
         return normalizeDateString(text)
     }
