@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Edit
@@ -212,6 +213,7 @@ fun AudioPlayerTabContent(
     onOpenNowPlayingSheet: (initialTab: Int) -> Unit,
     onOpenSettingsForFolders: () -> Unit,
     onRescanAudio: () -> Unit,
+    onOpenInFfmpegEditor: (AudioTrackItem) -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -848,6 +850,7 @@ fun AudioPlayerTabContent(
                                         }
                                     },
                                     onEditMetadata = { metadataDialogTrack = track },
+                                    onOpenInFfmpegEditor = { onOpenInFfmpegEditor(track) },
                                     onDelete = { deleteTargetTrack = track },
                                 )
                             }
@@ -1294,6 +1297,7 @@ private fun CompactAudioTrackRow(
     onDownloadVideo: () -> Unit,
     onCopyLink: () -> Unit,
     onEditMetadata: () -> Unit,
+    onOpenInFfmpegEditor: () -> Unit = {},
     onDelete: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -1504,6 +1508,14 @@ private fun CompactAudioTrackRow(
                             isJobRunning = isDownloadJobRunning,
                             activeRunningPackId = activeRunningPackId,
                             targetPackId = track.packId,
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Open in FFmpeg Editor") },
+                            leadingIcon = { Icon(Icons.Default.ContentCut, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenInFfmpegEditor()
+                            },
                         )
                         DropdownMenuItem(
                             text = { Text("Edit Metadata") },

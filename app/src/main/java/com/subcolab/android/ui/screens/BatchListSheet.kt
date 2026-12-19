@@ -1,0 +1,768 @@
+package com.subcolab.android.ui.screens
+
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.subcolab.android.SubcolabApp
+import com.subcolab.android.media.BatchListEngine
+import com.subcolab.android.media.BatchListItem
+import com.subcolab.android.media.BatchListItemStatus
+import com.subcolab.android.media.BatchOutputMode
+import com.subcolab.android.media.BatchSearchCandidate
+import com.subcolab.android.media.BatchWorkflowMode
+import com.subcolab.android.media.PersistedBatchListJob
+import com.subcolab.android.model.AudioQualityPreference
+import com.subcolab.android.model.WorkflowMode
+import com.subcolab.android.ui.theme.SubcolabColors
+import com.subcolab.android.util.MediaStoreSaver
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Composable
+fun BatchListSheetDialog(
+    existingTitlesLower: Set<String>,
+    existingUrlsLower: Set<String>,
+    defaultVideoMaxHeight: Int,
+    onEnqueueDownloadUrl: (
+        url: String,
+        mode: WorkflowMode,
+        videoMaxHeight: Int,
+        audioQuality: AudioQualityPreference,
+    ) -> Unit,
+    onPlayDownloadedItem: (title: String, outputMode: BatchOutputMode) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val app = context.applicationContext as SubcolabApp
+    val scope = rememberCoroutineScope()
+
+    var rawInput by remember { mutableStateOf("") }
+    var outputMode by remember { mutableStateOf(BatchOutputMode.AUDIO) }
+    var workflowMode by remember { mutableStateOf(BatchWorkflowMode.AUTO) }
+    var audioQuality by remember { mutableStateOf(AudioQualityPreference.BEST_OPUS) }
+    var videoHeight by remember { mutableStateOf(defaultVideoMaxHeight) }
+
+    var activeJob by remember { mutableStateOf<PersistedBatchListJob?>(null) }
+    var isWorking by remember { mutableStateOf(false) }
+    var statusText by remember { mutableStateOf("") }
+    var runnerJob by remember { mutableStateOf<Job?>(null) }
+
+    // Restore persisted batch job for resume/retry
+    LaunchedEffect(Unit) {
+        val loaded = BatchListEngine.loadJob(context)
+        if (loaded != null && loaded.items.isNotEmpty()) {
+            activeJob = loaded
+            outputMode = loaded.outputMode
+            workflowMode = loaded.workflowMode
+            audioQuality = loaded.audioQuality
+            videoHeight = loaded.videoMaxHeight
+        }
+    }
+
+    // Zero-idle cleanup: cancel any running search and drop in-memory candidates/input when closed
+    DisposableEffect(Unit) {
+        onDispose {
+            runnerJob?.cancel()
+            runnerJob = null
+            activeJob?.let { BatchListEngine.saveJob(context, it) }
+            activeJob = null
+            rawInput = ""
+        }
+    }
+
+    val txtPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+        }.onSuccess { text ->
+            if (!text.isNullOrBlank()) {
+                rawInput = text
+                Toast.makeText(context, "Loaded text list", Toast.LENGTH_SHORT).show()
+            }
+        }.onFailure { err ->
+            Toast.makeText(context, "Could not read file: ${err.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun persistAndSet(job: PersistedBatchListJob) {
+        val compacted = BatchListEngine.compactForPersistence(job)
+        activeJob = compacted
+        BatchListEngine.saveJob(context, compacted)
+    }
+
+    fun enqueueCandidate(item: BatchListItem, cand: BatchSearchCandidate, curJob: PersistedBatchListJob): BatchListItem {
+        val wf = if (curJob.outputMode == BatchOutputMode.AUDIO) {
+            WorkflowMode.DIRECT_AUDIO_ONLY
+        } else {
+            WorkflowMode.DIRECT_VIDEO_ONLY
+        }
+        onEnqueueDownloadUrl(cand.url, wf, curJob.videoMaxHeight, curJob.audioQuality)
+        return item.copy(
+            status = BatchListItemStatus.DOWNLOADED,
+            chosenCandidate = cand,
+            savedPath = if (curJob.outputMode == BatchOutputMode.AUDIO) "Music/SUBCOLAB" else "Movies/SUBCOLAB",
+            failureReason = null,
+        )
+    }
+
+    fun startSearchAndQueue(seedJob: PersistedBatchListJob, onlyStatuses: Set<BatchListItemStatus>? = null) {
+        runnerJob?.cancel()
+        runnerJob = scope.launch {
+            isWorking = true
+            var cur = seedJob
+            persistAndSet(cur)
+            val total = cur.items.size
+
+            for (idx in cur.items.indices) {
+                val item = cur.items[idx]
+                if (!item.selected) continue
+                if (onlyStatuses != null && item.status !in onlyStatuses) continue
+                if (cur.workflowMode == BatchWorkflowMode.PREVIEW_FIRST && item.candidates.isNotEmpty() && item.chosenCandidate != null) {
+                    val updated = enqueueCandidate(item, item.chosenCandidate, cur)
+                    cur = cur.copy(items = cur.items.toMutableList().apply { set(idx, updated) })
+                    persistAndSet(cur)
+                    continue
+                }
+
+                // Duplicate check against library before searching
+                if (!item.forceRedownload && BatchListEngine.isDuplicateOfExisting(
+                        itemTitle = item.title,
+                        candidateUrl = null,
+                        candidateTitle = null,
+                        existingTitlesLower = existingTitlesLower,
+                        existingUrlsLower = existingUrlsLower,
+                    )
+                ) {
+                    val updated = item.copy(status = BatchListItemStatus.DUPLICATE_SKIPPED, failureReason = "Already in library")
+                    cur = cur.copy(items = cur.items.toMutableList().apply { set(idx, updated) })
+                    persistAndSet(cur)
+                    continue
+                }
+
+                statusText = "Searching ${idx + 1}/$total: ${item.title}"
+                val cands = BatchListEngine.searchWaterfallForItem(
+                    context = context,
+                    item = item,
+                    outputMode = cur.outputMode,
+                    addPoliteDelay = idx > 0,
+                )
+
+                val top = cands.firstOrNull()
+                val updated = when {
+                    top == null -> item.copy(
+                        status = BatchListItemStatus.FAILED,
+                        candidates = emptyList(),
+                        failureReason = "No matching ${cur.outputMode.label.lowercase()} found",
+                    )
+                    !item.forceRedownload && BatchListEngine.isDuplicateOfExisting(
+                        itemTitle = item.title,
+                        candidateUrl = top.url,
+                        candidateTitle = top.title,
+                        existingTitlesLower = existingTitlesLower,
+                        existingUrlsLower = existingUrlsLower,
+                    ) -> item.copy(
+                        status = BatchListItemStatus.DUPLICATE_SKIPPED,
+                        candidates = cands.take(3),
+                        chosenCandidate = top,
+                        failureReason = "Already in library",
+                    )
+                    cur.workflowMode == BatchWorkflowMode.PREVIEW_FIRST -> item.copy(
+                        status = BatchListItemStatus.READY,
+                        candidates = cands.take(3),
+                        chosenCandidate = top,
+                    )
+                    top.score >= BatchListEngine.HIGH_CONFIDENCE_SCORE -> enqueueCandidate(item, top, cur)
+                    else -> item.copy(
+                        status = BatchListItemStatus.NEEDS_REVIEW,
+                        candidates = cands.take(3),
+                        chosenCandidate = top,
+                        failureReason = "Low confidence match — pick one",
+                    )
+                }
+                cur = cur.copy(items = cur.items.toMutableList().apply { set(idx, updated) })
+                persistAndSet(cur)
+            }
+            isWorking = false
+            statusText = ""
+        }
+    }
+
+    fun parseInputAndRun() {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            Toast.makeText(context, "Paste a list or import a .txt file first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runnerJob?.cancel()
+        runnerJob = scope.launch {
+            isWorking = true
+            statusText = "Parsing list offline..."
+            val offline = BatchListEngine.parseLinesOffline(trimmed)
+            if (offline.items.isEmpty()) {
+                isWorking = false
+                statusText = ""
+                Toast.makeText(context, "No valid entries found in the list.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            var finalItems = offline.items
+            if (offline.ambiguousIndices.isNotEmpty()) {
+                val apiKey = app.settingsRepository.getGeminiApiKey()
+                if (!apiKey.isNullOrBlank()) {
+                    statusText = "Refining ${offline.ambiguousIndices.size} messy line(s) in 1 Gemini request..."
+                    finalItems = BatchListEngine.refineAmbiguousItemsInOneCall(
+                        geminiClient = app.geminiClient,
+                        apiKey = apiKey,
+                        items = finalItems,
+                        ambiguousIndices = offline.ambiguousIndices,
+                    )
+                }
+            }
+            val newJob = PersistedBatchListJob(
+                outputMode = outputMode,
+                workflowMode = workflowMode,
+                audioQuality = audioQuality,
+                videoMaxHeight = videoHeight,
+                items = finalItems,
+            )
+            persistAndSet(newJob)
+            isWorking = false
+            statusText = ""
+            if (workflowMode == BatchWorkflowMode.AUTO) {
+                startSearchAndQueue(newJob)
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = { if (!isWorking) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            color = SubcolabColors.BackgroundDark,
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+            modifier = Modifier
+                .fillMaxWidth(0.95f)
+                .heightIn(max = 680.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Batch List Downloader",
+                        color = SubcolabColors.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.5.sp,
+                    )
+                    IconButton(
+                        onClick = {
+                            runnerJob?.cancel()
+                            onDismiss()
+                        },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = "Close", tint = SubcolabColors.TextSecondary)
+                    }
+                }
+
+                val currentJob = activeJob
+                if (currentJob == null) {
+                    // ---- INPUT & TOGGLES ----
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CompactToggleChip(
+                            label = "Audio",
+                            selected = outputMode == BatchOutputMode.AUDIO,
+                            onClick = { outputMode = BatchOutputMode.AUDIO },
+                            modifier = Modifier.weight(1f),
+                        )
+                        CompactToggleChip(
+                            label = "Video",
+                            selected = outputMode == BatchOutputMode.VIDEO,
+                            onClick = { outputMode = BatchOutputMode.VIDEO },
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        CompactToggleChip(
+                            label = "Auto",
+                            selected = workflowMode == BatchWorkflowMode.AUTO,
+                            onClick = { workflowMode = BatchWorkflowMode.AUTO },
+                            modifier = Modifier.weight(1f),
+                        )
+                        CompactToggleChip(
+                            label = "Preview",
+                            selected = workflowMode == BatchWorkflowMode.PREVIEW_FIRST,
+                            onClick = { workflowMode = BatchWorkflowMode.PREVIEW_FIRST },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    // Quality sub-chips
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (outputMode == BatchOutputMode.AUDIO) {
+                            listOf(
+                                AudioQualityPreference.BEST_OVERALL to "Best",
+                                AudioQualityPreference.BEST_OPUS to "Opus",
+                                AudioQualityPreference.BEST_MP3 to "MP3",
+                            ).forEach { (pref, lbl) ->
+                                CompactToggleChip(
+                                    label = lbl,
+                                    selected = audioQuality == pref,
+                                    onClick = { audioQuality = pref },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        } else {
+                            listOf(0 to "Best", 1080 to "1080p", 720 to "720p", 360 to "360p").forEach { (h, lbl) ->
+                                CompactToggleChip(
+                                    label = lbl,
+                                    selected = videoHeight == h,
+                                    onClick = { videoHeight = h },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = rawInput,
+                        onValueChange = { rawInput = it },
+                        placeholder = {
+                            Text(
+                                "Paste numbered list, titles, or Search: queries...",
+                                fontSize = 11.5.sp,
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(170.dp),
+                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { txtPicker.launch(arrayOf("text/plain")) },
+                            enabled = !isWorking,
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Import .txt", fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = { parseInputAndRun() },
+                            enabled = !isWorking && rawInput.isNotBlank(),
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = SubcolabColors.SagePrimary),
+                        ) {
+                            Icon(
+                                imageVector = if (workflowMode == BatchWorkflowMode.AUTO) Icons.Default.Download else Icons.Default.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (workflowMode == BatchWorkflowMode.AUTO) "Find & Queue" else "Parse & Preview",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                } else {
+                    // ---- PREVIEW / RESULTS SUMMARY ----
+                    val downloaded = currentJob.items.filter { it.status == BatchListItemStatus.DOWNLOADED }
+                    val needsReview = currentJob.items.filter { it.status == BatchListItemStatus.NEEDS_REVIEW }
+                    val failed = currentJob.items.filter { it.status == BatchListItemStatus.FAILED }
+                    val skipped = currentJob.items.filter { it.status == BatchListItemStatus.DUPLICATE_SKIPPED }
+                    val readyCount = currentJob.items.count { it.status == BatchListItemStatus.READY && it.selected }
+                    val pendingCount = currentJob.items.count { it.status == BatchListItemStatus.PENDING && it.selected }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        SummaryStatBadge("Queued", downloaded.size, SubcolabColors.SuccessGreen, Modifier.weight(1f))
+                        SummaryStatBadge("Review", needsReview.size, SubcolabColors.SubtitleYellow, Modifier.weight(1f))
+                        SummaryStatBadge("Skipped", skipped.size, SubcolabColors.GpuCyan, Modifier.weight(1f))
+                        SummaryStatBadge("Failed", failed.size, SubcolabColors.DangerRed, Modifier.weight(1f))
+                    }
+
+                    if (isWorking && statusText.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                            Text(
+                                text = statusText,
+                                color = SubcolabColors.GpuCyan,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        itemsIndexed(currentJob.items, key = { _, it -> it.id }) { idx, item ->
+                            BatchItemCard(
+                                item = item,
+                                outputMode = currentJob.outputMode,
+                                isWorking = isWorking,
+                                onToggleSelect = { checked ->
+                                    persistAndSet(currentJob.copy(items = currentJob.items.toMutableList().apply { set(idx, item.copy(selected = checked)) }))
+                                },
+                                onEditQuery = { newQ ->
+                                    persistAndSet(currentJob.copy(items = currentJob.items.toMutableList().apply { set(idx, item.copy(query = newQ)) }))
+                                },
+                                onPickCandidate = { cand ->
+                                    val updated = enqueueCandidate(item, cand, currentJob)
+                                    persistAndSet(currentJob.copy(items = currentJob.items.toMutableList().apply { set(idx, updated) }))
+                                    Toast.makeText(context, "Queued: ${cand.title}", Toast.LENGTH_SHORT).show()
+                                },
+                                onPlay = { onPlayDownloadedItem(item.title, currentJob.outputMode) },
+                                onForceRedownload = {
+                                    val updated = item.copy(status = BatchListItemStatus.PENDING, forceRedownload = true, selected = true)
+                                    val nextJob = currentJob.copy(items = currentJob.items.toMutableList().apply { set(idx, updated) })
+                                    persistAndSet(nextJob)
+                                    startSearchAndQueue(nextJob, setOf(BatchListItemStatus.PENDING))
+                                },
+                            )
+                        }
+                    }
+
+                    // Bottom Action Bar
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (pendingCount > 0 || readyCount > 0) {
+                            Button(
+                                onClick = {
+                                    startSearchAndQueue(
+                                        currentJob,
+                                        setOf(BatchListItemStatus.PENDING, BatchListItemStatus.READY),
+                                    )
+                                },
+                                enabled = !isWorking,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = SubcolabColors.SagePrimary),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = if (readyCount > 0) "Download ($readyCount)" else "Search ($pendingCount)",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                        if (failed.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = { startSearchAndQueue(currentJob, setOf(BatchListItemStatus.FAILED)) },
+                                enabled = !isWorking,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Retry Failed", fontSize = 11.sp)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val report = BatchListEngine.buildSummaryReportText(currentJob)
+                                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                                val saved = MediaStoreSaver.savePublicDownloadTextFile(
+                                    context = context,
+                                    fileName = "subcolab_batch_$ts.txt",
+                                    content = report,
+                                )
+                                if (saved != null) {
+                                    Toast.makeText(context, "Saved ${saved.displayPath}", Toast.LENGTH_LONG).show()
+                                } else {
+                                    Toast.makeText(context, "Could not save summary file.", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        ) {
+                            Text("Summary .txt", fontSize = 11.sp)
+                        }
+                        TextButton(
+                            onClick = {
+                                runnerJob?.cancel()
+                                BatchListEngine.clearJob(context)
+                                activeJob = null
+                                isWorking = false
+                                statusText = ""
+                            },
+                        ) {
+                            Text("New", fontSize = 11.sp, color = SubcolabColors.TextSecondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BatchItemCard(
+    item: BatchListItem,
+    outputMode: BatchOutputMode,
+    isWorking: Boolean,
+    onToggleSelect: (Boolean) -> Unit,
+    onEditQuery: (String) -> Unit,
+    onPickCandidate: (BatchSearchCandidate) -> Unit,
+    onPlay: () -> Unit,
+    onForceRedownload: () -> Unit,
+) {
+    val borderColor = when (item.status) {
+        BatchListItemStatus.DOWNLOADED -> SubcolabColors.SuccessGreen.copy(alpha = 0.5f)
+        BatchListItemStatus.NEEDS_REVIEW -> SubcolabColors.SubtitleYellow.copy(alpha = 0.6f)
+        BatchListItemStatus.FAILED -> SubcolabColors.DangerRed.copy(alpha = 0.55f)
+        BatchListItemStatus.DUPLICATE_SKIPPED -> SubcolabColors.GpuCyan.copy(alpha = 0.45f)
+        else -> SubcolabColors.BorderSubtle
+    }
+    Surface(
+        color = SubcolabColors.SurfaceDark,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (item.status == BatchListItemStatus.PENDING || item.status == BatchListItemStatus.READY) {
+                    Checkbox(
+                        checked = item.selected,
+                        onCheckedChange = onToggleSelect,
+                        enabled = !isWorking,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Text(
+                    text = "${item.number}. ${item.title}",
+                    color = SubcolabColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                when (item.status) {
+                    BatchListItemStatus.DOWNLOADED -> IconButton(onClick = onPlay, modifier = Modifier.size(26.dp)) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = "Play", tint = SubcolabColors.SuccessGreen, modifier = Modifier.size(18.dp))
+                    }
+                    BatchListItemStatus.DUPLICATE_SKIPPED -> TextButton(
+                        onClick = onForceRedownload,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    ) { Text("Re-get", fontSize = 10.5.sp, color = SubcolabColors.GpuCyan) }
+                    BatchListItemStatus.NEEDS_REVIEW -> Icon(Icons.Default.Warning, contentDescription = null, tint = SubcolabColors.SubtitleYellow, modifier = Modifier.size(16.dp))
+                    BatchListItemStatus.FAILED -> Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = SubcolabColors.DangerRed, modifier = Modifier.size(16.dp))
+                    else -> Unit
+                }
+            }
+
+            if (item.status == BatchListItemStatus.PENDING) {
+                OutlinedTextField(
+                    value = item.query,
+                    onValueChange = onEditQuery,
+                    singleLine = true,
+                    label = { Text("Search query", fontSize = 10.sp) },
+                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 11.sp),
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isWorking,
+                )
+            }
+
+            if (!item.failureReason.isNullOrBlank() && item.status != BatchListItemStatus.DOWNLOADED) {
+                Text(
+                    text = item.failureReason,
+                    color = if (item.status == BatchListItemStatus.FAILED) SubcolabColors.DangerRed else SubcolabColors.TextSecondary,
+                    fontSize = 10.5.sp,
+                )
+            }
+
+            if ((item.status == BatchListItemStatus.NEEDS_REVIEW || item.status == BatchListItemStatus.READY) && item.candidates.isNotEmpty()) {
+                item.candidates.take(3).forEach { cand ->
+                    val isSelected = item.chosenCandidate?.url == cand.url
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onPickCandidate(cand) }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = { onPickCandidate(cand) },
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = cand.title,
+                                color = SubcolabColors.TextPrimary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${cand.source} • score ${cand.score}${if (cand.durationSec > 0) " • ${cand.durationSec / 60}:${(cand.durationSec % 60).toString().padStart(2, '0')}" else ""}",
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 9.5.sp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactToggleChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        color = if (selected) SubcolabColors.SagePrimary.copy(alpha = 0.22f) else SubcolabColors.SurfaceDark,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, if (selected) SubcolabColors.SagePrimary else SubcolabColors.BorderSubtle),
+        modifier = modifier.height(32.dp),
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                text = label,
+                color = if (selected) SubcolabColors.SagePrimary else SubcolabColors.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SummaryStatBadge(
+    label: String,
+    count: Int,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = color.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.4f)),
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 5.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(text = count.toString(), color = color, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text(text = label, color = SubcolabColors.TextSecondary, fontSize = 9.5.sp)
+        }
+    }
+}

@@ -915,6 +915,7 @@ class StreamExtractor(private val appContext: Context? = null) {
         }
 
         internal fun startFfmpegProcess(context: Context, args: List<String>): Process {
+            com.subcolab.android.SubcolabApp.ensureDownloadEnginesInitializedBlocking(context)
             val nativeDir = context.applicationInfo.nativeLibraryDir
             val ffmpegBin = File(nativeDir, "libffmpeg.so")
             if (!ffmpegBin.exists() || !ffmpegBin.canExecute()) {
@@ -985,6 +986,7 @@ class StreamExtractor(private val appContext: Context? = null) {
         onProgress: ((Float, Long, String) -> Unit)? = null,
     ): YoutubeDLResponse {
         currentCoroutineContext().ensureActive()
+        appContext?.let { com.subcolab.android.SubcolabApp.ensureDownloadEnginesInitializedBlocking(it) }
         val key = logicalProcessId?.takeIf { it.isNotBlank() } ?: "ytdlp"
         val actualId = "${key}_${processSeq.incrementAndGet()}"
         val activeSet = activeYtdlpIdsByKey.computeIfAbsent(key) { ConcurrentHashMap.newKeySet() }
@@ -1143,6 +1145,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             if (checkNow - lastFailedUpdateAttemptMs < FAILED_RETRY_COOLDOWN_MS) return@withLock
 
             runCatching { onUpdateCheckTriggered() }
+            com.subcolab.android.SubcolabApp.ensureDownloadEnginesInitializedBlocking(context)
 
             val updated = runCatching {
                 YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel._STABLE)

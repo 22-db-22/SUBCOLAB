@@ -37,6 +37,16 @@ class AppPrivateStateStore(private val context: Context) {
         const val PODCAST_RESUME_MIN_MS = 2_000L
         const val PODCAST_RESUME_MIN_REMAINING_MS = 10_000L
         const val PODCAST_COMPLETE_THRESHOLD = 0.98f
+        const val VIDEO_PODCAST_KEY_PREFIX = "vpack:"
+
+        fun videoPodcastKeyForPack(packId: String): String =
+            "$VIDEO_PODCAST_KEY_PREFIX${packId.trim()}"
+
+        fun buildVideoPackMatchKeys(packId: String): Set<String> {
+            val clean = packId.trim()
+            if (clean.isEmpty()) return emptySet()
+            return linkedSetOf(videoPodcastKeyForPack(clean), "pack:$clean")
+        }
 
         fun privateRootDir(context: Context): File =
             File(context.filesDir, PRIVATE_ROOT).apply {
@@ -282,6 +292,10 @@ class AppPrivateStateStore(private val context: Context) {
     }
 
     fun setTrackPodcast(track: AudioTrackItem, isPodcast: Boolean) {
+        if (track.isVideo && !track.packId.isNullOrBlank()) {
+            setVideoPackPodcast(track.packId, isPodcast)
+            return
+        }
         val keys = buildTrackMatchKeys(track)
         if (keys.isEmpty()) return
         updateLibraryPrefs { cur ->
@@ -290,6 +304,27 @@ class AppPrivateStateStore(private val context: Context) {
                 nextPods.addAll(keys)
             } else {
                 nextPods.removeAll(keys)
+            }
+            cur.copy(podcastKeys = nextPods)
+        }
+    }
+
+    fun isVideoPackPodcast(packId: String): Boolean {
+        val clean = packId.trim()
+        if (clean.isEmpty()) return false
+        return videoPodcastKeyForPack(clean) in _libraryPrefs.value.podcastKeys
+    }
+
+    fun setVideoPackPodcast(packId: String, isPodcast: Boolean) {
+        val clean = packId.trim()
+        if (clean.isEmpty()) return
+        val key = videoPodcastKeyForPack(clean)
+        updateLibraryPrefs { cur ->
+            val nextPods = cur.podcastKeys.toMutableSet()
+            if (isPodcast) {
+                nextPods.add(key)
+            } else {
+                nextPods.remove(key)
             }
             cur.copy(podcastKeys = nextPods)
         }

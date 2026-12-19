@@ -66,6 +66,8 @@ object TempCacheSweeper {
         "relay_fallback_",
         "audio_art_cache",
         "scrub_preview_",
+        "ffmpeg_edit_",
+        "batch_dl_",
     )
 
     private val FORMAT_INTERMEDIATE_REGEX = Regex("""^.+\.f\d{1,5}(\.[a-z0-9]{1,6})?$""", RegexOption.IGNORE_CASE)

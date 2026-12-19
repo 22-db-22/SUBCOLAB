@@ -1098,6 +1098,7 @@ data class AudioTrackItem(
     val lastPlayedAtMs: Long = 0L,
     val isPodcastCompleted: Boolean = false,
     val matchKeys: Set<String> = emptySet(),
+    val isVideo: Boolean = false,
 ) {
     val hasLyrics: Boolean
         get() = !lyricsPath.isNullOrBlank()

@@ -97,6 +97,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Compact full-screen FFmpeg Cut & Merge editor (zero bloat) -->
+        <activity
+            android:name=".FFmpegEditorActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:theme="@style/Theme.Subcolab" />
+
         <service
             android:name=".service.SubcolabForegroundService"
             android:exported="false"

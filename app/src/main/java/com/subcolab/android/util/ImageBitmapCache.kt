@@ -81,6 +81,16 @@ object ImageBitmapCache {
         lruCache.evictAll()
     }
 
+    fun trimToFraction(fraction: Float) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        if (clamped <= 0f) {
+            lruCache.evictAll()
+            return
+        }
+        val targetBytes = (maxCacheBytes * clamped).toInt().coerceAtLeast(0)
+        lruCache.trimToSize(targetBytes)
+    }
+
     suspend fun loadImageBitmap(path: String?, maxSizePx: Int = 240): ImageBitmap? {
         return loadEntry(path, maxSizePx)?.imageBitmap
     }

@@ -140,6 +140,8 @@ fun PlayerScreen(
     onSwitchToQueuedOffer: (String) -> Unit = {},
     onCancelQueuedOffer: (String) -> Unit = {},
     globalKeepScreenAwake: Boolean = false,
+    initialSeekPositionMs: Long = 0L,
+    onSaveResumePosition: (positionMs: Long, durationMs: Long) -> Unit = { _, _ -> },
     onBack: () -> Unit,
 ) {
     val seekStepSec = playerSeekStepSec.coerceIn(5, 30)
@@ -175,6 +177,8 @@ fun PlayerScreen(
     val latestDurationSec by rememberUpdatedState(
         maxOf(playerState.durationSec, jobState.totalDurationSec, 0.0),
     )
+    val latestOnSaveResume by rememberUpdatedState(onSaveResumePosition)
+    var appliedInitialSeekKey by remember { mutableStateOf<String?>(null) }
 
     // Open directly in horizontal landscape; user can toggle vertical <-> horizontal anytime
     LaunchedEffect(isLandscapeMode, isFullscreen, isInPictureInPicture) {
@@ -225,6 +229,11 @@ fun PlayerScreen(
                     .show(WindowInsetsCompat.Type.systemBars())
             }
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            val exitPosMs = (latestPositionSec * 1000.0).toLong()
+            val exitDurMs = (latestDurationSec * 1000.0).toLong()
+            if (exitPosMs >= 1_000L) {
+                latestOnSaveResume(exitPosMs, exitDurMs)
+            }
             framePreviewExtractor.release()
             controller.release()
         }
@@ -253,6 +262,35 @@ fun PlayerScreen(
                 totalDurationSec = jobState.totalDurationSec,
                 chunksDownloadComplete = jobState.isChunkDownloadComplete,
             )
+        }
+    }
+
+    // Restore saved video-podcast resume checkpoint once per media item (with 2s auto-rewind)
+    LaunchedEffect(playerState.isInitialized, playbackKey, playerState.durationSec, initialSeekPositionMs) {
+        if (playerState.isInitialized &&
+            initialSeekPositionMs >= 2_000L &&
+            playerState.durationSec > 5.0 &&
+            appliedInitialSeekKey != playbackKey
+        ) {
+            appliedInitialSeekKey = playbackKey
+            val targetSec = ((initialSeekPositionMs - 2_000L).coerceAtLeast(0L) / 1000.0)
+                .coerceAtMost(maxOf(0.0, playerState.durationSec - 3.0))
+            if (targetSec >= 0.5) {
+                controller.seekAbsolute(targetSec)
+            }
+        }
+    }
+
+    // Periodic 15-second resume checkpoint while actively playing
+    LaunchedEffect(playerState.isInitialized, playerState.isPaused, playbackKey) {
+        if (!playerState.isInitialized || playerState.isPaused) return@LaunchedEffect
+        while (true) {
+            delay(15_000L)
+            val posMs = (latestPositionSec * 1000.0).toLong()
+            val durMs = (latestDurationSec * 1000.0).toLong()
+            if (posMs >= 2_000L) {
+                latestOnSaveResume(posMs, durMs)
+            }
         }
     }
 

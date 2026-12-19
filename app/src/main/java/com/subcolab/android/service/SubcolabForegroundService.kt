@@ -222,6 +222,7 @@ class SubcolabForegroundService : Service() {
                 title = "SUBCOLAB",
                 body = "Ready",
             )
+            stopServiceIfIdle(app)
         }
 
         app.coordinator.attachServiceCallbacks(

@@ -30,7 +30,6 @@ import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -80,11 +79,32 @@ class SubcolabApp : Application() {
         fun rearmFloatingMusicBar() {
             _floatingBarRearmSeq.value = _floatingBarRearmSeq.value + 1L
         }
+        private val downloadEnginesInitLock = Any()
+        @Volatile
+        private var downloadEnginesInitialized = false
+
+        fun ensureDownloadEnginesInitializedBlocking(context: Context): Boolean {
+            if (downloadEnginesInitialized) return true
+            synchronized(downloadEnginesInitLock) {
+                if (downloadEnginesInitialized) return true
+                return runCatching {
+                    val appCtx = context.applicationContext
+                    YoutubeDL.getInstance().init(appCtx)
+                    FFmpeg.getInstance().init(appCtx)
+                    Aria2c.getInstance().init(appCtx)
+                    downloadEnginesInitialized = true
+                    AppLogger.i(TAG, "youtubedl-android, ffmpeg, aria2c initialized on demand")
+                    true
+                }.onFailure { err ->
+                    AppLogger.e(TAG, "Failed to initialize youtubedl-android on demand", err)
+                }.getOrDefault(false)
+            }
+        }
     }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val _enginesReady = MutableStateFlow(false)
+    private val _enginesReady = MutableStateFlow(true)
     val enginesReady: StateFlow<Boolean> = _enginesReady.asStateFlow()
 
     lateinit var settingsRepository: SettingsRepository
@@ -213,12 +233,6 @@ class SubcolabApp : Application() {
                     musicController.syncTrackLibraryPrefs(prefs)
                 }
         }
-        appScope.launch {
-            settingsRepository.getGeminiApiKey()?.let { key ->
-                geminiModelRegistry.ensureFreshIfWeeklyDue(key)
-            }
-        }
-
         // Start SubcolabForegroundService lazily whenever music becomes active so background audio + controls work
         appScope.launch {
             var wasMusicActive = false
@@ -233,36 +247,22 @@ class SubcolabApp : Application() {
                 }
         }
 
-        // Initialize embedded yt-dlp, FFmpeg, and Aria2c off the Main UI thread so launch is instant
-        appScope.launch {
-            var ytInitialized = false
-            runCatching {
-                YoutubeDL.getInstance().init(this@SubcolabApp)
-                FFmpeg.getInstance().init(this@SubcolabApp)
-                Aria2c.getInstance().init(this@SubcolabApp)
-                ytInitialized = true
-                AppLogger.i(TAG, "youtubedl-android, ffmpeg, aria2c initialized")
-            }.onFailure { err ->
-                AppLogger.e(TAG, "Failed to initialize youtubedl-android", err)
-            }
-            _enginesReady.value = true
-
-            if (ytInitialized) {
-                // Delay background yt-dlp update so the first shared video starts immediately without lock contention
-                delay(15_000L)
-                if (!coordinator.hasActiveJob()) {
-                    streamExtractor.updateYtDlpIfDue(this@SubcolabApp) {
-                        coordinator.clearCancelledAndErrorPacks()
-                    }
-                }
-            }
-        }
+        // Strict zero-idle-footprint: do NOT preload yt-dlp, FFmpeg, Aria2c, libmpv, or Gemini clients on startup.
+        // Engines initialize lazily on first actual download/search/FFmpeg-edit action.
+        _enginesReady.value = true
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_BACKGROUND && !isAppInForeground) {
-            ImageBitmapCache.clear()
+        when {
+            level == TRIM_MEMORY_UI_HIDDEN ||
+                level >= TRIM_MEMORY_BACKGROUND ||
+                level == TRIM_MEMORY_RUNNING_CRITICAL -> {
+                ImageBitmapCache.clear()
+            }
+            level == TRIM_MEMORY_RUNNING_LOW -> {
+                ImageBitmapCache.trimToFraction(0.25f)
+            }
         }
         if (level >= TRIM_MEMORY_BACKGROUND &&
             !coordinator.hasActiveJob() &&

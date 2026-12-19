@@ -355,6 +355,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }.collectAsState(initial = viewModel.musicState.value)
                         val audioTracks by viewModel.audioTracks.collectAsState()
+                        val videoPodcastTracks by viewModel.videoPodcastTracks.collectAsState()
                         val recentAudioTracks by viewModel.recentAudioTracks.collectAsState()
                         val podcastResumeStates by viewModel.podcastResumeStates.collectAsState()
                         val podcastPositionsMs by viewModel.podcastPositionsMs.collectAsState()
@@ -678,6 +679,65 @@ class MainActivity : ComponentActivity() {
                                             Toast.LENGTH_SHORT,
                                         ).show()
                                     },
+                                    videoPodcastTracks = videoPodcastTracks,
+                                    onPlayVideoPodcast = { packId ->
+                                        if (viewModel.openSavedPackInPlayer(packId)) {
+                                            viewModel.dismissReadyPrompt()
+                                            SubcolabForegroundService.cancelReadyNotification(this@MainActivity)
+                                            navigateToPlayer()
+                                        } else if (viewModel.isPackMissingVideoPermission(packId)) {
+                                            requestVideoPermissionIfNeeded()
+                                        } else {
+                                            val target = viewModel.jobState.value.savedPacks.firstOrNull { it.effectiveId == packId }
+                                            if (target?.isLocalVideo == true) {
+                                                promptInAppPickerNameSignal = target.displayName
+                                            }
+                                        }
+                                    },
+                                    onToggleVideoPackPodcast = { pack, isPodcast ->
+                                        viewModel.setVideoPackPodcast(pack.effectiveId, isPodcast)
+                                        val msg = if (isPodcast) {
+                                            "Added \"${pack.displayName}\" to Podcasts"
+                                        } else {
+                                            "Removed from Podcasts (file kept in Videos)"
+                                        }
+                                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                    },
+                                    onOpenVideoInFfmpegEditor = { pack ->
+                                        val uriStr = pack.mp4UriString?.takeIf { it.isNotBlank() }
+                                            ?: pack.internalVideoPath?.takeIf { it.isNotBlank() }
+                                            ?: pack.sourceUrl.takeIf { pack.isLocalVideo && it.isNotBlank() }
+                                            .orEmpty()
+                                        FFmpegEditorActivity.launch(
+                                            context = this@MainActivity,
+                                            uriString = uriStr,
+                                            filePath = pack.internalVideoPath,
+                                            displayName = pack.displayName,
+                                            isVideo = true,
+                                            durationMs = pack.durationMs,
+                                        )
+                                    },
+                                    onOpenAudioInFfmpegEditor = { track ->
+                                        FFmpegEditorActivity.launch(
+                                            context = this@MainActivity,
+                                            uriString = track.uriString,
+                                            filePath = track.filePath,
+                                            displayName = track.title,
+                                            isVideo = track.isVideo,
+                                            durationMs = track.durationMs,
+                                        )
+                                    },
+                                    onEnqueueBatchUrl = { url, mode, videoMaxHeight, audioQuality ->
+                                        app.coordinator.startUrlJob(
+                                            rawUrl = url,
+                                            sourceLang = selectedLang,
+                                            workflowMode = mode,
+                                            fromExternalShare = false,
+                                            reusePreviousCache = false,
+                                            videoMaxHeight = videoMaxHeight,
+                                            audioQualityOverride = audioQuality,
+                                        )
+                                    },
                                 )
                             }
 
@@ -709,6 +769,12 @@ class MainActivity : ComponentActivity() {
                                         viewModel.cancelQueuedOffer(this@MainActivity, queueId)
                                     },
                                     globalKeepScreenAwake = keepScreenAwake,
+                                    initialSeekPositionMs = viewModel.getVideoPodcastResumePositionMs(playerJobState.activePackId),
+                                    onSaveResumePosition = { posMs, durMs ->
+                                        playerJobState.activePackId?.let { packId ->
+                                            viewModel.saveVideoPodcastResume(packId, posMs, durMs)
+                                        }
+                                    },
                                     onBack = {
                                         navController.popBackStack()
                                     },

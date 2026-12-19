@@ -54,8 +54,10 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -340,6 +342,12 @@ fun HomeScreen(
     onDismissBatchSubtitleBanner: () -> Unit = {},
     keepScreenAwake: Boolean = false,
     onToggleKeepScreenAwake: () -> Unit = {},
+    videoPodcastTracks: List<AudioTrackItem> = emptyList(),
+    onPlayVideoPodcast: (String) -> Unit = {},
+    onToggleVideoPackPodcast: (SavedPack, Boolean) -> Unit = { _, _ -> },
+    onOpenVideoInFfmpegEditor: (SavedPack) -> Unit = {},
+    onOpenAudioInFfmpegEditor: (AudioTrackItem) -> Unit = {},
+    onEnqueueBatchUrl: (url: String, mode: WorkflowMode, videoMaxHeight: Int, audioQuality: AudioQualityPreference) -> Unit = { _, _, _, _ -> },
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -360,7 +368,9 @@ fun HomeScreen(
     }
 
     val musicTrackCount = remember(audioTracks) { audioTracks.count { !it.isPodcast } }
-    val podcastTrackCount = remember(audioTracks) { audioTracks.count { it.isPodcast } }
+    val podcastTrackCount = remember(audioTracks, videoPodcastTracks) {
+        audioTracks.count { it.isPodcast } + videoPodcastTracks.size
+    }
 
     val hasCancelledTab = cancelledOrErrorPacks.isNotEmpty()
     val pageCount = if (hasCancelledTab) 5 else 4
@@ -410,6 +420,7 @@ fun HomeScreen(
     }
 
     var showLanguagePickerDialog by remember { mutableStateOf(false) }
+    var showBatchListSheet by remember { mutableStateOf(false) }
     var languagePickerTargetForPack by remember { mutableStateOf<((String) -> Unit)?>(null) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var nowPlayingInitialTab by remember { mutableIntStateOf(0) }
@@ -928,6 +939,7 @@ fun HomeScreen(
                         val targetPage = if (jobState.mode == WorkflowMode.DIRECT_AUDIO_ONLY) audioTabIdx else videosTabIdx
                         coroutineScope.launch { pagerState.animateScrollToPage(targetPage) }
                     },
+                    onOpenBatchList = { showBatchListSheet = true },
                 )
 
                 videosTabIdx -> VideosTabContent(
@@ -1040,10 +1052,14 @@ fun HomeScreen(
                     },
                     onDeletePack = { pack -> deleteDialogPack = pack },
                     onCancelJob = onCancelJob,
+                    podcastKeys = libraryPrefs.podcastKeys,
+                    onTogglePodcastPack = onToggleVideoPackPodcast,
+                    onOpenInFfmpegEditor = onOpenVideoInFfmpegEditor,
                 )
 
                 podcastsTabIdx -> PodcastsTabContent(
                     audioTracks = audioTracks,
+                    videoPodcastTracks = videoPodcastTracks,
                     podcastResumeStates = podcastResumeStates,
                     podcastPositionsMs = podcastPositionsMs,
                     podcastPlaybackSpeed = libraryPrefs.podcastPlaybackSpeed,
@@ -1083,6 +1099,8 @@ fun HomeScreen(
                         coroutineScope.launch { pagerState.animateScrollToPage(audioTabIdx) }
                     },
                     onRescanAudio = onRescanAudioLibrary,
+                    onPlayVideoPodcast = onPlayVideoPodcast,
+                    onOpenInFfmpegEditor = onOpenAudioInFfmpegEditor,
                 )
 
                 else -> AudioPlayerTabContent(
@@ -1131,6 +1149,7 @@ fun HomeScreen(
                     },
                     onOpenSettingsForFolders = onOpenSettings,
                     onRescanAudio = onRescanAudioLibrary,
+                    onOpenInFfmpegEditor = onOpenAudioInFfmpegEditor,
                 )
             }
         }
@@ -1209,6 +1228,39 @@ fun HomeScreen(
                 onRedownloadPackVideo(targetPack.effectiveId, resHeight)
                 videoResolutionDialogPack = null
             },
+        )
+    }
+
+    if (showBatchListSheet) {
+        val existingTitlesLower = remember(audioTracks, jobState.savedPacks) {
+            buildSet {
+                audioTracks.forEach { tr ->
+                    val n = tr.title.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+                    if (n.length >= 6) add(n)
+                }
+                jobState.savedPacks.forEach { pk ->
+                    val n = pk.displayName.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+                    if (n.length >= 6) add(n)
+                }
+            }
+        }
+        val existingUrlsLower = remember(audioTracks, jobState.savedPacks) {
+            buildSet {
+                audioTracks.mapNotNull { it.sourceUrl?.trim()?.lowercase() }.filter { it.isNotBlank() }.forEach { add(it) }
+                jobState.savedPacks.map { it.sourceUrl.trim().lowercase() }.filter { it.startsWith("http") }.forEach { add(it) }
+            }
+        }
+        BatchListSheetDialog(
+            existingTitlesLower = existingTitlesLower,
+            existingUrlsLower = existingUrlsLower,
+            defaultVideoMaxHeight = settings.defaultVideoMaxHeight,
+            onEnqueueDownloadUrl = onEnqueueBatchUrl,
+            onPlayDownloadedItem = { _, mode ->
+                showBatchListSheet = false
+                val targetPage = if (mode == com.subcolab.android.media.BatchOutputMode.AUDIO) audioTabIdx else videosTabIdx
+                coroutineScope.launch { pagerState.animateScrollToPage(targetPage) }
+            },
+            onDismiss = { showBatchListSheet = false },
         )
     }
 
@@ -1738,6 +1790,7 @@ private fun GeneralTabContent(
     onSwitchToQueuedOffer: (queueId: String) -> Unit,
     onCancelQueuedOffer: (queueId: String) -> Unit,
     onJumpToDownloads: () -> Unit,
+    onOpenBatchList: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var overlayBannerDismissed by remember { mutableStateOf(false) }
@@ -2634,6 +2687,32 @@ private fun GeneralTabContent(
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = onOpenBatchList,
+                                color = SubcolabColors.SurfaceElevated,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Description,
+                                        contentDescription = null,
+                                        tint = SubcolabColors.SubtitleYellow,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        text = "Batch List",
+                                        color = SubcolabColors.TextPrimary,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
                                     )
                                 }
                             }
@@ -3727,6 +3806,9 @@ private fun VideosTabContent(
     onLockVault: () -> Unit,
     onDeletePack: (SavedPack) -> Unit,
     onCancelJob: () -> Unit,
+    podcastKeys: Set<String> = emptySet(),
+    onTogglePodcastPack: (SavedPack, Boolean) -> Unit = { _, _ -> },
+    onOpenInFfmpegEditor: (SavedPack) -> Unit = {},
 ) {
     if (savedPacks.isEmpty()) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -4177,6 +4259,25 @@ private fun VideosTabContent(
                                                 onClick = {
                                                     menuExpanded = false
                                                     onExtractAudioPack(pack)
+                                                },
+                                            )
+                                            val isVideoPodcast = com.subcolab.android.data.AppPrivateStateStore.videoPodcastKeyForPack(pack.effectiveId) in podcastKeys
+                                            DropdownMenuItem(
+                                                text = { Text(if (isVideoPodcast) "Remove from Podcasts" else "Add to Podcasts") },
+                                                leadingIcon = { Icon(Icons.Rounded.Podcasts, contentDescription = null) },
+                                                enabled = hasVideo,
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    onTogglePodcastPack(pack, !isVideoPodcast)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Open in FFmpeg Editor") },
+                                                leadingIcon = { Icon(Icons.Default.ContentCut, contentDescription = null) },
+                                                enabled = !isThisPackRunning && hasVideo,
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    onOpenInFfmpegEditor(pack)
                                                 },
                                             )
                                         }

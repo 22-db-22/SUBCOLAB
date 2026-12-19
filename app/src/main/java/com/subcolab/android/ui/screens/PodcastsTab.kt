@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -97,6 +98,7 @@ private val PODCAST_SPEED_OPTIONS = listOf(1.0f, 1.25f, 1.5f, 2.0f)
 @Composable
 fun PodcastsTabContent(
     audioTracks: List<AudioTrackItem>,
+    videoPodcastTracks: List<AudioTrackItem> = emptyList(),
     podcastResumeStates: Map<String, PodcastResumeState>,
     podcastPositionsMs: Map<String, Long>,
     podcastPlaybackSpeed: Float,
@@ -107,6 +109,8 @@ fun PodcastsTabContent(
     isDownloadJobRunning: Boolean,
     activeRunningPackId: String? = null,
     onPlayTrack: (AudioTrackItem, List<AudioTrackItem>) -> Unit,
+    onPlayVideoPodcast: (String) -> Unit = {},
+    onOpenInFfmpegEditor: (AudioTrackItem) -> Unit = {},
     onTogglePlayPause: () -> Unit,
     onPlayNext: (AudioTrackItem) -> Unit,
     onAddToQueue: (AudioTrackItem) -> Unit,
@@ -139,9 +143,10 @@ fun PodcastsTabContent(
     var trackInfoDialogTarget by remember { mutableStateOf<AudioTrackItem?>(null) }
     var deleteTargetTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
 
-    val podcastTracks = remember(audioTracks, podcastResumeStates) {
-        audioTracks
-            .filter { it.isPodcast }
+    val podcastTracks = remember(audioTracks, videoPodcastTracks, podcastResumeStates) {
+        val audioPods = audioTracks.filter { it.isPodcast }
+        (audioPods + videoPodcastTracks)
+            .distinctBy { it.id }
             .sortedWith(
                 compareByDescending<AudioTrackItem> { tr ->
                     maxOf(tr.lastPlayedAtMs, podcastResumeStates[tr.id]?.updatedAtMs ?: 0L)
@@ -305,10 +310,11 @@ fun PodcastsTabContent(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(displayedPodcasts, key = { it.id }) { track ->
-                        val isCurrent = musicState.currentTrack?.id == track.id
+                        val isCurrent = !track.isVideo && musicState.currentTrack?.id == track.id
                         val isPlaying = isCurrent && musicState.isPlaying
                         val resumeState = podcastResumeStates[track.id]
                         val savedPosMs = podcastPositionsMs[track.id] ?: track.resumePositionMs
+                        val audioQueueList = remember(displayedPodcasts) { displayedPodcasts.filterNot { it.isVideo } }
 
                         PodcastEpisodeCard(
                             track = track,
@@ -323,19 +329,24 @@ fun PodcastsTabContent(
                             activeRunningPackId = activeRunningPackId,
                             accentColor = accent,
                             onPrimaryAction = {
-                                if (isCurrent) {
+                                if (track.isVideo) {
+                                    track.packId?.let { onPlayVideoPodcast(it) }
+                                } else if (isCurrent) {
                                     onTogglePlayPause()
                                 } else {
-                                    onPlayTrack(track, displayedPodcasts)
+                                    onPlayTrack(track, audioQueueList)
                                 }
                             },
                             onOpenCard = {
-                                if (isCurrent) {
+                                if (track.isVideo) {
+                                    track.packId?.let { onPlayVideoPodcast(it) }
+                                } else if (isCurrent) {
                                     onOpenNowPlayingSheet(0)
                                 } else {
-                                    onPlayTrack(track, displayedPodcasts)
+                                    onPlayTrack(track, audioQueueList)
                                 }
                             },
+                            onOpenInFfmpegEditor = { onOpenInFfmpegEditor(track) },
                             onPlayNext = {
                                 onPlayNext(track)
                                 Toast.makeText(context, "Playing next: ${track.title}", Toast.LENGTH_SHORT).show()
@@ -361,7 +372,8 @@ fun PodcastsTabContent(
                             },
                             onRemoveFromPodcasts = {
                                 onRemoveFromPodcasts(track)
-                                Toast.makeText(context, "Moved back to Audio library", Toast.LENGTH_SHORT).show()
+                                val msg = if (track.isVideo) "Removed from Podcasts (file kept in Videos)" else "Moved back to Audio library"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             },
                             onHideTrack = {
                                 onHideTrack(track)
@@ -461,6 +473,7 @@ private fun PodcastEpisodeCard(
     accentColor: Color,
     onPrimaryAction: () -> Unit,
     onOpenCard: () -> Unit,
+    onOpenInFfmpegEditor: () -> Unit = {},
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
     onMarkAsPlayed: () -> Unit,
@@ -548,11 +561,29 @@ private fun PodcastEpisodeCard(
                         )
                     } else {
                         Icon(
-                            imageVector = Icons.Rounded.Podcasts,
+                            imageVector = if (track.isVideo) Icons.Default.Videocam else Icons.Rounded.Podcasts,
                             contentDescription = null,
                             tint = accentColor,
                             modifier = Modifier.size(34.dp),
                         )
+                    }
+                    if (track.isVideo) {
+                        Surface(
+                            color = Color(0xCC0B1117),
+                            shape = RoundedCornerShape(5.dp),
+                            border = BorderStroke(0.5.dp, SubcolabColors.GpuCyan.copy(alpha = 0.7f)),
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(4.dp),
+                        ) {
+                            Text(
+                                text = "VIDEO",
+                                color = SubcolabColors.GpuCyan,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                            )
+                        }
                     }
                     if (isCurrent) {
                         Box(
@@ -658,22 +689,24 @@ private fun PodcastEpisodeCard(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false },
                     ) {
-                        DropdownMenuItem(
-                            text = { Text("Play Next") },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onPlayNext()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Add to Up Next Queue") },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onAddToQueue()
-                            },
-                        )
+                        if (!track.isVideo) {
+                            DropdownMenuItem(
+                                text = { Text("Play Next") },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onPlayNext()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Add to Up Next Queue") },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onAddToQueue()
+                                },
+                            )
+                        }
                         if (!isCompleted) {
                             DropdownMenuItem(
                                 text = { Text("Mark as Played") },
@@ -695,30 +728,47 @@ private fun PodcastEpisodeCard(
                             )
                         }
                         DropdownMenuItem(
-                            text = { Text("View Lyrics / Transcript") },
-                            leadingIcon = { Icon(Icons.Default.Subtitles, contentDescription = null) },
+                            text = { Text("Open in FFmpeg Editor") },
+                            leadingIcon = { Icon(Icons.Default.ContentCut, contentDescription = null) },
                             onClick = {
                                 menuExpanded = false
-                                onViewLyrics()
+                                onOpenInFfmpegEditor()
                             },
                         )
+                        if (!track.isVideo) {
+                            DropdownMenuItem(
+                                text = { Text("View Lyrics / Transcript") },
+                                leadingIcon = { Icon(Icons.Default.Subtitles, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onViewLyrics()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Remove from Podcasts") },
-                            leadingIcon = { Icon(Icons.Default.MusicNote, contentDescription = null) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (track.isVideo) Icons.Default.Videocam else Icons.Default.MusicNote,
+                                    contentDescription = null,
+                                )
+                            },
                             onClick = {
                                 menuExpanded = false
                                 onRemoveFromPodcasts()
                             },
                         )
-                        DropdownMenuItem(
-                            text = { Text("Don't show this audio here") },
-                            leadingIcon = { Icon(Icons.Default.VisibilityOff, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onHideTrack()
-                            },
-                        )
-                        if (track.packId != null) {
+                        if (!track.isVideo) {
+                            DropdownMenuItem(
+                                text = { Text("Don't show this audio here") },
+                                leadingIcon = { Icon(Icons.Default.VisibilityOff, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onHideTrack()
+                                },
+                            )
+                        }
+                        if (!track.isVideo && track.packId != null) {
                             DropdownMenuItem(
                                 text = { Text("Download Video") },
                                 leadingIcon = { Icon(Icons.Default.Videocam, contentDescription = null) },
@@ -744,15 +794,17 @@ private fun PodcastEpisodeCard(
                             activeRunningPackId = activeRunningPackId,
                             targetPackId = track.packId,
                         )
-                        DropdownMenuItem(
-                            text = { Text("Edit Metadata") },
-                            leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
-                            enabled = canModifyTrack,
-                            onClick = {
-                                menuExpanded = false
-                                onEditMetadata()
-                            },
-                        )
+                        if (!track.isVideo) {
+                            DropdownMenuItem(
+                                text = { Text("Edit Metadata") },
+                                leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                                enabled = canModifyTrack,
+                                onClick = {
+                                    menuExpanded = false
+                                    onEditMetadata()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Track Info") },
                             leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) },
@@ -761,15 +813,17 @@ private fun PodcastEpisodeCard(
                                 onShowTrackInfo()
                             },
                         )
-                        DropdownMenuItem(
-                            text = { Text("Delete", color = SubcolabColors.DangerRed) },
-                            leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed) },
-                            enabled = canModifyTrack,
-                            onClick = {
-                                menuExpanded = false
-                                onDelete()
-                            },
-                        )
+                        if (!track.isVideo) {
+                            DropdownMenuItem(
+                                text = { Text("Delete", color = SubcolabColors.DangerRed) },
+                                leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed) },
+                                enabled = canModifyTrack,
+                                onClick = {
+                                    menuExpanded = false
+                                    onDelete()
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -888,7 +942,7 @@ private fun EmptyPodcastsPlaceholder(
                 text = if (isSearchFiltered) {
                     "Try a different search term or clear the search box."
                 } else {
-                    "Use the 3-dot menu on any track in Audio -> Move to Podcasts. Episodes track resume positions automatically and stay separate from your music playlists and shuffle."
+                    "Use the 3-dot menu on any track in Audio or Video in Videos -> Add to Podcasts. Episodes track resume positions automatically."
                 },
                 fontSize = 12.sp,
                 color = SubcolabColors.TextSecondary,
