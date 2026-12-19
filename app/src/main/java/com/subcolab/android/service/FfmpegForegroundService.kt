@@ -100,7 +100,10 @@ class FfmpegForegroundService : Service() {
         when (intent?.action) {
             ACTION_CANCEL -> {
                 promoteImmediately(app.ffmpegJobManager.state.value)
-                app.ffmpegJobManager.cancelCurrentJob("Cancelled from notification")
+                app.ffmpegJobManager.cancelCurrentJob(
+                    reason = "Cancelled from notification",
+                    cancelReason = FfmpegCancelReason.USER_CANCEL,
+                )
                 releaseWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf(startId)
@@ -131,7 +134,10 @@ class FfmpegForegroundService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         AppLogger.w(TAG, "mediaProcessing FGS timed out (startId=$startId, type=$fgsType); terminating FFmpeg subprocess")
         val app = application as? SubcolabApp
-        app?.ffmpegJobManager?.cancelCurrentJob("Stopped safely due to Android processing time limit")
+        app?.ffmpegJobManager?.cancelCurrentJob(
+            reason = "Stopped safely due to Android processing time limit",
+            cancelReason = FfmpegCancelReason.FGS_TIMEOUT,
+        )
         releaseWakeLock()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf(startId)

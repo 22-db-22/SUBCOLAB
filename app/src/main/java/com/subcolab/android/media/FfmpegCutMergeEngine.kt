@@ -131,6 +131,14 @@ data class FfmpegEditOutcome(
     val encoderSummary: String,
 )
 
+class FfmpegThermalStopException(message: String) : IllegalStateException(message)
+
+data class FfmpegFailureInfo(
+    val code: Int?,
+    val reasonCode: String,
+    val stderrSnippet: String,
+)
+
 /**
  * Lightweight FFmpeg Cut & Merge engine backed solely by the already-bundled
  * `youtubedl-android:ffmpeg` (`libffmpeg.so`) binary — zero ffmpeg-kit bloat.
@@ -142,11 +150,65 @@ object FfmpegCutMergeEngine {
     private const val TAG = "FfmpegCutMergeEngine"
     const val TEMP_DIR_PREFIX = "ffmpeg_edit_"
     const val MIN_STORAGE_HEADROOM_BYTES = 32L * 1024L * 1024L
+    const val MAX_SUBPROCESS_PROGRESS = 0.94f
+    const val FINALIZING_FASTSTART_PROGRESS = 0.95f
+    const val FINALIZING_MEDIASTORE_PROGRESS = 0.97f
 
     @Volatile
     private var cachedEncoders: AvailableFfmpegEncoders? = null
 
     // ---- Pure helpers (unit-tested directly) ----
+
+    fun classifySubprocessExitCode(code: Int): String = when (code) {
+        137 -> "SUBPROCESS_EXIT_137"
+        143 -> "SUBPROCESS_EXIT_143"
+        255 -> "SUBPROCESS_EXIT_255"
+        else -> "EXIT_$code"
+    }
+
+    fun isTerminatingSignalExitCode(code: Int): Boolean = code == 137 || code == 143 || code == 255
+
+    fun classifyFailureThrowable(err: Throwable): FfmpegFailureInfo {
+        val msg = err.message.orEmpty()
+        if (err is FfmpegThermalStopException || msg.contains("SEVERE thermal state", ignoreCase = true) || msg.contains("THERMAL_STOP")) {
+            return FfmpegFailureInfo(code = null, reasonCode = "THERMAL_STOP", stderrSnippet = msg)
+        }
+        val codeMatch = Regex("""\(code\s+(\d+)\)""").find(msg)
+        val parsedCode = codeMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val reasonCode = when {
+            parsedCode != null -> classifySubprocessExitCode(parsedCode)
+            msg.contains("SUBPROCESS_EXIT_137") -> "SUBPROCESS_EXIT_137"
+            msg.contains("SUBPROCESS_EXIT_143") -> "SUBPROCESS_EXIT_143"
+            msg.contains("SUBPROCESS_EXIT_255") -> "SUBPROCESS_EXIT_255"
+            msg.contains("Not enough free storage", ignoreCase = true) -> "LOW_STORAGE"
+            else -> err::class.simpleName ?: "ERROR"
+        }
+        val stderr = msg.substringAfter(": ", missingDelimiterValue = msg).takeLast(320)
+        return FfmpegFailureInfo(code = parsedCode, reasonCode = reasonCode, stderrSnippet = stderr)
+    }
+
+    /**
+     * Computes conservative free-space requirement in bytes before starting an FFmpeg job.
+     * Accounts for MP4 `-movflags +faststart` temporary moov-atom rewrite overhead (+1x output size).
+     */
+    fun computeRequiredStorageBytes(
+        estimatedOutputBytes: Long,
+        isVideoMp4: Boolean,
+        stageCount: Int = 1,
+    ): Long {
+        val safeEst = estimatedOutputBytes.coerceAtLeast(1L)
+        val baseMultiplier = if (stageCount >= 2) 3L else 2L
+        val faststartExtra = if (isVideoMp4) 1L else 0L
+        return safeEst * (baseMultiplier + faststartExtra)
+    }
+
+    /**
+     * Maps raw FFmpeg encode/copy progress [rawFraction] into `[0f, MAX_SUBPROCESS_PROGRESS]`
+     * so UI never shows 99% or 100% before `+faststart` muxing and `MediaStore` write finish.
+     */
+    fun capSubprocessProgressFraction(rawFraction: Float): Float {
+        return rawFraction.coerceIn(0f, 1f) * MAX_SUBPROCESS_PROGRESS
+    }
 
     fun parseTimestampToMs(raw: String): Long? {
         val clean = raw.trim()
@@ -758,7 +820,8 @@ object FfmpegCutMergeEngine {
         val status = runCatching { thermalStatusProvider() }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
         when {
             status >= PowerManager.THERMAL_STATUS_SEVERE -> {
-                throw IllegalStateException("Paused safely — device temperature reached SEVERE thermal state. Let your phone cool down and retry.")
+                AppLogger.w(TAG, "THERMAL_STOP(status=$status): halting FFmpeg re-encode safely")
+                throw FfmpegThermalStopException("Stopped safely (THERMAL_STOP) — device temperature reached SEVERE thermal state. Let your phone cool down and retry.")
             }
             status >= PowerManager.THERMAL_STATUS_MODERATE -> {
                 onThermalWarning?.invoke("Device is warm — re-encode threads capped for thermal safety.")
@@ -774,6 +837,7 @@ object FfmpegCutMergeEngine {
         onProcessStarted: ((Process) -> Unit)? = null,
         thermalStatusProvider: (() -> Int)? = null,
         onThermalWarning: ((String) -> Unit)? = null,
+        onFinalizing: (() -> Unit)? = null,
         onProgress: (Float) -> Unit,
     ): Pair<Int, String> = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
@@ -805,6 +869,7 @@ object FfmpegCutMergeEngine {
             start()
         }
         var sawPositiveProgress = false
+        var notifiedFinalizing = false
         var lastThermalCheckMs = System.currentTimeMillis()
         try {
             proc.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
@@ -821,23 +886,34 @@ object FfmpegCutMergeEngine {
                         if (rawUs != null && rawUs >= 0L && expectedDurationMs > 0L) {
                             val outMs = rawUs / 1_000L
                             if (outMs > 0L) sawPositiveProgress = true
-                            val frac = (outMs.toFloat() / expectedDurationMs.toFloat()).coerceIn(0f, 0.99f)
-                            onProgress(frac)
+                            val rawFrac = (outMs.toFloat() / expectedDurationMs.toFloat()).coerceIn(0f, 1f)
+                            onProgress(capSubprocessProgressFraction(rawFrac))
                         }
                     } else if (line == "progress=end" && sawPositiveProgress) {
-                        // Only advance close to completion when real media output was produced.
-                        onProgress(0.99f)
+                        // Advance to finalizing range (95%) — never 100% until file closes & MediaStore commits.
+                        if (!notifiedFinalizing) {
+                            notifiedFinalizing = true
+                            onFinalizing?.invoke()
+                        }
+                        onProgress(FINALIZING_FASTSTART_PROGRESS)
                     }
                 }
             }
             val code = proc.waitFor()
             runCatching { stderrThread.join(750L) }
-            currentCoroutineContext().ensureActive()
             val errorLog = synchronized(stderrLines) { stderrLines.joinToString("\n") }
+            // Always log non-zero exit codes BEFORE ensureActive() so signals (137/143/255) are never swallowed.
             if (code != 0) {
-                AppLogger.w(TAG, "FFmpeg exited with code $code: ${errorLog.takeLast(600)}")
+                val label = classifySubprocessExitCode(code)
+                AppLogger.w(TAG, "FFmpeg exited with $label (code $code): ${errorLog.takeLast(600)}")
             }
+            currentCoroutineContext().ensureActive()
             code to errorLog
+        } catch (ie: InterruptedException) {
+            Thread.currentThread().interrupt()
+            val errorLog = synchronized(stderrLines) { stderrLines.joinToString("\n") }
+            AppLogger.w(TAG, "FFmpeg wait interrupted (SUBPROCESS_EXIT_255): ${errorLog.takeLast(300)}")
+            throw IllegalStateException("FFmpeg subprocess interrupted (SUBPROCESS_EXIT_255): ${errorLog.takeLast(200)}", ie)
         } finally {
             cancelHandle?.dispose()
             if (proc.isAlive) {
@@ -868,14 +944,16 @@ object FfmpegCutMergeEngine {
             } else {
                 32L * 1024L * 1024L
             }
-            if (!hasEnoughStorage(context, estBytes * 2L)) {
-                return@withContext Result.failure(IllegalStateException("Not enough free storage to save this cut clip."))
+            val outExt = if (clip.isVideo) "mp4" else clip.containerExt.ifBlank { "m4a" }
+            val requiredBytes = computeRequiredStorageBytes(estBytes, isVideoMp4 = clip.isVideo && outExt == "mp4", stageCount = 1)
+            if (!hasEnoughStorage(context, requiredBytes)) {
+                AppLogger.w(TAG, "LOW_STORAGE(op=cut, requiredMB=${requiredBytes / (1024 * 1024)})")
+                return@withContext Result.failure(IllegalStateException("Not enough free storage to save this cut clip (needs ~${(requiredBytes + MIN_STORAGE_HEADROOM_BYTES) / (1024 * 1024)} MB free)."))
             }
 
             workDir.mkdirs()
             onStatus("Preparing source file...")
             val inputFile = stageClipToLocalFile(context, clip, workDir, 0)
-            val outExt = if (clip.isVideo) "mp4" else clip.containerExt.ifBlank { "m4a" }
             val defaultStem = "${clip.displayName.substringBeforeLast('.')}_cut"
             val outName = if (!customFileStem.isNullOrBlank()) {
                 resolveUniqueFileName(customFileStem, outExt, emptySet())
@@ -904,17 +982,20 @@ object FfmpegCutMergeEngine {
                 onProcessStarted = onProcessStarted,
                 thermalStatusProvider = thermalStatusProvider,
                 onThermalWarning = onThermalWarning,
+                onFinalizing = { onStatus("Finalizing file...") },
                 onProgress = onProgress,
             )
             if (code != 0 || !outFile.exists() || outFile.length() == 0L) {
+                val exitLabel = if (isTerminatingSignalExitCode(code)) " [${classifySubprocessExitCode(code)}]" else ""
                 val reason = logTail.lineSequence().lastOrNull { it.isNotBlank() }?.take(220) ?: logTail.takeLast(220)
-                throw IllegalStateException("FFmpeg cut failed (code $code): $reason")
+                throw IllegalStateException("FFmpeg cut failed (code $code)$exitLabel: $reason")
             }
 
-            onStatus("Saving to ${if (clip.isVideo) "Movies/SUBCOLAB" else "Music/SUBCOLAB"}...")
+            onStatus("Finalizing file...")
+            onProgress(FINALIZING_MEDIASTORE_PROGRESS)
             val saved = saveEditedOutput(context, outFile, outName, outExt, clip.isVideo)
                 ?: throw IllegalStateException("Failed to save output to media storage.")
-            onProgress(1f)
+            onProgress(0.99f)
             val encLabel = if (!exactReencode) "stream-copy" else if (clip.isVideo) encoders.bestVideoEncoder().first else encoders.bestAudioEncoder(outExt).first
             Result.success(
                 FfmpegEditOutcome(
@@ -958,14 +1039,16 @@ object FfmpegCutMergeEngine {
             } else {
                 48L * 1024L * 1024L
             }
-            if (!hasEnoughStorage(context, estBytes * 2L)) {
-                return@withContext Result.failure(IllegalStateException("Not enough free storage to create all parts."))
+            val outExt = if (clip.isVideo) "mp4" else clip.containerExt.ifBlank { "m4a" }
+            val requiredBytes = computeRequiredStorageBytes(estBytes, isVideoMp4 = clip.isVideo && outExt == "mp4", stageCount = 1)
+            if (!hasEnoughStorage(context, requiredBytes)) {
+                AppLogger.w(TAG, "LOW_STORAGE(op=multi_parts, requiredMB=${requiredBytes / (1024 * 1024)})")
+                return@withContext Result.failure(IllegalStateException("Not enough free storage to create all parts (needs ~${(requiredBytes + MIN_STORAGE_HEADROOM_BYTES) / (1024 * 1024)} MB free)."))
             }
 
             workDir.mkdirs()
             onStatus("Preparing source file...")
             val inputFile = stageClipToLocalFile(context, clip, workDir, 0)
-            val outExt = if (clip.isVideo) "mp4" else clip.containerExt.ifBlank { "m4a" }
             val baseStem = clip.displayName.substringBeforeLast('.')
             val encoders = if (exactReencode) detectAvailableEncoders(context) else AvailableFfmpegEncoders()
             val usedNames = HashSet<String>()
@@ -1000,14 +1083,17 @@ object FfmpegCutMergeEngine {
                     onProcessStarted = onProcessStarted,
                     thermalStatusProvider = thermalStatusProvider,
                     onThermalWarning = onThermalWarning,
+                    onFinalizing = { onStatus("Finalizing file...") },
                 ) { frac ->
-                    onProgress((baseProg + frac * spanProg).coerceIn(0f, 0.99f))
+                    onProgress(capSubprocessProgressFraction(baseProg + frac * spanProg))
                 }
                 if (code != 0 || !outFile.exists() || outFile.length() == 0L) {
+                    val exitLabel = if (isTerminatingSignalExitCode(code)) " [${classifySubprocessExitCode(code)}]" else ""
                     val reason = logTail.lineSequence().lastOrNull { it.isNotBlank() }?.take(220) ?: logTail.takeLast(220)
-                    throw IllegalStateException("Part #${idx + 1} failed (code $code): $reason")
+                    throw IllegalStateException("Part #${idx + 1} failed (code $code)$exitLabel: $reason")
                 }
 
+                onStatus("Finalizing file...")
                 val saved = saveEditedOutput(context, outFile, outName, outExt, clip.isVideo)
                     ?: throw IllegalStateException("Failed to save part #${idx + 1} to media storage.")
                 runCatching { outFile.delete() }
@@ -1023,7 +1109,7 @@ object FfmpegCutMergeEngine {
                     ),
                 )
             }
-            onProgress(1f)
+            onProgress(0.99f)
             Result.success(outcomes)
         } catch (ce: CancellationException) {
             throw ce
@@ -1058,15 +1144,17 @@ object FfmpegCutMergeEngine {
             } else {
                 48L * 1024L * 1024L
             }
-            // Needs headroom for temp cut parts + final merged output.
-            if (!hasEnoughStorage(context, estBytes * 3L)) {
-                return@withContext Result.failure(IllegalStateException("Not enough free storage to cut and merge these segments."))
+            val outExt = if (clip.isVideo) "mp4" else clip.containerExt.ifBlank { "m4a" }
+            // Needs headroom for temp cut parts + final merged output + MP4 +faststart rewrite.
+            val requiredBytes = computeRequiredStorageBytes(estBytes, isVideoMp4 = clip.isVideo && outExt == "mp4", stageCount = 2)
+            if (!hasEnoughStorage(context, requiredBytes)) {
+                AppLogger.w(TAG, "LOW_STORAGE(op=cut_merge, requiredMB=${requiredBytes / (1024 * 1024)})")
+                return@withContext Result.failure(IllegalStateException("Not enough free storage to cut and merge these segments (needs ~${(requiredBytes + MIN_STORAGE_HEADROOM_BYTES) / (1024 * 1024)} MB free)."))
             }
 
             workDir.mkdirs()
             onStatus("Preparing source file...")
             val inputFile = stageClipToLocalFile(context, clip, workDir, 0)
-            val outExt = if (clip.isVideo) "mp4" else clip.containerExt.ifBlank { "m4a" }
             val encoders = if (exactReencode) detectAvailableEncoders(context) else AvailableFfmpegEncoders()
             val partFiles = ArrayList<File>(segments.size)
 
@@ -1098,8 +1186,9 @@ object FfmpegCutMergeEngine {
                     onProgress((baseProg + frac * spanProg).coerceIn(0f, 0.7f))
                 }
                 if (code != 0 || !partFile.exists() || partFile.length() == 0L) {
+                    val exitLabel = if (isTerminatingSignalExitCode(code)) " [${classifySubprocessExitCode(code)}]" else ""
                     val reason = logTail.lineSequence().lastOrNull { it.isNotBlank() }?.take(220) ?: logTail.takeLast(220)
-                    throw IllegalStateException("Segment #${idx + 1} cut failed (code $code): $reason")
+                    throw IllegalStateException("Segment #${idx + 1} cut failed (code $code)$exitLabel: $reason")
                 }
                 partFiles.add(partFile)
             }
@@ -1122,18 +1211,21 @@ object FfmpegCutMergeEngine {
                 args = concatArgs,
                 expectedDurationMs = totalDurationMs,
                 onProcessStarted = onProcessStarted,
+                onFinalizing = { onStatus("Finalizing file...") },
             ) { frac ->
-                onProgress((0.7f + frac * 0.28f).coerceIn(0.7f, 0.99f))
+                onProgress((0.7f + frac * 0.25f).coerceIn(0.7f, FINALIZING_FASTSTART_PROGRESS))
             }
             if (mergeCode != 0 || !outFile.exists() || outFile.length() == 0L) {
+                val exitLabel = if (isTerminatingSignalExitCode(mergeCode)) " [${classifySubprocessExitCode(mergeCode)}]" else ""
                 val reason = mergeLog.lineSequence().lastOrNull { it.isNotBlank() }?.take(220) ?: mergeLog.takeLast(220)
-                throw IllegalStateException("Segment merge failed (code $mergeCode): $reason")
+                throw IllegalStateException("Segment merge failed (code $mergeCode)$exitLabel: $reason")
             }
 
-            onStatus("Saving to ${if (clip.isVideo) "Movies/SUBCOLAB" else "Music/SUBCOLAB"}...")
+            onStatus("Finalizing file...")
+            onProgress(FINALIZING_MEDIASTORE_PROGRESS)
             val saved = saveEditedOutput(context, outFile, outName, outExt, clip.isVideo)
                 ?: throw IllegalStateException("Failed to save merged file to media storage.")
-            onProgress(1f)
+            onProgress(0.99f)
             val encLabel = if (!exactReencode) "stream-copy" else if (clip.isVideo) encoders.bestVideoEncoder().first else encoders.bestAudioEncoder(outExt).first
             Result.success(
                 FfmpegEditOutcome(
@@ -1174,8 +1266,11 @@ object FfmpegCutMergeEngine {
         val workDir = File(context.cacheDir, "${TEMP_DIR_PREFIX}merge_${UUID.randomUUID().toString().take(8)}")
         try {
             val totalSize = clips.sumOf { it.sizeBytes.coerceAtLeast(1024L) }
-            if (!hasEnoughStorage(context, totalSize * 2L)) {
-                return@withContext Result.failure(IllegalStateException("Not enough free storage to merge these clips."))
+            val outExt = if (isVideo) "mp4" else clips.first().containerExt.ifBlank { "m4a" }
+            val requiredBytes = computeRequiredStorageBytes(totalSize, isVideoMp4 = isVideo && outExt == "mp4", stageCount = 1)
+            if (!hasEnoughStorage(context, requiredBytes)) {
+                AppLogger.w(TAG, "LOW_STORAGE(op=merge, requiredMB=${requiredBytes / (1024 * 1024)})")
+                return@withContext Result.failure(IllegalStateException("Not enough free storage to merge these clips (needs ~${(requiredBytes + MIN_STORAGE_HEADROOM_BYTES) / (1024 * 1024)} MB free)."))
             }
 
             val compat = inspectCompatibility(clips, isVideo)
@@ -1194,7 +1289,6 @@ object FfmpegCutMergeEngine {
             }
 
             val totalDurationMs = clips.sumOf { it.durationMs.coerceAtLeast(0L) }
-            val outExt = if (isVideo) "mp4" else clips.first().containerExt.ifBlank { "m4a" }
             val outName = if (!customFileStem.isNullOrBlank()) {
                 resolveUniqueFileName(customFileStem, outExt, emptySet())
             } else {
@@ -1216,6 +1310,7 @@ object FfmpegCutMergeEngine {
                     args = args,
                     expectedDurationMs = totalDurationMs,
                     onProcessStarted = onProcessStarted,
+                    onFinalizing = { onStatus("Finalizing file...") },
                     onProgress = onProgress,
                 )
             } else {
@@ -1247,9 +1342,10 @@ object FfmpegCutMergeEngine {
                     onProcessStarted = onProcessStarted,
                     thermalStatusProvider = thermalStatusProvider,
                     onThermalWarning = onThermalWarning,
+                    onFinalizing = { onStatus("Finalizing file...") },
                     onProgress = onProgress,
                 )
-                if (firstResult.first != 0 && isVideo && primaryEncoder != null) {
+                if (firstResult.first != 0 && !isTerminatingSignalExitCode(firstResult.first) && isVideo && primaryEncoder != null) {
                     val fallbackEncoder = encoders.fallbackVideoEncoderAfter(primaryEncoder.first)
                     if (fallbackEncoder != null) {
                         currentCoroutineContext().ensureActive()
@@ -1278,6 +1374,7 @@ object FfmpegCutMergeEngine {
                             onProcessStarted = onProcessStarted,
                             thermalStatusProvider = thermalStatusProvider,
                             onThermalWarning = onThermalWarning,
+                            onFinalizing = { onStatus("Finalizing file...") },
                             onProgress = onProgress,
                         )
                     } else {
@@ -1289,14 +1386,16 @@ object FfmpegCutMergeEngine {
             }
 
             if (code != 0 || !outFile.exists() || outFile.length() == 0L) {
+                val exitLabel = if (isTerminatingSignalExitCode(code)) " [${classifySubprocessExitCode(code)}]" else ""
                 val reason = logTail.lineSequence().lastOrNull { it.isNotBlank() }?.take(240) ?: logTail.takeLast(240)
-                throw IllegalStateException("FFmpeg merge failed (code $code): $reason")
+                throw IllegalStateException("FFmpeg merge failed (code $code)$exitLabel: $reason")
             }
 
-            onStatus("Saving to ${if (isVideo) "Movies/SUBCOLAB" else "Music/SUBCOLAB"}...")
+            onStatus("Finalizing file...")
+            onProgress(FINALIZING_MEDIASTORE_PROGRESS)
             val saved = saveEditedOutput(context, outFile, outName, outExt, isVideo)
                 ?: throw IllegalStateException("Failed to save merged file to media storage.")
-            onProgress(1f)
+            onProgress(0.99f)
             Result.success(
                 FfmpegEditOutcome(
                     savedMedia = saved,

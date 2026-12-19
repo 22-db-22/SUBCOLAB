@@ -6233,7 +6233,7 @@ private fun FfmpegActiveTabContent(
 ) {
     val isFailed = jobState.status == FfmpegJobStatus.FAILED
     val accentColor = if (isFailed) SubcolabColors.DangerRed else SubcolabColors.AccentFfmpeg
-    val displayPercent = if (isFailed) 0 else (jobState.progress.coerceIn(0f, 1f) * 100f).toInt()
+    val displayPercent = if (isFailed) 0 else (jobState.progress.coerceIn(0f, 0.99f) * 100f).toInt()
 
     Column(
         modifier = Modifier
@@ -6343,20 +6343,26 @@ private fun FfmpegActiveTabContent(
                     }
                 }
 
-                if (isFailed && !jobState.errorMessage.isNullOrBlank()) {
-                    Surface(
-                        color = SubcolabColors.DangerRed.copy(alpha = 0.12f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.4f)),
-                    ) {
-                        Text(
-                            text = jobState.errorMessage,
-                            color = SubcolabColors.DangerRed,
-                            fontSize = 12.sp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                        )
+                if (isFailed) {
+                    jobState.errorMessage?.takeIf { it.isNotBlank() }?.let { errMsg ->
+                        val reasonSuffix = jobState.cancelReason
+                            ?.takeIf { !it.isUserInitiated && !errMsg.contains(it.logLabel) }
+                            ?.let { "\nReason: ${it.logLabel}" }
+                            .orEmpty()
+                        Surface(
+                            color = SubcolabColors.DangerRed.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.4f)),
+                        ) {
+                            Text(
+                                text = errMsg + reasonSuffix,
+                                color = SubcolabColors.DangerRed,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
                     }
                 }
 

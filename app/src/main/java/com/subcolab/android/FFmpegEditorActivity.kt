@@ -99,6 +99,8 @@ import com.subcolab.android.media.FfmpegCutMergeEngine
 import com.subcolab.android.media.FfmpegResolutionPreset
 import com.subcolab.android.media.MergeCompatibilityResult
 import com.subcolab.android.media.ValidatedCutSegment
+import com.subcolab.android.service.FfmpegCancelReason
+import com.subcolab.android.service.FfmpegJobStatus
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.ui.theme.SubcolabTheme
 import kotlinx.coroutines.Dispatchers
@@ -1248,7 +1250,12 @@ private fun FFmpegEditorScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1f),
                                 )
-                                TextButton(onClick = { app.ffmpegJobManager.cancelCurrentJob() }) {
+                                TextButton(onClick = {
+                                    app.ffmpegJobManager.cancelCurrentJob(
+                                        reason = "Cancelled by user",
+                                        cancelReason = FfmpegCancelReason.USER_CANCEL,
+                                    )
+                                }) {
                                     Text("Cancel", color = SubcolabColors.DangerRed, fontWeight = FontWeight.Bold)
                                 }
                             }
@@ -1261,11 +1268,11 @@ private fun FFmpegEditorScreen(
                                 )
                             }
                             LinearProgressIndicator(
-                                progress = { jobProgress.coerceIn(0f, 1f) },
+                                progress = { jobProgress.coerceIn(0f, 0.99f) },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             Text(
-                                text = "${(jobProgress * 100f).toInt()}%",
+                                text = "${(jobProgress.coerceIn(0f, 0.99f) * 100f).toInt()}%",
                                 color = SubcolabColors.TextSecondary,
                                 fontSize = 11.sp,
                             )
@@ -1313,14 +1320,36 @@ private fun FFmpegEditorScreen(
                     }
                 }
 
+                if (ffmpegJobState.status == FfmpegJobStatus.CANCELLED &&
+                    ffmpegJobState.cancelReason == FfmpegCancelReason.USER_CANCEL
+                ) {
+                    Surface(
+                        color = SubcolabColors.SurfaceDark,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                    ) {
+                        Text(
+                            text = "Cancelled",
+                            color = SubcolabColors.TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+
                 lastError?.let { errMsg ->
+                    val reasonSuffix = ffmpegJobState.cancelReason
+                        ?.takeIf { !it.isUserInitiated && !errMsg.contains(it.logLabel) }
+                        ?.let { "\nReason: ${it.logLabel}" }
+                        .orEmpty()
                     Surface(
                         color = SubcolabColors.DangerRed.copy(alpha = 0.14f),
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.5f)),
                     ) {
                         Text(
-                            text = errMsg,
+                            text = errMsg + reasonSuffix,
                             color = SubcolabColors.DangerRed,
                             fontSize = 12.sp,
                             modifier = Modifier.padding(12.dp),

@@ -4,6 +4,7 @@ import com.subcolab.android.media.ClipMediaInfo
 import com.subcolab.android.media.DownloadErrorDiagnosis
 import com.subcolab.android.media.FfmpegCutMergeEngine
 import com.subcolab.android.media.FfmpegResolutionPreset
+import com.subcolab.android.media.FfmpegThermalStopException
 import com.subcolab.android.media.SmartDownloadExecutor
 import com.subcolab.android.media.SmartDownloaderMode
 import com.subcolab.android.model.LibraryLayoutBackupCodec
@@ -12,6 +13,7 @@ import com.subcolab.android.model.MainTab
 import com.subcolab.android.model.MainTabLayout
 import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.PodcastResumeState
+import com.subcolab.android.service.FfmpegCancelReason
 import com.subcolab.android.service.FfmpegJobMode
 import com.subcolab.android.service.FfmpegJobState
 import com.subcolab.android.service.FfmpegJobStateReducer
@@ -265,5 +267,86 @@ class FfmpegTabBackupAndSafetyTest {
                 listOf(vaultRoot),
             ),
         )
+    }
+
+    @Test
+    fun ffmpegCancelReason_onlyUserCancelMapsToCancelledStatus() {
+        val running = FfmpegJobStateReducer.onStart(
+            previous = FfmpegJobState(),
+            jobId = "job-42",
+            mode = FfmpegJobMode.MERGE,
+            statusText = "Merging...",
+            outputNames = listOf("out.mp4"),
+            clipLabels = listOf("a.mp4", "b.mp4"),
+            isVideo = true,
+            nowMs = 100L,
+        )
+
+        val userCancelled = FfmpegJobStateReducer.onCancelled(
+            current = running,
+            reason = "Cancelled by user",
+            cancelReason = FfmpegCancelReason.USER_CANCEL,
+            nowMs = 200L,
+        )
+        assertEquals(FfmpegJobStatus.CANCELLED, userCancelled.status)
+        assertEquals(FfmpegCancelReason.USER_CANCEL, userCancelled.cancelReason)
+        assertEquals("Cancelled", userCancelled.statusText)
+        assertNull(userCancelled.errorMessage)
+
+        val abnormalReasons = listOf(
+            FfmpegCancelReason.FGS_TIMEOUT,
+            FfmpegCancelReason.THERMAL_STOP,
+            FfmpegCancelReason.SCOPE_CANCELLED,
+            FfmpegCancelReason.SUBPROCESS_EXIT_137,
+            FfmpegCancelReason.SUBPROCESS_EXIT_143,
+            FfmpegCancelReason.SUBPROCESS_EXIT_255,
+            FfmpegCancelReason.UNKNOWN,
+        )
+        for (reason in abnormalReasons) {
+            val stopped = FfmpegJobStateReducer.onCancelled(
+                current = running,
+                reason = "Cancelled",
+                cancelReason = reason,
+                nowMs = 300L,
+            )
+            assertEquals("Expected FAILED for $reason", FfmpegJobStatus.FAILED, stopped.status)
+            assertEquals(reason, stopped.cancelReason)
+            assertNotNull(stopped.errorMessage)
+            assertFalse(stopped.statusText.equals("Cancelled", ignoreCase = true))
+            assertTrue(stopped.errorMessage!!.contains(reason.logLabel))
+            assertTrue(FfmpegJobStateReducer.shouldShowFfmpegTab(stopped.status))
+        }
+    }
+
+    @Test
+    fun ffmpegStorageOverhead_progressCap_andExitCodeClassification() {
+        val base = 100L * 1024L * 1024L
+        assertEquals(base * 2L, FfmpegCutMergeEngine.computeRequiredStorageBytes(base, isVideoMp4 = false, stageCount = 1))
+        assertEquals(base * 3L, FfmpegCutMergeEngine.computeRequiredStorageBytes(base, isVideoMp4 = true, stageCount = 1))
+        assertEquals(base * 3L, FfmpegCutMergeEngine.computeRequiredStorageBytes(base, isVideoMp4 = false, stageCount = 2))
+        assertEquals(base * 4L, FfmpegCutMergeEngine.computeRequiredStorageBytes(base, isVideoMp4 = true, stageCount = 2))
+
+        assertEquals(0f, FfmpegCutMergeEngine.capSubprocessProgressFraction(-0.2f), 0.001f)
+        assertEquals(0.47f, FfmpegCutMergeEngine.capSubprocessProgressFraction(0.5f), 0.001f)
+        assertEquals(FfmpegCutMergeEngine.MAX_SUBPROCESS_PROGRESS, FfmpegCutMergeEngine.capSubprocessProgressFraction(1.5f), 0.001f)
+        assertTrue(FfmpegCutMergeEngine.MAX_SUBPROCESS_PROGRESS < FfmpegCutMergeEngine.FINALIZING_FASTSTART_PROGRESS)
+        assertTrue(FfmpegCutMergeEngine.FINALIZING_FASTSTART_PROGRESS < FfmpegCutMergeEngine.FINALIZING_MEDIASTORE_PROGRESS)
+        assertTrue(FfmpegCutMergeEngine.FINALIZING_MEDIASTORE_PROGRESS < 1f)
+
+        assertEquals("SUBPROCESS_EXIT_137", FfmpegCutMergeEngine.classifySubprocessExitCode(137))
+        assertEquals("SUBPROCESS_EXIT_143", FfmpegCutMergeEngine.classifySubprocessExitCode(143))
+        assertEquals("SUBPROCESS_EXIT_255", FfmpegCutMergeEngine.classifySubprocessExitCode(255))
+        assertEquals("EXIT_1", FfmpegCutMergeEngine.classifySubprocessExitCode(1))
+        assertTrue(FfmpegCutMergeEngine.isTerminatingSignalExitCode(137))
+        assertTrue(FfmpegCutMergeEngine.isTerminatingSignalExitCode(143))
+        assertTrue(FfmpegCutMergeEngine.isTerminatingSignalExitCode(255))
+        assertFalse(FfmpegCutMergeEngine.isTerminatingSignalExitCode(1))
+
+        val thermalInfo = FfmpegCutMergeEngine.classifyFailureThrowable(FfmpegThermalStopException("SEVERE thermal state"))
+        assertEquals("THERMAL_STOP", thermalInfo.reasonCode)
+
+        val killedInfo = FfmpegCutMergeEngine.classifyFailureThrowable(IllegalStateException("FFmpeg merge failed (code 137) [SUBPROCESS_EXIT_137]: killed"))
+        assertEquals(137, killedInfo.code)
+        assertEquals("SUBPROCESS_EXIT_137", killedInfo.reasonCode)
     }
 }

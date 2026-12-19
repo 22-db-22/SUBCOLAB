@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 enum class FfmpegJobStatus {
@@ -29,6 +30,22 @@ enum class FfmpegJobStatus {
     FAILED,
     CANCELLED,
 }
+
+enum class FfmpegCancelReason(val logLabel: String, val isUserInitiated: Boolean) {
+    USER_CANCEL("USER_CANCEL", true),
+    FGS_TIMEOUT("FGS_TIMEOUT", false),
+    THERMAL_STOP("THERMAL_STOP", false),
+    SCOPE_CANCELLED("SCOPE_CANCELLED", false),
+    SUBPROCESS_EXIT_137("SUBPROCESS_EXIT_137", false),
+    SUBPROCESS_EXIT_143("SUBPROCESS_EXIT_143", false),
+    SUBPROCESS_EXIT_255("SUBPROCESS_EXIT_255", false),
+    UNKNOWN("UNKNOWN", false),
+}
+
+class FfmpegCancellationException(
+    val reason: FfmpegCancelReason,
+    message: String,
+) : CancellationException(message)
 
 enum class FfmpegJobMode(val badgeLabel: String) {
     CUT("CUT"),
@@ -46,6 +63,7 @@ data class FfmpegJobState(
     val outputNames: List<String> = emptyList(),
     val clipLabels: List<String> = emptyList(),
     val errorMessage: String? = null,
+    val cancelReason: FfmpegCancelReason? = null,
     val thermalWarning: String? = null,
     val savedOutcomes: List<FfmpegEditOutcome> = emptyList(),
     val isVideo: Boolean = true,
@@ -100,6 +118,7 @@ object FfmpegJobStateReducer {
             outputNames = outputNames,
             clipLabels = clipLabels,
             errorMessage = null,
+            cancelReason = null,
             thermalWarning = null,
             savedOutcomes = emptyList(),
             isVideo = isVideo,
@@ -154,6 +173,7 @@ object FfmpegJobStateReducer {
     fun onFailed(
         current: FfmpegJobState,
         errorMessage: String,
+        cancelReason: FfmpegCancelReason? = null,
         nowMs: Long = System.currentTimeMillis(),
     ): FfmpegJobState {
         return current.copy(
@@ -161,6 +181,7 @@ object FfmpegJobStateReducer {
             progress = 0f,
             statusText = "Failed",
             errorMessage = errorMessage.ifBlank { "FFmpeg operation failed" },
+            cancelReason = cancelReason,
             savedOutcomes = emptyList(),
             updatedAtMs = nowMs,
         )
@@ -169,13 +190,30 @@ object FfmpegJobStateReducer {
     fun onCancelled(
         current: FfmpegJobState,
         reason: String = "Cancelled",
+        cancelReason: FfmpegCancelReason = FfmpegCancelReason.USER_CANCEL,
         nowMs: Long = System.currentTimeMillis(),
     ): FfmpegJobState {
+        // Strictly reserve CANCELLED / "Cancelled" display for explicit user-initiated taps.
+        if (!cancelReason.isUserInitiated) {
+            val detail = reason
+                .takeIf { it.isNotBlank() && !it.equals("Cancelled", ignoreCase = true) }
+                ?: when (cancelReason) {
+                    FfmpegCancelReason.FGS_TIMEOUT -> "Stopped safely due to Android processing time limit (${cancelReason.logLabel})"
+                    FfmpegCancelReason.THERMAL_STOP -> "Stopped safely due to device thermal limit (${cancelReason.logLabel})"
+                    FfmpegCancelReason.SCOPE_CANCELLED -> "Job interrupted unexpectedly (${cancelReason.logLabel})"
+                    FfmpegCancelReason.SUBPROCESS_EXIT_137 -> "FFmpeg killed by system memory limit (${cancelReason.logLabel})"
+                    FfmpegCancelReason.SUBPROCESS_EXIT_143 -> "FFmpeg terminated by system (${cancelReason.logLabel})"
+                    FfmpegCancelReason.SUBPROCESS_EXIT_255 -> "FFmpeg interrupted (${cancelReason.logLabel})"
+                    else -> "FFmpeg stopped unexpectedly (${cancelReason.logLabel})"
+                }
+            return onFailed(current = current, errorMessage = detail, cancelReason = cancelReason, nowMs = nowMs)
+        }
         return current.copy(
             status = FfmpegJobStatus.CANCELLED,
             progress = 0f,
-            statusText = reason,
+            statusText = "Cancelled",
             errorMessage = null,
+            cancelReason = cancelReason,
             thermalWarning = null,
             savedOutcomes = emptyList(),
             updatedAtMs = nowMs,
@@ -208,7 +246,13 @@ class FfmpegJobManager(
 
     private val activeJobRef = AtomicReference<Job?>(null)
     private val activeProcessRef = AtomicReference<Process?>(null)
+    private val pendingCancelReasonRef = AtomicReference<FfmpegCancelReason?>(null)
+    private val terminalLoggedRef = AtomicBoolean(false)
+    private val lastLoggedFinalizingStageRef = AtomicReference<String?>(null)
     private val lock = Any()
+
+    @Volatile
+    private var activeJobId: String? = null
 
     @Volatile
     private var lastCompletionHandledSeq: Long = 0L
@@ -375,21 +419,40 @@ class FfmpegJobManager(
         }
     }
 
-    fun cancelCurrentJob(reason: String = "Cancelled by user") {
+    fun cancelCurrentJob(
+        reason: String = "Cancelled by user",
+        cancelReason: FfmpegCancelReason = FfmpegCancelReason.USER_CANCEL,
+    ) {
+        val jobId = activeJobId ?: _state.value.jobId ?: "none"
+        pendingCancelReasonRef.set(cancelReason)
         val proc = activeProcessRef.getAndSet(null)
         if (proc != null) {
-            AppLogger.i(TAG, "Forcibly terminating active FFmpeg subprocess ($reason)")
+            AppLogger.i(TAG, "JOB_CANCEL_KILL(id=$jobId, reason=${cancelReason.logLabel})")
             runCatching { proc.destroyForcibly() }
         }
         val job = activeJobRef.getAndSet(null)
         if (job != null) {
-            job.cancel(CancellationException(reason))
+            job.cancel(FfmpegCancellationException(cancelReason, reason))
         }
+        var transitionedFromRunning = false
         _state.update { cur ->
             if (cur.status == FfmpegJobStatus.RUNNING) {
-                FfmpegJobStateReducer.onCancelled(cur, reason)
+                transitionedFromRunning = true
+                FfmpegJobStateReducer.onCancelled(cur, reason, cancelReason)
             } else {
                 cur
+            }
+        }
+        if (transitionedFromRunning && terminalLoggedRef.compareAndSet(false, true)) {
+            if (cancelReason.isUserInitiated) {
+                AppLogger.i(TAG, "JOB_CANCELLED(id=$jobId, reason=${cancelReason.logLabel})")
+            } else {
+                AppLogger.w(TAG, "JOB_CANCELLED(id=$jobId, reason=${cancelReason.logLabel}, msg=$reason)")
+                FfmpegForegroundService.postCompletionNotification(
+                    context = appContext,
+                    title = "FFmpeg ${_state.value.mode.badgeLabel} stopped",
+                    body = _state.value.errorMessage?.take(180) ?: reason.take(180),
+                )
             }
         }
         onJobActiveChanged(false)
@@ -429,9 +492,15 @@ class FfmpegJobManager(
             onThermalWarning: (String) -> Unit,
         ) -> Result<List<FfmpegEditOutcome>>,
     ): Boolean {
+        val jobId: String
+        val jobStartMs = System.currentTimeMillis()
         synchronized(lock) {
             if (_state.value.isRunning) return false
-            val jobId = UUID.randomUUID().toString().take(8)
+            jobId = UUID.randomUUID().toString().take(8)
+            activeJobId = jobId
+            pendingCancelReasonRef.set(null)
+            terminalLoggedRef.set(false)
+            lastLoggedFinalizingStageRef.set(null)
             _state.update { prev ->
                 FfmpegJobStateReducer.onStart(
                     previous = prev,
@@ -446,9 +515,15 @@ class FfmpegJobManager(
                     sourceFilePath = sourceClip?.filePath,
                     sourceDisplayName = sourceClip?.displayName,
                     sourceDurationMs = sourceClip?.durationMs ?: 0L,
+                    nowMs = jobStartMs,
                 )
             }
         }
+
+        AppLogger.i(
+            TAG,
+            "JOB_START(id=$jobId, mode=${mode.name}, clips=${clipLabels.size}, out=${outputNames.firstOrNull().orEmpty()}, preset=${resolutionPreset.label})",
+        )
 
         onJobActiveChanged(true)
         FfmpegForegroundService.start(appContext)
@@ -457,6 +532,12 @@ class FfmpegJobManager(
             try {
                 val result = work(
                     { msg ->
+                        if (msg.startsWith("Finalizing", ignoreCase = true) || msg.startsWith("Saving to", ignoreCase = true)) {
+                            val prevStage = lastLoggedFinalizingStageRef.getAndSet(msg)
+                            if (prevStage != msg) {
+                                AppLogger.i(TAG, "FINALIZING(id=$jobId, stage=$msg)")
+                            }
+                        }
                         _state.update { FfmpegJobStateReducer.onProgress(it, statusText = msg) }
                     },
                     { frac ->
@@ -471,22 +552,33 @@ class FfmpegJobManager(
                 )
 
                 result.onSuccess { outcomes ->
-                    _state.update { FfmpegJobStateReducer.onSucceeded(it, outcomes) }
-                    onLibraryRefreshNeeded()
+                    val elapsedMs = (System.currentTimeMillis() - jobStartMs).coerceAtLeast(0L)
                     val summary = if (outcomes.size <= 1) {
                         outcomes.firstOrNull()?.outputFileName ?: outputNames.firstOrNull().orEmpty()
                     } else {
                         "${outcomes.size} files (${outcomes.first().outputFileName}, ...)"
                     }
+                    if (terminalLoggedRef.compareAndSet(false, true)) {
+                        AppLogger.i(TAG, "JOB_SUCCEEDED(id=$jobId, out=$summary, durationMs=$elapsedMs)")
+                    }
+                    _state.update { FfmpegJobStateReducer.onSucceeded(it, outcomes) }
+                    onLibraryRefreshNeeded()
                     FfmpegForegroundService.postCompletionNotification(
                         context = appContext,
                         title = "FFmpeg ${mode.badgeLabel} complete",
                         body = if (summary.isNotBlank()) "Saved $summary" else "Saved to library",
                     )
                 }.onFailure { err ->
-                    val errText = err.message ?: "FFmpeg operation failed"
-                    AppLogger.w(TAG, "FFmpeg job failed: $errText")
-                    _state.update { FfmpegJobStateReducer.onFailed(it, errText) }
+                    val info = FfmpegCutMergeEngine.classifyFailureThrowable(err)
+                    val mappedCancelReason = mapReasonCodeToCancelReason(info.reasonCode)
+                    val errText = err.message?.takeIf { it.isNotBlank() } ?: "FFmpeg operation failed"
+                    if (terminalLoggedRef.compareAndSet(false, true)) {
+                        AppLogger.w(
+                            TAG,
+                            "JOB_FAILED(id=$jobId, code=${info.code ?: "none"}, reason=${info.reasonCode}, stderr=${info.stderrSnippet.replace('\n', ' ').take(280)})",
+                        )
+                    }
+                    _state.update { FfmpegJobStateReducer.onFailed(it, errText, mappedCancelReason) }
                     FfmpegForegroundService.postCompletionNotification(
                         context = appContext,
                         title = "FFmpeg ${mode.badgeLabel} failed",
@@ -494,18 +586,45 @@ class FfmpegJobManager(
                     )
                 }
             } catch (ce: CancellationException) {
-                val msg = ce.message?.takeIf { it.isNotBlank() } ?: "Cancelled"
+                val effectiveReason = when {
+                    ce is FfmpegCancellationException -> ce.reason
+                    else -> pendingCancelReasonRef.get() ?: FfmpegCancelReason.SCOPE_CANCELLED
+                }
+                val rawMsg = ce.message?.takeIf { it.isNotBlank() }
+                    ?: if (effectiveReason.isUserInitiated) "Cancelled" else "Stopped unexpectedly (${effectiveReason.logLabel})"
+                if (terminalLoggedRef.compareAndSet(false, true)) {
+                    if (effectiveReason.isUserInitiated) {
+                        AppLogger.i(TAG, "JOB_CANCELLED(id=$jobId, reason=${effectiveReason.logLabel})")
+                    } else {
+                        AppLogger.w(TAG, "JOB_CANCELLED(id=$jobId, reason=${effectiveReason.logLabel}, msg=${rawMsg.take(220)})")
+                    }
+                }
                 _state.update { cur ->
                     if (cur.status == FfmpegJobStatus.RUNNING) {
-                        FfmpegJobStateReducer.onCancelled(cur, msg)
+                        FfmpegJobStateReducer.onCancelled(cur, rawMsg, effectiveReason)
                     } else {
                         cur
                     }
                 }
+                if (!effectiveReason.isUserInitiated) {
+                    FfmpegForegroundService.postCompletionNotification(
+                        context = appContext,
+                        title = "FFmpeg ${mode.badgeLabel} stopped",
+                        body = (_state.value.errorMessage ?: rawMsg).take(180),
+                    )
+                }
             } catch (t: Throwable) {
-                val msg = t.message ?: "FFmpeg operation failed"
-                AppLogger.e(TAG, "Unexpected FFmpeg job crash", t)
-                _state.update { FfmpegJobStateReducer.onFailed(it, msg) }
+                val info = FfmpegCutMergeEngine.classifyFailureThrowable(t)
+                val mappedCancelReason = mapReasonCodeToCancelReason(info.reasonCode)
+                val msg = t.message?.takeIf { it.isNotBlank() } ?: "FFmpeg operation failed"
+                if (terminalLoggedRef.compareAndSet(false, true)) {
+                    AppLogger.e(
+                        TAG,
+                        "JOB_FAILED(id=$jobId, code=${info.code ?: "crash"}, reason=${info.reasonCode}, stderr=${msg.take(280)})",
+                        t,
+                    )
+                }
+                _state.update { FfmpegJobStateReducer.onFailed(it, msg, mappedCancelReason) }
                 FfmpegForegroundService.postCompletionNotification(
                     context = appContext,
                     title = "FFmpeg ${mode.badgeLabel} failed",
@@ -516,12 +635,25 @@ class FfmpegJobManager(
                 if (leftoverProc?.isAlive == true) {
                     runCatching { leftoverProc.destroyForcibly() }
                 }
+                pendingCancelReasonRef.set(null)
                 activeJobRef.set(null)
+                if (activeJobId == jobId) {
+                    activeJobId = null
+                }
                 onJobActiveChanged(false)
                 FfmpegForegroundService.stop(appContext)
             }
         }
         activeJobRef.set(launched)
         return true
+    }
+
+    private fun mapReasonCodeToCancelReason(reasonCode: String): FfmpegCancelReason? = when (reasonCode) {
+        "THERMAL_STOP" -> FfmpegCancelReason.THERMAL_STOP
+        "FGS_TIMEOUT" -> FfmpegCancelReason.FGS_TIMEOUT
+        "SUBPROCESS_EXIT_137" -> FfmpegCancelReason.SUBPROCESS_EXIT_137
+        "SUBPROCESS_EXIT_143" -> FfmpegCancelReason.SUBPROCESS_EXIT_143
+        "SUBPROCESS_EXIT_255" -> FfmpegCancelReason.SUBPROCESS_EXIT_255
+        else -> null
     }
 }
