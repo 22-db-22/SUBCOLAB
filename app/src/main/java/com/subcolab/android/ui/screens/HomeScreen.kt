@@ -44,6 +44,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AddLink
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -54,13 +55,18 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Info
@@ -85,7 +91,9 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Podcasts
@@ -156,6 +164,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.colab.AuthUiState
 import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.media.LocalAudioExtractor
@@ -173,8 +182,12 @@ import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
 import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsVariant
+import com.subcolab.android.model.MainTab
+import com.subcolab.android.model.MainTabLayout
 import com.subcolab.android.model.MediaClipDraftState
+import com.subcolab.android.model.MediaFolderTree
 import com.subcolab.android.model.MusicPlaybackState
+import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.PodcastResumeState
 import com.subcolab.android.model.ProcessingEngine
 import com.subcolab.android.model.QueuePaginationHelpers
@@ -188,9 +201,12 @@ import com.subcolab.android.model.VideoFormatTier
 import com.subcolab.android.model.WhisperLanguages
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
+import com.subcolab.android.service.FfmpegJobState
+import com.subcolab.android.service.FfmpegJobStatus
 import com.subcolab.android.ui.FormatProbeUiState
 import com.subcolab.android.ui.components.ClipSectionSelector
 import com.subcolab.android.ui.theme.SubcolabColors
+import com.subcolab.android.util.MediaDateFormatter
 import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.UrlUnwrapper
 import com.subcolab.android.util.rememberCachedImageBitmap
@@ -231,6 +247,7 @@ fun HomeScreen(
     onStartLocalVideoJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onPrepareNewLink: () -> Unit,
     onCancelJob: () -> Unit,
+    onSkipCurrentJob: () -> Unit = {},
     onCancelAllJobs: () -> Unit = {},
     onClearCancelledPacks: () -> Unit = {},
     onResumeFailedPack: (packId: String) -> Unit = {},
@@ -340,6 +357,37 @@ fun HomeScreen(
     onDismissBatchSubtitleBanner: () -> Unit = {},
     keepScreenAwake: Boolean = false,
     onToggleKeepScreenAwake: () -> Unit = {},
+    videoPodcastTracks: List<AudioTrackItem> = emptyList(),
+    podcastFolders: List<PodcastFolder> = emptyList(),
+    videoFolders: List<PodcastFolder> = emptyList(),
+    isLocalDownloadActive: Boolean = false,
+    isColabJobActive: Boolean = false,
+    onCreatePodcastFolder: (name: String, initialItemKeys: List<String>, parentFolderId: String?) -> PodcastFolder? = { _, _, _ -> null },
+    onRenamePodcastFolder: (folderId: String, newName: String) -> Boolean = { _, _ -> false },
+    onMovePodcastFolder: (folderId: String, targetParentId: String?) -> Boolean = { _, _ -> false },
+    onDeletePodcastFolder: (folderId: String) -> Unit = {},
+    onAddItemsToPodcastFolder: (folderId: String, itemKeys: List<String>) -> Unit = { _, _ -> },
+    onRemoveItemFromPodcastFolder: (folderId: String, itemKey: String) -> Unit = { _, _ -> },
+    onSetItemPodcastFolders: (itemKey: String, folderIds: Set<String>) -> Unit = { _, _ -> },
+    onCreateVideoFolder: (name: String, initialPackIds: List<String>, parentFolderId: String?) -> PodcastFolder? = { _, _, _ -> null },
+    onRenameVideoFolder: (folderId: String, newName: String) -> Boolean = { _, _ -> false },
+    onMoveVideoFolder: (folderId: String, targetParentId: String?) -> Boolean = { _, _ -> false },
+    onDeleteVideoFolder: (folderId: String) -> Unit = {},
+    onAddItemsToVideoFolder: (folderId: String, packIds: List<String>) -> Unit = { _, _ -> },
+    onRemoveItemFromVideoFolder: (folderId: String, packId: String) -> Unit = { _, _ -> },
+    onSetItemVideoFolders: (packId: String, folderIds: Set<String>) -> Unit = { _, _ -> },
+    onPlayVideoPodcast: (String) -> Unit = {},
+    onToggleVideoPackPodcast: (SavedPack, Boolean) -> Unit = { _, _ -> },
+    onOpenVideoInFfmpegEditor: (SavedPack) -> Unit = {},
+    onOpenMultipleVideosInFfmpegEditor: (List<SavedPack>) -> Unit = {},
+    onOpenAudioInFfmpegEditor: (AudioTrackItem) -> Unit = {},
+    onOpenMultipleAudiosInFfmpegEditor: (List<AudioTrackItem>) -> Unit = {},
+    onEnqueueBatchUrl: (url: String, mode: WorkflowMode, videoMaxHeight: Int, audioQuality: AudioQualityPreference) -> Unit = { _, _, _, _ -> },
+    ffmpegJobState: FfmpegJobState = FfmpegJobState(),
+    openFfmpegTabSignal: Int = 0,
+    onCancelFfmpegJob: () -> Unit = {},
+    onDismissFfmpegError: () -> Unit = {},
+    onOpenFfmpegEditorFromTab: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -349,10 +397,11 @@ fun HomeScreen(
     val cancelledOrErrorPacks = remember(jobState.savedPacks) {
         jobState.savedPacks.filter { it.isCancelled || it.isError }
     }
-    val videoPacks = remember(jobState.savedPacks, isVaultUnlocked, highlightedVideoPackId) {
+    val videoPacks = remember(jobState.savedPacks, isVaultUnlocked, highlightedVideoPackId, libraryPrefs.podcastKeys) {
         val visible = jobState.savedPacks.filter {
             !it.isCancelled && !it.isError && (it.hasVideo || it.hasSubtitles) &&
-                (!it.isHiddenInVault || isVaultUnlocked)
+                (!it.isHiddenInVault || isVaultUnlocked) &&
+                AppPrivateStateStore.videoPodcastKeyForPack(it.effectiveId) !in libraryPrefs.podcastKeys
         }
         val hl = highlightedVideoPackId
         if (hl.isNullOrBlank()) visible
@@ -360,56 +409,83 @@ fun HomeScreen(
     }
 
     val musicTrackCount = remember(audioTracks) { audioTracks.count { !it.isPodcast } }
-    val podcastTrackCount = remember(audioTracks) { audioTracks.count { it.isPodcast } }
+    val podcastTrackCount = remember(audioTracks, videoPodcastTracks) {
+        audioTracks.count { it.isPodcast } + videoPodcastTracks.size
+    }
 
     val hasCancelledTab = cancelledOrErrorPacks.isNotEmpty()
-    val pageCount = if (hasCancelledTab) 5 else 4
-    val cancelledTabIdx = if (hasCancelledTab) 0 else -1
-    val generalTabIdx = if (hasCancelledTab) 1 else 0
-    val videosTabIdx = if (hasCancelledTab) 2 else 1
-    val podcastsTabIdx = if (hasCancelledTab) 3 else 2
-    val audioTabIdx = if (hasCancelledTab) 4 else 3
+    val showFfmpegTab = ffmpegJobState.isVisibleInTab
+    val visibleTabs = remember(hasCancelledTab, showFfmpegTab) {
+        MainTabLayout.computeVisibleTabs(
+            hasCancelledOrError = hasCancelledTab,
+            showFfmpegTab = showFfmpegTab,
+        )
+    }
 
-    val pagerState = rememberPagerState(initialPage = generalTabIdx, pageCount = { pageCount })
-    var prevHasCancelledTab by remember { mutableStateOf(hasCancelledTab) }
-    LaunchedEffect(hasCancelledTab) {
-        if (hasCancelledTab != prevHasCancelledTab) {
-            val cur = pagerState.currentPage
-            val target = if (hasCancelledTab) {
-                (cur + 1).coerceIn(1, 4)
-            } else {
-                (cur - 1).coerceIn(0, 3)
-            }
-            prevHasCancelledTab = hasCancelledTab
-            pagerState.scrollToPage(target)
+    var selectedTab by remember { mutableStateOf(MainTab.GENERAL) }
+    val pagerState = rememberPagerState(
+        initialPage = MainTabLayout.pageIndexOf(MainTab.GENERAL, visibleTabs),
+        pageCount = { visibleTabs.size },
+    )
+
+    // Keep selection pinned to the same MainTab enum whenever dynamic tabs appear/hide on the left.
+    LaunchedEffect(visibleTabs) {
+        val safeTab = MainTabLayout.resolveSafeSelectedTab(selectedTab, visibleTabs)
+        if (safeTab != selectedTab) {
+            selectedTab = safeTab
+        }
+        val targetIndex = MainTabLayout.pageIndexOf(safeTab, visibleTabs)
+        if (pagerState.currentPage != targetIndex) {
+            pagerState.scrollToPage(targetIndex)
+        }
+    }
+
+    LaunchedEffect(pagerState.currentPage, visibleTabs) {
+        val currentEnum = visibleTabs.getOrNull(pagerState.currentPage)
+        if (currentEnum != null && currentEnum != selectedTab) {
+            selectedTab = currentEnum
+        }
+    }
+
+    val navigateToTab: (MainTab) -> Unit = { tab ->
+        if (tab in visibleTabs) {
+            selectedTab = tab
+            val idx = MainTabLayout.pageIndexOf(tab, visibleTabs)
+            coroutineScope.launch { pagerState.animateScrollToPage(idx) }
         }
     }
 
     var prewarmRequestedForTranslate by remember { mutableStateOf(false) }
-    LaunchedEffect(pagerState.currentPage, hasCancelledTab) {
-        onAudioTabSelectedChange(pagerState.currentPage == audioTabIdx || pagerState.currentPage == podcastsTabIdx)
-        if (pagerState.currentPage == generalTabIdx && !prewarmRequestedForTranslate) {
+    LaunchedEffect(selectedTab) {
+        onAudioTabSelectedChange(selectedTab == MainTab.AUDIO || selectedTab == MainTab.PODCASTS)
+        if (selectedTab == MainTab.GENERAL && !prewarmRequestedForTranslate) {
             prewarmRequestedForTranslate = true
             onTranslateTabVisible()
         }
     }
     LaunchedEffect(openAudioTabSignal) {
-        if (openAudioTabSignal > 0 && pagerState.currentPage != audioTabIdx) {
-            pagerState.animateScrollToPage(audioTabIdx)
+        if (openAudioTabSignal > 0 && selectedTab != MainTab.AUDIO) {
+            navigateToTab(MainTab.AUDIO)
         }
     }
     LaunchedEffect(openPodcastsTabSignal) {
-        if (openPodcastsTabSignal > 0 && pagerState.currentPage != podcastsTabIdx) {
-            pagerState.animateScrollToPage(podcastsTabIdx)
+        if (openPodcastsTabSignal > 0 && selectedTab != MainTab.PODCASTS) {
+            navigateToTab(MainTab.PODCASTS)
         }
     }
     LaunchedEffect(openVideosTabSignal) {
-        if (openVideosTabSignal > 0 && pagerState.currentPage != videosTabIdx) {
-            pagerState.animateScrollToPage(videosTabIdx)
+        if (openVideosTabSignal > 0 && selectedTab != MainTab.VIDEOS) {
+            navigateToTab(MainTab.VIDEOS)
+        }
+    }
+    LaunchedEffect(openFfmpegTabSignal, showFfmpegTab) {
+        if (openFfmpegTabSignal > 0 && showFfmpegTab && selectedTab != MainTab.FFMPEG) {
+            navigateToTab(MainTab.FFMPEG)
         }
     }
 
     var showLanguagePickerDialog by remember { mutableStateOf(false) }
+    var showBatchListSheet by remember { mutableStateOf(false) }
     var languagePickerTargetForPack by remember { mutableStateOf<((String) -> Unit)?>(null) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var nowPlayingInitialTab by remember { mutableIntStateOf(0) }
@@ -441,8 +517,8 @@ fun HomeScreen(
         if (name != null) {
             activeInAppPickerPromptName = name
             onConsumePromptInAppPicker()
-            if (pagerState.currentPage != videosTabIdx) {
-                pagerState.animateScrollToPage(videosTabIdx)
+            if (selectedTab != MainTab.VIDEOS) {
+                navigateToTab(MainTab.VIDEOS)
             }
         }
     }
@@ -458,18 +534,18 @@ fun HomeScreen(
         }
     }
 
-    LaunchedEffect(preselectVideoPackIds, videosTabIdx) {
+    LaunchedEffect(preselectVideoPackIds) {
         if (preselectVideoPackIds.isNotEmpty()) {
             selectedBatchPackIds = preselectVideoPackIds.toSet()
             isBatchSelectMode = true
             onConsumePreselectVideoPackIds()
-            if (pagerState.currentPage != videosTabIdx) {
-                pagerState.animateScrollToPage(videosTabIdx)
+            if (selectedTab != MainTab.VIDEOS) {
+                navigateToTab(MainTab.VIDEOS)
             }
         }
     }
 
-    BackHandler(enabled = isBatchSelectMode && pagerState.currentPage == videosTabIdx) {
+    BackHandler(enabled = isBatchSelectMode && selectedTab == MainTab.VIDEOS) {
         isBatchSelectMode = false
         selectedBatchPackIds = emptySet()
     }
@@ -497,7 +573,7 @@ fun HomeScreen(
                     if (imported != null) {
                         onPlayAudioTrack(imported, listOf(imported))
                         Toast.makeText(context, "Added to Audio: ${imported.title}", Toast.LENGTH_SHORT).show()
-                        pagerState.animateScrollToPage(audioTabIdx)
+                        navigateToTab(MainTab.AUDIO)
                     } else {
                         Toast.makeText(context, "Could not open selected audio file", Toast.LENGTH_SHORT).show()
                     }
@@ -505,9 +581,7 @@ fun HomeScreen(
                     onImportLocalVideoToLibrary(uri) { imported ->
                         if (imported != null) {
                             Toast.makeText(context, "Opened in Videos: ${imported.displayName}", Toast.LENGTH_SHORT).show()
-                            coroutineScope.launch {
-                                pagerState.animateScrollToPage(videosTabIdx)
-                            }
+                            navigateToTab(MainTab.VIDEOS)
                         } else {
                             onRequestVideoPermission()
                             Toast.makeText(context, "Could not open selected video in place", Toast.LENGTH_SHORT).show()
@@ -549,34 +623,28 @@ fun HomeScreen(
                                 "Imported ${importedPacks.size} videos$audioNote — tap Get Subtitles to run batch.",
                                 Toast.LENGTH_SHORT,
                             ).show()
-                            coroutineScope.launch {
-                                pagerState.animateScrollToPage(videosTabIdx)
-                            }
+                            navigateToTab(MainTab.VIDEOS)
                         } else if (importedPacks.size == 1) {
                             Toast.makeText(
                                 context,
                                 "Opened in Videos: ${importedPacks.first().displayName}",
                                 Toast.LENGTH_SHORT,
                             ).show()
-                            coroutineScope.launch {
-                                pagerState.animateScrollToPage(videosTabIdx)
-                            }
+                            navigateToTab(MainTab.VIDEOS)
                         } else if (importedAudioCount > 0) {
                             Toast.makeText(
                                 context,
                                 "Added $importedAudioCount audio track(s) to Audio tab.",
                                 Toast.LENGTH_SHORT,
                             ).show()
-                            coroutineScope.launch {
-                                pagerState.animateScrollToPage(audioTabIdx)
-                            }
+                            navigateToTab(MainTab.AUDIO)
                         } else {
                             Toast.makeText(context, "Could not import selected media files", Toast.LENGTH_SHORT).show()
                         }
                     }
                 } else if (importedAudioCount > 0) {
                     Toast.makeText(context, "Added $importedAudioCount audio track(s) to Audio tab.", Toast.LENGTH_SHORT).show()
-                    pagerState.animateScrollToPage(audioTabIdx)
+                    navigateToTab(MainTab.AUDIO)
                 } else {
                     Toast.makeText(context, "Could not open selected files", Toast.LENGTH_SHORT).show()
                 }
@@ -592,6 +660,14 @@ fun HomeScreen(
         JobPhase.SAVING_PACK,
     )
     val isRunning = isSingleJobRunning || batchSubtitleState.isRunning
+    val effectiveColabBusy = isColabJobActive || batchSubtitleState.isRunning || jobState.phase in setOf(
+        JobPhase.BOOTING_GPU,
+        JobPhase.LOADING_MODEL,
+        JobPhase.TRANSLATING,
+    )
+    val effectiveLocalDownloadPackId = jobState.activePackId?.takeIf {
+        isLocalDownloadActive || jobState.phase in setOf(JobPhase.EXTRACTING_STREAM, JobPhase.SAVING_PACK)
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val sheetMaxHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
@@ -724,71 +800,94 @@ fun HomeScreen(
                     },
                 )
 
-                val targetIndicatorColor = when (pagerState.currentPage) {
-                    cancelledTabIdx -> SubcolabColors.DangerRed
-                    videosTabIdx -> SubcolabColors.AccentVideos
-                    podcastsTabIdx -> SubcolabColors.AccentPodcasts
-                    audioTabIdx -> SubcolabColors.AccentAudio
-                    else -> SubcolabColors.AccentGeneral
+                val activeTabEnum = visibleTabs.getOrNull(pagerState.currentPage) ?: selectedTab
+                val targetIndicatorColor = when (activeTabEnum) {
+                    MainTab.CANCELLED_ERROR -> SubcolabColors.DangerRed
+                    MainTab.FFMPEG -> if (ffmpegJobState.status == FfmpegJobStatus.FAILED) {
+                        SubcolabColors.DangerRed
+                    } else {
+                        SubcolabColors.AccentFfmpeg
+                    }
+                    MainTab.VIDEOS -> SubcolabColors.AccentVideos
+                    MainTab.PODCASTS -> SubcolabColors.AccentPodcasts
+                    MainTab.AUDIO -> SubcolabColors.AccentAudio
+                    MainTab.GENERAL -> SubcolabColors.AccentGeneral
                 }
                 val tabIndicatorColor by animateColorAsState(
                     targetValue = targetIndicatorColor,
                     animationSpec = tween(200),
                     label = "home_tab_indicator_color",
                 )
+                val useScrollableTabs = visibleTabs.size > 4
                 val tabsContent: @Composable () -> Unit = {
-                    if (hasCancelledTab) {
-                        HomeTopTabItem(
-                            selected = pagerState.currentPage == cancelledTabIdx,
-                            label = "Errors (${cancelledOrErrorPacks.size})",
-                            icon = Icons.Rounded.ErrorOutline,
-                            accentColor = SubcolabColors.DangerRed,
-                            compactVertical = false,
-                            onClick = { coroutineScope.launch { pagerState.animateScrollToPage(cancelledTabIdx) } },
-                        )
+                    visibleTabs.forEach { tab ->
+                        when (tab) {
+                            MainTab.CANCELLED_ERROR -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.CANCELLED_ERROR,
+                                label = "Errors (${cancelledOrErrorPacks.size})",
+                                icon = Icons.Rounded.ErrorOutline,
+                                accentColor = SubcolabColors.DangerRed,
+                                compactVertical = false,
+                                onClick = { navigateToTab(MainTab.CANCELLED_ERROR) },
+                            )
+                            MainTab.FFMPEG -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.FFMPEG,
+                                label = if (ffmpegJobState.status == FfmpegJobStatus.FAILED) "FFmpeg !" else "FFmpeg",
+                                icon = Icons.Rounded.ContentCut,
+                                accentColor = if (ffmpegJobState.status == FfmpegJobStatus.FAILED) {
+                                    SubcolabColors.DangerRed
+                                } else {
+                                    SubcolabColors.AccentFfmpeg
+                                },
+                                compactVertical = false,
+                                showSpinner = ffmpegJobState.isRunning,
+                                onClick = { navigateToTab(MainTab.FFMPEG) },
+                            )
+                            MainTab.GENERAL -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.GENERAL,
+                                label = "General",
+                                icon = Icons.Rounded.AutoAwesome,
+                                accentColor = SubcolabColors.AccentGeneral,
+                                compactVertical = !useScrollableTabs,
+                                onClick = { navigateToTab(MainTab.GENERAL) },
+                            )
+                            MainTab.VIDEOS -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.VIDEOS,
+                                label = if (videoPacks.isNotEmpty()) "Videos (${videoPacks.size})" else "Videos",
+                                icon = Icons.Rounded.VideoLibrary,
+                                accentColor = SubcolabColors.AccentVideos,
+                                compactVertical = !useScrollableTabs,
+                                onClick = { navigateToTab(MainTab.VIDEOS) },
+                            )
+                            MainTab.PODCASTS -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.PODCASTS,
+                                label = if (podcastTrackCount > 0) "Podcasts ($podcastTrackCount)" else "Podcasts",
+                                icon = Icons.Rounded.Podcasts,
+                                accentColor = SubcolabColors.AccentPodcasts,
+                                compactVertical = !useScrollableTabs,
+                                onClick = { navigateToTab(MainTab.PODCASTS) },
+                            )
+                            MainTab.AUDIO -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.AUDIO,
+                                label = if (musicTrackCount > 0) "Audio ($musicTrackCount)" else "Audio",
+                                icon = Icons.Rounded.MusicNote,
+                                accentColor = SubcolabColors.AccentAudio,
+                                compactVertical = !useScrollableTabs,
+                                onClick = { navigateToTab(MainTab.AUDIO) },
+                            )
+                        }
                     }
-                    HomeTopTabItem(
-                        selected = pagerState.currentPage == generalTabIdx,
-                        label = "General",
-                        icon = Icons.Rounded.AutoAwesome,
-                        accentColor = SubcolabColors.AccentGeneral,
-                        compactVertical = !hasCancelledTab,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(generalTabIdx) } },
-                    )
-                    HomeTopTabItem(
-                        selected = pagerState.currentPage == videosTabIdx,
-                        label = if (videoPacks.isNotEmpty()) "Videos (${videoPacks.size})" else "Videos",
-                        icon = Icons.Rounded.VideoLibrary,
-                        accentColor = SubcolabColors.AccentVideos,
-                        compactVertical = !hasCancelledTab,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(videosTabIdx) } },
-                    )
-                    HomeTopTabItem(
-                        selected = pagerState.currentPage == podcastsTabIdx,
-                        label = if (podcastTrackCount > 0) "Podcasts ($podcastTrackCount)" else "Podcasts",
-                        icon = Icons.Rounded.Podcasts,
-                        accentColor = SubcolabColors.AccentPodcasts,
-                        compactVertical = !hasCancelledTab,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(podcastsTabIdx) } },
-                    )
-                    HomeTopTabItem(
-                        selected = pagerState.currentPage == audioTabIdx,
-                        label = if (musicTrackCount > 0) "Audio ($musicTrackCount)" else "Audio",
-                        icon = Icons.Rounded.MusicNote,
-                        accentColor = SubcolabColors.AccentAudio,
-                        compactVertical = !hasCancelledTab,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(audioTabIdx) } },
-                    )
                 }
 
-                if (hasCancelledTab) {
+                val safeSelectedIdx = pagerState.currentPage.coerceIn(0, (visibleTabs.size - 1).coerceAtLeast(0))
+                if (useScrollableTabs) {
                     ScrollableTabRow(
-                        selectedTabIndex = pagerState.currentPage.coerceIn(0, pageCount - 1),
+                        selectedTabIndex = safeSelectedIdx,
                         edgePadding = 8.dp,
                         containerColor = SubcolabColors.Obsidian,
                         contentColor = tabIndicatorColor,
                         indicator = { tabPositions ->
-                            val idx = pagerState.currentPage.coerceIn(0, (tabPositions.size - 1).coerceAtLeast(0))
+                            val idx = safeSelectedIdx.coerceIn(0, (tabPositions.size - 1).coerceAtLeast(0))
                             if (idx < tabPositions.size) {
                                 TabRowDefaults.SecondaryIndicator(
                                     modifier = Modifier.tabIndicatorOffset(tabPositions[idx]),
@@ -804,11 +903,11 @@ fun HomeScreen(
                     )
                 } else {
                     TabRow(
-                        selectedTabIndex = pagerState.currentPage.coerceIn(0, pageCount - 1),
+                        selectedTabIndex = safeSelectedIdx,
                         containerColor = SubcolabColors.Obsidian,
                         contentColor = tabIndicatorColor,
                         indicator = { tabPositions ->
-                            val idx = pagerState.currentPage.coerceIn(0, (tabPositions.size - 1).coerceAtLeast(0))
+                            val idx = safeSelectedIdx.coerceIn(0, (tabPositions.size - 1).coerceAtLeast(0))
                             if (idx < tabPositions.size) {
                                 TabRowDefaults.SecondaryIndicator(
                                     modifier = Modifier.tabIndicatorOffset(tabPositions[idx]),
@@ -859,18 +958,26 @@ fun HomeScreen(
     ) { padding ->
         HorizontalPager(
             state = pagerState,
+            key = { page -> visibleTabs.getOrElse(page) { MainTab.GENERAL }.name },
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
         ) { page ->
-            when (page) {
-                cancelledTabIdx -> CanceledErrorTabContent(
+            when (visibleTabs.getOrNull(page)) {
+                MainTab.CANCELLED_ERROR -> CanceledErrorTabContent(
                     packs = cancelledOrErrorPacks,
                     onClearAll = onClearCancelledPacks,
                     onResumeFailedPack = onResumeFailedPack,
                 )
 
-                generalTabIdx -> GeneralTabContent(
+                MainTab.FFMPEG -> FfmpegActiveTabContent(
+                    jobState = ffmpegJobState,
+                    onCancelJob = onCancelFfmpegJob,
+                    onDismissError = onDismissFfmpegError,
+                    onOpenEditor = onOpenFfmpegEditorFromTab,
+                )
+
+                MainTab.GENERAL -> GeneralTabContent(
                     urlInput = urlInput,
                     selectedLang = selectedLang,
                     selectedLocalVideoUri = selectedLocalVideoUri,
@@ -906,6 +1013,7 @@ fun HomeScreen(
                     onStartLocalVideoJob = onStartLocalVideoJob,
                     onPrepareNewLink = onPrepareNewLink,
                     onCancelJob = onCancelJob,
+                    onSkipCurrentJob = onSkipCurrentJob,
                     onCancelAllJobs = onCancelAllJobs,
                     onStopT4Gpu = onStopT4Gpu,
                     onOpenPlayer = onOpenPlayer,
@@ -925,18 +1033,23 @@ fun HomeScreen(
                     onSwitchToQueuedOffer = onSwitchToQueuedOffer,
                     onCancelQueuedOffer = onCancelQueuedOffer,
                     onJumpToDownloads = {
-                        val targetPage = if (jobState.mode == WorkflowMode.DIRECT_AUDIO_ONLY) audioTabIdx else videosTabIdx
-                        coroutineScope.launch { pagerState.animateScrollToPage(targetPage) }
+                        navigateToTab(
+                            if (jobState.mode == WorkflowMode.DIRECT_AUDIO_ONLY) MainTab.AUDIO else MainTab.VIDEOS,
+                        )
                     },
+                    onOpenBatchList = { showBatchListSheet = true },
                 )
 
-                videosTabIdx -> VideosTabContent(
+                MainTab.VIDEOS -> VideosTabContent(
                     savedPacks = videoPacks,
+                    videoFolders = videoFolders,
                     activePackId = jobState.activePackId,
                     highlightedPackId = highlightedVideoPackId,
                     isVaultUnlocked = isVaultUnlocked,
                     isRunning = isRunning,
                     isSingleJobRunning = isSingleJobRunning,
+                    isColabBusy = effectiveColabBusy,
+                    activeLocalDownloadPackId = effectiveLocalDownloadPackId,
                     jobStatusText = jobState.translationProgressText ?: jobState.saveStatusText ?: jobState.statusMessage,
                     batchSubtitleState = batchSubtitleState,
                     isSelectMode = isBatchSelectMode,
@@ -965,9 +1078,9 @@ fun HomeScreen(
                         selectedBatchPackIds = emptySet()
                     },
                     onOpenBatchSubtitleOptions = {
-                        val orderedSelectedIds = videoPacks
-                            .map { it.effectiveId }
-                            .filter { it in selectedBatchPackIds }
+                        val orderedSelectedIds = selectedBatchPackIds.filter { id ->
+                            videoPacks.any { it.effectiveId == id }
+                        }
                         if (orderedSelectedIds.isNotEmpty()) {
                             batchOptionsDialogPackIds = orderedSelectedIds
                         }
@@ -1040,10 +1153,27 @@ fun HomeScreen(
                     },
                     onDeletePack = { pack -> deleteDialogPack = pack },
                     onCancelJob = onCancelJob,
+                    podcastKeys = libraryPrefs.podcastKeys,
+                    onTogglePodcastPack = onToggleVideoPackPodcast,
+                    onOpenInFfmpegEditor = onOpenVideoInFfmpegEditor,
+                    onOpenMultipleInFfmpegEditor = { selected ->
+                        isBatchSelectMode = false
+                        selectedBatchPackIds = emptySet()
+                        onOpenMultipleVideosInFfmpegEditor(selected)
+                    },
+                    onCreateVideoFolder = onCreateVideoFolder,
+                    onRenameVideoFolder = onRenameVideoFolder,
+                    onMoveVideoFolder = onMoveVideoFolder,
+                    onDeleteVideoFolder = onDeleteVideoFolder,
+                    onAddItemsToVideoFolder = onAddItemsToVideoFolder,
+                    onRemoveItemFromVideoFolder = onRemoveItemFromVideoFolder,
+                    onSetItemVideoFolders = onSetItemVideoFolders,
                 )
 
-                podcastsTabIdx -> PodcastsTabContent(
+                MainTab.PODCASTS -> PodcastsTabContent(
                     audioTracks = audioTracks,
+                    videoPodcastTracks = videoPodcastTracks,
+                    podcastFolders = podcastFolders,
                     podcastResumeStates = podcastResumeStates,
                     podcastPositionsMs = podcastPositionsMs,
                     podcastPlaybackSpeed = libraryPrefs.podcastPlaybackSpeed,
@@ -1080,12 +1210,22 @@ fun HomeScreen(
                         }
                     },
                     onBrowseAudioTab = {
-                        coroutineScope.launch { pagerState.animateScrollToPage(audioTabIdx) }
+                        navigateToTab(MainTab.AUDIO)
                     },
                     onRescanAudio = onRescanAudioLibrary,
+                    onPlayVideoPodcast = onPlayVideoPodcast,
+                    onOpenInFfmpegEditor = onOpenAudioInFfmpegEditor,
+                    onOpenMultipleInFfmpegEditor = onOpenMultipleAudiosInFfmpegEditor,
+                    onCreatePodcastFolder = onCreatePodcastFolder,
+                    onRenamePodcastFolder = onRenamePodcastFolder,
+                    onMovePodcastFolder = onMovePodcastFolder,
+                    onDeletePodcastFolder = onDeletePodcastFolder,
+                    onAddItemsToPodcastFolder = onAddItemsToPodcastFolder,
+                    onRemoveItemFromPodcastFolder = onRemoveItemFromPodcastFolder,
+                    onSetItemPodcastFolders = onSetItemPodcastFolders,
                 )
 
-                else -> AudioPlayerTabContent(
+                MainTab.AUDIO, null -> AudioPlayerTabContent(
                     audioTracks = audioTracks,
                     recentTracks = recentAudioTracks,
                     playlists = jobState.playlists,
@@ -1131,6 +1271,8 @@ fun HomeScreen(
                     },
                     onOpenSettingsForFolders = onOpenSettings,
                     onRescanAudio = onRescanAudioLibrary,
+                    onOpenInFfmpegEditor = onOpenAudioInFfmpegEditor,
+                    onOpenMultipleInFfmpegEditor = onOpenMultipleAudiosInFfmpegEditor,
                 )
             }
         }
@@ -1209,6 +1351,40 @@ fun HomeScreen(
                 onRedownloadPackVideo(targetPack.effectiveId, resHeight)
                 videoResolutionDialogPack = null
             },
+        )
+    }
+
+    if (showBatchListSheet) {
+        val existingTitlesLower = remember(audioTracks, jobState.savedPacks) {
+            buildSet {
+                audioTracks.forEach { tr ->
+                    val n = tr.title.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+                    if (n.length >= 6) add(n)
+                }
+                jobState.savedPacks.forEach { pk ->
+                    val n = pk.displayName.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+                    if (n.length >= 6) add(n)
+                }
+            }
+        }
+        val existingUrlsLower = remember(audioTracks, jobState.savedPacks) {
+            buildSet {
+                audioTracks.mapNotNull { it.sourceUrl?.trim()?.lowercase() }.filter { it.isNotBlank() }.forEach { add(it) }
+                jobState.savedPacks.map { it.sourceUrl.trim().lowercase() }.filter { it.startsWith("http") }.forEach { add(it) }
+            }
+        }
+        BatchListSheetDialog(
+            existingTitlesLower = existingTitlesLower,
+            existingUrlsLower = existingUrlsLower,
+            defaultVideoMaxHeight = settings.defaultVideoMaxHeight,
+            onEnqueueDownloadUrl = onEnqueueBatchUrl,
+            onPlayDownloadedItem = { _, mode ->
+                showBatchListSheet = false
+                navigateToTab(
+                    if (mode == com.subcolab.android.media.BatchOutputMode.AUDIO) MainTab.AUDIO else MainTab.VIDEOS,
+                )
+            },
+            onDismiss = { showBatchListSheet = false },
         )
     }
 
@@ -1723,6 +1899,7 @@ private fun GeneralTabContent(
     onStartLocalVideoJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onPrepareNewLink: () -> Unit,
     onCancelJob: () -> Unit,
+    onSkipCurrentJob: () -> Unit,
     onCancelAllJobs: () -> Unit,
     onStopT4Gpu: () -> Unit,
     onOpenPlayer: () -> Unit,
@@ -1738,6 +1915,7 @@ private fun GeneralTabContent(
     onSwitchToQueuedOffer: (queueId: String) -> Unit,
     onCancelQueuedOffer: (queueId: String) -> Unit,
     onJumpToDownloads: () -> Unit,
+    onOpenBatchList: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var overlayBannerDismissed by remember { mutableStateOf(false) }
@@ -2356,7 +2534,7 @@ private fun GeneralTabContent(
                                     border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
                                 ) {
                                     Text(
-                                        text = "Cancel Job",
+                                        text = "Cancel",
                                         color = SubcolabColors.TextPrimary,
                                         maxLines = 1,
                                         softWrap = false,
@@ -2365,6 +2543,22 @@ private fun GeneralTabContent(
                                 }
                                 if (jobState.queuedJobs.isNotEmpty()) {
                                     OutlinedButton(
+                                        onClick = onSkipCurrentJob,
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.7f)),
+                                    ) {
+                                        Text(
+                                            text = "Skip",
+                                            color = SubcolabColors.SubtitleYellow,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    OutlinedButton(
                                         onClick = onCancelAllJobs,
                                         modifier = Modifier.weight(1f),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
@@ -2372,7 +2566,7 @@ private fun GeneralTabContent(
                                         border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.7f)),
                                     ) {
                                         Text(
-                                            text = "Cancel All",
+                                            text = "All",
                                             color = SubcolabColors.DangerRed,
                                             fontWeight = FontWeight.Bold,
                                             maxLines = 1,
@@ -2581,25 +2775,36 @@ private fun GeneralTabContent(
                             if (urlInput.isNotEmpty()) {
                                 IconButton(
                                     onClick = { onUrlChange("") },
-                                    modifier = Modifier.size(34.dp),
+                                    modifier = Modifier.size(32.dp),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Close,
                                         contentDescription = "Clear URL",
                                         tint = SubcolabColors.TextSecondary,
-                                        modifier = Modifier.size(18.dp),
+                                        modifier = Modifier.size(17.dp),
                                     )
                                 }
                             }
                             IconButton(
                                 onClick = onPasteClipboard,
-                                modifier = Modifier.size(36.dp),
+                                modifier = Modifier.size(34.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.ContentPaste,
                                     contentDescription = "Paste URL",
                                     tint = SubcolabColors.GpuCyan,
-                                    modifier = Modifier.size(19.dp),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = onOpenBatchList,
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                                    contentDescription = "Batch download list",
+                                    tint = SubcolabColors.SubtitleYellow,
+                                    modifier = Modifier.size(20.dp),
                                 )
                             }
                         }
@@ -3695,11 +3900,14 @@ private fun CanceledErrorTabContent(
 @Composable
 private fun VideosTabContent(
     savedPacks: List<SavedPack>,
+    videoFolders: List<PodcastFolder> = emptyList(),
     activePackId: String?,
     highlightedPackId: String? = null,
     isVaultUnlocked: Boolean = false,
     isRunning: Boolean,
     isSingleJobRunning: Boolean = isRunning,
+    isColabBusy: Boolean = isRunning,
+    activeLocalDownloadPackId: String? = null,
     jobStatusText: String,
     batchSubtitleState: BatchSubtitleState = BatchSubtitleState(),
     isSelectMode: Boolean = false,
@@ -3727,8 +3935,53 @@ private fun VideosTabContent(
     onLockVault: () -> Unit,
     onDeletePack: (SavedPack) -> Unit,
     onCancelJob: () -> Unit,
+    podcastKeys: Set<String> = emptySet(),
+    onTogglePodcastPack: (SavedPack, Boolean) -> Unit = { _, _ -> },
+    onOpenInFfmpegEditor: (SavedPack) -> Unit = {},
+    onOpenMultipleInFfmpegEditor: (List<SavedPack>) -> Unit = {},
+    onCreateVideoFolder: (name: String, initialPackIds: List<String>, parentFolderId: String?) -> PodcastFolder? = { _, _, _ -> null },
+    onRenameVideoFolder: (folderId: String, newName: String) -> Boolean = { _, _ -> false },
+    onMoveVideoFolder: (folderId: String, targetParentId: String?) -> Boolean = { _, _ -> false },
+    onDeleteVideoFolder: (folderId: String) -> Unit = {},
+    onAddItemsToVideoFolder: (folderId: String, packIds: List<String>) -> Unit = { _, _ -> },
+    onRemoveItemFromVideoFolder: (folderId: String, packId: String) -> Unit = { _, _ -> },
+    onSetItemVideoFolders: (packId: String, folderIds: Set<String>) -> Unit = { _, _ -> },
 ) {
-    if (savedPacks.isEmpty()) {
+    val context = LocalContext.current
+    var activeFolderId by remember { mutableStateOf<String?>(null) }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var renameFolderTarget by remember { mutableStateOf<PodcastFolder?>(null) }
+    var moveFolderTarget by remember { mutableStateOf<PodcastFolder?>(null) }
+    var deleteFolderTarget by remember { mutableStateOf<PodcastFolder?>(null) }
+    var assignFoldersTargetPack by remember { mutableStateOf<SavedPack?>(null) }
+
+    val activeFolder = remember(videoFolders, activeFolderId) {
+        activeFolderId?.let { id -> videoFolders.firstOrNull { it.id == id } }
+    }
+    LaunchedEffect(activeFolderId, videoFolders) {
+        if (activeFolderId != null && activeFolder == null) {
+            activeFolderId = null
+        }
+    }
+    BackHandler(enabled = activeFolder != null && !isSelectMode) {
+        activeFolderId = activeFolder?.parentFolderId
+    }
+
+    val packsById = remember(savedPacks) { savedPacks.associateBy { it.effectiveId } }
+    val allFolderedIds = remember(videoFolders) { MediaFolderTree.allReferencedItemKeys(videoFolders) }
+    val childFolders = remember(videoFolders, activeFolder?.id) {
+        MediaFolderTree.childrenOf(videoFolders, activeFolder?.id)
+    }
+    val displayedPacks = remember(savedPacks, activeFolder, allFolderedIds) {
+        if (activeFolder != null) {
+            val idSet = activeFolder.itemKeys.toSet()
+            savedPacks.filter { it.effectiveId in idSet }
+        } else {
+            savedPacks.filter { it.effectiveId !in allFolderedIds }
+        }
+    }
+
+    if (savedPacks.isEmpty() && videoFolders.isEmpty()) {
         Column(modifier = Modifier.fillMaxSize()) {
             if (batchSubtitleState.hasVisibleBanner) {
                 Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
@@ -3839,6 +4092,7 @@ private fun VideosTabContent(
                         text = when {
                             isSelectMode -> "${selectedPackIds.size} of ${savedPacks.size} selected"
                             isVaultUnlocked -> "Saved Videos + Hidden Vault (Unlocked)"
+                            activeFolder != null -> "${activeFolder.name} (${displayedPacks.size})"
                             else -> "Saved Videos (Downloads/SUBCOLAB)"
                         },
                         fontSize = 12.sp,
@@ -3848,6 +4102,8 @@ private fun VideosTabContent(
                             isVaultUnlocked -> SubcolabColors.SubtitleYellow
                             else -> SubcolabColors.TextSecondary
                         },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     Row(
@@ -3885,6 +4141,27 @@ private fun VideosTabContent(
                                 )
                             }
                         } else {
+                            OutlinedButton(
+                                onClick = { showNewFolderDialog = true },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.height(30.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CreateNewFolder,
+                                    contentDescription = null,
+                                    tint = SubcolabColors.GpuCyan,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = if (activeFolder == null) "New Folder" else "Folder",
+                                    color = SubcolabColors.TextPrimary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                             OutlinedButton(
                                 onClick = { onEnterSelectMode(null) },
                                 shape = RoundedCornerShape(10.dp),
@@ -3934,8 +4211,197 @@ private fun VideosTabContent(
                 }
             }
 
-            items(savedPacks, key = { it.effectiveId }) { pack ->
+            if (activeFolder != null) {
+                item(key = "vfolder_breadcrumb_${activeFolder.id}") {
+                    val pathLabel = remember(videoFolders, activeFolder.id) {
+                        MediaFolderTree.breadcrumbLabel(videoFolders, activeFolder.id)
+                    }
+                    Surface(
+                        color = SubcolabColors.SurfaceElevated.copy(alpha = 0.75f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            IconButton(
+                                onClick = { activeFolderId = activeFolder.parentFolderId },
+                                modifier = Modifier.size(28.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Back",
+                                    tint = SubcolabColors.GpuCyan,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = SubcolabColors.GpuCyan,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = pathLabel,
+                                color = SubcolabColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (childFolders.isNotEmpty()) {
+                items(childFolders, key = { "vfolder_${it.id}" }) { folder ->
+                    var folderMenuExpanded by remember(folder.id) { mutableStateOf(false) }
+                    val subCount = remember(videoFolders, folder.id) {
+                        MediaFolderTree.childrenOf(videoFolders, folder.id).size
+                    }
+                    val totalItems = remember(videoFolders, folder.id) {
+                        MediaFolderTree.totalItemCountIncludingDescendants(videoFolders, folder.id)
+                    }
+                    val coverPack = remember(folder.itemKeys, packsById) {
+                        folder.itemKeys.firstNotNullOfOrNull { packsById[it] }
+                    }
+                    val coverBitmap = rememberCachedImageBitmap(coverPack?.thumbnailPath, maxSizePx = 160)
+
+                    Surface(
+                        onClick = { if (!isSelectMode) activeFolderId = folder.id },
+                        color = SubcolabColors.SurfaceDark,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(SubcolabColors.GpuCyanDark.copy(alpha = 0.55f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (coverBitmap != null) {
+                                    Image(
+                                        bitmap = coverBitmap,
+                                        contentDescription = folder.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Folder,
+                                        contentDescription = null,
+                                        tint = SubcolabColors.GpuCyan,
+                                        modifier = Modifier.size(26.dp),
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = folder.name,
+                                    color = SubcolabColors.TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val subtitleParts = buildList {
+                                    add("$totalItems video${if (totalItems == 1) "" else "s"}")
+                                    if (subCount > 0) add("$subCount subfolder${if (subCount == 1) "" else "s"}")
+                                }
+                                Text(
+                                    text = subtitleParts.joinToString(" • "),
+                                    color = SubcolabColors.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Box {
+                                IconButton(
+                                    onClick = { folderMenuExpanded = true },
+                                    modifier = Modifier.size(30.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.MoreVert,
+                                        contentDescription = "Folder options",
+                                        tint = SubcolabColors.TextSecondary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = folderMenuExpanded,
+                                    onDismissRequest = { folderMenuExpanded = false },
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Play First Video") },
+                                        leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null) },
+                                        enabled = coverPack != null,
+                                        onClick = {
+                                            folderMenuExpanded = false
+                                            coverPack?.let { onPlayPack(it) }
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Rename") },
+                                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                                        onClick = {
+                                            folderMenuExpanded = false
+                                            renameFolderTarget = folder
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Move to Folder") },
+                                        leadingIcon = { Icon(Icons.Default.DriveFileMove, contentDescription = null) },
+                                        onClick = {
+                                            folderMenuExpanded = false
+                                            moveFolderTarget = folder
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Delete Folder", color = SubcolabColors.DangerRed) },
+                                        leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed) },
+                                        onClick = {
+                                            folderMenuExpanded = false
+                                            deleteFolderTarget = folder
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (activeFolder != null && displayedPacks.isEmpty() && childFolders.isEmpty()) {
+                item(key = "vfolder_empty_${activeFolder.id}") {
+                    Text(
+                        text = "This folder is empty. Use a video's 3-dot menu → Move to Folder, or tap + Folder.",
+                        color = SubcolabColors.TextSecondary,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(vertical = 20.dp, horizontal = 8.dp),
+                    )
+                }
+            }
+
+            items(displayedPacks, key = { it.effectiveId }) { pack ->
                 val isSelected = pack.effectiveId in selectedPackIds
+                val isTargetMidLocalDownload = activeLocalDownloadPackId == pack.effectiveId
                 val isBatchActiveOnThisPack = batchSubtitleState.isRunning &&
                     (batchSubtitleState.currentGpuPackId == pack.effectiveId || batchSubtitleState.currentPrepPackId == pack.effectiveId)
                 val isThisPackRunning = (isSingleJobRunning && activePackId == pack.effectiveId) || isBatchActiveOnThisPack
@@ -4163,7 +4629,7 @@ private fun VideosTabContent(
                                                 Text(if (hasSubs) "Re-generate / Improve Subtitles" else "Generate / Translate Subtitles")
                                             },
                                             leadingIcon = { Icon(Icons.Default.ClosedCaption, contentDescription = null) },
-                                            enabled = !isRunning,
+                                            enabled = !isColabBusy && !isTargetMidLocalDownload,
                                             onClick = {
                                                 menuExpanded = false
                                                 onClickSubtitles(pack)
@@ -4177,6 +4643,43 @@ private fun VideosTabContent(
                                                 onClick = {
                                                     menuExpanded = false
                                                     onExtractAudioPack(pack)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Move to Folder") },
+                                                leadingIcon = { Icon(Icons.Default.DriveFileMove, contentDescription = null) },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    assignFoldersTargetPack = pack
+                                                },
+                                            )
+                                            if (activeFolder != null) {
+                                                DropdownMenuItem(
+                                                    text = { Text("Remove from Folder") },
+                                                    leadingIcon = { Icon(Icons.Default.Close, contentDescription = null) },
+                                                    onClick = {
+                                                        menuExpanded = false
+                                                        onRemoveItemFromVideoFolder(activeFolder.id, pack.effectiveId)
+                                                    },
+                                                )
+                                            }
+                                            val isVideoPodcast = AppPrivateStateStore.videoPodcastKeyForPack(pack.effectiveId) in podcastKeys
+                                            DropdownMenuItem(
+                                                text = { Text(if (isVideoPodcast) "Move to Videos" else "Move to Podcasts") },
+                                                leadingIcon = { Icon(Icons.Rounded.Podcasts, contentDescription = null) },
+                                                enabled = hasVideo,
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    onTogglePodcastPack(pack, !isVideoPodcast)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Open in FFmpeg Editor") },
+                                                leadingIcon = { Icon(Icons.Default.ContentCut, contentDescription = null) },
+                                                enabled = !isThisPackRunning && hasVideo,
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    onOpenInFfmpegEditor(pack)
                                                 },
                                             )
                                         }
@@ -4243,6 +4746,12 @@ private fun VideosTabContent(
                                 if (pack.origCueCount > 0) {
                                     add("${pack.origCueCount} ${(pack.detectedLang ?: "ORIG").uppercase()}")
                                 }
+                                MediaDateFormatter.formatDurationMs(pack.durationMs)?.let { add(it) }
+                                MediaDateFormatter.formatUploadOrAddedLabel(
+                                    uploadDate = pack.uploadDate,
+                                    fallbackYear = pack.uploadYear,
+                                    addedAtMs = pack.createdAtMs,
+                                )?.let { add(it) }
                             }.joinToString(" • ")
                             Text(
                                 text = langSummary,
@@ -4252,7 +4761,8 @@ private fun VideosTabContent(
                                     pack.isCancelled && !hasVideo && !hasAudio && !hasSubs -> SubcolabColors.DangerRed.copy(alpha = 0.85f)
                                     else -> SubcolabColors.TextSecondary
                                 },
-                                maxLines = 1,
+                                maxLines = 2,
+                                lineHeight = 14.5.sp,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
@@ -4347,10 +4857,10 @@ private fun VideosTabContent(
                             }
                         }
 
-                        // Subtitles Button
+                        // Subtitles Button — decoupled from background local/batch downloads
                         Surface(
                             onClick = { onClickSubtitles(pack) },
-                            enabled = !isSelectMode && !isRunning,
+                            enabled = !isSelectMode && !isColabBusy && !isTargetMidLocalDownload,
                             shape = RoundedCornerShape(12.dp),
                             color = if (hasSubs) {
                                 SubcolabColors.SubtitleYellowDark.copy(alpha = 0.85f)
@@ -4458,52 +4968,287 @@ private fun VideosTabContent(
                 border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.45f)),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "${selectedPackIds.size} video${if (selectedPackIds.size == 1) "" else "s"} selected",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = SubcolabColors.TextPrimary,
-                        )
-                        Text(
-                            text = "Pipelined batch subtitles • Vault items stay confined",
-                            fontSize = 11.sp,
-                            color = SubcolabColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Button(
-                        onClick = onOpenBatchSubtitleOptions,
-                        enabled = !isRunning,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SubcolabColors.SubtitleYellow,
-                            contentColor = SubcolabColors.Obsidian,
-                        ),
+                    Text(
+                        text = "${selectedPackIds.size} video${if (selectedPackIds.size == 1) "" else "s"} selected",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = SubcolabColors.TextPrimary,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.ClosedCaption,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Get Subtitles (${selectedPackIds.size})",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                        )
+                        OutlinedButton(
+                            onClick = {
+                                val orderedPacks = selectedPackIds.mapNotNull { id -> packsById[id] }
+                                    .filter { it.hasVideo }
+                                if (orderedPacks.isEmpty()) {
+                                    Toast.makeText(context, "Select videos with a video file for FFmpeg Editor.", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    onOpenMultipleInFfmpegEditor(orderedPacks)
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.7f)),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ContentCut,
+                                contentDescription = null,
+                                tint = SubcolabColors.GpuCyan,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Edit in FFmpeg",
+                                color = SubcolabColors.GpuCyan,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Button(
+                            onClick = onOpenBatchSubtitleOptions,
+                            enabled = !isColabBusy,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SubcolabColors.SubtitleYellow,
+                                contentColor = SubcolabColors.Obsidian,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ClosedCaption,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Get Subtitles (${selectedPackIds.size})",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (showNewFolderDialog) {
+        var name by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showNewFolderDialog = false },
+            containerColor = SubcolabColors.SurfaceDark,
+            title = { Text(if (activeFolder == null) "New Video Folder" else "New Subfolder", fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Folder name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewFolderDialog = false }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(
+                    enabled = name.trim().isNotBlank(),
+                    onClick = {
+                        onCreateVideoFolder(name.trim(), emptyList(), activeFolder?.id)
+                        showNewFolderDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SubcolabColors.GpuCyan, contentColor = SubcolabColors.Obsidian),
+                ) {
+                    Text("Create")
+                }
+            },
+        )
+    }
+
+    renameFolderTarget?.let { target ->
+        var newName by remember(target.id) { mutableStateOf(target.name) }
+        AlertDialog(
+            onDismissRequest = { renameFolderTarget = null },
+            containerColor = SubcolabColors.SurfaceDark,
+            title = { Text("Rename Folder", fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("Folder name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { renameFolderTarget = null }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(
+                    enabled = newName.trim().isNotBlank(),
+                    onClick = {
+                        onRenameVideoFolder(target.id, newName.trim())
+                        renameFolderTarget = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SubcolabColors.GpuCyan, contentColor = SubcolabColors.Obsidian),
+                ) {
+                    Text("Rename")
+                }
+            },
+        )
+    }
+
+    moveFolderTarget?.let { folder ->
+        MoveFolderToParentDialog(
+            folderToMove = folder,
+            allFolders = videoFolders,
+            accentColor = SubcolabColors.GpuCyan,
+            onDismiss = { moveFolderTarget = null },
+            onMoveToParent = { newParentId ->
+                val ok = onMoveVideoFolder(folder.id, newParentId)
+                moveFolderTarget = null
+                if (!ok) {
+                    Toast.makeText(context, "Cannot move a folder inside itself.", Toast.LENGTH_SHORT).show()
+                }
+            },
+        )
+    }
+
+    deleteFolderTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteFolderTarget = null },
+            containerColor = SubcolabColors.SurfaceDark,
+            title = { Text("Delete \"${target.name}\"?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "Only the folder grouping is removed. Child folders and videos move up one level and no files on disk are deleted.",
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 12.5.sp,
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteFolderTarget = null }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (activeFolderId == target.id) activeFolderId = target.parentFolderId
+                        onDeleteVideoFolder(target.id)
+                        deleteFolderTarget = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SubcolabColors.DangerRed, contentColor = Color.White),
+                ) {
+                    Text("Delete")
+                }
+            },
+        )
+    }
+
+    assignFoldersTargetPack?.let { pack ->
+        val initialFolderIds = remember(pack.effectiveId, videoFolders) {
+            videoFolders.filter { pack.effectiveId in it.itemKeys }.mapTo(LinkedHashSet()) { it.id }
+        }
+        var selectedIds by remember(pack.effectiveId) { mutableStateOf(initialFolderIds.toSet()) }
+        var inlineFolderName by remember(pack.effectiveId) { mutableStateOf("") }
+        val sortedFolders = remember(videoFolders) {
+            videoFolders.sortedBy { MediaFolderTree.breadcrumbLabel(videoFolders, it.id).lowercase() }
+        }
+        AlertDialog(
+            onDismissRequest = { assignFoldersTargetPack = null },
+            containerColor = SubcolabColors.SurfaceDark,
+            title = { Text("Move to Folder", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = inlineFolderName,
+                            onValueChange = { inlineFolderName = it },
+                            placeholder = { Text("New folder name", fontSize = 11.5.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            enabled = inlineFolderName.trim().isNotBlank(),
+                            onClick = {
+                                val created = onCreateVideoFolder(inlineFolderName.trim(), listOf(pack.effectiveId), activeFolder?.id)
+                                if (created != null) {
+                                    selectedIds = selectedIds + created.id
+                                    inlineFolderName = ""
+                                }
+                            },
+                        ) {
+                            Text("Add", color = SubcolabColors.GpuCyan, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (sortedFolders.isEmpty()) {
+                        Text("Create a folder above to organize this video.", color = SubcolabColors.TextSecondary, fontSize = 12.sp)
+                    } else {
+                        LazyColumn(modifier = Modifier.heightIn(max = 260.dp)) {
+                            items(sortedFolders, key = { it.id }) { f ->
+                                val checked = f.id in selectedIds
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            selectedIds = if (checked) selectedIds - f.id else selectedIds + f.id
+                                        }
+                                        .padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Checkbox(
+                                        checked = checked,
+                                        onCheckedChange = {
+                                            selectedIds = if (it) selectedIds + f.id else selectedIds - f.id
+                                        },
+                                        colors = CheckboxDefaults.colors(checkedColor = SubcolabColors.GpuCyan),
+                                    )
+                                    Text(
+                                        text = MediaFolderTree.breadcrumbLabel(videoFolders, f.id),
+                                        color = SubcolabColors.TextPrimary,
+                                        fontSize = 12.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { assignFoldersTargetPack = null }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSetItemVideoFolders(pack.effectiveId, selectedIds)
+                        assignFoldersTargetPack = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SubcolabColors.GpuCyan, contentColor = SubcolabColors.Obsidian),
+                ) {
+                    Text("Save")
+                }
+            },
+        )
     }
 }
 
@@ -5480,12 +6225,263 @@ private fun HomePreFilterToggleRow(
 }
 
 @Composable
+private fun FfmpegActiveTabContent(
+    jobState: FfmpegJobState,
+    onCancelJob: () -> Unit,
+    onDismissError: () -> Unit,
+    onOpenEditor: () -> Unit,
+) {
+    val isFailed = jobState.status == FfmpegJobStatus.FAILED
+    val accentColor = if (isFailed) SubcolabColors.DangerRed else SubcolabColors.AccentFfmpeg
+    val displayPercent = if (isFailed) 0 else (jobState.progress.coerceIn(0f, 0.99f) * 100f).toInt()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SubcolabColors.SurfaceDark),
+            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = if (isFailed) Icons.Rounded.ErrorOutline else Icons.Rounded.ContentCut,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Surface(
+                            color = accentColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.4f)),
+                        ) {
+                            Text(
+                                text = jobState.mode.badgeLabel,
+                                color = accentColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (isFailed) "Failed" else "$displayPercent%",
+                        color = accentColor,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+
+                if (jobState.isRunning) {
+                    LinearProgressIndicator(
+                        progress = { jobState.progress.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = accentColor,
+                        trackColor = SubcolabColors.Obsidian,
+                    )
+                }
+
+                val statusLabel = jobState.statusText.ifBlank {
+                    if (isFailed) "FFmpeg job failed" else "Processing media..."
+                }
+                Text(
+                    text = statusLabel,
+                    color = SubcolabColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+
+                if (!jobState.thermalWarning.isNullOrBlank()) {
+                    Surface(
+                        color = SubcolabColors.SubtitleYellow.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.45f)),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WarningAmber,
+                                contentDescription = null,
+                                tint = SubcolabColors.SubtitleYellow,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = jobState.thermalWarning,
+                                color = SubcolabColors.SubtitleYellow,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
+                }
+
+                if (isFailed) {
+                    jobState.errorMessage?.takeIf { it.isNotBlank() }?.let { errMsg ->
+                        val reasonSuffix = jobState.cancelReason
+                            ?.takeIf { !it.isUserInitiated && !errMsg.contains(it.logLabel) }
+                            ?.let { "\nReason: ${it.logLabel}" }
+                            .orEmpty()
+                        Surface(
+                            color = SubcolabColors.DangerRed.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.4f)),
+                        ) {
+                            Text(
+                                text = errMsg + reasonSuffix,
+                                color = SubcolabColors.DangerRed,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
+
+                if (jobState.outputNames.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            text = if (jobState.outputNames.size == 1) "Output" else "Outputs (${jobState.outputNames.size})",
+                            color = SubcolabColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        jobState.outputNames.take(8).forEach { name ->
+                            Text(
+                                text = name,
+                                color = SubcolabColors.TextPrimary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                if (jobState.clipLabels.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            text = if (jobState.clipLabels.size == 1) "Segment / Clip" else "Clips / Segments (${jobState.clipLabels.size})",
+                            color = SubcolabColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        jobState.clipLabels.take(10).forEachIndexed { idx, label ->
+                            Text(
+                                text = "${idx + 1}. $label",
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (jobState.clipLabels.size > 10) {
+                            Text(
+                                text = "+${jobState.clipLabels.size - 10} more",
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (jobState.isRunning) {
+                        OutlinedButton(
+                            onClick = onCancelJob,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.65f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                color = SubcolabColors.DangerRed,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                    if (isFailed) {
+                        OutlinedButton(
+                            onClick = onDismissError,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                        ) {
+                            Text(
+                                text = "Dismiss",
+                                color = SubcolabColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = onOpenEditor,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SubcolabColors.AccentFfmpeg,
+                            contentColor = SubcolabColors.Obsidian,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                    ) {
+                        Text(
+                            text = "Open Editor",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun HomeTopTabItem(
     selected: Boolean,
     label: String,
     icon: ImageVector,
     accentColor: Color,
     compactVertical: Boolean,
+    showSpinner: Boolean = false,
     onClick: () -> Unit,
 ) {
     val contentColor by animateColorAsState(
@@ -5551,17 +6547,25 @@ private fun HomeTopTabItem(
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = label,
-                        tint = contentColor,
-                        modifier = Modifier.size(17.dp),
-                    )
+                    if (showSpinner) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.8.dp,
+                            color = contentColor,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = label,
+                            tint = contentColor,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                     Text(
                         text = label,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         color = contentColor,
                         maxLines = 1,

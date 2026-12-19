@@ -627,14 +627,46 @@ class GeminiClient(
         return Result.success(mapped)
     }
 
+    /**
+     * Reusable single-request compact JSON text helper (temperature = 0.0 by default)
+     * sharing the exact same GeminiModelRegistry model rotation, cooldowns, and HTTP 429 handling.
+     */
+    suspend fun runCompactJsonPrompt(
+        apiKey: String,
+        qualityMode: SubtitleQualityMode = SubtitleQualityMode.FAST,
+        promptText: String,
+        responseSchema: JsonObject? = null,
+        temperature: Double = 0.0,
+        onStatus: (String) -> Unit = {},
+    ): Result<String> {
+        currentCoroutineContext().ensureActive()
+        registry.ensureFreshIfWeeklyDue(apiKey)
+        currentCoroutineContext().ensureActive()
+        return executeCascade(
+            apiKey = apiKey,
+            qualityMode = qualityMode,
+            promptText = promptText,
+            audioBase64 = null,
+            audioMimeType = null,
+            responseSchema = responseSchema,
+            temperature = temperature,
+            onStatus = onStatus,
+        ) { modelText ->
+            val cleaned = stripJsonFence(modelText)
+            if (cleaned.isBlank()) throw IllegalStateException("Empty JSON response from Gemini")
+            cleaned
+        }
+    }
+
     private suspend fun <T> executeCascade(
         apiKey: String,
         qualityMode: SubtitleQualityMode,
         promptText: String,
         audioBase64: String?,
         audioMimeType: String?,
-        responseSchema: JsonObject,
+        responseSchema: JsonObject?,
         onStatus: (String) -> Unit,
+        temperature: Double = 0.2,
         parser: (String) -> T,
     ): Result<T> = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
@@ -656,6 +688,7 @@ class GeminiClient(
                 audioBase64 = audioBase64,
                 audioMimeType = audioMimeType,
                 responseSchema = responseSchema,
+                temperature = temperature,
             )
             currentCoroutineContext().ensureActive()
             if (attempt.isSuccess) {
@@ -711,7 +744,8 @@ class GeminiClient(
         promptText: String,
         audioBase64: String?,
         audioMimeType: String?,
-        responseSchema: JsonObject,
+        responseSchema: JsonObject?,
+        temperature: Double = 0.2,
     ): Result<String> {
         currentCoroutineContext().ensureActive()
         val useThinking = model.majorVersion >= 4
@@ -724,6 +758,7 @@ class GeminiClient(
             audioBase64 = audioBase64,
             audioMimeType = audioMimeType,
             responseSchema = responseSchema,
+            temperature = temperature,
         )
         if (first.isFailure && useThinking) {
             val err = first.exceptionOrNull()
@@ -745,6 +780,7 @@ class GeminiClient(
                     audioBase64 = audioBase64,
                     audioMimeType = audioMimeType,
                     responseSchema = responseSchema,
+                    temperature = temperature,
                 )
             }
         }
@@ -759,7 +795,8 @@ class GeminiClient(
         promptText: String,
         audioBase64: String?,
         audioMimeType: String?,
-        responseSchema: JsonObject,
+        responseSchema: JsonObject?,
+        temperature: Double = 0.2,
     ): Result<String> {
         return try {
             currentCoroutineContext().ensureActive()
@@ -789,9 +826,11 @@ class GeminiClient(
                     })
                 })
                 putJsonObject("generationConfig") {
-                    put("temperature", 0.2)
+                    put("temperature", temperature)
                     put("responseMimeType", "application/json")
-                    put("responseSchema", responseSchema)
+                    if (responseSchema != null) {
+                        put("responseSchema", responseSchema)
+                    }
                     if (includeThinking) {
                         putJsonObject("thinkingConfig") {
                             put(

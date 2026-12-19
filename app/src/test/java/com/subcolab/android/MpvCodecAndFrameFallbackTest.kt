@@ -129,4 +129,29 @@ class MpvCodecAndFrameFallbackTest {
         assertTrue(MediaFrameFallbackDecision.isMarkedFailed(mp4Path))
         assertTrue(MediaFrameFallbackDecision.shouldUseFfmpegFallback(mp4Path, null))
     }
+
+    @Test
+    fun `resolveHwdecOption disables mediacodec-copy until a valid Surface is attached`() {
+        assertEquals(
+            "no",
+            MpvCodecProfile.resolveHwdecOption(
+                profile = MpvCodecProfile.VideoDecodeProfile.HARDWARE_COPY,
+                hasValidSurface = false,
+            ),
+        )
+        assertEquals(
+            "mediacodec-copy",
+            MpvCodecProfile.resolveHwdecOption(
+                profile = MpvCodecProfile.VideoDecodeProfile.HARDWARE_COPY,
+                hasValidSurface = true,
+            ),
+        )
+        assertEquals(
+            "no",
+            MpvCodecProfile.resolveHwdecOption(
+                profile = MpvCodecProfile.VideoDecodeProfile.SOFTWARE_FFMPEG,
+                hasValidSurface = true,
+            ),
+        )
+    }
 }

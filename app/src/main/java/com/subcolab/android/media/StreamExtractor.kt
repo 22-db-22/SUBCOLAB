@@ -9,6 +9,7 @@ import com.subcolab.android.model.VideoChunkInfo
 import com.subcolab.android.model.VideoFormatOption
 import com.subcolab.android.model.VideoFormatTier
 import com.subcolab.android.util.AppLogger
+import com.subcolab.android.util.MediaDateFormatter
 import com.subcolab.android.util.TempCacheSweeper
 import com.subcolab.android.util.ThumbnailHelper
 import com.yausername.youtubedl_android.YoutubeDL
@@ -90,6 +91,7 @@ data class InspectedMediaFormats(
     val artist: String? = null,
     val album: String? = null,
     val uploadYear: String? = null,
+    val uploadDate: String? = null,
     val durationSec: Double = 0.0,
     val thumbnailUrl: String? = null,
     val videoUrlForFrame: String? = null,
@@ -448,8 +450,15 @@ class StreamExtractor(private val appContext: Context? = null) {
                         root[key]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
                     }
                 val album = root["album"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
-                val uploadDate = root["upload_date"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val uploadYear = uploadDate.take(4).takeIf { it.length == 4 && it.all { c -> c.isDigit() } }
+                val rawUploadDate = root["upload_date"]?.jsonPrimitive?.contentOrNull?.trim()
+                val rawReleaseDate = root["release_date"]?.jsonPrimitive?.contentOrNull?.trim()
+                val rawTimestamp = root["timestamp"]?.jsonPrimitive?.longOrNull
+                val normalizedUploadDate = MediaDateFormatter.parseYtDlpUploadDate(
+                    uploadDate = rawUploadDate,
+                    releaseDate = rawReleaseDate,
+                    timestampSec = rawTimestamp,
+                )
+                val uploadYear = normalizedUploadDate?.take(4)?.takeIf { it.length == 4 && it.all(Char::isDigit) }
                     ?: root["release_year"]?.jsonPrimitive?.intOrNull?.toString()
                 val durationSec = root["duration"]?.jsonPrimitive?.doubleOrNull ?: 0.0
                 val thumbUrl = extractThumbFromRoot(root)
@@ -588,6 +597,7 @@ class StreamExtractor(private val appContext: Context? = null) {
                     artist = artist,
                     album = album,
                     uploadYear = uploadYear,
+                    uploadDate = normalizedUploadDate,
                     durationSec = durationSec,
                     thumbnailUrl = thumbUrl,
                     videoUrlForFrame = frameVideoUrl,
@@ -914,7 +924,12 @@ class StreamExtractor(private val appContext: Context? = null) {
             return map
         }
 
-        internal fun startFfmpegProcess(context: Context, args: List<String>): Process {
+        private fun buildFfmpegProcessBuilder(
+            context: Context,
+            args: List<String>,
+            redirectErrorStream: Boolean,
+        ): ProcessBuilder {
+            com.subcolab.android.SubcolabApp.ensureDownloadEnginesInitializedBlocking(context)
             val nativeDir = context.applicationInfo.nativeLibraryDir
             val ffmpegBin = File(nativeDir, "libffmpeg.so")
             if (!ffmpegBin.exists() || !ffmpegBin.canExecute()) {
@@ -923,7 +938,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             val cmd = ArrayList<String>(args.size + 1)
             cmd.add(ffmpegBin.absolutePath)
             cmd.addAll(args)
-            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+            val pb = ProcessBuilder(cmd).redirectErrorStream(redirectErrorStream)
             val env = pb.environment()
             val extraLd = buildFfmpegLdLibraryPath(context)
             val prevLd = env["LD_LIBRARY_PATH"]
@@ -939,8 +954,14 @@ class StreamExtractor(private val appContext: Context? = null) {
                 loggedFfmpegLdPath = true
                 AppLogger.i(TAG, "libffmpeg.so LD_LIBRARY_PATH=$finalLd")
             }
-            return pb.start()
+            return pb
         }
+
+        internal fun startFfmpegProcess(context: Context, args: List<String>): Process =
+            buildFfmpegProcessBuilder(context, args, redirectErrorStream = true).start()
+
+        internal fun startFfmpegProcessSeparateStreams(context: Context, args: List<String>): Process =
+            buildFfmpegProcessBuilder(context, args, redirectErrorStream = false).start()
 
         internal suspend fun runFfmpegCancellable(context: Context, args: List<String>): Int =
             withContext(Dispatchers.IO) {
@@ -985,6 +1006,7 @@ class StreamExtractor(private val appContext: Context? = null) {
         onProgress: ((Float, Long, String) -> Unit)? = null,
     ): YoutubeDLResponse {
         currentCoroutineContext().ensureActive()
+        appContext?.let { com.subcolab.android.SubcolabApp.ensureDownloadEnginesInitializedBlocking(it) }
         val key = logicalProcessId?.takeIf { it.isNotBlank() } ?: "ytdlp"
         val actualId = "${key}_${processSeq.incrementAndGet()}"
         val activeSet = activeYtdlpIdsByKey.computeIfAbsent(key) { ConcurrentHashMap.newKeySet() }
@@ -1143,6 +1165,7 @@ class StreamExtractor(private val appContext: Context? = null) {
             if (checkNow - lastFailedUpdateAttemptMs < FAILED_RETRY_COOLDOWN_MS) return@withLock
 
             runCatching { onUpdateCheckTriggered() }
+            com.subcolab.android.SubcolabApp.ensureDownloadEnginesInitializedBlocking(context)
 
             val updated = runCatching {
                 YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel._STABLE)
@@ -2703,6 +2726,7 @@ class StreamExtractor(private val appContext: Context? = null) {
                     if (sectionArg != null) addOption("--download-sections", sectionArg)
                     addOption("-f", fmt)
                     addOption("--merge-output-format", "mp4")
+                    addOption("--add-metadata")
                     addOption("-o", outputMp4.absolutePath)
                     if (client != "default") {
                         addOption("--extractor-args", "youtube:player_client=$client")
@@ -3069,6 +3093,7 @@ class StreamExtractor(private val appContext: Context? = null) {
                     if (currentPlan.desktopUa) addOption("--user-agent", DESKTOP_USER_AGENT)
                     if (sectionArg != null) addOption("--download-sections", sectionArg)
                     addOption("-f", fmt)
+                    addOption("--add-metadata")
                     addOption("-o", outTemplate)
                     if (client != "default") {
                         addOption("--extractor-args", "youtube:player_client=$client")

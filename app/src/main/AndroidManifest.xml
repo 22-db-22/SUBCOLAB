@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
@@ -97,10 +98,22 @@
             </intent-filter>
         </activity>
 
+        <!-- Compact full-screen FFmpeg Cut & Merge editor (zero bloat) -->
+        <activity
+            android:name=".FFmpegEditorActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:theme="@style/Theme.Subcolab" />
+
         <service
             android:name=".service.SubcolabForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync|mediaPlayback" />
+
+        <service
+            android:name=".service.FfmpegForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProcessing" />
 
         <receiver
             android:name=".service.ReadyDismissReceiver"

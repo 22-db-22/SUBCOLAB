@@ -73,9 +73,11 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.subcolab.android.media.ClipMediaInfo
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.SettingsTarget
 import com.subcolab.android.model.WorkflowMode
+import com.subcolab.android.service.FfmpegJobStatus
 import com.subcolab.android.service.SubcolabForegroundService
 import com.subcolab.android.ui.MainViewModel
 import com.subcolab.android.ui.components.DebugLogsDialog
@@ -101,6 +103,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_SWITCH_QUEUE_ID = "com.subcolab.android.extra.SWITCH_QUEUE_ID"
         const val EXTRA_REQUEST_VIDEO_PERMISSION = "com.subcolab.android.extra.REQUEST_VIDEO_PERMISSION"
         const val EXTRA_PROMPT_IN_APP_PICKER_NAME = "com.subcolab.android.extra.PROMPT_IN_APP_PICKER_NAME"
+        const val EXTRA_OPEN_FFMPEG_TAB = "com.subcolab.android.extra.OPEN_FFMPEG_TAB"
 
         fun createOpenPlayerIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
@@ -147,12 +150,20 @@ class MainActivity : ComponentActivity() {
                 putExtra(EXTRA_SWITCH_QUEUE_ID, queueId)
             }
         }
+
+        fun createOpenFfmpegTabIntent(context: Context): Intent {
+            return Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_FFMPEG_TAB, true)
+            }
+        }
     }
 
     private val viewModel: MainViewModel by viewModels()
     private var openPlayerSignal by mutableStateOf(false)
     private var openAudioTabSignal by mutableIntStateOf(0)
     private var openVideosTabSignal by mutableIntStateOf(0)
+    private var openFfmpegTabSignal by mutableIntStateOf(0)
     private var preselectVideoPackIdsSignal by mutableStateOf<List<String>>(emptyList())
     private var promptInAppPickerNameSignal by mutableStateOf<String?>(null)
     private var switchQueueIdSignal by mutableStateOf<String?>(null)
@@ -355,6 +366,12 @@ class MainActivity : ComponentActivity() {
                             }
                         }.collectAsState(initial = viewModel.musicState.value)
                         val audioTracks by viewModel.audioTracks.collectAsState()
+                        val videoPodcastTracks by viewModel.videoPodcastTracks.collectAsState()
+                        val podcastFolders by viewModel.podcastFolders.collectAsState()
+                        val videoFolders by viewModel.videoFolders.collectAsState()
+                        val jobLaneStatus = remember(jobState.phase, jobState.activePackId, batchSubtitleState.isRunning) {
+                            app.coordinator.getJobLaneStatus()
+                        }
                         val recentAudioTracks by viewModel.recentAudioTracks.collectAsState()
                         val podcastResumeStates by viewModel.podcastResumeStates.collectAsState()
                         val podcastPositionsMs by viewModel.podcastPositionsMs.collectAsState()
@@ -369,6 +386,23 @@ class MainActivity : ComponentActivity() {
                         val lastCrashText by viewModel.lastCrashText.collectAsState()
                         val debugLogs by viewModel.debugLogs.collectAsState()
                         val formatProbeState by viewModel.formatProbeState.collectAsState()
+                        val ffmpegJobState by app.ffmpegJobManager.state.collectAsState()
+                        LaunchedEffect(ffmpegJobState.status, ffmpegJobState.completionSeq) {
+                            if (ffmpegJobState.status == FfmpegJobStatus.SUCCEEDED &&
+                                app.ffmpegJobManager.consumeCompletionEvent(ffmpegJobState.completionSeq)
+                            ) {
+                                val first = ffmpegJobState.savedOutcomes.firstOrNull()?.outputFileName
+                                    ?: ffmpegJobState.outputNames.firstOrNull()
+                                val msg = if (ffmpegJobState.savedOutcomes.size > 1) {
+                                    "FFmpeg saved ${ffmpegJobState.savedOutcomes.size} files"
+                                } else if (!first.isNullOrBlank()) {
+                                    "FFmpeg saved: $first"
+                                } else {
+                                    "FFmpeg job finished"
+                                }
+                                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                            }
+                        }
                         var showDebugLogsDialog by remember { mutableStateOf(false) }
                         var pendingSettingsTarget by remember { mutableStateOf(SettingsTarget.NONE) }
                         val handleDownloadLogsTxt: () -> SavedMediaResult? = {
@@ -491,6 +525,7 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onPrepareNewLink = viewModel::prepareNewLink,
                                     onCancelJob = viewModel::cancelCurrentJob,
+                                    onSkipCurrentJob = viewModel::skipCurrentDownload,
                                     onCancelAllJobs = viewModel::cancelAllJobs,
                                     onClearCancelledPacks = viewModel::clearCancelledAndErrorPacks,
                                     onResumeFailedPack = viewModel::resumeFailedPackDownload,
@@ -678,6 +713,179 @@ class MainActivity : ComponentActivity() {
                                             Toast.LENGTH_SHORT,
                                         ).show()
                                     },
+                                    videoPodcastTracks = videoPodcastTracks,
+                                    podcastFolders = podcastFolders,
+                                    videoFolders = videoFolders,
+                                    isLocalDownloadActive = jobLaneStatus.isLocalDownloadActive,
+                                    isColabJobActive = jobLaneStatus.isColabJobActive,
+                                    onCreatePodcastFolder = { name, initialKeys, parentFolderId ->
+                                        viewModel.createPodcastFolder(name, initialKeys, parentFolderId)
+                                    },
+                                    onRenamePodcastFolder = { folderId, newName ->
+                                        viewModel.renamePodcastFolder(folderId, newName)
+                                    },
+                                    onMovePodcastFolder = { folderId, targetParentId ->
+                                        viewModel.movePodcastFolder(folderId, targetParentId)
+                                    },
+                                    onDeletePodcastFolder = { folderId ->
+                                        viewModel.deletePodcastFolder(folderId)
+                                    },
+                                    onAddItemsToPodcastFolder = { folderId, itemKeys ->
+                                        viewModel.addItemsToPodcastFolder(folderId, itemKeys)
+                                    },
+                                    onRemoveItemFromPodcastFolder = { folderId, itemKey ->
+                                        viewModel.removeItemFromPodcastFolder(folderId, itemKey)
+                                    },
+                                    onSetItemPodcastFolders = { itemKey, folderIds ->
+                                        viewModel.setItemPodcastFolders(itemKey, folderIds)
+                                    },
+                                    onCreateVideoFolder = { name, initialPackIds, parentFolderId ->
+                                        viewModel.createVideoFolder(name, initialPackIds, parentFolderId)
+                                    },
+                                    onRenameVideoFolder = { folderId, newName ->
+                                        viewModel.renameVideoFolder(folderId, newName)
+                                    },
+                                    onMoveVideoFolder = { folderId, targetParentId ->
+                                        viewModel.moveVideoFolder(folderId, targetParentId)
+                                    },
+                                    onDeleteVideoFolder = { folderId ->
+                                        viewModel.deleteVideoFolder(folderId)
+                                    },
+                                    onAddItemsToVideoFolder = { folderId, packIds ->
+                                        viewModel.addItemsToVideoFolder(folderId, packIds)
+                                    },
+                                    onRemoveItemFromVideoFolder = { folderId, packId ->
+                                        viewModel.removeItemFromVideoFolder(folderId, packId)
+                                    },
+                                    onSetItemVideoFolders = { packId, folderIds ->
+                                        viewModel.setItemVideoFolders(packId, folderIds)
+                                    },
+                                    onPlayVideoPodcast = { packId ->
+                                        if (viewModel.openSavedPackInPlayer(packId)) {
+                                            viewModel.dismissReadyPrompt()
+                                            SubcolabForegroundService.cancelReadyNotification(this@MainActivity)
+                                            navigateToPlayer()
+                                        } else if (viewModel.isPackMissingVideoPermission(packId)) {
+                                            requestVideoPermissionIfNeeded()
+                                        } else {
+                                            val target = viewModel.jobState.value.savedPacks.firstOrNull { it.effectiveId == packId }
+                                            if (target?.isLocalVideo == true) {
+                                                promptInAppPickerNameSignal = target.displayName
+                                            }
+                                        }
+                                    },
+                                    onToggleVideoPackPodcast = { pack, isPodcast ->
+                                        viewModel.setVideoPackPodcast(pack.effectiveId, isPodcast)
+                                        val msg = if (isPodcast) {
+                                            "Moved \"${pack.displayName}\" to Podcasts"
+                                        } else {
+                                            "Moved \"${pack.displayName}\" back to Videos"
+                                        }
+                                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                    },
+                                    onOpenVideoInFfmpegEditor = { pack ->
+                                        val uriStr = pack.mp4UriString?.takeIf { it.isNotBlank() }
+                                            ?: pack.internalVideoPath?.takeIf { it.isNotBlank() }
+                                            ?: pack.sourceUrl.takeIf { pack.isLocalVideo && it.isNotBlank() }
+                                            .orEmpty()
+                                        FFmpegEditorActivity.launch(
+                                            context = this@MainActivity,
+                                            uriString = uriStr,
+                                            filePath = pack.internalVideoPath,
+                                            displayName = pack.displayName,
+                                            isVideo = true,
+                                            durationMs = pack.durationMs,
+                                        )
+                                    },
+                                    onOpenMultipleVideosInFfmpegEditor = { packs ->
+                                        val clips = packs.mapNotNull { pack ->
+                                            val uriStr = pack.mp4UriString?.takeIf { it.isNotBlank() }
+                                                ?: pack.internalVideoPath?.takeIf { it.isNotBlank() }
+                                                ?: pack.sourceUrl.takeIf { pack.isLocalVideo && it.isNotBlank() }
+                                                ?: return@mapNotNull null
+                                            ClipMediaInfo(
+                                                uriString = uriStr,
+                                                filePath = pack.internalVideoPath,
+                                                displayName = pack.displayName,
+                                                isVideo = true,
+                                                durationMs = pack.durationMs,
+                                            )
+                                        }
+                                        if (clips.isNotEmpty()) {
+                                            FFmpegEditorActivity.launchMultiple(
+                                                context = this@MainActivity,
+                                                clips = clips,
+                                                startInMergeMode = clips.size >= 2,
+                                            )
+                                        }
+                                    },
+                                    onOpenAudioInFfmpegEditor = { track ->
+                                        FFmpegEditorActivity.launch(
+                                            context = this@MainActivity,
+                                            uriString = track.uriString,
+                                            filePath = track.filePath,
+                                            displayName = track.title,
+                                            isVideo = track.isVideo,
+                                            durationMs = track.durationMs,
+                                        )
+                                    },
+                                    onOpenMultipleAudiosInFfmpegEditor = { tracks ->
+                                        val hasVideo = tracks.any { it.isVideo }
+                                        val hasAudio = tracks.any { !it.isVideo }
+                                        if (hasVideo && hasAudio) {
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                "Select either all videos or all audio tracks for FFmpeg Editor.",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        } else if (tracks.isNotEmpty()) {
+                                            val clips = tracks.map { tr ->
+                                                ClipMediaInfo(
+                                                    uriString = tr.uriString,
+                                                    filePath = tr.filePath,
+                                                    displayName = tr.title,
+                                                    isVideo = tr.isVideo,
+                                                    durationMs = tr.durationMs,
+                                                )
+                                            }
+                                            FFmpegEditorActivity.launchMultiple(
+                                                context = this@MainActivity,
+                                                clips = clips,
+                                                startInMergeMode = clips.size >= 2,
+                                            )
+                                        }
+                                    },
+                                    onEnqueueBatchUrl = { url, mode, videoMaxHeight, audioQuality ->
+                                        app.coordinator.startUrlJob(
+                                            rawUrl = url,
+                                            sourceLang = selectedLang,
+                                            workflowMode = mode,
+                                            fromExternalShare = false,
+                                            reusePreviousCache = false,
+                                            videoMaxHeight = videoMaxHeight,
+                                            audioQualityOverride = audioQuality,
+                                        )
+                                    },
+                                    ffmpegJobState = ffmpegJobState,
+                                    openFfmpegTabSignal = openFfmpegTabSignal,
+                                    onCancelFfmpegJob = { app.ffmpegJobManager.cancelCurrentJob() },
+                                    onDismissFfmpegError = { app.ffmpegJobManager.dismissError() },
+                                    onOpenFfmpegEditorFromTab = {
+                                        val srcUri = ffmpegJobState.sourceUri
+                                            ?: ffmpegJobState.sourceFilePath
+                                        if (!srcUri.isNullOrBlank()) {
+                                            FFmpegEditorActivity.launch(
+                                                context = this@MainActivity,
+                                                uriString = srcUri,
+                                                filePath = ffmpegJobState.sourceFilePath,
+                                                displayName = ffmpegJobState.sourceDisplayName ?: "Media",
+                                                isVideo = ffmpegJobState.isVideo,
+                                                durationMs = ffmpegJobState.sourceDurationMs,
+                                            )
+                                        } else {
+                                            startActivity(Intent(this@MainActivity, FFmpegEditorActivity::class.java))
+                                        }
+                                    },
                                 )
                             }
 
@@ -709,6 +917,12 @@ class MainActivity : ComponentActivity() {
                                         viewModel.cancelQueuedOffer(this@MainActivity, queueId)
                                     },
                                     globalKeepScreenAwake = keepScreenAwake,
+                                    initialSeekPositionMs = viewModel.getVideoPodcastResumePositionMs(playerJobState.activePackId),
+                                    onSaveResumePosition = { posMs, durMs ->
+                                        playerJobState.activePackId?.let { packId ->
+                                            viewModel.saveVideoPodcastResume(packId, posMs, durMs)
+                                        }
+                                    },
                                     onBack = {
                                         navController.popBackStack()
                                     },
@@ -754,6 +968,8 @@ class MainActivity : ComponentActivity() {
                                     onRescanAudioLibrary = viewModel::rescanAudioLibrary,
                                     onUpdateSettings = viewModel::updateSettings,
                                     onRestoreHiddenAudioTracks = { viewModel.restoreHiddenAudioTracks() },
+                                    onExportLayoutBackupToUri = viewModel::exportLibraryLayoutBackupToUri,
+                                    onImportLayoutBackupFromUri = viewModel::importLibraryLayoutBackupFromUri,
                                     onRestoreQuickTipsAndBanners = viewModel::restoreQuickTipsAndBanners,
                                     onOpenDebugLogs = { showDebugLogsDialog = true },
                                     onDownloadLogsTxt = { handleDownloadLogsTxt(); Unit },
@@ -913,6 +1129,8 @@ class MainActivity : ComponentActivity() {
                 requestVideoPermissionIfNeeded()
             }
             openVideosTabSignal++
+        } else if (intent.getBooleanExtra(EXTRA_OPEN_FFMPEG_TAB, false)) {
+            openFfmpegTabSignal++
         }
     }
 

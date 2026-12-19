@@ -63,6 +63,7 @@ import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.SavedMediaResult
 import com.subcolab.android.util.SubtitleManager
 import com.subcolab.android.util.TempCacheSweeper
+import kotlinx.coroutines.delay
 import com.subcolab.android.util.ThumbnailHelper
 import com.subcolab.android.util.UrlUnwrapper
 import com.subcolab.android.util.WorkerEvent
@@ -248,9 +249,13 @@ class SubcolabCoordinator(
             onNotifyProgress = { title, body, ongoing ->
                 updateNotification(title, body, ongoing)
             },
-            onBatchStarted = { startForegroundServiceSafe() },
+            onBatchStarted = {
+                cancelIdleColabShutdownTimer()
+                startForegroundServiceSafe()
+            },
             onBatchFinished = {
                 persistSession(wasCompletedOverride = false)
+                scheduleIdleColabShutdownIfConnected()
             },
             onLog = { msg -> appendLog(msg) },
         )
@@ -314,6 +319,79 @@ class SubcolabCoordinator(
         }
     }
 
+    @Volatile
+    private var ffmpegJobActive: Boolean = false
+    private var idleColabShutdownJob: Job? = null
+    private val colabIdleTimeoutMs = 10L * 60L * 1000L
+
+    fun setFfmpegJobActive(active: Boolean) {
+        ffmpegJobActive = active
+    }
+
+    fun isFfmpegJobActive(): Boolean = ffmpegJobActive
+
+    fun isLocalDownloadActive(): Boolean {
+        val st = _state.value
+        val activePhase = st.phase in setOf(
+            JobPhase.BOOTING_GPU,
+            JobPhase.LOADING_MODEL,
+            JobPhase.EXTRACTING_STREAM,
+            JobPhase.TRANSLATING,
+            JobPhase.SAVING_PACK,
+        )
+        val isDirectMode = st.mode == WorkflowMode.DIRECT_VIDEO_ONLY ||
+            st.mode == WorkflowMode.DIRECT_AUDIO_ONLY
+        return isDirectMode && (activeJob?.isActive == true || activePhase)
+    }
+
+    fun isColabJobActive(): Boolean {
+        if (batchQueueManager.isBatchRunning()) return true
+        val st = _state.value
+        val activePhase = st.phase in setOf(
+            JobPhase.BOOTING_GPU,
+            JobPhase.LOADING_MODEL,
+            JobPhase.EXTRACTING_STREAM,
+            JobPhase.TRANSLATING,
+            JobPhase.SAVING_PACK,
+        )
+        val isDirectMode = st.mode == WorkflowMode.DIRECT_VIDEO_ONLY ||
+            st.mode == WorkflowMode.DIRECT_AUDIO_ONLY
+        return !isDirectMode && (activeJob?.isActive == true || activePhase)
+    }
+
+    fun getJobLaneStatus(): com.subcolab.android.model.JobLaneStatus {
+        val localActive = isLocalDownloadActive()
+        return com.subcolab.android.model.JobLaneStatus(
+            isLocalDownloadActive = localActive,
+            isColabJobActive = isColabJobActive(),
+            isFfmpegJobActive = ffmpegJobActive,
+            activeLocalDownloadPackId = if (localActive) _state.value.activePackId else null,
+        )
+    }
+
+    private fun cancelIdleColabShutdownTimer() {
+        idleColabShutdownJob?.cancel()
+        idleColabShutdownJob = null
+    }
+
+    fun scheduleIdleColabShutdownIfConnected() {
+        cancelIdleColabShutdownTimer()
+        if (colabClient.activeSession == null || isColabJobActive()) return
+        idleColabShutdownJob = scope.launch {
+            delay(colabIdleTimeoutMs)
+            if (colabClient.activeSession != null && !isColabJobActive()) {
+                AppLogger.i(TAG, "Idle Colab T4 session closed after 10 min inactivity.")
+                runCatching { colabClient.unassignActiveRuntime() }
+                resetGpuWarmState()
+                SubcolabForegroundService.postQuietInfoNotification(
+                    appContext,
+                    "SUBCOLAB — Colab T4 Closed",
+                    "Idle Colab T4 session closed after 10 min",
+                )
+            }
+        }
+    }
+
     fun hasActiveJob(): Boolean {
         val phase = _state.value.phase
         return activeJob?.isActive == true ||
@@ -336,9 +414,15 @@ class SubcolabCoordinator(
                 gpuRuntimeLabel = "${session.accelerator} • ${session.endpoint.take(10)}",
             )
         }
+        if (isColabJobActive()) {
+            cancelIdleColabShutdownTimer()
+        } else {
+            scheduleIdleColabShutdownIfConnected()
+        }
     }
 
     fun resetGpuWarmState() {
+        cancelIdleColabShutdownTimer()
         mutateState {
             it.copy(
                 isGpuWarm = false,
@@ -2124,6 +2208,7 @@ class SubcolabCoordinator(
                         artist = pack.artist ?: inspected?.artist,
                         album = pack.album ?: inspected?.album ?: "SUBCOLAB",
                         uploadYear = pack.uploadYear ?: inspected?.uploadYear,
+                        uploadDate = pack.uploadDate ?: inspected?.uploadDate,
                         durationMs = durationMs,
                         thumbUrl = thumbUrl,
                         inspected = inspected,
@@ -2550,6 +2635,26 @@ class SubcolabCoordinator(
         val pack = _state.value.savedPacks.firstOrNull { it.effectiveId == packId } ?: return
         if (pack.isHiddenInVault && !hiddenVaultManager.isVaultUnlocked.value) return
 
+        val lanes = getJobLaneStatus()
+        if (!lanes.canStartColabSubtitles(listOf(packId))) {
+            AppLogger.w(TAG, "Cannot start subtitle job right now (colabBusy=${lanes.isColabJobActive}, downloadingPack=${lanes.activeLocalDownloadPackId}).")
+            return
+        }
+
+        cancelIdleColabShutdownTimer()
+        // If a local/batch yt-dlp download is currently running on a different item,
+        // dispatch this subtitle request on the independent Colab batch lane so we
+        // NEVER cancel or overwrite the active download.
+        if (lanes.isLocalDownloadActive) {
+            AppLogger.i(TAG, "Local download active — running subtitle job for ${pack.displayName} on independent Colab lane.")
+            batchQueueManager.startBatch(
+                savedPacks = _state.value.savedPacks,
+                requestedPackIds = listOf(packId),
+                options = options,
+            )
+            return
+        }
+
         val settings = settingsRepo.settings.value
         val customs = privateStateStore.customModels.value
         AppLogger.i(
@@ -2564,7 +2669,11 @@ class SubcolabCoordinator(
         activeJob?.cancel()
         closeLiveStreamProxy()
         activeJob = scope.launch {
-            runPackSubtitleGeneration(jobToken, pack, options)
+            try {
+                runPackSubtitleGeneration(jobToken, pack, options)
+            } finally {
+                scheduleIdleColabShutdownIfConnected()
+            }
         }
     }
 
@@ -2572,19 +2681,31 @@ class SubcolabCoordinator(
         packIds: List<String>,
         options: SubtitleRetranslateOptions,
     ): Boolean {
-        if (hasActiveJob()) {
-            AppLogger.w(TAG, "Cannot start batch subtitle job while another job is active.")
+        val lanes = getJobLaneStatus()
+        if (lanes.isColabJobActive) {
+            AppLogger.w(TAG, "Cannot start batch subtitle job while another Colab subtitle job is active.")
             return false
         }
+        val filteredIds = if (lanes.isLocalDownloadActive && !lanes.activeLocalDownloadPackId.isNullOrBlank()) {
+            packIds.filterNot { it == lanes.activeLocalDownloadPackId }
+        } else {
+            packIds
+        }
+        if (filteredIds.isEmpty()) {
+            AppLogger.w(TAG, "Selected file is currently downloading; wait for download to finish.")
+            return false
+        }
+        cancelIdleColabShutdownTimer()
         return batchQueueManager.startBatch(
             savedPacks = _state.value.savedPacks,
-            requestedPackIds = packIds,
+            requestedPackIds = filteredIds,
             options = options,
         )
     }
 
     fun retryFailedBatchSubtitles(): Boolean {
-        if (hasActiveJob()) return false
+        if (isColabJobActive()) return false
+        cancelIdleColabShutdownTimer()
         return batchQueueManager.retryFailed(_state.value.savedPacks)
     }
 
@@ -3362,6 +3483,78 @@ class SubcolabCoordinator(
         }
     }
 
+    /**
+     * Skips only the currently running download item: terminates its active `yt-dlp` subprocess,
+     * cleans temporary `.part`/`.aria2` files for that item, marks it skipped, and immediately
+     * advances to the next queued item.
+     */
+    fun skipCurrentDownload() {
+        if (batchQueueManager.isBatchRunning() && activeJob?.isActive != true) {
+            batchQueueManager.skipCurrent()
+            return
+        }
+        val activePackIdSnapshot = _state.value.activePackId
+        val activeSlugSnapshot = _state.value.titleSlug
+        preserveActiveJobPackAsCancelled(
+            overrideErrorSummary = "Skipped by user",
+        )
+        val skippedToken = activeJobToken.incrementAndGet()
+        streamExtractor.cancelProcess("save_mp4")
+        streamExtractor.cancelProcess("save_audio")
+        streamExtractor.cancelProcess("inspect_formats")
+        streamExtractor.cancelProcess("resolve_stream")
+        streamExtractor.cancelProcess("relay_audio")
+        activeJob?.cancel()
+        activeJob = null
+        closeLiveStreamProxy()
+
+        // Clean partial temp files strictly for this skipped download on IO thread.
+        scope.launch(Dispatchers.IO) {
+            val prefixes = listOfNotNull(
+                activePackIdSnapshot?.takeIf { it.isNotBlank() },
+                activeSlugSnapshot?.takeIf { it.length >= 6 },
+            )
+            runCatching {
+                TempCacheSweeper.cleanupDownloadWorkDirPartials(
+                    dir = appContext.cacheDir,
+                    prefixes = prefixes,
+                )
+            }
+        }
+
+        val hasNextQueued = _state.value.queuedJobs.isNotEmpty()
+        mutateState { st ->
+            st.copy(
+                phase = JobPhase.CANCELLED,
+                statusMessage = if (hasNextQueued) "Item skipped — starting next queued job..." else "Download skipped",
+                detailMessage = "Partial files cleaned. You can retry it anytime from the Errors tab.",
+                translationProgressText = null,
+                activePackId = null,
+                activeJobQueueId = null,
+                isActiveJobQueued = false,
+                playableVideoSource = st.playableVideoSource?.takeUnless { src -> src.startsWith("http") },
+                playableAudioSource = null,
+                isLiveStreaming = false,
+                playableChunks = emptyList(),
+                isStitching = false,
+                isChunkDownloadComplete = false,
+                chunkDownloadStatus = null,
+                isPlayerReady = false,
+                isReadyPromptVisible = false,
+                downloadPercent = -1,
+                downloadSpeedText = null,
+                downloadEtaText = null,
+                bannerEventId = newBannerEventId(),
+            )
+        }
+        persistSession(wasCompletedOverride = false)
+        if (hasNextQueued) {
+            scope.launch {
+                startNextQueuedJobIfAny(skippedToken, null)
+            }
+        }
+    }
+
     fun cancelAllJobs() {
         batchQueueManager.cancelBatch()
         preserveActiveJobPackAsCancelled()
@@ -3450,6 +3643,7 @@ class SubcolabCoordinator(
     }
 
     fun stopT4Gpu() {
+        cancelIdleColabShutdownTimer()
         activeJobToken.incrementAndGet()
         cancelAllPlaylistExpansions()
         streamExtractor.cancelAllActiveProcesses()
@@ -3546,6 +3740,38 @@ class SubcolabCoordinator(
         }
     }
 
+    fun collectVideoUploadDates(): Map<String, String> {
+        return _state.value.savedPacks.mapNotNull { pack ->
+            val date = pack.uploadDate?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            pack.effectiveId to date
+        }.toMap(LinkedHashMap())
+    }
+
+    fun applyRestoredVideoUploadDates(dates: Map<String, String>, replaceExisting: Boolean): Int {
+        if (dates.isEmpty()) return 0
+        var updatedCount = 0
+        mutateState { current ->
+            val nextPacks = current.savedPacks.map { pack ->
+                val incoming = dates[pack.effectiveId]?.trim()?.takeIf { it.isNotEmpty() }
+                if (incoming != null && (replaceExisting || pack.uploadDate.isNullOrBlank())) {
+                    if (pack.uploadDate != incoming) {
+                        updatedCount++
+                        pack.copy(uploadDate = incoming)
+                    } else {
+                        pack
+                    }
+                } else {
+                    pack
+                }
+            }
+            if (updatedCount > 0) current.copy(savedPacks = nextPacks) else current
+        }
+        if (updatedCount > 0) {
+            persistSession()
+        }
+        return updatedCount
+    }
+
     private fun upsertSavedPack(updatedPack: SavedPack) {
         mutateState { current ->
             val filtered = current.savedPacks.filterNot {
@@ -3627,6 +3853,7 @@ class SubcolabCoordinator(
     private fun preserveActiveJobPackAsCancelled(
         overridePackId: String? = null,
         overrideTitle: String? = null,
+        overrideErrorSummary: String? = null,
     ) {
         val cur = _state.value
         val isLocal = cur.mode == WorkflowMode.LOCAL_VIDEO_SUBTITLES
@@ -3669,7 +3896,7 @@ class SubcolabCoordinator(
             thumbnailPath = resolvedThumb ?: existing?.thumbnailPath,
             isCancelled = true,
             isError = false,
-            errorSummary = null,
+            errorSummary = overrideErrorSummary,
         )
         upsertSavedPack(cancelledPack)
         ensurePackThumbnail(packId)
@@ -6441,6 +6668,7 @@ class SubcolabCoordinator(
             val artist = inspected?.artist ?: existingPack?.artist
             val album = inspected?.album ?: existingPack?.album ?: "SUBCOLAB"
             val uploadYear = inspected?.uploadYear ?: existingPack?.uploadYear
+            val uploadDate = inspected?.uploadDate ?: existingPack?.uploadDate
             val durationMs = ((inspected?.durationSec ?: 0.0) * 1000.0).toLong()
                 .takeIf { it > 0L } ?: (existingPack?.durationMs ?: 0L)
             val thumbUrl = inspected?.thumbnailUrl ?: existingPack?.thumbnailUrl
@@ -6467,6 +6695,7 @@ class SubcolabCoordinator(
                     artist = artist,
                     album = album,
                     uploadYear = uploadYear,
+                    uploadDate = uploadDate,
                     durationMs = durationMs,
                     thumbUrl = thumbUrl,
                     inspected = inspected,
@@ -6587,6 +6816,7 @@ class SubcolabCoordinator(
                     artist = artist,
                     album = album,
                     uploadYear = uploadYear,
+                    uploadDate = uploadDate,
                     durationMs = durationMs,
                     availableAudioFormats = emptyList(),
                     availableVideoHeights = availableHeights,
@@ -6711,6 +6941,7 @@ class SubcolabCoordinator(
             val artist = pack.artist ?: inspected?.artist
             val album = pack.album ?: inspected?.album ?: "SUBCOLAB"
             val uploadYear = pack.uploadYear ?: inspected?.uploadYear
+            val uploadDate = pack.uploadDate ?: inspected?.uploadDate
             val durationMs = ((inspected?.durationSec ?: 0.0) * 1000.0).toLong()
                 .takeIf { it > 0L } ?: pack.durationMs
             val thumbUrl = pack.thumbnailUrl ?: inspected?.thumbnailUrl
@@ -6727,6 +6958,7 @@ class SubcolabCoordinator(
                 artist = artist,
                 album = album,
                 uploadYear = uploadYear,
+                uploadDate = uploadDate,
                 durationMs = durationMs,
                 thumbUrl = thumbUrl,
                 inspected = inspected,
@@ -6781,6 +7013,7 @@ class SubcolabCoordinator(
         clipSection: MediaClipSection? = null,
         preserveExistingPart: Boolean = false,
         audioQualityOverride: AudioQualityPreference? = null,
+        uploadDate: String? = null,
     ) {
         val dlSettings = settingsRepo.settings.value
         val audioPref = audioQualityOverride ?: dlSettings.audioQualityPreference
@@ -6958,6 +7191,7 @@ class SubcolabCoordinator(
             artist = artist,
             album = album,
             uploadYear = uploadYear,
+            uploadDate = uploadDate,
             durationMs = durationMs,
             availableAudioFormats = emptyList(),
             availableVideoHeights = availableHeights,

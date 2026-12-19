@@ -6,7 +6,11 @@ import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.GeminiModelCooldown
 import com.subcolab.android.model.GeminiRegistryCache
+import com.subcolab.android.model.LibraryLayoutBackup
+import com.subcolab.android.model.LibraryLayoutBackupCodec
+import com.subcolab.android.model.LibraryLayoutImportSummary
 import com.subcolab.android.model.LibraryPrefsState
+import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.PodcastResumeState
 import com.subcolab.android.util.AppLogger
 import kotlinx.coroutines.CoroutineScope
@@ -37,6 +41,24 @@ class AppPrivateStateStore(private val context: Context) {
         const val PODCAST_RESUME_MIN_MS = 2_000L
         const val PODCAST_RESUME_MIN_REMAINING_MS = 10_000L
         const val PODCAST_COMPLETE_THRESHOLD = 0.98f
+        const val VIDEO_PODCAST_KEY_PREFIX = "vpack:"
+
+        fun videoPodcastKeyForPack(packId: String): String =
+            "$VIDEO_PODCAST_KEY_PREFIX${packId.trim()}"
+
+        fun buildVideoPackMatchKeys(packId: String): Set<String> {
+            val clean = packId.trim()
+            if (clean.isEmpty()) return emptySet()
+            return linkedSetOf(videoPodcastKeyForPack(clean), "pack:$clean")
+        }
+
+        fun canonicalPodcastFolderKey(track: AudioTrackItem): String {
+            return if (track.isVideo && !track.packId.isNullOrBlank()) {
+                videoPodcastKeyForPack(track.packId)
+            } else {
+                track.id.trim()
+            }
+        }
 
         fun privateRootDir(context: Context): File =
             File(context.filesDir, PRIVATE_ROOT).apply {
@@ -282,6 +304,10 @@ class AppPrivateStateStore(private val context: Context) {
     }
 
     fun setTrackPodcast(track: AudioTrackItem, isPodcast: Boolean) {
+        if (track.isVideo && !track.packId.isNullOrBlank()) {
+            setVideoPackPodcast(track.packId, isPodcast)
+            return
+        }
         val keys = buildTrackMatchKeys(track)
         if (keys.isEmpty()) return
         updateLibraryPrefs { cur ->
@@ -292,6 +318,41 @@ class AppPrivateStateStore(private val context: Context) {
                 nextPods.removeAll(keys)
             }
             cur.copy(podcastKeys = nextPods)
+        }
+    }
+
+    fun isVideoPackPodcast(packId: String): Boolean {
+        val clean = packId.trim()
+        if (clean.isEmpty()) return false
+        return videoPodcastKeyForPack(clean) in _libraryPrefs.value.podcastKeys
+    }
+
+    fun setVideoPackPodcast(packId: String, isPodcast: Boolean) {
+        val clean = packId.trim()
+        if (clean.isEmpty()) return
+        val key = videoPodcastKeyForPack(clean)
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val nextPods = cur.podcastKeys.toMutableSet()
+            if (isPodcast) {
+                nextPods.add(key)
+                // Virtual move to Podcasts: remove from videoFolders without touching files on disk
+                val nextVideoFolders = cur.videoFolders.map { folder ->
+                    if (clean in folder.itemKeys) {
+                        folder.copy(itemKeys = folder.itemKeys.filterNot { it == clean }, updatedAtMs = now)
+                    } else folder
+                }
+                cur.copy(podcastKeys = nextPods, videoFolders = nextVideoFolders)
+            } else {
+                nextPods.remove(key)
+                // Virtual move back to Videos: remove from all podcastFolders without touching files on disk
+                val nextPodcastFolders = cur.podcastFolders.map { folder ->
+                    if (key in folder.itemKeys) {
+                        folder.copy(itemKeys = folder.itemKeys.filterNot { it == key }, updatedAtMs = now)
+                    } else folder
+                }
+                cur.copy(podcastKeys = nextPods, podcastFolders = nextPodcastFolders)
+            }
         }
     }
 
@@ -494,6 +555,284 @@ class AppPrivateStateStore(private val context: Context) {
         }
     }
 
+    fun createPodcastFolder(
+        name: String,
+        initialItemKeys: List<String> = emptyList(),
+        parentFolderId: String? = null,
+    ): PodcastFolder? {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return null
+        val now = System.currentTimeMillis()
+        val dedupedKeys = initialItemKeys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        var created: PodcastFolder? = null
+        updateLibraryPrefs { cur ->
+            val validParent = parentFolderId?.takeIf { pid -> cur.podcastFolders.any { it.id == pid } }
+            val folder = PodcastFolder(
+                id = "pfolder_${now}_${(Math.random() * 1_000_000).toInt()}",
+                name = trimmed,
+                itemKeys = dedupedKeys,
+                parentFolderId = validParent,
+                createdAtMs = now,
+                updatedAtMs = now,
+            )
+            created = folder
+            cur.copy(podcastFolders = cur.podcastFolders + folder)
+        }
+        return created
+    }
+
+    fun renamePodcastFolder(folderId: String, newName: String): Boolean {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return false
+        var changed = false
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val idx = cur.podcastFolders.indexOfFirst { it.id == folderId }
+            if (idx < 0) return@updateLibraryPrefs cur
+            val existing = cur.podcastFolders[idx]
+            if (existing.name == trimmed) return@updateLibraryPrefs cur
+            val next = cur.podcastFolders.toMutableList()
+            next[idx] = existing.copy(name = trimmed, updatedAtMs = now)
+            changed = true
+            cur.copy(podcastFolders = next)
+        }
+        return changed
+    }
+
+    fun movePodcastFolder(folderId: String, targetParentId: String?): Boolean {
+        var moved = false
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val next = com.subcolab.android.model.MediaFolderTree.moveFolder(
+                folders = cur.podcastFolders,
+                folderId = folderId,
+                targetParentId = targetParentId,
+                nowMs = now,
+            )
+            if (next === cur.podcastFolders) return@updateLibraryPrefs cur
+            moved = true
+            cur.copy(podcastFolders = next)
+        }
+        return moved
+    }
+
+    fun deletePodcastFolder(folderId: String) {
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val next = com.subcolab.android.model.MediaFolderTree.deleteFolderReparenting(
+                folders = cur.podcastFolders,
+                folderId = folderId,
+                nowMs = now,
+            )
+            if (next.size == cur.podcastFolders.size) return@updateLibraryPrefs cur
+            cur.copy(podcastFolders = next)
+        }
+    }
+
+    fun addItemsToPodcastFolder(folderId: String, itemKeys: List<String>) {
+        val cleanKeys = itemKeys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanKeys.isEmpty()) return
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val idx = cur.podcastFolders.indexOfFirst { it.id == folderId }
+            if (idx < 0) return@updateLibraryPrefs cur
+            val existing = cur.podcastFolders[idx]
+            val merged = (existing.itemKeys + cleanKeys).distinct()
+            if (merged.size == existing.itemKeys.size) return@updateLibraryPrefs cur
+            val next = cur.podcastFolders.toMutableList()
+            next[idx] = existing.copy(itemKeys = merged, updatedAtMs = now)
+            cur.copy(podcastFolders = next)
+        }
+    }
+
+    fun removeItemFromPodcastFolder(folderId: String, itemKey: String) {
+        val clean = itemKey.trim()
+        if (clean.isEmpty()) return
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val idx = cur.podcastFolders.indexOfFirst { it.id == folderId }
+            if (idx < 0) return@updateLibraryPrefs cur
+            val existing = cur.podcastFolders[idx]
+            val filtered = existing.itemKeys.filterNot { it == clean }
+            if (filtered.size == existing.itemKeys.size) return@updateLibraryPrefs cur
+            val next = cur.podcastFolders.toMutableList()
+            next[idx] = existing.copy(itemKeys = filtered, updatedAtMs = now)
+            cur.copy(podcastFolders = next)
+        }
+    }
+
+    fun setItemPodcastFolders(itemKey: String, folderIds: Set<String>) {
+        val clean = itemKey.trim()
+        if (clean.isEmpty()) return
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            var changed = false
+            val next = cur.podcastFolders.map { folder ->
+                val shouldContain = folder.id in folderIds
+                val alreadyContains = clean in folder.itemKeys
+                when {
+                    shouldContain && !alreadyContains -> {
+                        changed = true
+                        folder.copy(itemKeys = folder.itemKeys + clean, updatedAtMs = now)
+                    }
+                    !shouldContain && alreadyContains -> {
+                        changed = true
+                        folder.copy(itemKeys = folder.itemKeys.filterNot { it == clean }, updatedAtMs = now)
+                    }
+                    else -> folder
+                }
+            }
+            if (!changed) cur else cur.copy(podcastFolders = next)
+        }
+    }
+
+    fun reorderPodcastFolderItems(folderId: String, orderedKeys: List<String>) {
+        val clean = orderedKeys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val idx = cur.podcastFolders.indexOfFirst { it.id == folderId }
+            if (idx < 0) return@updateLibraryPrefs cur
+            val existing = cur.podcastFolders[idx]
+            if (existing.itemKeys == clean) return@updateLibraryPrefs cur
+            val next = cur.podcastFolders.toMutableList()
+            next[idx] = existing.copy(itemKeys = clean, updatedAtMs = now)
+            cur.copy(podcastFolders = next)
+        }
+    }
+
+    // ---- Virtual Nested Video Folders (decoupled from disk scans) ----
+
+    fun createVideoFolder(
+        name: String,
+        initialItemKeys: List<String> = emptyList(),
+        parentFolderId: String? = null,
+    ): PodcastFolder? {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return null
+        val now = System.currentTimeMillis()
+        val dedupedKeys = initialItemKeys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        var created: PodcastFolder? = null
+        updateLibraryPrefs { cur ->
+            val validParent = parentFolderId?.takeIf { pid -> cur.videoFolders.any { it.id == pid } }
+            val folder = PodcastFolder(
+                id = "vfolder_${now}_${(Math.random() * 1_000_000).toInt()}",
+                name = trimmed,
+                itemKeys = dedupedKeys,
+                parentFolderId = validParent,
+                createdAtMs = now,
+                updatedAtMs = now,
+            )
+            created = folder
+            cur.copy(videoFolders = cur.videoFolders + folder)
+        }
+        return created
+    }
+
+    fun renameVideoFolder(folderId: String, newName: String): Boolean {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return false
+        var changed = false
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val idx = cur.videoFolders.indexOfFirst { it.id == folderId }
+            if (idx < 0) return@updateLibraryPrefs cur
+            val existing = cur.videoFolders[idx]
+            if (existing.name == trimmed) return@updateLibraryPrefs cur
+            val next = cur.videoFolders.toMutableList()
+            next[idx] = existing.copy(name = trimmed, updatedAtMs = now)
+            changed = true
+            cur.copy(videoFolders = next)
+        }
+        return changed
+    }
+
+    fun moveVideoFolder(folderId: String, targetParentId: String?): Boolean {
+        var moved = false
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val next = com.subcolab.android.model.MediaFolderTree.moveFolder(
+                folders = cur.videoFolders,
+                folderId = folderId,
+                targetParentId = targetParentId,
+                nowMs = now,
+            )
+            if (next === cur.videoFolders) return@updateLibraryPrefs cur
+            moved = true
+            cur.copy(videoFolders = next)
+        }
+        return moved
+    }
+
+    fun deleteVideoFolder(folderId: String) {
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val next = com.subcolab.android.model.MediaFolderTree.deleteFolderReparenting(
+                folders = cur.videoFolders,
+                folderId = folderId,
+                nowMs = now,
+            )
+            if (next.size == cur.videoFolders.size) return@updateLibraryPrefs cur
+            cur.copy(videoFolders = next)
+        }
+    }
+
+    fun addItemsToVideoFolder(folderId: String, itemKeys: List<String>) {
+        val cleanKeys = itemKeys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanKeys.isEmpty()) return
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val idx = cur.videoFolders.indexOfFirst { it.id == folderId }
+            if (idx < 0) return@updateLibraryPrefs cur
+            val existing = cur.videoFolders[idx]
+            val merged = (existing.itemKeys + cleanKeys).distinct()
+            if (merged.size == existing.itemKeys.size) return@updateLibraryPrefs cur
+            val next = cur.videoFolders.toMutableList()
+            next[idx] = existing.copy(itemKeys = merged, updatedAtMs = now)
+            cur.copy(videoFolders = next)
+        }
+    }
+
+    fun removeItemFromVideoFolder(folderId: String, itemKey: String) {
+        val clean = itemKey.trim()
+        if (clean.isEmpty()) return
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val idx = cur.videoFolders.indexOfFirst { it.id == folderId }
+            if (idx < 0) return@updateLibraryPrefs cur
+            val existing = cur.videoFolders[idx]
+            val filtered = existing.itemKeys.filterNot { it == clean }
+            if (filtered.size == existing.itemKeys.size) return@updateLibraryPrefs cur
+            val next = cur.videoFolders.toMutableList()
+            next[idx] = existing.copy(itemKeys = filtered, updatedAtMs = now)
+            cur.copy(videoFolders = next)
+        }
+    }
+
+    fun setItemVideoFolders(itemKey: String, folderIds: Set<String>) {
+        val clean = itemKey.trim()
+        if (clean.isEmpty()) return
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            var changed = false
+            val next = cur.videoFolders.map { folder ->
+                val shouldContain = folder.id in folderIds
+                val alreadyContains = clean in folder.itemKeys
+                when {
+                    shouldContain && !alreadyContains -> {
+                        changed = true
+                        folder.copy(itemKeys = folder.itemKeys + clean, updatedAtMs = now)
+                    }
+                    !shouldContain && alreadyContains -> {
+                        changed = true
+                        folder.copy(itemKeys = folder.itemKeys.filterNot { it == clean }, updatedAtMs = now)
+                    }
+                    else -> folder
+                }
+            }
+            if (!changed) cur else cur.copy(videoFolders = next)
+        }
+    }
+
     private fun trimPodcastResumeMap(map: MutableMap<String, PodcastResumeState>) {
         if (map.size > 400) {
             val oldest = map.entries.sortedBy { it.value.updatedAtMs }.take(map.size - 350)
@@ -520,6 +859,32 @@ class AppPrivateStateStore(private val context: Context) {
             if (cur.dismissedBannerIds.isEmpty()) return@updateLibraryPrefs cur
             cur.copy(dismissedBannerIds = emptySet())
         }
+    }
+
+    fun exportLayoutBackupJson(videoUploadDates: Map<String, String>): String {
+        val backup = LibraryLayoutBackupCodec.buildBackup(
+            prefs = _libraryPrefs.value,
+            videoUploadDates = videoUploadDates,
+        )
+        return LibraryLayoutBackupCodec.encode(backup)
+    }
+
+    fun importLayoutBackupJson(
+        rawJson: String,
+        replaceExisting: Boolean,
+    ): Result<Pair<LibraryLayoutBackup, LibraryLayoutImportSummary>> {
+        val parsed = LibraryLayoutBackupCodec.parseValidated(rawJson).getOrElse { err ->
+            return Result.failure(err)
+        }
+        updateLibraryPrefs { cur ->
+            if (replaceExisting) {
+                LibraryLayoutBackupCodec.replaceWith(cur, parsed)
+            } else {
+                LibraryLayoutBackupCodec.mergeInto(cur, parsed)
+            }
+        }
+        val summary = LibraryLayoutBackupCodec.buildSummary(parsed, replaceExisting)
+        return Result.success(parsed to summary)
     }
 
     private fun loadGeminiRegistry(): GeminiRegistryCache {

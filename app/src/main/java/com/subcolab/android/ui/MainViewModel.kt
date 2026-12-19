@@ -167,15 +167,90 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
+    val videoPodcastTracks: StateFlow<List<AudioTrackItem>> = combine(
+        coordinator.state
+            .map { state ->
+                state.savedPacks.filter { !it.isHiddenInVault && !it.isCancelled && !it.isError && it.hasVideo }
+            }
+            .distinctUntilChanged(),
+        structuralLibraryPrefs,
+    ) { packs, (podcastKeys, _, metadataOverrides) ->
+        if (packs.isEmpty() || podcastKeys.isEmpty()) return@combine emptyList()
+        val out = ArrayList<AudioTrackItem>()
+        for (pack in packs) {
+            val packId = pack.effectiveId
+            val vpKey = AppPrivateStateStore.videoPodcastKeyForPack(packId)
+            if (vpKey !in podcastKeys) continue
+            val videoUri = pack.mp4UriString?.takeIf { it.isNotBlank() }
+                ?: pack.internalVideoPath?.takeIf { it.isNotBlank() }
+                ?: pack.sourceUrl.takeIf { pack.isLocalVideo && it.isNotBlank() }
+                ?: continue
+            val keys = AppPrivateStateStore.buildVideoPackMatchKeys(packId)
+            val metaOverride = com.subcolab.android.model.AudioLibraryHelpers.findMetadataOverride(keys, metadataOverrides)
+            val thumb = com.subcolab.android.util.ThumbnailHelper.thumbPathIfExists(app, packId, pack.thumbnailPath)
+            val base = AudioTrackItem(
+                id = "vpack:$packId",
+                title = pack.displayName,
+                artist = pack.artist ?: if (pack.isLocalVideo) "Device Video" else null,
+                album = pack.album,
+                year = pack.uploadYear,
+                uploadDate = pack.uploadDate,
+                durationMs = pack.durationMs,
+                uriString = videoUri,
+                filePath = pack.internalVideoPath,
+                coverArtPath = thumb,
+                ext = "mp4",
+                qualityLabel = if (pack.videoResolution > 0) "${pack.videoResolution}p Video" else "Video",
+                sourceUrl = pack.sourceUrl.takeIf { !pack.isLocalVideo && it.startsWith("http") },
+                packId = packId,
+                lyricsPath = pack.effectiveLyricsPath,
+                isFromSubcolab = !pack.isLocalVideo,
+                folderLabel = if (pack.isLocalVideo) "Device Video" else "Movies/SUBCOLAB",
+                playlistGroupName = pack.playlistGroupName,
+                createdAtMs = pack.createdAtMs,
+                isPodcast = true,
+                matchKeys = keys,
+                isVideo = true,
+            )
+            out.add(com.subcolab.android.model.AudioLibraryHelpers.applyMetadataOverride(base, metaOverride))
+        }
+        out
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    /**
+     * Decoupled from `rawAudioTracks` and `structuralLibraryPrefs` so creating,
+     * renaming, deleting, or editing virtual podcast folders NEVER triggers a disk rescan.
+     */
+    val podcastFolders: StateFlow<List<com.subcolab.android.model.PodcastFolder>> =
+        app.privateStateStore.libraryPrefs
+            .map { it.podcastFolders }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    val videoFolders: StateFlow<List<com.subcolab.android.model.PodcastFolder>> =
+        app.privateStateStore.libraryPrefs
+            .map { it.videoFolders }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
     val podcastResumeStates: StateFlow<Map<String, PodcastResumeState>> = combine(
         audioTracks,
+        videoPodcastTracks,
         app.privateStateStore.libraryPrefs.map { it.podcastResume }.distinctUntilChanged(),
-    ) { tracks, resumeMap ->
+    ) { tracks, videoPods, resumeMap ->
         if (resumeMap.isEmpty()) return@combine emptyMap()
         val out = LinkedHashMap<String, PodcastResumeState>()
-        for (track in tracks) {
+        for (track in tracks + videoPods) {
             if (!track.isPodcast) continue
-            val keys = track.matchKeys.ifEmpty { AppPrivateStateStore.buildTrackMatchKeys(track) }
+            val keys = track.matchKeys.ifEmpty {
+                if (track.isVideo && !track.packId.isNullOrBlank()) {
+                    AppPrivateStateStore.buildVideoPackMatchKeys(track.packId)
+                } else {
+                    AppPrivateStateStore.buildTrackMatchKeys(track)
+                }
+            }
             val state = keys.firstNotNullOfOrNull { resumeMap[it] } ?: continue
             out[track.id] = state
         }
@@ -186,11 +261,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val podcastPositionsMs: StateFlow<Map<String, Long>> = combine(
         audioTracks,
+        videoPodcastTracks,
         podcastResumeStates,
-    ) { tracks, resumeStates ->
+    ) { tracks, videoPods, resumeStates ->
         if (resumeStates.isEmpty()) return@combine emptyMap()
         val out = LinkedHashMap<String, Long>(resumeStates.size)
-        for (track in tracks) {
+        for (track in tracks + videoPods) {
             if (!track.isPodcast) continue
             val resume = resumeStates[track.id] ?: continue
             if (resume.completed) {
@@ -773,15 +849,140 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.privateStateStore.setTrackPodcast(track, false)
     }
 
+    fun setVideoPackPodcast(packId: String, isPodcast: Boolean) {
+        app.privateStateStore.setVideoPackPodcast(packId, isPodcast)
+    }
+
+    fun isVideoPackPodcast(packId: String): Boolean {
+        return app.privateStateStore.isVideoPackPodcast(packId)
+    }
+
+    fun createPodcastFolder(
+        name: String,
+        initialItemKeys: List<String> = emptyList(),
+        parentFolderId: String? = null,
+    ): com.subcolab.android.model.PodcastFolder? {
+        return app.privateStateStore.createPodcastFolder(name, initialItemKeys, parentFolderId)
+    }
+
+    fun renamePodcastFolder(folderId: String, newName: String): Boolean {
+        return app.privateStateStore.renamePodcastFolder(folderId, newName)
+    }
+
+    fun movePodcastFolder(folderId: String, targetParentId: String?): Boolean {
+        return app.privateStateStore.movePodcastFolder(folderId, targetParentId)
+    }
+
+    fun deletePodcastFolder(folderId: String) {
+        app.privateStateStore.deletePodcastFolder(folderId)
+    }
+
+    fun addItemsToPodcastFolder(folderId: String, itemKeys: List<String>) {
+        app.privateStateStore.addItemsToPodcastFolder(folderId, itemKeys)
+    }
+
+    fun removeItemFromPodcastFolder(folderId: String, itemKey: String) {
+        app.privateStateStore.removeItemFromPodcastFolder(folderId, itemKey)
+    }
+
+    fun setItemPodcastFolders(itemKey: String, folderIds: Set<String>) {
+        app.privateStateStore.setItemPodcastFolders(itemKey, folderIds)
+    }
+
+    fun reorderPodcastFolderItems(folderId: String, orderedKeys: List<String>) {
+        app.privateStateStore.reorderPodcastFolderItems(folderId, orderedKeys)
+    }
+
+    fun createVideoFolder(
+        name: String,
+        initialItemKeys: List<String> = emptyList(),
+        parentFolderId: String? = null,
+    ): com.subcolab.android.model.PodcastFolder? {
+        return app.privateStateStore.createVideoFolder(name, initialItemKeys, parentFolderId)
+    }
+
+    fun renameVideoFolder(folderId: String, newName: String): Boolean {
+        return app.privateStateStore.renameVideoFolder(folderId, newName)
+    }
+
+    fun moveVideoFolder(folderId: String, targetParentId: String?): Boolean {
+        return app.privateStateStore.moveVideoFolder(folderId, targetParentId)
+    }
+
+    fun deleteVideoFolder(folderId: String) {
+        app.privateStateStore.deleteVideoFolder(folderId)
+    }
+
+    fun addItemsToVideoFolder(folderId: String, itemKeys: List<String>) {
+        app.privateStateStore.addItemsToVideoFolder(folderId, itemKeys)
+    }
+
+    fun removeItemFromVideoFolder(folderId: String, itemKey: String) {
+        app.privateStateStore.removeItemFromVideoFolder(folderId, itemKey)
+    }
+
+    fun setItemVideoFolders(itemKey: String, folderIds: Set<String>) {
+        app.privateStateStore.setItemVideoFolders(itemKey, folderIds)
+    }
+
+    fun exportLibraryLayoutBackupToUri(uri: Uri): Boolean {
+        return runCatching {
+            val uploadDates = coordinator.collectVideoUploadDates()
+            val payload = app.privateStateStore.exportLayoutBackupJson(uploadDates)
+            app.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                out.write(payload.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } ?: return false
+            true
+        }.getOrElse { err ->
+            AppLogger.w("MainViewModel", "Failed exporting layout backup: ${err.message}")
+            false
+        }
+    }
+
+    fun importLibraryLayoutBackupFromUri(uri: Uri, replaceExisting: Boolean): Result<String> {
+        val raw = runCatching {
+            app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                ?: return Result.failure(IllegalArgumentException("Could not open selected backup file."))
+        }.getOrElse { err ->
+            return Result.failure(IllegalArgumentException("Could not read backup file: ${err.message}"))
+        }
+        val imported = app.privateStateStore.importLayoutBackupJson(raw, replaceExisting).getOrElse { err ->
+            return Result.failure(err)
+        }
+        val (backup, summary) = imported
+        coordinator.applyRestoredVideoUploadDates(backup.videoUploadDates, replaceExisting)
+        return Result.success(summary.toUserMessage())
+    }
+
+    fun saveVideoPodcastResume(packId: String, positionMs: Long, durationMs: Long) {
+        if (!app.privateStateStore.isVideoPackPodcast(packId)) return
+        val keys = AppPrivateStateStore.buildVideoPackMatchKeys(packId)
+        app.privateStateStore.savePodcastResume(keys, positionMs, durationMs)
+    }
+
+    fun getVideoPodcastResumePositionMs(packId: String?): Long {
+        val clean = packId?.trim()?.takeIf { it.isNotEmpty() } ?: return 0L
+        if (!app.privateStateStore.isVideoPackPodcast(clean)) return 0L
+        val resume = app.privateStateStore.getPodcastResume(AppPrivateStateStore.buildVideoPackMatchKeys(clean))
+            ?: return 0L
+        if (resume.completed) return 0L
+        return AppPrivateStateStore.resolveValidResumePositionMs(resume.positionMs, resume.durationMs)
+    }
+
     fun removeTrackFromRecent(track: AudioTrackItem) {
         app.privateStateStore.removeTrackFromRecent(track)
     }
 
     fun markPodcastAsPlayed(track: AudioTrackItem) {
-        val keys = track.matchKeys.ifEmpty { AppPrivateStateStore.buildTrackMatchKeys(track) }
+        val keys = if (track.isVideo && !track.packId.isNullOrBlank()) {
+            AppPrivateStateStore.buildVideoPackMatchKeys(track.packId)
+        } else {
+            track.matchKeys.ifEmpty { AppPrivateStateStore.buildTrackMatchKeys(track) }
+        }
         val activeState = musicController.state.value
         val cur = activeState.currentTrack
-        val isActiveTrack = cur != null && (cur.id == track.id || cur.uriString == track.uriString)
+        val isActiveTrack = !track.isVideo && cur != null && (cur.id == track.id || cur.uriString == track.uriString)
         val dur = if (isActiveTrack) maxOf(activeState.durationMs, track.durationMs) else track.durationMs
         app.privateStateStore.markPodcastCompleted(keys, dur)
         if (isActiveTrack && !activeState.isPlaying) {
@@ -790,11 +991,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resetPodcastProgress(track: AudioTrackItem) {
-        val keys = track.matchKeys.ifEmpty { AppPrivateStateStore.buildTrackMatchKeys(track) }
+        val keys = if (track.isVideo && !track.packId.isNullOrBlank()) {
+            AppPrivateStateStore.buildVideoPackMatchKeys(track.packId)
+        } else {
+            track.matchKeys.ifEmpty { AppPrivateStateStore.buildTrackMatchKeys(track) }
+        }
         app.privateStateStore.resetPodcastProgress(keys)
         val activeState = musicController.state.value
         val cur = activeState.currentTrack
-        if (cur != null && (cur.id == track.id || cur.uriString == track.uriString)) {
+        if (!track.isVideo && cur != null && (cur.id == track.id || cur.uriString == track.uriString)) {
             musicController.seekTo(0L)
         }
     }
@@ -1178,6 +1383,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelCurrentJob() {
         coordinator.cancelCurrentJob()
+    }
+
+    fun skipCurrentDownload() {
+        coordinator.skipCurrentDownload()
     }
 
     fun cancelAllJobs() {
