@@ -87,6 +87,7 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.MusicNote
@@ -177,6 +178,7 @@ import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MediaClipDraftState
 import com.subcolab.android.model.MusicPlaybackState
+import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.PodcastResumeState
 import com.subcolab.android.model.ProcessingEngine
 import com.subcolab.android.model.QueuePaginationHelpers
@@ -193,6 +195,7 @@ import com.subcolab.android.model.WorkflowMode
 import com.subcolab.android.ui.FormatProbeUiState
 import com.subcolab.android.ui.components.ClipSectionSelector
 import com.subcolab.android.ui.theme.SubcolabColors
+import com.subcolab.android.util.MediaDateFormatter
 import com.subcolab.android.util.MediaStoreSaver
 import com.subcolab.android.util.UrlUnwrapper
 import com.subcolab.android.util.rememberCachedImageBitmap
@@ -343,6 +346,13 @@ fun HomeScreen(
     keepScreenAwake: Boolean = false,
     onToggleKeepScreenAwake: () -> Unit = {},
     videoPodcastTracks: List<AudioTrackItem> = emptyList(),
+    podcastFolders: List<PodcastFolder> = emptyList(),
+    onCreatePodcastFolder: (name: String, initialItemKeys: List<String>) -> PodcastFolder? = { _, _ -> null },
+    onRenamePodcastFolder: (folderId: String, newName: String) -> Boolean = { _, _ -> false },
+    onDeletePodcastFolder: (folderId: String) -> Unit = {},
+    onAddItemsToPodcastFolder: (folderId: String, itemKeys: List<String>) -> Unit = { _, _ -> },
+    onRemoveItemFromPodcastFolder: (folderId: String, itemKey: String) -> Unit = { _, _ -> },
+    onSetItemPodcastFolders: (itemKey: String, folderIds: Set<String>) -> Unit = { _, _ -> },
     onPlayVideoPodcast: (String) -> Unit = {},
     onToggleVideoPackPodcast: (SavedPack, Boolean) -> Unit = { _, _ -> },
     onOpenVideoInFfmpegEditor: (SavedPack) -> Unit = {},
@@ -1060,6 +1070,7 @@ fun HomeScreen(
                 podcastsTabIdx -> PodcastsTabContent(
                     audioTracks = audioTracks,
                     videoPodcastTracks = videoPodcastTracks,
+                    podcastFolders = podcastFolders,
                     podcastResumeStates = podcastResumeStates,
                     podcastPositionsMs = podcastPositionsMs,
                     podcastPlaybackSpeed = libraryPrefs.podcastPlaybackSpeed,
@@ -1101,6 +1112,12 @@ fun HomeScreen(
                     onRescanAudio = onRescanAudioLibrary,
                     onPlayVideoPodcast = onPlayVideoPodcast,
                     onOpenInFfmpegEditor = onOpenAudioInFfmpegEditor,
+                    onCreatePodcastFolder = onCreatePodcastFolder,
+                    onRenamePodcastFolder = onRenamePodcastFolder,
+                    onDeletePodcastFolder = onDeletePodcastFolder,
+                    onAddItemsToPodcastFolder = onAddItemsToPodcastFolder,
+                    onRemoveItemFromPodcastFolder = onRemoveItemFromPodcastFolder,
+                    onSetItemPodcastFolders = onSetItemPodcastFolders,
                 )
 
                 else -> AudioPlayerTabContent(
@@ -2634,25 +2651,36 @@ private fun GeneralTabContent(
                             if (urlInput.isNotEmpty()) {
                                 IconButton(
                                     onClick = { onUrlChange("") },
-                                    modifier = Modifier.size(34.dp),
+                                    modifier = Modifier.size(32.dp),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Close,
                                         contentDescription = "Clear URL",
                                         tint = SubcolabColors.TextSecondary,
-                                        modifier = Modifier.size(18.dp),
+                                        modifier = Modifier.size(17.dp),
                                     )
                                 }
                             }
                             IconButton(
                                 onClick = onPasteClipboard,
-                                modifier = Modifier.size(36.dp),
+                                modifier = Modifier.size(34.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.ContentPaste,
                                     contentDescription = "Paste URL",
                                     tint = SubcolabColors.GpuCyan,
-                                    modifier = Modifier.size(19.dp),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = onOpenBatchList,
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                                    contentDescription = "Batch download list",
+                                    tint = SubcolabColors.SubtitleYellow,
+                                    modifier = Modifier.size(20.dp),
                                 )
                             }
                         }
@@ -2687,32 +2715,6 @@ private fun GeneralTabContent(
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                    )
-                                }
-                            }
-                            Surface(
-                                onClick = onOpenBatchList,
-                                color = SubcolabColors.SurfaceElevated,
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Description,
-                                        contentDescription = null,
-                                        tint = SubcolabColors.SubtitleYellow,
-                                        modifier = Modifier.size(12.dp),
-                                    )
-                                    Text(
-                                        text = "Batch List",
-                                        color = SubcolabColors.TextPrimary,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
                                     )
                                 }
                             }
@@ -4344,6 +4346,12 @@ private fun VideosTabContent(
                                 if (pack.origCueCount > 0) {
                                     add("${pack.origCueCount} ${(pack.detectedLang ?: "ORIG").uppercase()}")
                                 }
+                                MediaDateFormatter.formatDurationMs(pack.durationMs)?.let { add(it) }
+                                MediaDateFormatter.formatUploadOrAddedLabel(
+                                    uploadDate = pack.uploadDate,
+                                    fallbackYear = pack.uploadYear,
+                                    addedAtMs = pack.createdAtMs,
+                                )?.let { add(it) }
                             }.joinToString(" • ")
                             Text(
                                 text = langSummary,
@@ -4353,7 +4361,8 @@ private fun VideosTabContent(
                                     pack.isCancelled && !hasVideo && !hasAudio && !hasSubs -> SubcolabColors.DangerRed.copy(alpha = 0.85f)
                                     else -> SubcolabColors.TextSecondary
                                 },
-                                maxLines = 1,
+                                maxLines = 2,
+                                lineHeight = 14.5.sp,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }

@@ -146,4 +146,146 @@ class BatchListEngineTest {
         assertTrue(report.contains("Song A"))
         assertTrue(report.contains("Song C"))
     }
+
+    @Test
+    fun parseLinesOffline_acceptsRawDirectMediaLinksWithBlankLinesAndPunctuation() {
+        val raw = """
+            https://www.youtube.com/watch?v=dQw4w9WgXcQ
+
+            https://youtu.be/aqz-KE-bpKQ).
+
+            https://soundcloud.com/artist-name/cool-track,
+        """.trimIndent()
+
+        val result = BatchListEngine.parseLinesOffline(raw)
+        assertEquals(3, result.items.size)
+        assertTrue(result.items.all { it.isDirectUrl })
+        assertTrue(result.items.all { !it.needsGeminiRefine })
+        assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ", result.items[0].directUrl)
+        assertEquals("https://youtu.be/aqz-KE-bpKQ", result.items[1].directUrl)
+        assertEquals("https://soundcloud.com/artist-name/cool-track", result.items[2].directUrl)
+        assertEquals(BatchSourceHint.SC, result.items[2].sourceHint)
+    }
+
+    @Test
+    fun parseLinesOffline_handlesMixedDirectLinksJunkGoogleKgUrlsAndSearchText() {
+        val raw = """
+            1. Plato Lecture - https://www.youtube.com/watch?v=abc12345678&list=PL999
+            2. Ancient Greece (https://www.google.com/search?q=ancient+greece&kgmid=/m/0123) Search: ancient greece documentary
+            3. Track on GCO (https://g.co/kgs/XYZ123) (Podcast)
+        """.trimIndent()
+
+        val result = BatchListEngine.parseLinesOffline(raw)
+        assertEquals(3, result.items.size)
+
+        // Item 1: direct media link keeping &list= watch URL (probe/download passes --no-playlist)
+        assertTrue(result.items[0].isDirectUrl)
+        assertEquals("Plato Lecture", result.items[0].title)
+        assertEquals("https://www.youtube.com/watch?v=abc12345678&list=PL999", result.items[0].directUrl)
+
+        // Item 2: Google KG / search redirect stripped -> falls back cleanly to Search: query
+        assertFalse(result.items[1].isDirectUrl)
+        assertEquals("ancient greece documentary", result.items[1].query)
+
+        // Item 3: g.co/kgs junk link stripped -> falls back cleanly to text/search entry with POD hint
+        assertFalse(result.items[2].isDirectUrl)
+        assertEquals(BatchSourceHint.POD, result.items[2].sourceHint)
+    }
+
+    @Test
+    fun parseLinesOffline_deduplicatesShortAndLongYouTubeUrlsPreservingOrder() {
+        val raw = """
+            https://youtu.be/dQw4w9WgXcQ
+            https://soundcloud.com/a/b
+            https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=tracking123&list=PL55
+            https://m.youtube.com/watch?v=dQw4w9WgXcQ
+        """.trimIndent()
+
+        val result = BatchListEngine.parseLinesOffline(raw)
+        assertEquals(2, result.items.size)
+        assertEquals("yt:dQw4w9WgXcQ", result.items[0].canonicalUrlKey)
+        assertEquals("https://youtu.be/dQw4w9WgXcQ", result.items[0].directUrl)
+        assertEquals("https://soundcloud.com/a/b", result.items[1].directUrl)
+    }
+
+    @Test
+    fun autoMode_classifiesHintsAndFallsBackVideoToAudio() {
+        // Strong audio hints -> AUDIO
+        assertEquals(
+            BatchOutputMode.AUDIO,
+            BatchListEngine.classifyAutoOutputMode("https://music.youtube.com/watch?v=abc12345678", "", BatchSourceHint.ANY),
+        )
+        assertEquals(
+            BatchOutputMode.AUDIO,
+            BatchListEngine.classifyAutoOutputMode("https://soundcloud.com/foo/bar", "", BatchSourceHint.ANY),
+        )
+        assertEquals(
+            BatchOutputMode.AUDIO,
+            BatchListEngine.classifyAutoOutputMode("https://cdn.example.com/ep1.mp3?token=1", "", BatchSourceHint.ANY),
+        )
+        assertEquals(
+            BatchOutputMode.AUDIO,
+            BatchListEngine.classifyAutoOutputMode(null, "History Show (Listen on Podcast)", BatchSourceHint.ANY),
+        )
+
+        // Video hints and ambiguous entries -> VIDEO first
+        assertEquals(
+            BatchOutputMode.VIDEO,
+            BatchListEngine.classifyAutoOutputMode("https://www.youtube.com/watch?v=abc12345678", "", BatchSourceHint.YT),
+        )
+        assertEquals(
+            BatchOutputMode.VIDEO,
+            BatchListEngine.classifyAutoOutputMode("https://youtu.be/abc12345678", "", BatchSourceHint.YT),
+        )
+        assertEquals(
+            BatchOutputMode.VIDEO,
+            BatchListEngine.classifyAutoOutputMode(null, "Stoicism Documentary", BatchSourceHint.ANY),
+        )
+
+        // Video -> Audio fallback rules & crisp badges
+        assertTrue(BatchListEngine.shouldFallbackVideoToAudio(BatchOutputMode.VIDEO, hasVideoStream = false))
+        assertTrue(BatchListEngine.shouldFallbackVideoToAudio(BatchOutputMode.VIDEO, hasVideoStream = null, failureReason = "Requested format is not available"))
+        assertFalse(BatchListEngine.shouldFallbackVideoToAudio(BatchOutputMode.VIDEO, hasVideoStream = true))
+        assertFalse(BatchListEngine.shouldFallbackVideoToAudio(BatchOutputMode.AUDIO, hasVideoStream = false))
+
+        assertEquals("VIDEO", BatchListEngine.formatOutputBadgeLabel(BatchOutputMode.VIDEO, usedAudioFallback = false))
+        assertEquals("AUDIO", BatchListEngine.formatOutputBadgeLabel(BatchOutputMode.AUDIO, usedAudioFallback = false))
+        assertEquals("AUDIO (fallback)", BatchListEngine.formatOutputBadgeLabel(BatchOutputMode.AUDIO, usedAudioFallback = true))
+    }
+
+    @Test
+    fun buildSummaryReportText_includesOutputBadgesDurationAndDate() {
+        val job = PersistedBatchListJob(
+            outputMode = BatchOutputMode.AUTO,
+            workflowMode = BatchWorkflowMode.AUTO,
+            items = listOf(
+                BatchListItem(
+                    number = 1,
+                    rawLine = "A",
+                    title = "Lecture A",
+                    query = "https://youtu.be/dQw4w9WgXcQ",
+                    status = BatchListItemStatus.DOWNLOADED,
+                    resolvedOutputMode = BatchOutputMode.VIDEO,
+                    durationSec = 3725,
+                    uploadDate = "2024-03-14",
+                    isDirectUrl = true,
+                    directUrl = "https://youtu.be/dQw4w9WgXcQ",
+                ),
+                BatchListItem(
+                    number = 2,
+                    rawLine = "B",
+                    title = "Track B",
+                    query = "Track B",
+                    status = BatchListItemStatus.DOWNLOADED,
+                    resolvedOutputMode = BatchOutputMode.AUDIO,
+                    usedAudioFallback = true,
+                ),
+            ),
+        )
+        val report = BatchListEngine.buildSummaryReportText(job)
+        assertTrue(report.contains("[VIDEO] Lecture A"))
+        assertTrue(report.contains("1:02:05"))
+        assertTrue(report.contains("Mar 14, 2024"))
+        assertTrue(report.contains("[AUDIO (fallback)] Track B"))
+    }
 }

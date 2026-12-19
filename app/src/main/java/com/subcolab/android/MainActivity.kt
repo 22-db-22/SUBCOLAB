@@ -356,6 +356,7 @@ class MainActivity : ComponentActivity() {
                         }.collectAsState(initial = viewModel.musicState.value)
                         val audioTracks by viewModel.audioTracks.collectAsState()
                         val videoPodcastTracks by viewModel.videoPodcastTracks.collectAsState()
+                        val podcastFolders by viewModel.podcastFolders.collectAsState()
                         val recentAudioTracks by viewModel.recentAudioTracks.collectAsState()
                         val podcastResumeStates by viewModel.podcastResumeStates.collectAsState()
                         val podcastPositionsMs by viewModel.podcastPositionsMs.collectAsState()
@@ -680,6 +681,25 @@ class MainActivity : ComponentActivity() {
                                         ).show()
                                     },
                                     videoPodcastTracks = videoPodcastTracks,
+                                    podcastFolders = podcastFolders,
+                                    onCreatePodcastFolder = { name, initialKeys ->
+                                        viewModel.createPodcastFolder(name, initialKeys)
+                                    },
+                                    onRenamePodcastFolder = { folderId, newName ->
+                                        viewModel.renamePodcastFolder(folderId, newName)
+                                    },
+                                    onDeletePodcastFolder = { folderId ->
+                                        viewModel.deletePodcastFolder(folderId)
+                                    },
+                                    onAddItemsToPodcastFolder = { folderId, itemKeys ->
+                                        viewModel.addItemsToPodcastFolder(folderId, itemKeys)
+                                    },
+                                    onRemoveItemFromPodcastFolder = { folderId, itemKey ->
+                                        viewModel.removeItemFromPodcastFolder(folderId, itemKey)
+                                    },
+                                    onSetItemPodcastFolders = { itemKey, folderIds ->
+                                        viewModel.setItemPodcastFolders(itemKey, folderIds)
+                                    },
                                     onPlayVideoPodcast = { packId ->
                                         if (viewModel.openSavedPackInPlayer(packId)) {
                                             viewModel.dismissReadyPrompt()

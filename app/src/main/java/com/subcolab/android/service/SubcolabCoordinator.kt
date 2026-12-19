@@ -2124,6 +2124,7 @@ class SubcolabCoordinator(
                         artist = pack.artist ?: inspected?.artist,
                         album = pack.album ?: inspected?.album ?: "SUBCOLAB",
                         uploadYear = pack.uploadYear ?: inspected?.uploadYear,
+                        uploadDate = pack.uploadDate ?: inspected?.uploadDate,
                         durationMs = durationMs,
                         thumbUrl = thumbUrl,
                         inspected = inspected,
@@ -6441,6 +6442,7 @@ class SubcolabCoordinator(
             val artist = inspected?.artist ?: existingPack?.artist
             val album = inspected?.album ?: existingPack?.album ?: "SUBCOLAB"
             val uploadYear = inspected?.uploadYear ?: existingPack?.uploadYear
+            val uploadDate = inspected?.uploadDate ?: existingPack?.uploadDate
             val durationMs = ((inspected?.durationSec ?: 0.0) * 1000.0).toLong()
                 .takeIf { it > 0L } ?: (existingPack?.durationMs ?: 0L)
             val thumbUrl = inspected?.thumbnailUrl ?: existingPack?.thumbnailUrl
@@ -6467,6 +6469,7 @@ class SubcolabCoordinator(
                     artist = artist,
                     album = album,
                     uploadYear = uploadYear,
+                    uploadDate = uploadDate,
                     durationMs = durationMs,
                     thumbUrl = thumbUrl,
                     inspected = inspected,
@@ -6587,6 +6590,7 @@ class SubcolabCoordinator(
                     artist = artist,
                     album = album,
                     uploadYear = uploadYear,
+                    uploadDate = uploadDate,
                     durationMs = durationMs,
                     availableAudioFormats = emptyList(),
                     availableVideoHeights = availableHeights,
@@ -6711,6 +6715,7 @@ class SubcolabCoordinator(
             val artist = pack.artist ?: inspected?.artist
             val album = pack.album ?: inspected?.album ?: "SUBCOLAB"
             val uploadYear = pack.uploadYear ?: inspected?.uploadYear
+            val uploadDate = pack.uploadDate ?: inspected?.uploadDate
             val durationMs = ((inspected?.durationSec ?: 0.0) * 1000.0).toLong()
                 .takeIf { it > 0L } ?: pack.durationMs
             val thumbUrl = pack.thumbnailUrl ?: inspected?.thumbnailUrl
@@ -6727,6 +6732,7 @@ class SubcolabCoordinator(
                 artist = artist,
                 album = album,
                 uploadYear = uploadYear,
+                uploadDate = uploadDate,
                 durationMs = durationMs,
                 thumbUrl = thumbUrl,
                 inspected = inspected,
@@ -6781,6 +6787,7 @@ class SubcolabCoordinator(
         clipSection: MediaClipSection? = null,
         preserveExistingPart: Boolean = false,
         audioQualityOverride: AudioQualityPreference? = null,
+        uploadDate: String? = null,
     ) {
         val dlSettings = settingsRepo.settings.value
         val audioPref = audioQualityOverride ?: dlSettings.audioQualityPreference
@@ -6958,6 +6965,7 @@ class SubcolabCoordinator(
             artist = artist,
             album = album,
             uploadYear = uploadYear,
+            uploadDate = uploadDate,
             durationMs = durationMs,
             availableAudioFormats = emptyList(),
             availableVideoHeights = availableHeights,

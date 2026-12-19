@@ -194,6 +194,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 artist = pack.artist ?: if (pack.isLocalVideo) "Device Video" else null,
                 album = pack.album,
                 year = pack.uploadYear,
+                uploadDate = pack.uploadDate,
                 durationMs = pack.durationMs,
                 uriString = videoUri,
                 filePath = pack.internalVideoPath,
@@ -217,6 +218,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    /**
+     * Decoupled from `rawAudioTracks` and `structuralLibraryPrefs` so creating,
+     * renaming, deleting, or editing virtual podcast folders NEVER triggers a disk rescan.
+     */
+    val podcastFolders: StateFlow<List<com.subcolab.android.model.PodcastFolder>> =
+        app.privateStateStore.libraryPrefs
+            .map { it.podcastFolders }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     val podcastResumeStates: StateFlow<Map<String, PodcastResumeState>> = combine(
         audioTracks,
@@ -838,6 +849,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isVideoPackPodcast(packId: String): Boolean {
         return app.privateStateStore.isVideoPackPodcast(packId)
+    }
+
+    fun createPodcastFolder(
+        name: String,
+        initialItemKeys: List<String> = emptyList(),
+    ): com.subcolab.android.model.PodcastFolder? {
+        return app.privateStateStore.createPodcastFolder(name, initialItemKeys)
+    }
+
+    fun renamePodcastFolder(folderId: String, newName: String): Boolean {
+        return app.privateStateStore.renamePodcastFolder(folderId, newName)
+    }
+
+    fun deletePodcastFolder(folderId: String) {
+        app.privateStateStore.deletePodcastFolder(folderId)
+    }
+
+    fun addItemsToPodcastFolder(folderId: String, itemKeys: List<String>) {
+        app.privateStateStore.addItemsToPodcastFolder(folderId, itemKeys)
+    }
+
+    fun removeItemFromPodcastFolder(folderId: String, itemKey: String) {
+        app.privateStateStore.removeItemFromPodcastFolder(folderId, itemKey)
+    }
+
+    fun setItemPodcastFolders(itemKey: String, folderIds: Set<String>) {
+        app.privateStateStore.setItemPodcastFolders(itemKey, folderIds)
+    }
+
+    fun reorderPodcastFolderItems(folderId: String, orderedKeys: List<String>) {
+        app.privateStateStore.reorderPodcastFolderItems(folderId, orderedKeys)
     }
 
     fun saveVideoPodcastResume(packId: String, positionMs: Long, durationMs: Long) {

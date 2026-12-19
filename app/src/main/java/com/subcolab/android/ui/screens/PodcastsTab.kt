@@ -1,9 +1,11 @@
 package com.subcolab.android.ui.screens
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,22 +26,28 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Podcasts
@@ -46,6 +55,7 @@ import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -78,15 +88,18 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.model.AudioLibraryHelpers
 import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MusicPlaybackState
+import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.PodcastResumeState
 import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.ui.theme.SubcolabColors
+import com.subcolab.android.util.MediaDateFormatter
 import com.subcolab.android.util.rememberCachedImageBitmap
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
@@ -99,6 +112,7 @@ private val PODCAST_SPEED_OPTIONS = listOf(1.0f, 1.25f, 1.5f, 2.0f)
 fun PodcastsTabContent(
     audioTracks: List<AudioTrackItem>,
     videoPodcastTracks: List<AudioTrackItem> = emptyList(),
+    podcastFolders: List<PodcastFolder> = emptyList(),
     podcastResumeStates: Map<String, PodcastResumeState>,
     podcastPositionsMs: Map<String, Long>,
     podcastPlaybackSpeed: Float,
@@ -130,6 +144,12 @@ fun PodcastsTabContent(
     onMarkAsPlayed: (AudioTrackItem) -> Unit,
     onResetProgress: (AudioTrackItem) -> Unit,
     onSetPodcastSpeed: (Float) -> Unit,
+    onCreatePodcastFolder: (name: String, initialItemKeys: List<String>) -> PodcastFolder? = { _, _ -> null },
+    onRenamePodcastFolder: (folderId: String, newName: String) -> Boolean = { _, _ -> false },
+    onDeletePodcastFolder: (folderId: String) -> Unit = {},
+    onAddItemsToPodcastFolder: (folderId: String, itemKeys: List<String>) -> Unit = { _, _ -> },
+    onRemoveItemFromPodcastFolder: (folderId: String, itemKey: String) -> Unit = { _, _ -> },
+    onSetItemPodcastFolders: (itemKey: String, folderIds: Set<String>) -> Unit = { _, _ -> },
     onOpenNowPlayingSheet: (initialTab: Int) -> Unit,
     onBrowseAudioTab: () -> Unit,
     onRescanAudio: () -> Unit,
@@ -138,10 +158,24 @@ fun PodcastsTabContent(
     val clipboard = LocalClipboardManager.current
 
     var searchQuery by remember { mutableStateOf("") }
+    var activeFolderId by remember { mutableStateOf<String?>(null) }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var renameFolderTarget by remember { mutableStateOf<PodcastFolder?>(null) }
+    var deleteFolderTarget by remember { mutableStateOf<PodcastFolder?>(null) }
+    var addToFolderTarget by remember { mutableStateOf<AudioTrackItem?>(null) }
+    var addEpisodesFolderTarget by remember { mutableStateOf<PodcastFolder?>(null) }
+
     var lyricsDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
     var metadataDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
     var trackInfoDialogTarget by remember { mutableStateOf<AudioTrackItem?>(null) }
     var deleteTargetTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
+
+    val activeFolder = remember(podcastFolders, activeFolderId) {
+        activeFolderId?.let { id -> podcastFolders.firstOrNull { it.id == id } }
+    }
+    BackHandler(enabled = activeFolder != null) {
+        activeFolderId = null
+    }
 
     val podcastTracks = remember(audioTracks, videoPodcastTracks, podcastResumeStates) {
         val audioPods = audioTracks.filter { it.isPodcast }
@@ -156,17 +190,74 @@ fun PodcastsTabContent(
             )
     }
 
+    val tracksByFolderKey = remember(podcastTracks) {
+        podcastTracks.associateBy { AppPrivateStateStore.canonicalPodcastFolderKey(it) }
+    }
+
+    val allFolderItemKeys = remember(podcastFolders) {
+        podcastFolders.flatMap { it.itemKeys }.toSet()
+    }
+
     val q = searchQuery.trim()
-    val displayedPodcasts = remember(podcastTracks, q) {
+    val matchesQuery: (AudioTrackItem) -> Boolean = { tr ->
+        q.isBlank() ||
+            tr.title.contains(q, ignoreCase = true) ||
+            tr.artist.orEmpty().contains(q, ignoreCase = true) ||
+            tr.album.orEmpty().contains(q, ignoreCase = true) ||
+            tr.folderLabel.orEmpty().contains(q, ignoreCase = true)
+    }
+
+    val displayedFolders = remember(podcastFolders, tracksByFolderKey, q) {
         if (q.isBlank()) {
-            podcastTracks
+            podcastFolders
         } else {
-            podcastTracks.filter { tr ->
-                tr.title.contains(q, ignoreCase = true) ||
-                    tr.artist.orEmpty().contains(q, ignoreCase = true) ||
-                    tr.album.orEmpty().contains(q, ignoreCase = true) ||
-                    tr.folderLabel.orEmpty().contains(q, ignoreCase = true)
+            podcastFolders.filter { folder ->
+                folder.name.contains(q, ignoreCase = true) ||
+                    folder.itemKeys.any { key -> tracksByFolderKey[key]?.let(matchesQuery) == true }
             }
+        }
+    }
+
+    val displayedPodcasts = remember(podcastTracks, q) {
+        if (q.isBlank()) podcastTracks else podcastTracks.filter(matchesQuery)
+    }
+
+    val ungroupedPodcasts = remember(displayedPodcasts, allFolderItemKeys, q) {
+        if (q.isNotBlank()) {
+            displayedPodcasts
+        } else {
+            displayedPodcasts.filter { AppPrivateStateStore.canonicalPodcastFolderKey(it) !in allFolderItemKeys }
+        }
+    }
+
+    val folderEpisodes = remember(activeFolder, tracksByFolderKey, q) {
+        if (activeFolder == null) {
+            emptyList()
+        } else {
+            activeFolder.itemKeys
+                .mapNotNull { key -> tracksByFolderKey[key] }
+                .filter(matchesQuery)
+        }
+    }
+
+    fun playFolderSafely(episodes: List<AudioTrackItem>, startTrack: AudioTrackItem? = null) {
+        if (episodes.isEmpty()) {
+            Toast.makeText(context, "Folder is empty", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val target = startTrack ?: episodes.first()
+        if (target.isVideo) {
+            val packId = target.packId
+            if (!packId.isNullOrBlank()) {
+                onPlayVideoPodcast(packId)
+            } else {
+                Toast.makeText(context, "Cannot open video episode", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        val audioQueue = episodes.filterNot { it.isVideo }
+        if (audioQueue.isNotEmpty()) {
+            onPlayTrack(target, audioQueue)
         }
     }
 
@@ -212,81 +303,175 @@ fun PodcastsTabContent(
             ),
         )
 
-        // Header Toolbar: Episode Count + Independent Podcast Playback Speed Toggle
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+        // Header Toolbar: Folder Back / Episode Count + "+ New Folder" + Speed Toggle
+        if (activeFolder != null) {
+            val allInFolder = activeFolder.itemKeys.mapNotNull { tracksByFolderKey[it] }
+            val audioCnt = allInFolder.count { !it.isVideo }
+            val videoCnt = allInFolder.count { it.isVideo }
+            val breakdown = buildFolderBreakdownLabel(allInFolder.size, audioCnt, videoCnt)
+            Surface(
+                color = SubcolabColors.SurfaceDark,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
             ) {
-                Surface(
-                    color = accent.copy(alpha = 0.16f),
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+                Column(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        IconButton(
+                            onClick = { activeFolderId = null },
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back to folders",
+                                tint = SubcolabColors.TextPrimary,
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = activeFolder.name,
+                                color = SubcolabColors.TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                lineHeight = 19.sp,
+                                softWrap = true,
+                            )
+                            Text(
+                                text = breakdown,
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = { playFolderSafely(allInFolder) },
+                            enabled = allInFolder.isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color.White),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Play All", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { addEpisodesFolderTarget = activeFolder },
+                            border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, tint = accent, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Add Episodes", color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Surface(
+                        color = accent.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Podcasts,
+                                contentDescription = null,
+                                tint = accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "${displayedPodcasts.size}",
+                                color = accent,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { showNewFolderDialog = true },
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
+                        shape = RoundedCornerShape(9.dp),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 3.dp),
+                        modifier = Modifier.height(30.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Podcasts,
-                            contentDescription = null,
+                            imageVector = Icons.Default.CreateNewFolder,
+                            contentDescription = "New Folder",
                             tint = accent,
                             modifier = Modifier.size(14.dp),
                         )
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "${displayedPodcasts.size} Episode${if (displayedPodcasts.size == 1) "" else "s"}",
+                            text = "+ New Folder",
                             color = accent,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
                         )
                     }
                 }
-                if (displayedPodcasts.isNotEmpty()) {
-                    Text(
-                        text = "Last played first",
-                        color = SubcolabColors.TextSecondary,
-                        fontSize = 11.sp,
-                    )
-                }
-            }
 
-            // Independent Podcast Speed Toggle Pill (1.0x / 1.25x / 1.5x / 2.0x)
-            val currentIdx = PODCAST_SPEED_OPTIONS.indexOfFirst { abs(it - podcastPlaybackSpeed) < 0.05f }
-            val nextSpeed = PODCAST_SPEED_OPTIONS[((if (currentIdx >= 0) currentIdx else 0) + 1) % PODCAST_SPEED_OPTIONS.size]
-            val speedLabel = formatPodcastSpeedLabel(podcastPlaybackSpeed)
-            Surface(
-                onClick = { onSetPodcastSpeed(nextSpeed) },
-                color = if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent.copy(alpha = 0.18f) else SubcolabColors.SurfaceElevated,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent.copy(alpha = 0.6f) else SubcolabColors.BorderSubtle,
-                ),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                // Independent Podcast Speed Toggle Pill (1.0x / 1.25x / 1.5x / 2.0x)
+                val currentIdx = PODCAST_SPEED_OPTIONS.indexOfFirst { abs(it - podcastPlaybackSpeed) < 0.05f }
+                val nextSpeed = PODCAST_SPEED_OPTIONS[((if (currentIdx >= 0) currentIdx else 0) + 1) % PODCAST_SPEED_OPTIONS.size]
+                val speedLabel = formatPodcastSpeedLabel(podcastPlaybackSpeed)
+                Surface(
+                    onClick = { onSetPodcastSpeed(nextSpeed) },
+                    color = if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent.copy(alpha = 0.18f) else SubcolabColors.SurfaceElevated,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent.copy(alpha = 0.6f) else SubcolabColors.BorderSubtle,
+                    ),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Speed,
-                        contentDescription = "Podcast playback speed",
-                        tint = if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent else SubcolabColors.TextPrimary,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Text(
-                        text = speedLabel,
-                        color = if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent else SubcolabColors.TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Speed,
+                            contentDescription = "Podcast playback speed",
+                            tint = if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent else SubcolabColors.TextPrimary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = speedLabel,
+                            color = if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent else SubcolabColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                 }
             }
         }
@@ -298,23 +483,90 @@ fun PodcastsTabContent(
                 .weight(1f)
                 .fillMaxWidth(),
         ) {
-            if (displayedPodcasts.isEmpty()) {
+            val isFolderView = activeFolder != null
+            val currentList = if (isFolderView) folderEpisodes else ungroupedPodcasts
+            val showEmptyRoot = !isFolderView && displayedFolders.isEmpty() && currentList.isEmpty()
+
+            if (showEmptyRoot) {
                 EmptyPodcastsPlaceholder(
                     isSearchFiltered = q.isNotBlank(),
                     onBrowseAudioTab = onBrowseAudioTab,
                 )
+            } else if (isFolderView && currentList.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FolderOpen,
+                            contentDescription = null,
+                            tint = accent.copy(alpha = 0.7f),
+                            modifier = Modifier.size(40.dp),
+                        )
+                        Text(
+                            text = if (q.isNotBlank()) "No matching episodes in this folder" else "No episodes in this folder yet",
+                            color = SubcolabColors.TextSecondary,
+                            fontSize = 13.sp,
+                        )
+                        if (q.isBlank() && activeFolder != null) {
+                            OutlinedButton(
+                                onClick = { addEpisodesFolderTarget = activeFolder },
+                                border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null, tint = accent, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Add Episodes", color = accent, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
             } else {
+                val contextAudioQueue = remember(isFolderView, folderEpisodes, displayedPodcasts) {
+                    if (isFolderView) folderEpisodes.filterNot { it.isVideo } else displayedPodcasts.filterNot { it.isVideo }
+                }
+
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(displayedPodcasts, key = { it.id }) { track ->
+                    if (!isFolderView && displayedFolders.isNotEmpty()) {
+                        items(displayedFolders, key = { "folder:${it.id}" }) { folder ->
+                            val folderItems = folder.itemKeys.mapNotNull { tracksByFolderKey[it] }
+                            PodcastFolderCard(
+                                folder = folder,
+                                episodes = folderItems,
+                                accentColor = accent,
+                                onOpenFolder = { activeFolderId = folder.id },
+                                onPlayFolder = { playFolderSafely(folderItems) },
+                                onRenameFolder = { renameFolderTarget = folder },
+                                onDeleteFolder = { deleteFolderTarget = folder },
+                            )
+                        }
+                        if (currentList.isNotEmpty()) {
+                            item(key = "ungrouped_header") {
+                                Text(
+                                    text = if (q.isNotBlank()) "Matching Episodes" else "Ungrouped Episodes",
+                                    color = SubcolabColors.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(start = 2.dp, top = 4.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    items(currentList, key = { it.id }) { track ->
                         val isCurrent = !track.isVideo && musicState.currentTrack?.id == track.id
                         val isPlaying = isCurrent && musicState.isPlaying
                         val resumeState = podcastResumeStates[track.id]
                         val savedPosMs = podcastPositionsMs[track.id] ?: track.resumePositionMs
-                        val audioQueueList = remember(displayedPodcasts) { displayedPodcasts.filterNot { it.isVideo } }
 
                         PodcastEpisodeCard(
                             track = track,
@@ -328,13 +580,14 @@ fun PodcastsTabContent(
                             isDownloadJobRunning = isDownloadJobRunning,
                             activeRunningPackId = activeRunningPackId,
                             accentColor = accent,
+                            isInsideFolder = activeFolder != null,
                             onPrimaryAction = {
                                 if (track.isVideo) {
                                     track.packId?.let { onPlayVideoPodcast(it) }
                                 } else if (isCurrent) {
                                     onTogglePlayPause()
                                 } else {
-                                    onPlayTrack(track, audioQueueList)
+                                    onPlayTrack(track, contextAudioQueue)
                                 }
                             },
                             onOpenCard = {
@@ -343,8 +596,15 @@ fun PodcastsTabContent(
                                 } else if (isCurrent) {
                                     onOpenNowPlayingSheet(0)
                                 } else {
-                                    onPlayTrack(track, audioQueueList)
+                                    onPlayTrack(track, contextAudioQueue)
                                 }
+                            },
+                            onAddToFolder = { addToFolderTarget = track },
+                            onRemoveFromFolder = {
+                                val fid = activeFolder?.id ?: return@PodcastEpisodeCard
+                                val key = AppPrivateStateStore.canonicalPodcastFolderKey(track)
+                                onRemoveItemFromPodcastFolder(fid, key)
+                                Toast.makeText(context, "Removed from \"${activeFolder.name}\"", Toast.LENGTH_SHORT).show()
                             },
                             onOpenInFfmpegEditor = { onOpenInFfmpegEditor(track) },
                             onPlayNext = {
@@ -404,6 +664,111 @@ fun PodcastsTabContent(
         }
     }
 
+    if (showNewFolderDialog) {
+        PodcastFolderNameDialog(
+            title = "New Podcast Folder",
+            initialName = "",
+            confirmLabel = "Create",
+            onDismiss = { showNewFolderDialog = false },
+            onConfirm = { name ->
+                val created = onCreatePodcastFolder(name, emptyList())
+                if (created != null) {
+                    showNewFolderDialog = false
+                    Toast.makeText(context, "Created folder \"${created.name}\"", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Folder name cannot be blank", Toast.LENGTH_SHORT).show()
+                }
+            },
+        )
+    }
+
+    renameFolderTarget?.let { target ->
+        PodcastFolderNameDialog(
+            title = "Rename Folder",
+            initialName = target.name,
+            confirmLabel = "Save",
+            onDismiss = { renameFolderTarget = null },
+            onConfirm = { name ->
+                if (onRenamePodcastFolder(target.id, name)) {
+                    renameFolderTarget = null
+                    Toast.makeText(context, "Renamed to \"${name.trim()}\"", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Folder name cannot be blank", Toast.LENGTH_SHORT).show()
+                }
+            },
+        )
+    }
+
+    deleteFolderTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteFolderTarget = null },
+            containerColor = SubcolabColors.SurfaceDark,
+            title = { Text("Delete Folder?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "Only the folder \"${target.name}\" will be removed. All episodes and media files stay safe in Podcasts and on your device.",
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 12.5.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeletePodcastFolder(target.id)
+                        if (activeFolderId == target.id) activeFolderId = null
+                        deleteFolderTarget = null
+                        Toast.makeText(context, "Folder removed", Toast.LENGTH_SHORT).show()
+                    },
+                ) {
+                    Text("Delete Folder", color = SubcolabColors.DangerRed, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteFolderTarget = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    addToFolderTarget?.let { track ->
+        val itemKey = AppPrivateStateStore.canonicalPodcastFolderKey(track)
+        AddToPodcastFolderDialog(
+            track = track,
+            folders = podcastFolders,
+            itemKey = itemKey,
+            accentColor = accent,
+            onDismiss = { addToFolderTarget = null },
+            onSaveSelection = { selectedIds ->
+                onSetItemPodcastFolders(itemKey, selectedIds)
+                addToFolderTarget = null
+                Toast.makeText(context, "Updated folder membership", Toast.LENGTH_SHORT).show()
+            },
+            onCreateFolderWithItem = { folderName ->
+                val created = onCreatePodcastFolder(folderName, listOf(itemKey))
+                if (created != null) {
+                    Toast.makeText(context, "Added to \"${created.name}\"", Toast.LENGTH_SHORT).show()
+                    true
+                } else {
+                    Toast.makeText(context, "Folder name cannot be blank", Toast.LENGTH_SHORT).show()
+                    false
+                }
+            },
+        )
+    }
+
+    addEpisodesFolderTarget?.let { folder ->
+        AddEpisodesToFolderPickerDialog(
+            folder = folder,
+            allEpisodes = podcastTracks,
+            accentColor = accent,
+            onDismiss = { addEpisodesFolderTarget = null },
+            onAddSelected = { selectedKeys ->
+                onAddItemsToPodcastFolder(folder.id, selectedKeys)
+                addEpisodesFolderTarget = null
+                Toast.makeText(context, "Added ${selectedKeys.size} episode(s)", Toast.LENGTH_SHORT).show()
+            },
+        )
+    }
+
     metadataDialogTrack?.let { targetTrack ->
         EditAudioMetadataDialog(
             track = targetTrack,
@@ -458,6 +823,378 @@ fun PodcastsTabContent(
     }
 }
 
+private fun buildFolderBreakdownLabel(total: Int, audioCount: Int, videoCount: Int): String {
+    val epWord = "$total episode${if (total == 1) "" else "s"}"
+    val parts = buildList {
+        if (audioCount > 0) add("$audioCount audio")
+        if (videoCount > 0) add("$videoCount video")
+    }
+    return if (parts.isEmpty()) epWord else "$epWord • ${parts.joinToString(", ")}"
+}
+
+@Composable
+private fun PodcastFolderCard(
+    folder: PodcastFolder,
+    episodes: List<AudioTrackItem>,
+    accentColor: Color,
+    onOpenFolder: () -> Unit,
+    onPlayFolder: () -> Unit,
+    onRenameFolder: () -> Unit,
+    onDeleteFolder: () -> Unit,
+) {
+    var menuExpanded by remember(folder.id) { mutableStateOf(false) }
+    val thumbPath = remember(episodes) { episodes.firstNotNullOfOrNull { it.coverArtPath?.takeIf(String::isNotBlank) } }
+    val artBitmap = rememberCachedImageBitmap(thumbPath, maxSizePx = 220)
+    val audioCnt = episodes.count { !it.isVideo }
+    val videoCnt = episodes.count { it.isVideo }
+
+    Surface(
+        onClick = onOpenFolder,
+        color = SubcolabColors.SurfaceElevated.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.4f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(accentColor.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (artBitmap != null) {
+                    Image(
+                        bitmap = artBitmap,
+                        contentDescription = folder.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0x44000000)),
+                        contentAlignment = Alignment.BottomEnd,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Folder,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier
+                                .padding(6.dp)
+                                .size(20.dp),
+                        )
+                    }
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(36.dp),
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = folder.name,
+                    color = SubcolabColors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                    lineHeight = 19.sp,
+                    softWrap = true,
+                )
+                Text(
+                    text = buildFolderBreakdownLabel(episodes.size, audioCnt, videoCnt),
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 12.sp,
+                )
+                Text(
+                    text = "Folder • Tap to open",
+                    color = accentColor.copy(alpha = 0.9f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.size(34.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MoreVert,
+                        contentDescription = "Folder options",
+                        tint = SubcolabColors.TextSecondary,
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Play Folder") },
+                        leadingIcon = { Icon(Icons.Rounded.PlayArrow, contentDescription = null) },
+                        enabled = episodes.isNotEmpty(),
+                        onClick = {
+                            menuExpanded = false
+                            onPlayFolder()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Rename") },
+                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                        onClick = {
+                            menuExpanded = false
+                            onRenameFolder()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Delete", color = SubcolabColors.DangerRed) },
+                        leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed) },
+                        onClick = {
+                            menuExpanded = false
+                            onDeleteFolder()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PodcastFolderNameDialog(
+    title: String,
+    initialName: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var name by remember(initialName) { mutableStateOf(initialName) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SubcolabColors.SurfaceDark,
+        title = { Text(title, fontWeight = FontWeight.Bold) },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                singleLine = true,
+                placeholder = { Text("e.g. ancient_greek_and_religion") },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(name) },
+                enabled = name.trim().isNotEmpty(),
+            ) {
+                Text(confirmLabel, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+private fun AddToPodcastFolderDialog(
+    track: AudioTrackItem,
+    folders: List<PodcastFolder>,
+    itemKey: String,
+    accentColor: Color,
+    onDismiss: () -> Unit,
+    onSaveSelection: (Set<String>) -> Unit,
+    onCreateFolderWithItem: (String) -> Boolean,
+) {
+    var selectedIds by remember(folders, itemKey) {
+        mutableStateOf(folders.filter { itemKey in it.itemKeys }.map { it.id }.toSet())
+    }
+    var newFolderName by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SubcolabColors.SurfaceDark,
+        title = { Text("Add to Folder", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = track.title,
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 11.5.sp,
+                    softWrap = true,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedTextField(
+                        value = newFolderName,
+                        onValueChange = { newFolderName = it },
+                        singleLine = true,
+                        placeholder = { Text("+ New Folder", fontSize = 11.5.sp) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = {
+                            if (onCreateFolderWithItem(newFolderName)) {
+                                newFolderName = ""
+                            }
+                        },
+                        enabled = newFolderName.trim().isNotEmpty(),
+                    ) {
+                        Text("Add", color = accentColor, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (folders.isEmpty()) {
+                    Text(
+                        text = "No folders yet. Create one above.",
+                        color = SubcolabColors.TextSecondary,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                } else {
+                    folders.forEach { folder ->
+                        val checked = folder.id in selectedIds
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedIds = if (checked) selectedIds - folder.id else selectedIds + folder.id
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { next ->
+                                    selectedIds = if (next) selectedIds + folder.id else selectedIds - folder.id
+                                },
+                            )
+                            Text(
+                                text = folder.name,
+                                color = SubcolabColors.TextPrimary,
+                                fontSize = 13.sp,
+                                softWrap = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSaveSelection(selectedIds) }) {
+                Text("Save", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+private fun AddEpisodesToFolderPickerDialog(
+    folder: PodcastFolder,
+    allEpisodes: List<AudioTrackItem>,
+    accentColor: Color,
+    onDismiss: () -> Unit,
+    onAddSelected: (List<String>) -> Unit,
+) {
+    val existingKeys = remember(folder.itemKeys) { folder.itemKeys.toSet() }
+    val candidates = remember(allEpisodes, existingKeys) {
+        allEpisodes.filter { AppPrivateStateStore.canonicalPodcastFolderKey(it) !in existingKeys }
+    }
+    var pickedKeys by remember { mutableStateOf(emptySet<String>()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SubcolabColors.SurfaceDark,
+        title = { Text("Add to \"${folder.name}\"", fontWeight = FontWeight.Bold, softWrap = true) },
+        text = {
+            if (candidates.isEmpty()) {
+                Text(
+                    text = "All podcast episodes are already in this folder.",
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 12.sp,
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    items(candidates, key = { it.id }) { ep ->
+                        val key = AppPrivateStateStore.canonicalPodcastFolderKey(ep)
+                        val checked = key in pickedKeys
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    pickedKeys = if (checked) pickedKeys - key else pickedKeys + key
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { next ->
+                                    pickedKeys = if (next) pickedKeys + key else pickedKeys - key
+                                },
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = ep.title,
+                                    color = SubcolabColors.TextPrimary,
+                                    fontSize = 12.5.sp,
+                                    softWrap = true,
+                                )
+                                Text(
+                                    text = if (ep.isVideo) "Video" else "Audio",
+                                    color = if (ep.isVideo) SubcolabColors.GpuCyan else accentColor,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onAddSelected(pickedKeys.toList()) },
+                enabled = pickedKeys.isNotEmpty(),
+            ) {
+                Text("Add (${pickedKeys.size})", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
 @Composable
 private fun PodcastEpisodeCard(
     track: AudioTrackItem,
@@ -471,8 +1208,11 @@ private fun PodcastEpisodeCard(
     isDownloadJobRunning: Boolean,
     activeRunningPackId: String? = null,
     accentColor: Color,
+    isInsideFolder: Boolean = false,
     onPrimaryAction: () -> Unit,
     onOpenCard: () -> Unit,
+    onAddToFolder: () -> Unit = {},
+    onRemoveFromFolder: () -> Unit = {},
     onOpenInFfmpegEditor: () -> Unit = {},
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
@@ -618,8 +1358,7 @@ private fun PodcastEpisodeCard(
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.5.sp,
                             lineHeight = 19.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
+                            softWrap = true,
                             modifier = Modifier.weight(1f),
                         )
 
@@ -660,15 +1399,20 @@ private fun PodcastEpisodeCard(
 
                     val subMeta = buildList {
                         add(track.qualityLabel ?: track.ext.uppercase())
-                        track.year?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        MediaDateFormatter.formatDurationMs(effectiveDurationMs)?.let { add(it) }
+                        MediaDateFormatter.formatUploadOrAddedLabel(
+                            uploadDate = track.uploadDate,
+                            fallbackYear = track.year,
+                            addedAtMs = track.createdAtMs,
+                        )?.let { add(it) }
                         if (track.hasLyrics) add("Transcript")
                     }.joinToString(" • ")
                     Text(
                         text = subMeta,
                         color = SubcolabColors.TextSecondary.copy(alpha = 0.85f),
                         fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        lineHeight = 15.sp,
+                        softWrap = true,
                     )
                 }
 
@@ -724,6 +1468,24 @@ private fun PodcastEpisodeCard(
                                 onClick = {
                                     menuExpanded = false
                                     onResetProgress()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("Add to Folder") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onAddToFolder()
+                            },
+                        )
+                        if (isInsideFolder) {
+                            DropdownMenuItem(
+                                text = { Text("Remove from Folder") },
+                                leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRemoveFromFolder()
                                 },
                             )
                         }
@@ -996,7 +1758,15 @@ private fun PodcastTrackInfoDialog(
                 InfoRow("Title", track.title)
                 track.artist?.takeIf { it.isNotBlank() }?.let { InfoRow("Host / Artist", it) }
                 track.album?.takeIf { it.isNotBlank() }?.let { InfoRow("Show / Album", it) }
-                track.year?.takeIf { it.isNotBlank() }?.let { InfoRow("Year", it) }
+                val displayDate = MediaDateFormatter.formatDisplayDate(track.uploadDate)
+                    ?: track.year?.takeIf { it.isNotBlank() }
+                if (displayDate != null) {
+                    InfoRow("Upload Date", displayDate)
+                } else {
+                    MediaDateFormatter.formatAddedDateLabel(track.createdAtMs)?.let { addedLbl ->
+                        InfoRow("Date", addedLbl)
+                    }
+                }
                 InfoRow("Format", track.qualityLabel ?: track.ext.uppercase())
                 if (effectiveDur > 0L) {
                     InfoRow("Duration", formatPodcastDurationMs(effectiveDur))

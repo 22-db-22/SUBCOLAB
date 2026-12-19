@@ -17,6 +17,7 @@ import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.SavedAudioFolder
 import com.subcolab.android.model.SavedPack
 import com.subcolab.android.util.AppLogger
+import com.subcolab.android.util.MediaDateFormatter
 import com.subcolab.android.util.ThumbnailHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -191,6 +192,7 @@ object AudioLibraryScanner {
                 artist = pack.artist,
                 album = pack.album,
                 year = pack.uploadYear,
+                uploadDate = pack.uploadDate,
                 durationMs = durationMs,
                 uriString = playableUri,
                 filePath = pack.internalAudioPath,
@@ -491,6 +493,7 @@ object AudioLibraryScanner {
                             artist = meta.artist ?: rawArtist,
                             album = meta.album ?: rawAlbum,
                             year = meta.year,
+                            uploadDate = meta.uploadDate,
                             durationMs = finalDuration,
                             uriString = uriStr,
                             filePath = null,
@@ -611,6 +614,7 @@ object AudioLibraryScanner {
                                 artist = meta.artist,
                                 album = meta.album,
                                 year = meta.year,
+                                uploadDate = meta.uploadDate,
                                 durationMs = meta.durationMs,
                                 uriString = docUriStr,
                                 filePath = null,
@@ -640,6 +644,7 @@ object AudioLibraryScanner {
         val artist: String?,
         val album: String?,
         val year: String?,
+        val uploadDate: String?,
         val durationMs: Long,
         val coverPath: String?,
     )
@@ -668,6 +673,8 @@ object AudioLibraryScanner {
             }
             val album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
                 ?.trim()?.takeIf { it.isNotBlank() }
+            val rawDateTag = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)
+            val parsedUploadDate = MediaDateFormatter.parseEmbeddedTagDate(rawDateTag)
             val year = listOf(
                 MediaMetadataRetriever.METADATA_KEY_YEAR,
                 MediaMetadataRetriever.METADATA_KEY_DATE,
@@ -675,7 +682,7 @@ object AudioLibraryScanner {
                 retriever.extractMetadata(key)?.trim()?.take(4)?.takeIf { yr ->
                     yr.length == 4 && yr.all { it.isDigit() }
                 }
-            }
+            } ?: parsedUploadDate?.take(4)?.takeIf { it.length == 4 && it.all(Char::isDigit) }
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
 
@@ -691,9 +698,9 @@ object AudioLibraryScanner {
                     }
                 }
             }
-            ExtractedMeta(title, artist, album, year, durationMs, coverPath)
+            ExtractedMeta(title, artist, album, year, parsedUploadDate, durationMs, coverPath)
         } catch (_: Throwable) {
-            ExtractedMeta(fallbackTitle, null, null, null, 0L, null)
+            ExtractedMeta(fallbackTitle, null, null, null, null, 0L, null)
         } finally {
             runCatching { retriever.release() }
         }

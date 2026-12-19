@@ -6,6 +6,7 @@ import com.subcolab.android.gemini.GeminiClient
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.util.AppLogger
+import com.subcolab.android.util.MediaDateFormatter
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
@@ -42,6 +43,7 @@ import kotlin.random.Random
 
 @Serializable
 enum class BatchOutputMode(val label: String) {
+    AUTO("Auto"),
     AUDIO("Audio"),
     VIDEO("Video"),
 }
@@ -92,9 +94,11 @@ data class BatchSearchCandidate(
     val uploader: String = "",
     val url: String,
     val durationSec: Int = 0,
+    val uploadDate: String? = null,
     val source: String = "YouTube",
     val score: Int = 0,
     val isDirectMediaUrl: Boolean = false,
+    val hasVideoStream: Boolean? = null,
 )
 
 @Serializable
@@ -113,18 +117,35 @@ data class BatchListItem(
     val failureReason: String? = null,
     val forceRedownload: Boolean = false,
     val needsGeminiRefine: Boolean = false,
+    val resolvedOutputMode: BatchOutputMode? = null,
+    val usedAudioFallback: Boolean = false,
+    val isDirectUrl: Boolean = false,
+    val directUrl: String? = null,
+    val canonicalUrlKey: String? = null,
+    val durationSec: Int = 0,
+    val uploadDate: String? = null,
 )
 
 @Serializable
 data class PersistedBatchListJob(
     val jobId: String = UUID.randomUUID().toString(),
-    val outputMode: BatchOutputMode = BatchOutputMode.AUDIO,
+    val outputMode: BatchOutputMode = BatchOutputMode.AUTO,
     val workflowMode: BatchWorkflowMode = BatchWorkflowMode.AUTO,
     val audioQuality: AudioQualityPreference = AudioQualityPreference.BEST_OPUS,
     val videoMaxHeight: Int = 720,
     val items: List<BatchListItem> = emptyList(),
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis(),
+)
+
+data class BatchResolutionResult(
+    val candidates: List<BatchSearchCandidate>,
+    val resolvedMode: BatchOutputMode,
+    val usedAudioFallback: Boolean = false,
+    val probedTitle: String? = null,
+    val probedDurationSec: Int = 0,
+    val probedUploadDate: String? = null,
+    val failureReason: String? = null,
 )
 
 data class GeminiParsedBatchItem(
@@ -164,15 +185,28 @@ object BatchListEngine {
 
     // ---- Regexes (0-token offline preprocessing) ----
     private val SEARCH_REDIRECT_URL_REGEX = Regex(
-        """https?://(?:www\.)?(?:google\.[a-z.]+/(?:search|url)|bing\.com/search|duckduckgo\.com/\?q|yahoo\.com/search)[^\s)\]}>"']*""",
+        """https?://(?:www\.)?(?:google\.[a-z.]+/(?:search|url)|g\.co/kgs|bing\.com/search|duckduckgo\.com/\?q|search\.yahoo\.com|yahoo\.com/search)[^\s)\]}>"']*""",
         RegexOption.IGNORE_CASE,
     )
-    private val ANY_URL_REGEX = Regex("""https?://[^\s)\]}>"']+""", RegexOption.IGNORE_CASE)
+    private val ANY_URL_REGEX = Regex("""https?://[^\s<>]+""", RegexOption.IGNORE_CASE)
+    private val YT_ID_REGEX = Regex(
+        """(?:youtu\.be/|youtube\.com/(?:watch\?(?:[^#\s]*&)?v=|shorts/|live/|embed/)|music\.youtube\.com/watch\?(?:[^#\s]*&)?v=)([A-Za-z0-9_-]{11})""",
+        RegexOption.IGNORE_CASE,
+    )
     private val NUMBERED_PREFIX_REGEX = Regex("""^\s*(?:\[?\d{1,3}\]?[.):\-])\s+""")
     private val BULLET_PREFIX_REGEX = Regex("""^\s*[-*•]+\s+""")
     private val SEARCH_DIRECTIVE_REGEX = Regex("""\bSearch\s*:\s*([^|{}\n]+)""", RegexOption.IGNORE_CASE)
     private val PAREN_HINT_REGEX = Regex(
         """\((?:watch|listen|available|stream|via|on|from)?\s*(?:on\s+)?(youtube\s*music|yt\s*music|youtube|soundcloud|spotify|prime\s*video|apple\s*podcasts?|netflix|podcast|audible)[^)]*\)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val DIRECT_AUDIO_EXT_REGEX = Regex("""\.(?:mp3|opus|m4a|wav|ogg|flac|aac)(?:$|[?#])""", RegexOption.IGNORE_CASE)
+    private val STRONG_AUDIO_HOST_REGEX = Regex(
+        """(?:music\.youtube\.com|soundcloud\.com|podcasts\.apple\.com|itunes\.apple\.com|anchor\.fm|buzzsprout\.com|libsyn\.com|megaphone\.fm|simplecast\.com|podbean\.com)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val STRONG_AUDIO_TEXT_REGEX = Regex(
+        """(?:\blisten\s+on\b|\bpodcast\b|\bmp3\b|\baudio\s+only\b|\brss\b|\byt\s*music\b|\bsoundcloud\b)""",
         RegexOption.IGNORE_CASE,
     )
     private val STOP_WORDS = setOf(
@@ -183,7 +217,164 @@ object BatchListEngine {
     private val TRAILER_EXPLICIT_WORDS = setOf("trailer", "teaser", "clip", "short", "preview", "intro", "snippet")
     private val REJECT_NOISE_WORDS = setOf("karaoke", "instrumental", "10 hours", "1 hour loop", "nightcore", "reaction")
 
-    // ---- Pure Offline Preprocessing & Parsing (unit-tested directly) ----
+    // ---- Pure Offline Preprocessing, URL Helpers & Auto-Mode Classification ----
+
+    fun trimUrlTrailingPunctuation(rawUrl: String): String {
+        var s = rawUrl.trim()
+        while (s.isNotEmpty() && s.last() in charArrayOf(')', ',', '.', '>', ']', ';', ':', '"', '\'')) {
+            s = s.dropLast(1)
+        }
+        return s
+    }
+
+    fun isJunkSearchOrRedirectUrl(url: String): Boolean {
+        val clean = trimUrlTrailingPunctuation(url)
+        val lower = clean.lowercase(Locale.US)
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return true
+        return SEARCH_REDIRECT_URL_REGEX.matches(clean) ||
+            lower.contains("google.com/search") ||
+            lower.contains("google.com/url?") ||
+            lower.contains("/kgs/") ||
+            lower.contains("kgmid=") ||
+            lower.contains("bing.com/search") ||
+            lower.contains("duckduckgo.com/?q=") ||
+            lower.contains("search.yahoo.com") ||
+            lower.contains("yahoo.com/search")
+    }
+
+    fun isLikelyDirectMediaUrl(url: String): Boolean {
+        val clean = trimUrlTrailingPunctuation(url)
+        if (clean.length < 10) return false
+        if (isJunkSearchOrRedirectUrl(clean)) return false
+        if (isRejectedPlaylistOrChannel(clean)) return false
+        val lower = clean.lowercase(Locale.US)
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+        val hostPart = lower.substringAfter("://").substringBefore('/')
+        return hostPart.contains('.') && !hostPart.contains(' ')
+    }
+
+    fun canonicalMediaUrlKey(url: String): String {
+        val clean = trimUrlTrailingPunctuation(url)
+        YT_ID_REGEX.find(clean)?.groupValues?.getOrNull(1)?.let { ytId ->
+            return "yt:$ytId"
+        }
+        val noScheme = clean
+            .substringAfter("://", clean)
+            .removePrefix("www.")
+            .removePrefix("m.")
+        val base = noScheme.substringBefore('#')
+        val path = base.substringBefore('?').trimEnd('/').lowercase(Locale.US)
+        val queryStr = base.substringAfter('?', "")
+        if (queryStr.isBlank()) return path
+        val keepParams = queryStr.split('&')
+            .mapNotNull { kv ->
+                val key = kv.substringBefore('=').lowercase(Locale.US)
+                if (key.isBlank() ||
+                    key == "si" || key == "pp" || key == "feature" ||
+                    key == "fbclid" || key == "gclid" ||
+                    key == "list" || key == "index" || key == "start_radio" ||
+                    key.startsWith("utm_")
+                ) null else kv
+            }
+            .sorted()
+        return if (keepParams.isEmpty()) path else "$path?${keepParams.joinToString("&")}"
+    }
+
+    fun isDirectAudioExtensionUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return DIRECT_AUDIO_EXT_REGEX.containsMatchIn(url.trim())
+    }
+
+    fun inferSourceHintFromUrl(url: String): BatchSourceHint {
+        val lower = url.lowercase(Locale.US)
+        return when {
+            lower.contains("music.youtube.com") -> BatchSourceHint.YTM
+            lower.contains("youtu.be/") || lower.contains("youtube.com/") -> BatchSourceHint.YT
+            lower.contains("soundcloud.com/") -> BatchSourceHint.SC
+            STRONG_AUDIO_HOST_REGEX.containsMatchIn(lower) || isDirectAudioExtensionUrl(lower) -> BatchSourceHint.POD
+            else -> BatchSourceHint.ANY
+        }
+    }
+
+    fun classifyAutoOutputMode(
+        url: String?,
+        rawLine: String,
+        sourceHint: BatchSourceHint = BatchSourceHint.ANY,
+    ): BatchOutputMode {
+        val u = url?.trim().orEmpty()
+        if (u.isNotEmpty()) {
+            if (isDirectAudioExtensionUrl(u) || STRONG_AUDIO_HOST_REGEX.containsMatchIn(u)) {
+                return BatchOutputMode.AUDIO
+            }
+            val uLower = u.lowercase(Locale.US)
+            if (uLower.contains("youtube.com/watch") ||
+                uLower.contains("youtu.be/") ||
+                uLower.contains("vimeo.com") ||
+                uLower.contains("bilibili.com")
+            ) {
+                if (STRONG_AUDIO_TEXT_REGEX.containsMatchIn(rawLine) &&
+                    !rawLine.contains("watch on", ignoreCase = true)
+                ) {
+                    return BatchOutputMode.AUDIO
+                }
+                return BatchOutputMode.VIDEO
+            }
+        }
+        if (sourceHint == BatchSourceHint.YTM ||
+            sourceHint == BatchSourceHint.SC ||
+            sourceHint == BatchSourceHint.POD
+        ) {
+            return BatchOutputMode.AUDIO
+        }
+        if (STRONG_AUDIO_TEXT_REGEX.containsMatchIn(rawLine) &&
+            !rawLine.contains("watch on", ignoreCase = true)
+        ) {
+            return BatchOutputMode.AUDIO
+        }
+        // Ambiguous or video-hinted items try Video first (and auto-fallback to Audio if no video stream exists)
+        return BatchOutputMode.VIDEO
+    }
+
+    fun shouldFallbackVideoToAudio(
+        attemptedMode: BatchOutputMode,
+        hasVideoStream: Boolean?,
+        failureReason: String? = null,
+    ): Boolean {
+        if (attemptedMode != BatchOutputMode.VIDEO) return false
+        if (hasVideoStream == false) return true
+        val lower = failureReason?.lowercase(Locale.US).orEmpty()
+        return lower.contains("no video stream") ||
+            lower.contains("audio-only") ||
+            lower.contains("audio only") ||
+            lower.contains("no valid video") ||
+            lower.contains("no matching video") ||
+            lower.contains("requested format is not available")
+    }
+
+    fun formatOutputBadgeLabel(
+        resolvedMode: BatchOutputMode?,
+        usedAudioFallback: Boolean,
+    ): String {
+        if (usedAudioFallback) return "AUDIO (fallback)"
+        return when (resolvedMode) {
+            BatchOutputMode.VIDEO -> "VIDEO"
+            BatchOutputMode.AUDIO -> "AUDIO"
+            else -> ""
+        }
+    }
+
+    private fun fallbackTitleForDirectUrl(url: String): String {
+        val clean = trimUrlTrailingPunctuation(url)
+        val noScheme = clean.substringAfter("://", clean).removePrefix("www.")
+        val lastSegment = noScheme.substringBefore('?').substringBefore('#').trimEnd('/').substringAfterLast('/')
+        return if (lastSegment.length in 3..64 && !lastSegment.equals("watch", ignoreCase = true)) {
+            val host = noScheme.substringBefore('/').substringBefore('.')
+            "${host.replaceFirstChar { it.uppercase(Locale.US) }} • $lastSegment"
+        } else {
+            YT_ID_REGEX.find(clean)?.groupValues?.getOrNull(1)?.let { "YouTube • $it" }
+                ?: noScheme.take(64)
+        }
+    }
 
     fun stripJunkAndBraces(raw: String): String {
         return raw
@@ -221,7 +412,7 @@ object BatchListEngine {
             .replace('\r', '\n')
         if (normalized.isBlank()) return BatchOfflineParseResult(emptyList(), emptyList())
 
-        // Split multi-line entries gently: merge orphan "Search: ..." lines with the previous entry
+        // Split multi-line entries gently: merge orphan "Search: ..." / "(Watch on ...)" lines with previous entry
         val mergedLines = ArrayList<String>()
         for (raw in normalized.lines()) {
             val cleaned = stripJunkAndBraces(raw)
@@ -237,9 +428,54 @@ object BatchListEngine {
 
         val items = ArrayList<BatchListItem>(mergedLines.size)
         val ambiguous = ArrayList<Int>()
+        val seenCanonicalUrls = HashSet<String>()
         var seq = 1
 
         for (line in mergedLines) {
+            // URL-first pass: detect direct media links after stripping trailing punctuation & junk search redirects
+            val candidateUrls = ANY_URL_REGEX.findAll(line)
+                .map { trimUrlTrailingPunctuation(it.value) }
+                .filter { !isJunkSearchOrRedirectUrl(it) }
+                .toList()
+
+            val directMediaUrl = candidateUrls.firstOrNull { isLikelyDirectMediaUrl(it) }
+            if (directMediaUrl != null) {
+                val canonicalKey = canonicalMediaUrlKey(directMediaUrl)
+                if (!seenCanonicalUrls.add(canonicalKey)) {
+                    // Duplicate URL (e.g. youtu.be/<id> vs youtube.com/watch?v=<id>) — skip preserving order
+                    continue
+                }
+                val textWithoutUrls = line.replace(ANY_URL_REGEX, " ")
+                val (withoutHint, parsedHint) = extractSourceHint(textWithoutUrls)
+                val cleanLabel = withoutHint
+                    .replace(NUMBERED_PREFIX_REGEX, "")
+                    .replace(BULLET_PREFIX_REGEX, "")
+                    .replace(Regex("""\s*\|\s*"""), " ")
+                    .replace(Regex("""[""“”()\[\]<>]+"""), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim(' ', '-', '–', '—', ':', ',', ';', '|')
+                val title = cleanLabel.takeIf { it.length >= 2 }?.take(120)
+                    ?: fallbackTitleForDirectUrl(directMediaUrl)
+                val hint = if (parsedHint != BatchSourceHint.ANY) parsedHint else inferSourceHintFromUrl(directMediaUrl)
+                items.add(
+                    BatchListItem(
+                        number = seq,
+                        rawLine = line.take(260),
+                        title = title,
+                        query = directMediaUrl,
+                        sourceHint = hint,
+                        status = BatchListItemStatus.PENDING,
+                        needsGeminiRefine = false,
+                        isDirectUrl = true,
+                        directUrl = directMediaUrl,
+                        canonicalUrlKey = canonicalKey,
+                    ),
+                )
+                seq++
+                continue
+            }
+
+            // Text / Search entry path (strip any leftover non-media URLs)
             val withoutUrls = line.replace(ANY_URL_REGEX, " ").replace(Regex("\\s+"), " ").trim()
             if (withoutUrls.length < 3) continue
             val (withoutHint, hint) = extractSourceHint(withoutUrls)
@@ -268,13 +504,10 @@ object BatchListEngine {
 
             if (query.length < 2) continue
 
-            // Mark ambiguous if line is long prose, lacks clear title structure, or has conflicting markers
             val wordCount = title.split(Regex("\\s+")).count { it.isNotBlank() }
             val isMessy = explicitQuery == null && (
                 wordCount > 14 ||
-                    line.contains("http://", ignoreCase = true) ||
-                    line.contains("https://", ignoreCase = true) ||
-                    title.contains(" and ", ignoreCase = true) && title.contains(",") && wordCount > 10 ||
+                    (title.contains(" and ", ignoreCase = true) && title.contains(",") && wordCount > 10) ||
                     title.isBlank()
                 )
 
@@ -390,7 +623,7 @@ object BatchListEngine {
         if (TRAILER_EXPLICIT_WORDS.any { qLower.contains(it) }) return false
         return when (outputMode) {
             BatchOutputMode.AUDIO -> durationSec <= TRAILER_MAX_DURATION_SEC
-            BatchOutputMode.VIDEO -> durationSec <= 20
+            BatchOutputMode.VIDEO, BatchOutputMode.AUTO -> durationSec <= 20
         }
     }
 
@@ -500,7 +733,11 @@ object BatchListEngine {
         sb.appendLine("DOWNLOADED (${downloaded.size})")
         if (downloaded.isEmpty()) sb.appendLine("  (none)")
         downloaded.forEach { it ->
-            sb.appendLine("  ${it.number}. ${it.title} -> ${it.chosenCandidate?.url ?: it.savedPath.orEmpty()}")
+            val badge = formatOutputBadgeLabel(it.resolvedOutputMode, it.usedAudioFallback)
+            val durStr = MediaDateFormatter.formatDurationMs(it.durationSec * 1000L)?.let { d -> " | $d" }.orEmpty()
+            val dateStr = MediaDateFormatter.formatDisplayDate(it.uploadDate)?.let { d -> " | $d" }.orEmpty()
+            val tag = if (badge.isNotBlank()) "[$badge] " else ""
+            sb.appendLine("  ${it.number}. $tag${it.title}$durStr$dateStr -> ${it.chosenCandidate?.url ?: it.directUrl ?: it.savedPath.orEmpty()}")
         }
         sb.appendLine()
 
@@ -679,6 +916,185 @@ object BatchListEngine {
         all.values.sortedByDescending { it.score }.take(5)
     }
 
+    /**
+     * Lightweight metadata probe for direct URLs (`yt-dlp --dump-json --no-download --no-playlist --no-warnings`).
+     * Never downloads media bytes.
+     */
+    suspend fun probeDirectUrlMetadata(
+        context: Context?,
+        url: String,
+    ): BatchSearchCandidate? = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
+        val clean = trimUrlTrailingPunctuation(url)
+        if (isDirectAudioExtensionUrl(clean)) {
+            return@withContext BatchSearchCandidate(
+                title = fallbackTitleForDirectUrl(clean),
+                uploader = "",
+                url = clean,
+                durationSec = 0,
+                source = "Direct Audio",
+                score = 100,
+                isDirectMediaUrl = true,
+                hasVideoStream = false,
+            )
+        }
+        try {
+            context?.let { com.subcolab.android.SubcolabApp.ensureDownloadEnginesInitializedBlocking(it) }
+            val req = YoutubeDLRequest(clean).apply {
+                addOption("--dump-json")
+                addOption("--no-download")
+                addOption("--no-playlist")
+                addOption("--no-warnings")
+                addOption("--socket-timeout", "12")
+            }
+            val resp = YoutubeDL.getInstance().execute(req, "batch_probe_${UUID.randomUUID().toString().take(8)}", null)
+            val jsonLine = resp.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("{") }
+                ?: return@withContext null
+            val obj = json.parseToJsonElement(jsonLine).jsonObject
+            val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotBlank() } ?: fallbackTitleForDirectUrl(clean)
+            val uploader = obj["uploader"]?.jsonPrimitive?.contentOrNull
+                ?: obj["channel"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val dur = obj["duration"]?.jsonPrimitive?.longOrNull?.toInt() ?: 0
+            val uploadDate = MediaDateFormatter.parseYtDlpUploadDate(
+                uploadDate = obj["upload_date"]?.jsonPrimitive?.contentOrNull,
+                releaseDate = obj["release_date"]?.jsonPrimitive?.contentOrNull,
+                timestampSec = obj["timestamp"]?.jsonPrimitive?.longOrNull,
+            )
+            val formats = obj["formats"]?.jsonArray
+            val hasVideo = if (formats != null && formats.isNotEmpty()) {
+                formats.any { el ->
+                    val f = el.jsonObject
+                    val h = f["height"]?.jsonPrimitive?.intOrNull ?: 0
+                    val vc = f["vcodec"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US).orEmpty()
+                    h > 0 || (vc.isNotBlank() && vc != "none")
+                }
+            } else {
+                val rootH = obj["height"]?.jsonPrimitive?.intOrNull ?: 0
+                val rootVc = obj["vcodec"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US).orEmpty()
+                when {
+                    rootH > 0 -> true
+                    rootVc.isNotBlank() && rootVc != "none" -> true
+                    rootVc == "none" -> false
+                    else -> null
+                }
+            }
+            BatchSearchCandidate(
+                title = title,
+                uploader = uploader,
+                url = clean,
+                durationSec = dur,
+                uploadDate = uploadDate,
+                source = inferSourceHintFromUrl(clean).label.takeIf { it != "Any" } ?: "Direct Link",
+                score = 100,
+                isDirectMediaUrl = true,
+                hasVideoStream = hasVideo,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppLogger.w(TAG, "Direct probe failed for '$clean': ${t.message}")
+            null
+        }
+    }
+
+    /**
+     * Resolves a batch item across explicit `AUDIO`, explicit `VIDEO`, or smart `AUTO` mode
+     * (including direct URL probing and automatic Video -> Audio fallback when no video exists).
+     */
+    suspend fun resolveItemWithMode(
+        context: Context?,
+        item: BatchListItem,
+        requestedMode: BatchOutputMode,
+        addPoliteDelay: Boolean = true,
+    ): BatchResolutionResult = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
+        val initialMode = if (requestedMode == BatchOutputMode.AUTO) {
+            classifyAutoOutputMode(item.directUrl, item.rawLine, item.sourceHint)
+        } else {
+            requestedMode
+        }
+
+        if (item.isDirectUrl && !item.directUrl.isNullOrBlank()) {
+            val probed = probeDirectUrlMetadata(context, item.directUrl)
+            if (probed == null) {
+                // Keep direct link usable even if offline probe timed out; fallback hint matches initialMode
+                val fallbackCand = BatchSearchCandidate(
+                    title = item.title,
+                    uploader = "",
+                    url = item.directUrl,
+                    durationSec = item.durationSec,
+                    uploadDate = item.uploadDate,
+                    source = "Direct Link",
+                    score = 100,
+                    isDirectMediaUrl = true,
+                    hasVideoStream = null,
+                )
+                return@withContext BatchResolutionResult(
+                    candidates = listOf(fallbackCand),
+                    resolvedMode = initialMode,
+                    usedAudioFallback = false,
+                )
+            }
+            val shouldFallback = requestedMode == BatchOutputMode.AUTO &&
+                shouldFallbackVideoToAudio(initialMode, probed.hasVideoStream)
+            val resolvedMode = if (shouldFallback) BatchOutputMode.AUDIO else initialMode
+            return@withContext BatchResolutionResult(
+                candidates = listOf(probed),
+                resolvedMode = resolvedMode,
+                usedAudioFallback = shouldFallback,
+                probedTitle = probed.title,
+                probedDurationSec = probed.durationSec,
+                probedUploadDate = probed.uploadDate,
+            )
+        }
+
+        val primary = searchWaterfallForItem(
+            context = context,
+            item = item,
+            outputMode = initialMode,
+            addPoliteDelay = addPoliteDelay,
+        )
+        if (primary.isNotEmpty()) {
+            val top = primary.first()
+            val shouldFallback = requestedMode == BatchOutputMode.AUTO &&
+                shouldFallbackVideoToAudio(initialMode, top.hasVideoStream)
+            return@withContext BatchResolutionResult(
+                candidates = primary,
+                resolvedMode = if (shouldFallback) BatchOutputMode.AUDIO else initialMode,
+                usedAudioFallback = shouldFallback,
+                probedDurationSec = top.durationSec,
+                probedUploadDate = top.uploadDate,
+            )
+        }
+
+        if (requestedMode == BatchOutputMode.AUTO && initialMode == BatchOutputMode.VIDEO) {
+            val audioRetry = searchWaterfallForItem(
+                context = context,
+                item = item,
+                outputMode = BatchOutputMode.AUDIO,
+                addPoliteDelay = false,
+            )
+            if (audioRetry.isNotEmpty()) {
+                val top = audioRetry.first()
+                return@withContext BatchResolutionResult(
+                    candidates = audioRetry,
+                    resolvedMode = BatchOutputMode.AUDIO,
+                    usedAudioFallback = true,
+                    probedDurationSec = top.durationSec,
+                    probedUploadDate = top.uploadDate,
+                )
+            }
+        }
+
+        BatchResolutionResult(
+            candidates = emptyList(),
+            resolvedMode = initialMode,
+            usedAudioFallback = false,
+            failureReason = "No matching ${initialMode.label.lowercase(Locale.US)} found",
+        )
+    }
+
     private fun runYtDlpSearch(context: Context?, spec: String, sourceLabel: String): List<BatchSearchCandidate> {
         return try {
             context?.let { com.subcolab.android.SubcolabApp.ensureDownloadEnginesInitializedBlocking(it) }
@@ -705,6 +1121,11 @@ object BatchListEngine {
                 else if (rawId.length == 11) "https://www.youtube.com/watch?v=$rawId"
                 else continue
                 val dur = obj["duration"]?.jsonPrimitive?.longOrNull?.toInt() ?: 0
+                val uploadDate = MediaDateFormatter.parseYtDlpUploadDate(
+                    uploadDate = obj["upload_date"]?.jsonPrimitive?.contentOrNull,
+                    releaseDate = obj["release_date"]?.jsonPrimitive?.contentOrNull,
+                    timestampSec = obj["timestamp"]?.jsonPrimitive?.longOrNull,
+                )
                 if (title.isBlank() || isRejectedPlaylistOrChannel(url, title, uploader, entryType)) continue
                 out.add(
                     BatchSearchCandidate(
@@ -712,6 +1133,7 @@ object BatchListEngine {
                         uploader = uploader,
                         url = url,
                         durationSec = dur,
+                        uploadDate = uploadDate,
                         source = sourceLabel,
                     ),
                 )
@@ -743,14 +1165,19 @@ object BatchListEngine {
                     val epUrl = obj["episodeUrl"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
                         ?: return@mapNotNull null
                     val durMs = obj["trackTimeMillis"]?.jsonPrimitive?.longOrNull ?: 0L
+                    val releaseDate = MediaDateFormatter.parseRssPubDate(
+                        obj["releaseDate"]?.jsonPrimitive?.contentOrNull,
+                    )
                     BatchSearchCandidate(
                         title = title,
                         uploader = uploader,
                         url = epUrl,
                         durationSec = (durMs / 1_000L).toInt(),
+                        uploadDate = releaseDate,
                         source = "iTunes Podcast",
                         isDirectMediaUrl = epUrl.substringBefore('?').endsWith(".mp3", ignoreCase = true) ||
                             epUrl.substringBefore('?').endsWith(".m4a", ignoreCase = true),
+                        hasVideoStream = false,
                     )
                 }
             }
@@ -761,7 +1188,7 @@ object BatchListEngine {
         return runCatching {
             val mediaFilter = if (outputMode == BatchOutputMode.VIDEO) "movies" else "audio"
             val q = URLEncoder.encode("($query) AND mediatype:($mediaFilter)", "UTF-8")
-            val url = "https://archive.org/advancedsearch.php?q=$q&fl[]=identifier&fl[]=title&fl[]=creator&rows=5&page=1&output=json"
+            val url = "https://archive.org/advancedsearch.php?q=$q&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=publicdate&rows=5&page=1&output=json"
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", "SUBCOLAB-Android/2.0")
@@ -776,12 +1203,17 @@ object BatchListEngine {
                     val id = obj["identifier"]?.jsonPrimitive?.contentOrNull?.trim() ?: return@mapNotNull null
                     val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim() ?: return@mapNotNull null
                     val creator = obj["creator"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val pubDate = MediaDateFormatter.parseArchivePublicDate(
+                        obj["publicdate"]?.jsonPrimitive?.contentOrNull,
+                    )
                     BatchSearchCandidate(
                         title = title,
                         uploader = creator,
                         url = "https://archive.org/details/$id",
                         durationSec = 0,
+                        uploadDate = pubDate,
                         source = "Archive.org",
+                        hasVideoStream = if (outputMode == BatchOutputMode.VIDEO) true else false,
                     )
                 }
             }

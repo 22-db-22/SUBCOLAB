@@ -735,6 +735,15 @@ data class AudioMetadataOverride(
 )
 
 @Serializable
+data class PodcastFolder(
+    val id: String,
+    val name: String,
+    val itemKeys: List<String> = emptyList(),
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis(),
+)
+
+@Serializable
 data class LibraryPrefsState(
     val podcastKeys: Set<String> = emptySet(),
     val hiddenAudioKeys: Set<String> = emptySet(),
@@ -745,6 +754,7 @@ data class LibraryPrefsState(
     val removedRecentKeys: Set<String> = emptySet(),
     val podcastPlaybackSpeed: Float = 1.0f,
     val musicPlaybackSpeed: Float = 1.0f,
+    val podcastFolders: List<PodcastFolder> = emptyList(),
 )
 
 data class StructuredVideoCue(
@@ -979,6 +989,7 @@ data class SavedPack(
     val artist: String? = null,
     val album: String? = null,
     val uploadYear: String? = null,
+    val uploadDate: String? = null,
     val durationMs: Long = 0L,
     val availableAudioFormats: List<AudioFormatOption> = emptyList(),
     val availableVideoHeights: List<Int> = emptyList(),
@@ -1080,6 +1091,7 @@ data class AudioTrackItem(
     val artist: String? = null,
     val album: String? = null,
     val year: String? = null,
+    val uploadDate: String? = null,
     val durationMs: Long = 0L,
     val uriString: String,
     val filePath: String? = null,

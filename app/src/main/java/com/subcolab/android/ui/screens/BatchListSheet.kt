@@ -74,6 +74,7 @@ import com.subcolab.android.media.PersistedBatchListJob
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.WorkflowMode
 import com.subcolab.android.ui.theme.SubcolabColors
+import com.subcolab.android.util.MediaDateFormatter
 import com.subcolab.android.util.MediaStoreSaver
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -100,7 +101,7 @@ fun BatchListSheetDialog(
     val scope = rememberCoroutineScope()
 
     var rawInput by remember { mutableStateOf("") }
-    var outputMode by remember { mutableStateOf(BatchOutputMode.AUDIO) }
+    var outputMode by remember { mutableStateOf(BatchOutputMode.AUTO) }
     var workflowMode by remember { mutableStateOf(BatchWorkflowMode.AUTO) }
     var audioQuality by remember { mutableStateOf(AudioQualityPreference.BEST_OPUS) }
     var videoHeight by remember { mutableStateOf(defaultVideoMaxHeight) }
@@ -155,8 +156,18 @@ fun BatchListSheetDialog(
         BatchListEngine.saveJob(context, compacted)
     }
 
-    fun enqueueCandidate(item: BatchListItem, cand: BatchSearchCandidate, curJob: PersistedBatchListJob): BatchListItem {
-        val wf = if (curJob.outputMode == BatchOutputMode.AUDIO) {
+    fun enqueueCandidate(
+        item: BatchListItem,
+        cand: BatchSearchCandidate,
+        curJob: PersistedBatchListJob,
+        resolvedModeOverride: BatchOutputMode? = null,
+        usedAudioFallback: Boolean = item.usedAudioFallback,
+    ): BatchListItem {
+        val effectiveMode = resolvedModeOverride
+            ?: item.resolvedOutputMode
+            ?: curJob.outputMode.takeUnless { it == BatchOutputMode.AUTO }
+            ?: BatchListEngine.classifyAutoOutputMode(cand.url, item.rawLine, item.sourceHint)
+        val wf = if (effectiveMode == BatchOutputMode.AUDIO) {
             WorkflowMode.DIRECT_AUDIO_ONLY
         } else {
             WorkflowMode.DIRECT_VIDEO_ONLY
@@ -165,7 +176,11 @@ fun BatchListSheetDialog(
         return item.copy(
             status = BatchListItemStatus.DOWNLOADED,
             chosenCandidate = cand,
-            savedPath = if (curJob.outputMode == BatchOutputMode.AUDIO) "Music/SUBCOLAB" else "Movies/SUBCOLAB",
+            resolvedOutputMode = effectiveMode,
+            usedAudioFallback = usedAudioFallback,
+            durationSec = if (cand.durationSec > 0) cand.durationSec else item.durationSec,
+            uploadDate = cand.uploadDate ?: item.uploadDate,
+            savedPath = if (effectiveMode == BatchOutputMode.AUDIO) "Music/SUBCOLAB" else "Movies/SUBCOLAB",
             failureReason = null,
         )
     }
@@ -177,6 +192,7 @@ fun BatchListSheetDialog(
             var cur = seedJob
             persistAndSet(cur)
             val total = cur.items.size
+            val existingCanonicalUrls = existingUrlsLower.map { BatchListEngine.canonicalMediaUrlKey(it) }.toSet()
 
             for (idx in cur.items.indices) {
                 val item = cur.items[idx]
@@ -189,55 +205,81 @@ fun BatchListSheetDialog(
                     continue
                 }
 
-                // Duplicate check against library before searching
-                if (!item.forceRedownload && BatchListEngine.isDuplicateOfExisting(
-                        itemTitle = item.title,
-                        candidateUrl = null,
-                        candidateTitle = null,
-                        existingTitlesLower = existingTitlesLower,
-                        existingUrlsLower = existingUrlsLower,
+                val itemCanonKey = item.directUrl?.let { BatchListEngine.canonicalMediaUrlKey(it) }
+                val dupBeforeSearch = !item.forceRedownload && (
+                    (itemCanonKey != null && itemCanonKey in existingCanonicalUrls) ||
+                        (!item.isDirectUrl && BatchListEngine.isDuplicateOfExisting(
+                            itemTitle = item.title,
+                            candidateUrl = null,
+                            candidateTitle = null,
+                            existingTitlesLower = existingTitlesLower,
+                            existingUrlsLower = existingUrlsLower,
+                        ))
                     )
-                ) {
+                if (dupBeforeSearch) {
                     val updated = item.copy(status = BatchListItemStatus.DUPLICATE_SKIPPED, failureReason = "Already in library")
                     cur = cur.copy(items = cur.items.toMutableList().apply { set(idx, updated) })
                     persistAndSet(cur)
                     continue
                 }
 
-                statusText = "Searching ${idx + 1}/$total: ${item.title}"
-                val cands = BatchListEngine.searchWaterfallForItem(
+                statusText = if (item.isDirectUrl) {
+                    "Probing ${idx + 1}/$total: ${item.title}"
+                } else {
+                    "Searching ${idx + 1}/$total: ${item.title}"
+                }
+                val resolution = BatchListEngine.resolveItemWithMode(
                     context = context,
                     item = item,
-                    outputMode = cur.outputMode,
-                    addPoliteDelay = idx > 0,
+                    requestedMode = cur.outputMode,
+                    addPoliteDelay = idx > 0 && !item.isDirectUrl,
+                )
+                val resolvedItem = item.copy(
+                    title = resolution.probedTitle?.takeIf { it.isNotBlank() } ?: item.title,
+                    resolvedOutputMode = resolution.resolvedMode,
+                    usedAudioFallback = resolution.usedAudioFallback,
+                    durationSec = if (resolution.probedDurationSec > 0) resolution.probedDurationSec else item.durationSec,
+                    uploadDate = resolution.probedUploadDate ?: item.uploadDate,
                 )
 
+                val cands = resolution.candidates
                 val top = cands.firstOrNull()
+                val topCanon = top?.url?.let { BatchListEngine.canonicalMediaUrlKey(it) }
                 val updated = when {
-                    top == null -> item.copy(
+                    top == null -> resolvedItem.copy(
                         status = BatchListItemStatus.FAILED,
                         candidates = emptyList(),
-                        failureReason = "No matching ${cur.outputMode.label.lowercase()} found",
+                        failureReason = resolution.failureReason ?: "No matching media found",
                     )
-                    !item.forceRedownload && BatchListEngine.isDuplicateOfExisting(
-                        itemTitle = item.title,
-                        candidateUrl = top.url,
-                        candidateTitle = top.title,
-                        existingTitlesLower = existingTitlesLower,
-                        existingUrlsLower = existingUrlsLower,
-                    ) -> item.copy(
+                    !resolvedItem.forceRedownload && (
+                        (topCanon != null && topCanon in existingCanonicalUrls) ||
+                            BatchListEngine.isDuplicateOfExisting(
+                                itemTitle = resolvedItem.title,
+                                candidateUrl = top.url,
+                                candidateTitle = top.title,
+                                existingTitlesLower = existingTitlesLower,
+                                existingUrlsLower = existingUrlsLower,
+                            )
+                        ) -> resolvedItem.copy(
                         status = BatchListItemStatus.DUPLICATE_SKIPPED,
                         candidates = cands.take(3),
                         chosenCandidate = top,
                         failureReason = "Already in library",
                     )
-                    cur.workflowMode == BatchWorkflowMode.PREVIEW_FIRST -> item.copy(
+                    cur.workflowMode == BatchWorkflowMode.PREVIEW_FIRST -> resolvedItem.copy(
                         status = BatchListItemStatus.READY,
                         candidates = cands.take(3),
                         chosenCandidate = top,
                     )
-                    top.score >= BatchListEngine.HIGH_CONFIDENCE_SCORE -> enqueueCandidate(item, top, cur)
-                    else -> item.copy(
+                    resolvedItem.isDirectUrl || top.score >= BatchListEngine.HIGH_CONFIDENCE_SCORE ->
+                        enqueueCandidate(
+                            item = resolvedItem,
+                            cand = top,
+                            curJob = cur,
+                            resolvedModeOverride = resolution.resolvedMode,
+                            usedAudioFallback = resolution.usedAudioFallback,
+                        )
+                    else -> resolvedItem.copy(
                         status = BatchListItemStatus.NEEDS_REVIEW,
                         candidates = cands.take(3),
                         chosenCandidate = top,
@@ -340,10 +382,17 @@ fun BatchListSheetDialog(
                 val currentJob = activeJob
                 if (currentJob == null) {
                     // ---- INPUT & TOGGLES ----
+                    // Row 1: Output Mode (Auto | Audio | Video)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        CompactToggleChip(
+                            label = "Auto",
+                            selected = outputMode == BatchOutputMode.AUTO,
+                            onClick = { outputMode = BatchOutputMode.AUTO },
+                            modifier = Modifier.weight(1f),
+                        )
                         CompactToggleChip(
                             label = "Audio",
                             selected = outputMode == BatchOutputMode.AUDIO,
@@ -356,15 +405,21 @@ fun BatchListSheetDialog(
                             onClick = { outputMode = BatchOutputMode.VIDEO },
                             modifier = Modifier.weight(1f),
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+
+                    // Row 2: Workflow Mode (Auto Queue | Preview First)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         CompactToggleChip(
-                            label = "Auto",
+                            label = "Auto Queue",
                             selected = workflowMode == BatchWorkflowMode.AUTO,
                             onClick = { workflowMode = BatchWorkflowMode.AUTO },
                             modifier = Modifier.weight(1f),
                         )
                         CompactToggleChip(
-                            label = "Preview",
+                            label = "Preview First",
                             selected = workflowMode == BatchWorkflowMode.PREVIEW_FIRST,
                             onClick = { workflowMode = BatchWorkflowMode.PREVIEW_FIRST },
                             modifier = Modifier.weight(1f),
@@ -376,27 +431,40 @@ fun BatchListSheetDialog(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        if (outputMode == BatchOutputMode.AUDIO) {
-                            listOf(
-                                AudioQualityPreference.BEST_OVERALL to "Best",
-                                AudioQualityPreference.BEST_OPUS to "Opus",
-                                AudioQualityPreference.BEST_MP3 to "MP3",
-                            ).forEach { (pref, lbl) ->
-                                CompactToggleChip(
-                                    label = lbl,
-                                    selected = audioQuality == pref,
-                                    onClick = { audioQuality = pref },
-                                    modifier = Modifier.weight(1f),
-                                )
+                        when (outputMode) {
+                            BatchOutputMode.AUDIO -> {
+                                listOf(
+                                    AudioQualityPreference.BEST_OVERALL to "Best",
+                                    AudioQualityPreference.BEST_OPUS to "Opus",
+                                    AudioQualityPreference.BEST_MP3 to "MP3",
+                                ).forEach { (pref, lbl) ->
+                                    CompactToggleChip(
+                                        label = lbl,
+                                        selected = audioQuality == pref,
+                                        onClick = { audioQuality = pref },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
                             }
-                        } else {
-                            listOf(0 to "Best", 1080 to "1080p", 720 to "720p", 360 to "360p").forEach { (h, lbl) ->
-                                CompactToggleChip(
-                                    label = lbl,
-                                    selected = videoHeight == h,
-                                    onClick = { videoHeight = h },
-                                    modifier = Modifier.weight(1f),
-                                )
+                            BatchOutputMode.VIDEO -> {
+                                listOf(0 to "Best", 1080 to "1080p", 720 to "720p", 360 to "360p").forEach { (h, lbl) ->
+                                    CompactToggleChip(
+                                        label = lbl,
+                                        selected = videoHeight == h,
+                                        onClick = { videoHeight = h },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                            BatchOutputMode.AUTO -> {
+                                listOf(0 to "Best", 1080 to "1080p", 720 to "720p", 360 to "360p").forEach { (h, lbl) ->
+                                    CompactToggleChip(
+                                        label = lbl,
+                                        selected = videoHeight == h,
+                                        onClick = { videoHeight = h },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
                             }
                         }
                     }
@@ -406,13 +474,13 @@ fun BatchListSheetDialog(
                         onValueChange = { rawInput = it },
                         placeholder = {
                             Text(
-                                "Paste numbered list, titles, or Search: queries...",
+                                "Paste links (one per line), numbered titles, or mixed .txt...",
                                 fontSize = 11.5.sp,
                             )
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(170.dp),
+                            .height(160.dp),
                         textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
                     )
 
@@ -506,7 +574,12 @@ fun BatchListSheetDialog(
                                     persistAndSet(currentJob.copy(items = currentJob.items.toMutableList().apply { set(idx, updated) }))
                                     Toast.makeText(context, "Queued: ${cand.title}", Toast.LENGTH_SHORT).show()
                                 },
-                                onPlay = { onPlayDownloadedItem(item.title, currentJob.outputMode) },
+                                onPlay = {
+                                    val playMode = item.resolvedOutputMode
+                                        ?: currentJob.outputMode.takeUnless { it == BatchOutputMode.AUTO }
+                                        ?: BatchOutputMode.AUDIO
+                                    onPlayDownloadedItem(item.title, playMode)
+                                },
                                 onForceRedownload = {
                                     val updated = item.copy(status = BatchListItemStatus.PENDING, forceRedownload = true, selected = true)
                                     val nextJob = currentJob.copy(items = currentJob.items.toMutableList().apply { set(idx, updated) })
@@ -658,7 +731,57 @@ private fun BatchItemCard(
                 }
             }
 
-            if (item.status == BatchListItemStatus.PENDING) {
+            // Per-item mode badge (VIDEO / AUDIO / AUDIO (fallback)), duration & upload date
+            val previewMode = item.resolvedOutputMode ?: if (outputMode == BatchOutputMode.AUTO) {
+                BatchListEngine.classifyAutoOutputMode(item.directUrl, item.rawLine, item.sourceHint)
+            } else {
+                outputMode
+            }
+            val badgeLabel = BatchListEngine.formatOutputBadgeLabel(previewMode, item.usedAudioFallback)
+            val badgeColor = when {
+                item.usedAudioFallback -> SubcolabColors.SubtitleYellow
+                previewMode == BatchOutputMode.VIDEO -> SubcolabColors.GpuCyan
+                else -> SubcolabColors.SagePrimary
+            }
+            val metaParts = buildList {
+                if (item.isDirectUrl) add("Direct Link")
+                MediaDateFormatter.formatDurationMs(item.durationSec * 1000L)?.let { add(it) }
+                MediaDateFormatter.formatDisplayDate(item.uploadDate)?.let { add(it) }
+            }
+            if (badgeLabel.isNotBlank() || metaParts.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (badgeLabel.isNotBlank()) {
+                        Surface(
+                            color = badgeColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(4.dp),
+                            border = BorderStroke(0.5.dp, badgeColor.copy(alpha = 0.5f)),
+                        ) {
+                            Text(
+                                text = badgeLabel,
+                                color = badgeColor,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                    if (metaParts.isNotEmpty()) {
+                        Text(
+                            text = metaParts.joinToString(" • "),
+                            color = SubcolabColors.TextSecondary,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            if (item.status == BatchListItemStatus.PENDING && !item.isDirectUrl) {
                 OutlinedTextField(
                     value = item.query,
                     onValueChange = onEditQuery,
@@ -702,8 +825,16 @@ private fun BatchItemCard(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            val candDur = MediaDateFormatter.formatDurationMs(cand.durationSec * 1000L)
+                            val candDate = MediaDateFormatter.formatDisplayDate(cand.uploadDate)
+                            val candMeta = buildList {
+                                add(cand.source)
+                                add("score ${cand.score}")
+                                if (candDur != null) add(candDur)
+                                if (candDate != null) add(candDate)
+                            }.joinToString(" • ")
                             Text(
-                                text = "${cand.source} • score ${cand.score}${if (cand.durationSec > 0) " • ${cand.durationSec / 60}:${(cand.durationSec % 60).toString().padStart(2, '0')}" else ""}",
+                                text = candMeta,
                                 color = SubcolabColors.TextSecondary,
                                 fontSize = 9.5.sp,
                             )
