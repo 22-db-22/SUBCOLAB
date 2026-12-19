@@ -303,7 +303,7 @@ fun BatchListSheetDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(
-            color = SubcolabColors.BackgroundDark,
+            color = SubcolabColors.Obsidian,
             shape = RoundedCornerShape(18.dp),
             border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
             modifier = Modifier

@@ -376,7 +376,7 @@ private fun FFmpegEditorScreen(
     }
 
     Surface(
-        color = SubcolabColors.BackgroundDark,
+        color = SubcolabColors.Obsidian,
         modifier = Modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing),
