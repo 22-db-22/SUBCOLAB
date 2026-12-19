@@ -149,7 +149,7 @@ object BatchListEngine {
     private const val PERSIST_FILE_NAME = "batch_list_job.json"
     const val HIGH_CONFIDENCE_SCORE = 68
     const val MIN_CANDIDATE_SCORE = 32
-    const val TRAILER_MAX_DURATION_SEC = 28
+    const val TRAILER_MAX_DURATION_SEC = 30
 
     private val json = Json {
         ignoreUnknownKeys = true
