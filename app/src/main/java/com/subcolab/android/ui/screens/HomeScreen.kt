@@ -289,6 +289,15 @@ fun HomeScreen(
     onRemoveQueueItem: (Int) -> Unit = {},
     onToggleMusicPlayPause: () -> Unit = {},
     onSeekMusic: (Long) -> Unit = {},
+    onSeekMusicBy: (Long) -> Unit = { delta ->
+        onSeekMusic(
+            com.subcolab.android.player.MusicPlaybackController.computeSeekTargetMs(
+                musicState.positionMs,
+                musicState.durationMs,
+                delta,
+            ),
+        )
+    },
     onNextMusic: () -> Unit = {},
     onPrevMusic: () -> Unit = {},
     onToggleMusicShuffle: () -> Unit = {},
@@ -1273,6 +1282,8 @@ fun HomeScreen(
                     onRescanAudio = onRescanAudioLibrary,
                     onOpenInFfmpegEditor = onOpenAudioInFfmpegEditor,
                     onOpenMultipleInFfmpegEditor = onOpenMultipleAudiosInFfmpegEditor,
+                    visibleTopTabs = visibleTabs,
+                    onSwipeToTopTab = navigateToTab,
                 )
             }
         }
@@ -1318,6 +1329,7 @@ fun HomeScreen(
                     },
                     onTogglePlayPause = onToggleMusicPlayPause,
                     onSeekTo = onSeekMusic,
+                    onSeekBy = onSeekMusicBy,
                     onNext = onNextMusic,
                     onPrevious = onPrevMusic,
                     onToggleShuffle = onToggleMusicShuffle,

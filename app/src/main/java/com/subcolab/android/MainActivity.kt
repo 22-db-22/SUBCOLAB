@@ -50,6 +50,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -403,6 +404,22 @@ class MainActivity : ComponentActivity() {
                                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                             }
                         }
+                        DisposableEffect(viewModel) {
+                            app.musicController.setVideoPodcastHandoffCallback { vpTrack ->
+                                val packId = vpTrack.packId ?: return@setVideoPodcastHandoffCallback false
+                                if (viewModel.openSavedPackInPlayer(packId)) {
+                                    viewModel.dismissReadyPrompt()
+                                    SubcolabForegroundService.cancelReadyNotification(this@MainActivity)
+                                    navigateToPlayer()
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            onDispose {
+                                app.musicController.setVideoPodcastHandoffCallback(null)
+                            }
+                        }
                         var showDebugLogsDialog by remember { mutableStateOf(false) }
                         var pendingSettingsTarget by remember { mutableStateOf(SettingsTarget.NONE) }
                         val handleDownloadLogsTxt: () -> SavedMediaResult? = {
@@ -622,6 +639,7 @@ class MainActivity : ComponentActivity() {
                                     onRemoveQueueItem = viewModel::removeQueueItem,
                                     onToggleMusicPlayPause = viewModel::toggleMusicPlayPause,
                                     onSeekMusic = viewModel::seekMusic,
+                                    onSeekMusicBy = viewModel::seekMusicBy,
                                     onNextMusic = viewModel::nextMusic,
                                     onPrevMusic = viewModel::prevMusic,
                                     onToggleMusicShuffle = viewModel::toggleMusicShuffle,

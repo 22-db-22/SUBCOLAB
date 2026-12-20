@@ -59,3 +59,82 @@ object MainTabLayout {
         return visibleTabs.indexOf(MainTab.GENERAL).coerceAtLeast(0)
     }
 }
+
+enum class AudioSwipeDirection {
+    LEFT_NEXT,
+    RIGHT_PREV,
+}
+
+sealed class AudioSwipeDestination {
+    data class SubTab(val mode: AudioBrowseMode) : AudioSwipeDestination()
+    data class TopTab(val tab: MainTab) : AudioSwipeDestination()
+    data object None : AudioSwipeDestination()
+}
+
+object AudioSwipeNavigation {
+    private val orderedModes = AudioBrowseMode.entries
+
+    /**
+     * Resolves a horizontal swipe inside the `Audio` tab:
+     * - Swipe LEFT (forward): `Recent -> All Songs -> Folders -> Playlists -> Artists -> next top tab (if any)`
+     * - Swipe RIGHT (backward): `Artists -> Playlists -> Folders -> All Songs -> Recent -> PODCASTS`
+     */
+    fun resolveSwipeDestination(
+        currentMode: AudioBrowseMode,
+        direction: AudioSwipeDirection,
+        visibleTopTabs: List<MainTab>,
+    ): AudioSwipeDestination {
+        val modeIdx = orderedModes.indexOf(currentMode).coerceAtLeast(0)
+        return when (direction) {
+            AudioSwipeDirection.LEFT_NEXT -> {
+                if (modeIdx < orderedModes.lastIndex) {
+                    AudioSwipeDestination.SubTab(orderedModes[modeIdx + 1])
+                } else {
+                    val audioIdx = visibleTopTabs.indexOf(MainTab.AUDIO)
+                    val nextTab = if (audioIdx >= 0 && audioIdx < visibleTopTabs.lastIndex) {
+                        visibleTopTabs[audioIdx + 1]
+                    } else {
+                        null
+                    }
+                    if (nextTab != null) AudioSwipeDestination.TopTab(nextTab) else AudioSwipeDestination.None
+                }
+            }
+            AudioSwipeDirection.RIGHT_PREV -> {
+                if (modeIdx > 0) {
+                    AudioSwipeDestination.SubTab(orderedModes[modeIdx - 1])
+                } else {
+                    val targetTab = when {
+                        MainTab.PODCASTS in visibleTopTabs -> MainTab.PODCASTS
+                        else -> {
+                            val audioIdx = visibleTopTabs.indexOf(MainTab.AUDIO)
+                            if (audioIdx > 0) visibleTopTabs[audioIdx - 1] else null
+                        }
+                    }
+                    if (targetTab != null) AudioSwipeDestination.TopTab(targetTab) else AudioSwipeDestination.None
+                }
+            }
+        }
+    }
+
+    /**
+     * Guards against stealing vertical LazyColumn drags: requires horizontal travel
+     * to exceed [touchSlopPx] and dominate vertical movement by [ratio] (default 1.25f).
+     */
+    fun isHorizontalSwipeGesture(
+        dx: Float,
+        dy: Float,
+        touchSlopPx: Float,
+        ratio: Float = 1.25f,
+    ): Boolean {
+        val absDx = kotlin.math.abs(dx)
+        val absDy = kotlin.math.abs(dy)
+        return absDx > touchSlopPx && absDx > absDy * ratio
+    }
+
+    fun resolveDragDirection(totalDx: Float, thresholdPx: Float): AudioSwipeDirection? = when {
+        totalDx <= -thresholdPx -> AudioSwipeDirection.LEFT_NEXT
+        totalDx >= thresholdPx -> AudioSwipeDirection.RIGHT_PREV
+        else -> null
+    }
+}
+

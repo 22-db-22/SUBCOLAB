@@ -10,6 +10,7 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import com.subcolab.android.SubcolabApp
@@ -60,6 +61,169 @@ class MusicPlaybackController(
         private const val TICK_LYRICS_FG_MS = 300L
         private const val TICK_ACTIVE_UI_MS = 1_000L
         private const val TICK_IDLE_BG_MS = 60_000L
+        const val SKIP_STEP_MS = 10_000L
+
+        enum class QueueMediaType {
+            AUDIO,
+            VIDEO,
+        }
+
+        enum class PlayNextOutcome {
+            PLAYING_NOW,
+            ALREADY_PLAYING,
+            INSERTED_NEXT,
+            MOVED_NEXT,
+            ADDED_TO_END,
+        }
+
+        data class QueueMutationResult(
+            val queue: List<AudioTrackItem>,
+            val currentIndex: Int,
+            val outcome: PlayNextOutcome,
+            val notice: String,
+        )
+
+        /**
+         * Canonical unified queue identity key spanning audio tracks and video podcasts
+         * across root, folders, and nested subfolders.
+         */
+        fun canonicalQueueKey(track: AudioTrackItem): String {
+            return if (track.isVideo && !track.packId.isNullOrBlank()) {
+                "vpod:${track.packId.trim()}"
+            } else {
+                "audio:${track.id.trim()}"
+            }
+        }
+
+        fun queueMediaTypeOf(track: AudioTrackItem): QueueMediaType {
+            return if (track.isVideo) QueueMediaType.VIDEO else QueueMediaType.AUDIO
+        }
+
+        /**
+         * Resolves a track strictly against the full unified podcast library (audio + video,
+         * root + folders + nested subfolders) — never scoped to an open folder.
+         */
+        fun resolveGlobalPodcastTrack(
+            keyOrId: String,
+            allPodcastTracks: List<AudioTrackItem>,
+        ): AudioTrackItem? {
+            val clean = keyOrId.trim()
+            if (clean.isEmpty()) return null
+            return allPodcastTracks.firstOrNull { canonicalQueueKey(it) == clean }
+                ?: allPodcastTracks.firstOrNull { it.id == clean }
+                ?: allPodcastTracks.firstOrNull { !it.packId.isNullOrBlank() && (it.packId == clean || "vpod:${it.packId}" == clean || "vpack:${it.packId}" == clean) }
+                ?: allPodcastTracks.firstOrNull { clean in it.matchKeys }
+        }
+
+        fun applyPlayNext(
+            queue: List<AudioTrackItem>,
+            currentIndex: Int,
+            track: AudioTrackItem,
+        ): QueueMutationResult {
+            if (queue.isEmpty() || currentIndex !in queue.indices) {
+                return QueueMutationResult(
+                    queue = listOf(track),
+                    currentIndex = 0,
+                    outcome = PlayNextOutcome.PLAYING_NOW,
+                    notice = "Playing: ${track.title}",
+                )
+            }
+            val targetKey = canonicalQueueKey(track)
+            val currentKey = canonicalQueueKey(queue[currentIndex])
+            if (targetKey == currentKey) {
+                return QueueMutationResult(
+                    queue = queue,
+                    currentIndex = currentIndex,
+                    outcome = PlayNextOutcome.ALREADY_PLAYING,
+                    notice = "Already playing",
+                )
+            }
+            val mutable = queue.toMutableList()
+            val insertAfterIdx = currentIndex + 1
+            val upcomingIdx = (insertAfterIdx until mutable.size).firstOrNull {
+                canonicalQueueKey(mutable[it]) == targetKey
+            }
+            if (upcomingIdx != null) {
+                mutable.removeAt(upcomingIdx)
+                mutable.add(insertAfterIdx.coerceAtMost(mutable.size), track)
+                return QueueMutationResult(
+                    queue = mutable,
+                    currentIndex = currentIndex,
+                    outcome = PlayNextOutcome.MOVED_NEXT,
+                    notice = "Playing next: ${track.title}",
+                )
+            }
+            val earlierIdx = (0 until currentIndex).firstOrNull {
+                canonicalQueueKey(mutable[it]) == targetKey
+            }
+            if (earlierIdx != null) {
+                mutable.removeAt(earlierIdx)
+                val adjustedCurrentIdx = currentIndex - 1
+                mutable.add((adjustedCurrentIdx + 1).coerceAtMost(mutable.size), track)
+                return QueueMutationResult(
+                    queue = mutable,
+                    currentIndex = adjustedCurrentIdx,
+                    outcome = PlayNextOutcome.MOVED_NEXT,
+                    notice = "Playing next: ${track.title}",
+                )
+            }
+            mutable.add(insertAfterIdx.coerceAtMost(mutable.size), track)
+            return QueueMutationResult(
+                queue = mutable,
+                currentIndex = currentIndex,
+                outcome = PlayNextOutcome.INSERTED_NEXT,
+                notice = "Playing next: ${track.title}",
+            )
+        }
+
+        fun applyAddToQueue(
+            queue: List<AudioTrackItem>,
+            currentIndex: Int,
+            track: AudioTrackItem,
+        ): QueueMutationResult {
+            if (queue.isEmpty() || currentIndex !in queue.indices) {
+                return QueueMutationResult(
+                    queue = listOf(track),
+                    currentIndex = 0,
+                    outcome = PlayNextOutcome.PLAYING_NOW,
+                    notice = "Playing: ${track.title}",
+                )
+            }
+            val targetKey = canonicalQueueKey(track)
+            if (queue.any { canonicalQueueKey(it) == targetKey }) {
+                val curKey = canonicalQueueKey(queue[currentIndex])
+                return QueueMutationResult(
+                    queue = queue,
+                    currentIndex = currentIndex,
+                    outcome = if (targetKey == curKey) PlayNextOutcome.ALREADY_PLAYING else PlayNextOutcome.ADDED_TO_END,
+                    notice = if (targetKey == curKey) "Already playing" else "Already in Up Next: ${track.title}",
+                )
+            }
+            return QueueMutationResult(
+                queue = queue + track,
+                currentIndex = currentIndex,
+                outcome = PlayNextOutcome.ADDED_TO_END,
+                notice = "Added to Up Next: ${track.title}",
+            )
+        }
+
+        /**
+         * Clamps relative seek target to `[0L, durationMs]`, guarding `durationMs <= 0L`
+         * and preventing Long overflow.
+         */
+        fun computeSeekTargetMs(
+            currentPositionMs: Long,
+            durationMs: Long,
+            deltaMs: Long,
+        ): Long {
+            if (durationMs <= 0L) return 0L
+            val base = currentPositionMs.coerceIn(0L, durationMs)
+            return when {
+                deltaMs >= 0L -> if (deltaMs > durationMs - base) durationMs else base + deltaMs
+                deltaMs == Long.MIN_VALUE -> 0L
+                else -> if (-deltaMs > base) 0L else base + deltaMs
+            }
+        }
 
         internal fun <T> moveItemInList(list: List<T>, fromIndex: Int, toIndex: Int): List<T> {
             if (fromIndex !in list.indices || toIndex !in list.indices || fromIndex == toIndex) return list
@@ -112,6 +276,12 @@ class MusicPlaybackController(
 
     @Volatile
     private var onMusicSessionStopped: (() -> Unit)? = null
+
+    @Volatile
+    private var onOpenVideoPodcastTrack: ((AudioTrackItem) -> Boolean)? = null
+
+    @Volatile
+    private var lastManualSeekAtMs: Long = 0L
 
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -181,12 +351,17 @@ class MusicPlaybackController(
         onMusicSessionStopped = null
     }
 
+    fun setVideoPodcastHandoffCallback(handler: ((AudioTrackItem) -> Boolean)?) {
+        onOpenVideoPodcastTrack = handler
+    }
+
     fun isSessionActive(): Boolean = _state.value.isActiveSession
 
     fun playTrack(track: AudioTrackItem, playlistQueue: List<AudioTrackItem> = listOf(track)) {
         persistCurrentPodcastPositionSnapshot()
         val cleanQueue = playlistQueue.ifEmpty { listOf(track) }
-        val idx = cleanQueue.indexOfFirst { it.id == track.id }.takeIf { it >= 0 } ?: 0
+        val targetKey = canonicalQueueKey(track)
+        val idx = cleanQueue.indexOfFirst { canonicalQueueKey(it) == targetKey }.takeIf { it >= 0 } ?: 0
         _state.update {
             it.copy(
                 queue = cleanQueue,
@@ -207,33 +382,55 @@ class MusicPlaybackController(
         loadAndStartTrack(target)
     }
 
-    fun playNext(track: AudioTrackItem) {
+    fun playNext(track: AudioTrackItem): PlayNextOutcome {
         val cur = _state.value
-        if (cur.queue.isEmpty() || cur.currentIndex < 0) {
-            playTrack(track, listOf(track))
-            return
+        val result = applyPlayNext(cur.queue, cur.currentIndex, track)
+        when (result.outcome) {
+            PlayNextOutcome.PLAYING_NOW -> {
+                playTrack(track, result.queue)
+            }
+            PlayNextOutcome.ALREADY_PLAYING -> {
+                _state.update { it.copy(statusNotice = result.notice) }
+            }
+            PlayNextOutcome.INSERTED_NEXT,
+            PlayNextOutcome.MOVED_NEXT,
+            PlayNextOutcome.ADDED_TO_END,
+            -> {
+                _state.update {
+                    it.copy(
+                        queue = result.queue,
+                        currentIndex = result.currentIndex,
+                        statusNotice = result.notice,
+                    )
+                }
+                notifyService()
+            }
         }
-        val mutable = cur.queue.toMutableList()
-        val insertPos = (cur.currentIndex + 1).coerceAtMost(mutable.size)
-        // Avoid duplicating an upcoming entry if it is already queued after current
-        val upcomingIdx = (insertPos until mutable.size).firstOrNull { mutable[it].id == track.id }
-        if (upcomingIdx != null) {
-            mutable.removeAt(upcomingIdx)
-        }
-        mutable.add(insertPos.coerceAtMost(mutable.size), track)
-        _state.update { it.copy(queue = mutable, statusNotice = "Playing next: ${track.title}") }
-        notifyService()
+        return result.outcome
     }
 
-    fun addToQueue(track: AudioTrackItem) {
+    fun addToQueue(track: AudioTrackItem): PlayNextOutcome {
         val cur = _state.value
-        if (cur.queue.isEmpty() || cur.currentIndex < 0) {
-            playTrack(track, listOf(track))
-            return
+        val result = applyAddToQueue(cur.queue, cur.currentIndex, track)
+        when (result.outcome) {
+            PlayNextOutcome.PLAYING_NOW -> {
+                playTrack(track, result.queue)
+            }
+            PlayNextOutcome.ALREADY_PLAYING -> {
+                _state.update { it.copy(statusNotice = result.notice) }
+            }
+            else -> {
+                _state.update {
+                    it.copy(
+                        queue = result.queue,
+                        currentIndex = result.currentIndex,
+                        statusNotice = result.notice,
+                    )
+                }
+                notifyService()
+            }
         }
-        val nextQueue = cur.queue + track
-        _state.update { it.copy(queue = nextQueue, statusNotice = "Added to Up Next: ${track.title}") }
-        notifyService()
+        return result.outcome
     }
 
     fun moveQueueItem(fromIndex: Int, toIndex: Int) {
@@ -362,14 +559,45 @@ class MusicPlaybackController(
     }
 
     fun seekTo(positionMs: Long) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            scope.launch { seekTo(positionMs) }
+            return
+        }
         val mp = mediaPlayer ?: return
-        if (!_state.value.isPrepared) return
-        val maxMs = _state.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
-        val target = positionMs.coerceIn(0L, maxMs)
+        val st = _state.value
+        if (!st.isPrepared) return
+        val liveDur = runCatching { mp.duration.toLong() }.getOrNull()?.takeIf { it > 0L } ?: st.durationMs
+        val target = if (liveDur > 0L) positionMs.coerceIn(0L, liveDur) else 0L
+        lastManualSeekAtMs = System.currentTimeMillis()
         runCatching {
             mp.seekTo(target.toInt())
-            _state.update { it.copy(positionMs = target) }
-            savePodcastResumeForTrack(_state.value.currentTrack, target, _state.value.durationMs)
+            _state.update { it.copy(positionMs = target, durationMs = liveDur) }
+            savePodcastResumeForTrack(_state.value.currentTrack, target, liveDur)
+            notifyService()
+        }
+    }
+
+    fun seekBy(deltaMs: Long) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            scope.launch { seekBy(deltaMs) }
+            return
+        }
+        val mp = mediaPlayer ?: return
+        val st = _state.value
+        if (!st.isPrepared) return
+        val liveDur = runCatching { mp.duration.toLong() }.getOrNull()?.takeIf { it > 0L } ?: st.durationMs
+        val now = System.currentTimeMillis()
+        val basePos = if (now - lastManualSeekAtMs < 600L) {
+            st.positionMs
+        } else {
+            runCatching { mp.currentPosition.toLong() }.getOrNull()?.takeIf { it >= 0L } ?: st.positionMs
+        }
+        val target = computeSeekTargetMs(currentPositionMs = basePos, durationMs = liveDur, deltaMs = deltaMs)
+        lastManualSeekAtMs = now
+        runCatching {
+            mp.seekTo(target.toInt())
+            _state.update { it.copy(positionMs = target, durationMs = liveDur) }
+            savePodcastResumeForTrack(_state.value.currentTrack, target, liveDur)
             notifyService()
         }
     }
@@ -689,6 +917,30 @@ class MusicPlaybackController(
             privateStateStore?.recordTrackPlayed(track)
         }
         val effectiveSpeed = resolveSpeedForTrack(track)
+
+        // Foreground handoff: when a mixed queue reaches a video podcast in foreground, open libmpv
+        // while keeping the queue intact and pausing MediaPlayer cleanly so players never overlap.
+        if (track.isVideo && !track.packId.isNullOrBlank() && SubcolabApp.isAppInForegroundFlow.value) {
+            val handedOff = runCatching { onOpenVideoPodcastTrack?.invoke(track) == true }.getOrDefault(false)
+            if (handedOff) {
+                unregisterBecomingNoisyReceiver()
+                _state.update {
+                    it.copy(
+                        currentTrack = track,
+                        isPrepared = false,
+                        isPreparing = false,
+                        isPlaying = false,
+                        isPaused = true,
+                        positionMs = 0L,
+                        durationMs = track.durationMs.coerceAtLeast(0L),
+                        playbackSpeed = effectiveSpeed,
+                        statusNotice = null,
+                    )
+                }
+                notifyService()
+                return
+            }
+        }
 
         _state.update {
             it.copy(
