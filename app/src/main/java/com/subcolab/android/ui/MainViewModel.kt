@@ -43,6 +43,7 @@ import com.subcolab.android.model.ThemeMode
 import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
+import com.subcolab.android.player.MusicPlaybackController
 import com.subcolab.android.service.LocalVideoImportResult
 import com.subcolab.android.service.SubcolabForegroundService
 import com.subcolab.android.util.AppLogger
@@ -750,12 +751,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         musicController.playTrack(first, tracks)
     }
 
+    private fun resolveGlobalTrackForQueue(track: AudioTrackItem): AudioTrackItem {
+        val allTracks = audioTracks.value + videoPodcastTracks.value
+        val key = MusicPlaybackController.canonicalQueueKey(track)
+        return MusicPlaybackController.resolveGlobalPodcastTrack(key, allTracks) ?: track
+    }
+
     fun playNextAudio(track: AudioTrackItem) {
-        musicController.playNext(track)
+        musicController.playNext(resolveGlobalTrackForQueue(track))
     }
 
     fun addAudioToQueue(track: AudioTrackItem) {
-        musicController.addToQueue(track)
+        musicController.addToQueue(resolveGlobalTrackForQueue(track))
     }
 
     fun jumpToQueueIndex(index: Int) {
@@ -776,6 +783,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun seekMusic(positionMs: Long) {
         musicController.seekTo(positionMs)
+    }
+
+    fun seekMusicBy(deltaMs: Long) {
+        musicController.seekBy(deltaMs)
     }
 
     fun nextMusic() {

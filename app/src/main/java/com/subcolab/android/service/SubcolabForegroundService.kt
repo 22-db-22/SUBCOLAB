@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
@@ -23,6 +24,7 @@ import com.subcolab.android.MainActivity
 import com.subcolab.android.R
 import com.subcolab.android.SubcolabApp
 import com.subcolab.android.model.MusicPlaybackState
+import com.subcolab.android.player.MusicPlaybackController
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.ImageBitmapCache
 import kotlinx.coroutines.CoroutineScope
@@ -78,6 +80,8 @@ class SubcolabForegroundService : Service() {
         const val ACTION_MUSIC_TOGGLE = "com.subcolab.android.action.MUSIC_TOGGLE"
         const val ACTION_MUSIC_NEXT = "com.subcolab.android.action.MUSIC_NEXT"
         const val ACTION_MUSIC_STOP = "com.subcolab.android.action.MUSIC_STOP"
+        const val ACTION_SEEK_BACK_10S = "com.subcolab.android.action.SEEK_BACK_10S"
+        const val ACTION_SEEK_FORWARD_10S = "com.subcolab.android.action.SEEK_FORWARD_10S"
 
         const val EXTRA_QUEUE_ID = "com.subcolab.android.extra.QUEUE_ID"
         private const val NOTIFICATION_PROGRESS_ID = 1001
@@ -87,6 +91,19 @@ class SubcolabForegroundService : Service() {
         private const val NOTIFICATION_QUEUED_BASE_ID = 1100
 
         private val activeQueuedNotificationIds = mutableSetOf<Int>()
+
+        internal fun resolveSeekDeltaForAction(action: String?): Long? = when (action) {
+            ACTION_SEEK_BACK_10S -> -MusicPlaybackController.SKIP_STEP_MS
+            ACTION_SEEK_FORWARD_10S -> MusicPlaybackController.SKIP_STEP_MS
+            else -> null
+        }
+
+        internal fun resolveCompactViewIndices(actionCount: Int): IntArray = when {
+            actionCount >= 5 -> intArrayOf(1, 2, 3)
+            actionCount <= 0 -> IntArray(0)
+            actionCount <= 3 -> IntArray(actionCount) { it }
+            else -> intArrayOf(0, 1, 2)
+        }
 
         fun postQuietInfoNotification(context: Context, title: String, body: String) {
             runCatching {
@@ -211,6 +228,13 @@ class SubcolabForegroundService : Service() {
                 override fun onSkipToPrevious() { app.musicController.previous() }
                 override fun onStop() { app.musicController.stopAndClear() }
                 override fun onSeekTo(pos: Long) { app.musicController.seekTo(pos) }
+                override fun onRewind() { app.musicController.seekBy(-MusicPlaybackController.SKIP_STEP_MS) }
+                override fun onFastForward() { app.musicController.seekBy(MusicPlaybackController.SKIP_STEP_MS) }
+                override fun onCustomAction(action: String?, extras: Bundle?) {
+                    resolveSeekDeltaForAction(action)?.let { deltaMs ->
+                        app.musicController.seekBy(deltaMs)
+                    }
+                }
             })
             isActive = true
         }
@@ -415,6 +439,18 @@ class SubcolabForegroundService : Service() {
                 }
                 app.musicController.next()
             }
+            ACTION_SEEK_BACK_10S -> {
+                if (!app.coordinator.hasActiveJob()) {
+                    promoteMusicToForeground(app.musicController.state.value, cachedArtBitmap)
+                }
+                app.musicController.seekBy(-MusicPlaybackController.SKIP_STEP_MS)
+            }
+            ACTION_SEEK_FORWARD_10S -> {
+                if (!app.coordinator.hasActiveJob()) {
+                    promoteMusicToForeground(app.musicController.state.value, cachedArtBitmap)
+                }
+                app.musicController.seekBy(MusicPlaybackController.SKIP_STEP_MS)
+            }
             ACTION_MUSIC_STOP -> {
                 app.musicController.stopAndClear()
             }
@@ -502,9 +538,11 @@ class SubcolabForegroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
+        val back10Pending = serviceActionPendingIntent(35, ACTION_SEEK_BACK_10S)
         val prevPending = serviceActionPendingIntent(31, ACTION_MUSIC_PREV)
         val togglePending = serviceActionPendingIntent(32, ACTION_MUSIC_TOGGLE)
         val nextPending = serviceActionPendingIntent(33, ACTION_MUSIC_NEXT)
+        val fwd10Pending = serviceActionPendingIntent(36, ACTION_SEEK_FORWARD_10S)
         val stopPending = PendingIntent.getBroadcast(
             this,
             34,
@@ -530,6 +568,7 @@ class SubcolabForegroundService : Service() {
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setDeleteIntent(stopPending)
+            .addAction(R.drawable.ic_replay_10, "Back 10s", back10Pending)
             .addAction(R.drawable.ic_music_prev, "Prev", prevPending)
             .addAction(
                 if (state.isPlaying) R.drawable.ic_music_pause else R.drawable.ic_music_play,
@@ -537,13 +576,14 @@ class SubcolabForegroundService : Service() {
                 togglePending,
             )
             .addAction(R.drawable.ic_music_next, "Next", nextPending)
-            .addAction(R.drawable.ic_music_close, "Stop", stopPending)
+            .addAction(R.drawable.ic_forward_10, "Forward 10s", fwd10Pending)
 
+        val compactIndices = resolveCompactViewIndices(actionCount = 5)
         mediaSessionCompat?.let { session ->
             builder.setStyle(
                 MediaStyle()
                     .setMediaSession(session.sessionToken)
-                    .setShowActionsInCompactView(0, 1, 2),
+                    .setShowActionsInCompactView(*compactIndices),
             )
         }
 
@@ -567,10 +607,26 @@ class SubcolabForegroundService : Service() {
                 PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
                 PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
                 PlaybackStateCompat.ACTION_STOP or
-                PlaybackStateCompat.ACTION_SEEK_TO
+                PlaybackStateCompat.ACTION_SEEK_TO or
+                PlaybackStateCompat.ACTION_REWIND or
+                PlaybackStateCompat.ACTION_FAST_FORWARD
             session.setPlaybackState(
                 PlaybackStateCompat.Builder()
                     .setActions(actions)
+                    .addCustomAction(
+                        PlaybackStateCompat.CustomAction.Builder(
+                            ACTION_SEEK_BACK_10S,
+                            "Back 10s",
+                            R.drawable.ic_replay_10,
+                        ).build(),
+                    )
+                    .addCustomAction(
+                        PlaybackStateCompat.CustomAction.Builder(
+                            ACTION_SEEK_FORWARD_10S,
+                            "Forward 10s",
+                            R.drawable.ic_forward_10,
+                        ).build(),
+                    )
                     .setState(pbState, state.positionMs.coerceAtLeast(0L), state.playbackSpeed)
                     .build(),
             )

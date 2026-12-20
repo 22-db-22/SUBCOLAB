@@ -102,6 +102,7 @@ import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.PodcastResumeState
 import com.subcolab.android.model.TrackLyricsState
+import com.subcolab.android.player.MusicPlaybackController
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.MediaDateFormatter
 import com.subcolab.android.util.rememberCachedImageBitmap
@@ -629,7 +630,10 @@ fun PodcastsTabContent(
                     }
 
                     items(currentList, key = { it.id }) { track ->
-                        val isCurrent = !track.isVideo && musicState.currentTrack?.id == track.id
+                        val trackQueueKey = MusicPlaybackController.canonicalQueueKey(track)
+                        val isCurrent = musicState.currentTrack?.let {
+                            MusicPlaybackController.canonicalQueueKey(it) == trackQueueKey
+                        } == true
                         val isPlaying = isCurrent && musicState.isPlaying
                         val isSelected = track.id in selectedTrackIds
                         val resumeState = podcastResumeStates[track.id]
@@ -698,12 +702,31 @@ fun PodcastsTabContent(
                                     },
                             onOpenInFfmpegEditor = { onOpenInFfmpegEditor(track) },
                             onPlayNext = {
-                                onPlayNext(track)
-                                Toast.makeText(context, "Playing next: ${track.title}", Toast.LENGTH_SHORT).show()
+                                val resolved = MusicPlaybackController.resolveGlobalPodcastTrack(trackQueueKey, podcastTracks) ?: track
+                                val alreadyPlaying = musicState.isActiveSession &&
+                                    musicState.currentTrack?.let {
+                                        MusicPlaybackController.canonicalQueueKey(it) == MusicPlaybackController.canonicalQueueKey(resolved)
+                                    } == true
+                                onPlayNext(resolved)
+                                val msg = if (alreadyPlaying) "Already playing" else "Playing next: ${resolved.title}"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             },
                             onAddToQueue = {
-                                onAddToQueue(track)
-                                Toast.makeText(context, "Added to Up Next", Toast.LENGTH_SHORT).show()
+                                val resolved = MusicPlaybackController.resolveGlobalPodcastTrack(trackQueueKey, podcastTracks) ?: track
+                                val alreadyPlaying = musicState.isActiveSession &&
+                                    musicState.currentTrack?.let {
+                                        MusicPlaybackController.canonicalQueueKey(it) == MusicPlaybackController.canonicalQueueKey(resolved)
+                                    } == true
+                                val alreadyInQueue = musicState.queue.any {
+                                    MusicPlaybackController.canonicalQueueKey(it) == MusicPlaybackController.canonicalQueueKey(resolved)
+                                }
+                                onAddToQueue(resolved)
+                                val msg = when {
+                                    alreadyPlaying -> "Already playing"
+                                    alreadyInQueue -> "Already in Up Next: ${resolved.title}"
+                                    else -> "Added to Up Next: ${resolved.title}"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             },
                             onMarkAsPlayed = {
                                 onMarkAsPlayed(track)
@@ -1706,24 +1729,22 @@ private fun PodcastEpisodeCard(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false },
                     ) {
-                        if (!track.isVideo) {
-                            DropdownMenuItem(
-                                text = { Text("Play Next") },
-                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onPlayNext()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Add to Up Next Queue") },
-                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onAddToQueue()
-                                },
-                            )
-                        }
+                        DropdownMenuItem(
+                            text = { Text("Play Next") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onPlayNext()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Add to Up Next Queue") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onAddToQueue()
+                            },
+                        )
                         if (!isCompleted) {
                             DropdownMenuItem(
                                 text = { Text("Mark as Played") },

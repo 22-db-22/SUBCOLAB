@@ -2,8 +2,8 @@ package com.subcolab.android.service
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.PixelFormat
-import android.graphics.PorterDuff
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.provider.Settings
@@ -18,6 +18,8 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import androidx.core.graphics.drawable.DrawableCompat
+import androidx.core.widget.ImageViewCompat
 import com.subcolab.android.MainActivity
 import com.subcolab.android.R
 import com.subcolab.android.SubcolabApp
@@ -161,7 +163,7 @@ class FloatingMusicOverlay(
             background = artBg
             clipToOutline = true
             setImageResource(R.drawable.ic_stat_subcolab)
-            setColorFilter(0xFF38BDF8.toInt(), PorterDuff.Mode.SRC_IN)
+            ImageViewCompat.setImageTintList(this, ColorStateList.valueOf(0xFF38BDF8.toInt()))
         }
         artView = art
         topRow.addView(art)
@@ -204,7 +206,7 @@ class FloatingMusicOverlay(
             scaleType = ImageView.ScaleType.FIT_CENTER
             setPadding(dp(8), dp(8), dp(8), dp(8))
             setImageResource(R.drawable.ic_music_close)
-            setColorFilter(0xFFCBD5E1.toInt(), PorterDuff.Mode.SRC_IN)
+            ImageViewCompat.setImageTintList(this, ColorStateList.valueOf(0xFFCBD5E1.toInt()))
             contentDescription = "Hide floating music bar"
             setOnClickListener {
                 onDismissRequested()
@@ -262,8 +264,8 @@ class FloatingMusicOverlay(
                 topMargin = dp(2)
                 bottomMargin = dp(0)
             }
-            progressDrawable.setColorFilter(0xFF38BDF8.toInt(), PorterDuff.Mode.SRC_IN)
-            thumb.setColorFilter(0xFFF8FAFC.toInt(), PorterDuff.Mode.SRC_IN)
+            DrawableCompat.setTint(progressDrawable, 0xFF38BDF8.toInt())
+            DrawableCompat.setTint(thumb, 0xFFF8FAFC.toInt())
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser) {
@@ -283,7 +285,7 @@ class FloatingMusicOverlay(
         seekBar = sb
         root.addView(sb)
 
-        // Bottom Controls Row: Shuffle, Previous, Play/Pause, Next, Stop
+        // Bottom Controls Row: Shuffle, Previous, -10s, Play/Pause, +10s, Next, Repeat, Stop
         val controlsRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -293,29 +295,59 @@ class FloatingMusicOverlay(
             )
         }
 
-        fun makeControlButton(iconRes: Int, sizeDp: Int, desc: String, onClick: () -> Unit): ImageButton {
+        fun makeControlButton(
+            iconRes: Int,
+            sizeDp: Int,
+            paddingDp: Int,
+            marginDp: Int,
+            desc: String,
+            tintColor: Int = 0xFFF8FAFC.toInt(),
+            onClick: () -> Unit,
+        ): ImageButton {
             return ImageButton(context).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)).apply {
-                    marginStart = dp(6)
-                    marginEnd = dp(6)
+                    marginStart = dp(marginDp)
+                    marginEnd = dp(marginDp)
                 }
                 setBackgroundColor(0x00000000)
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                setPadding(dp(7), dp(7), dp(7), dp(7))
+                setPadding(dp(paddingDp), dp(paddingDp), dp(paddingDp), dp(paddingDp))
                 setImageResource(iconRes)
-                setColorFilter(0xFFF8FAFC.toInt(), PorterDuff.Mode.SRC_IN)
+                ImageViewCompat.setImageTintList(this, ColorStateList.valueOf(tintColor))
                 contentDescription = desc
                 setOnClickListener { onClick() }
             }
         }
 
-        val shufBtn = makeControlButton(R.drawable.ic_music_shuffle, 36, "Shuffle") {
+        val shufBtn = makeControlButton(
+            iconRes = R.drawable.ic_music_shuffle,
+            sizeDp = 30,
+            paddingDp = 6,
+            marginDp = 1,
+            desc = "Shuffle",
+        ) {
             musicController.toggleShuffle()
         }
         shuffleBtn = shufBtn
 
-        val prevBtn = makeControlButton(R.drawable.ic_music_prev, 38, "Previous") {
+        val prevBtn = makeControlButton(
+            iconRes = R.drawable.ic_music_prev,
+            sizeDp = 34,
+            paddingDp = 7,
+            marginDp = 2,
+            desc = "Previous",
+        ) {
             musicController.previous()
+        }
+
+        val back10Btn = makeControlButton(
+            iconRes = R.drawable.ic_replay_10,
+            sizeDp = 34,
+            paddingDp = 7,
+            marginDp = 1,
+            desc = "Skip back 10 seconds",
+        ) {
+            musicController.seekBy(-MusicPlaybackController.SKIP_STEP_MS)
         }
 
         val playBg = GradientDrawable().apply {
@@ -323,39 +355,68 @@ class FloatingMusicOverlay(
             shape = GradientDrawable.OVAL
         }
         val ppBtn = ImageButton(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
-                marginStart = dp(8)
-                marginEnd = dp(8)
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                marginStart = dp(3)
+                marginEnd = dp(3)
             }
             background = playBg
             scaleType = ImageView.ScaleType.FIT_CENTER
             setPadding(dp(8), dp(8), dp(8), dp(8))
             setImageResource(R.drawable.ic_music_pause)
-            setColorFilter(0xFF081018.toInt(), PorterDuff.Mode.SRC_IN)
+            ImageViewCompat.setImageTintList(this, ColorStateList.valueOf(0xFF081018.toInt()))
             contentDescription = "Play or Pause"
             setOnClickListener { musicController.togglePlayPause() }
         }
         playPauseBtn = ppBtn
 
-        val nextBtn = makeControlButton(R.drawable.ic_music_next, 38, "Next") {
+        val fwd10Btn = makeControlButton(
+            iconRes = R.drawable.ic_forward_10,
+            sizeDp = 34,
+            paddingDp = 7,
+            marginDp = 1,
+            desc = "Skip forward 10 seconds",
+        ) {
+            musicController.seekBy(MusicPlaybackController.SKIP_STEP_MS)
+        }
+
+        val nextBtn = makeControlButton(
+            iconRes = R.drawable.ic_music_next,
+            sizeDp = 34,
+            paddingDp = 7,
+            marginDp = 2,
+            desc = "Next",
+        ) {
             musicController.next()
         }
 
-        val repBtn = makeControlButton(R.drawable.ic_music_repeat, 36, "Repeat") {
+        val repBtn = makeControlButton(
+            iconRes = R.drawable.ic_music_repeat,
+            sizeDp = 30,
+            paddingDp = 6,
+            marginDp = 1,
+            desc = "Repeat",
+        ) {
             musicController.cycleRepeatMode()
         }
         repeatBtn = repBtn
 
-        val stopBtn = makeControlButton(R.drawable.ic_music_stop, 36, "Stop Music") {
+        val stopBtn = makeControlButton(
+            iconRes = R.drawable.ic_music_stop,
+            sizeDp = 30,
+            paddingDp = 6,
+            marginDp = 1,
+            desc = "Stop Music",
+            tintColor = 0xFFF87171.toInt(),
+        ) {
             musicController.stopAndClear()
             dismiss()
-        }.apply {
-            setColorFilter(0xFFF87171.toInt(), PorterDuff.Mode.SRC_IN)
         }
 
         controlsRow.addView(shufBtn)
         controlsRow.addView(prevBtn)
+        controlsRow.addView(back10Btn)
         controlsRow.addView(ppBtn)
+        controlsRow.addView(fwd10Btn)
         controlsRow.addView(nextBtn)
         controlsRow.addView(repBtn)
         controlsRow.addView(stopBtn)
@@ -408,19 +469,17 @@ class FloatingMusicOverlay(
         playPauseBtn?.setImageResource(
             if (state.isPlaying) R.drawable.ic_music_pause else R.drawable.ic_music_play,
         )
-        shuffleBtn?.setColorFilter(
-            if (state.isShuffle) 0xFF38BDF8.toInt() else 0xFF94A3B8.toInt(),
-            PorterDuff.Mode.SRC_IN,
-        )
+        shuffleBtn?.let { btn ->
+            val color = if (state.isShuffle) 0xFF38BDF8.toInt() else 0xFF94A3B8.toInt()
+            ImageViewCompat.setImageTintList(btn, ColorStateList.valueOf(color))
+        }
         repeatBtn?.let { btn ->
             btn.setImageResource(
                 if (state.repeatMode == RepeatMode.ONE) R.drawable.ic_music_repeat_one
                 else R.drawable.ic_music_repeat,
             )
-            btn.setColorFilter(
-                if (state.repeatMode != RepeatMode.OFF) 0xFF38BDF8.toInt() else 0xFF94A3B8.toInt(),
-                PorterDuff.Mode.SRC_IN,
-            )
+            val color = if (state.repeatMode != RepeatMode.OFF) 0xFF38BDF8.toInt() else 0xFF94A3B8.toInt()
+            ImageViewCompat.setImageTintList(btn, ColorStateList.valueOf(color))
         }
 
         val artPath = track.coverArtPath
@@ -430,24 +489,24 @@ class FloatingMusicOverlay(
             val cached = ImageBitmapCache.getCachedBitmap(artPath, maxSizePx = 160)
             if (cached != null && !cached.isRecycled) {
                 artView?.let { iv ->
-                    iv.clearColorFilter()
+                    ImageViewCompat.setImageTintList(iv, null)
                     iv.setImageBitmap(cached)
                 }
             } else if (!artPath.isNullOrBlank()) {
                 artView?.let { iv ->
                     iv.setImageResource(R.drawable.ic_stat_subcolab)
-                    iv.setColorFilter(0xFF38BDF8.toInt(), PorterDuff.Mode.SRC_IN)
+                    ImageViewCompat.setImageTintList(iv, ColorStateList.valueOf(0xFF38BDF8.toInt()))
                 }
                 artLoadJob = overlayScope.launch {
                     val bmp = ImageBitmapCache.loadBitmap(artPath, maxSizePx = 160)
                     if (lastArtPath == artPath && rootView != null) {
                         artView?.let { iv ->
                             if (bmp != null && !bmp.isRecycled) {
-                                iv.clearColorFilter()
+                                ImageViewCompat.setImageTintList(iv, null)
                                 iv.setImageBitmap(bmp)
                             } else {
                                 iv.setImageResource(R.drawable.ic_stat_subcolab)
-                                iv.setColorFilter(0xFF38BDF8.toInt(), PorterDuff.Mode.SRC_IN)
+                                ImageViewCompat.setImageTintList(iv, ColorStateList.valueOf(0xFF38BDF8.toInt()))
                             }
                         }
                     }
@@ -455,7 +514,7 @@ class FloatingMusicOverlay(
             } else {
                 artView?.let { iv ->
                     iv.setImageResource(R.drawable.ic_stat_subcolab)
-                    iv.setColorFilter(0xFF38BDF8.toInt(), PorterDuff.Mode.SRC_IN)
+                    ImageViewCompat.setImageTintList(iv, ColorStateList.valueOf(0xFF38BDF8.toInt()))
                 }
             }
         }
