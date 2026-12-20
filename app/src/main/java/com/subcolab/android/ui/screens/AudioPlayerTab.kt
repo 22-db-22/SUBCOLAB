@@ -124,6 +124,7 @@ import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -222,6 +223,8 @@ class AudioTabUiState {
 @Composable
 fun rememberAudioTabUiState(): AudioTabUiState = remember { AudioTabUiState() }
 
+@Composable
+@ReadOnlyComposable
 private fun audioSubTabAccent(mode: AudioBrowseMode): Color = when (mode) {
     AudioBrowseMode.RECENT -> SubcolabColors.AccentRecent
     AudioBrowseMode.ALL_SONGS -> SubcolabColors.AccentAudio
