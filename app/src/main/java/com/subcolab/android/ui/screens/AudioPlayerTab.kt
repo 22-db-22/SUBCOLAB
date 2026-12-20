@@ -17,8 +17,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -41,6 +39,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -125,6 +124,7 @@ import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -142,23 +142,21 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -172,12 +170,9 @@ import com.subcolab.android.model.AudioBrowseMode
 import com.subcolab.android.model.AudioLibraryHelpers
 import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.AudioScanStatus
-import com.subcolab.android.model.AudioSwipeDestination
-import com.subcolab.android.model.AudioSwipeNavigation
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
-import com.subcolab.android.model.MainTab
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.RepeatMode
 import com.subcolab.android.model.TrackLyricsState
@@ -187,6 +182,205 @@ import com.subcolab.android.player.MusicPlaybackController
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
+
+@Stable
+class AudioTabUiState {
+    var searchQuery by mutableStateOf("")
+    var selectedFolderKey by mutableStateOf<String?>(null)
+    var selectedPlaylistId by mutableStateOf<String?>(null)
+    var selectedArtistKey by mutableStateOf<String?>(null)
+    var isSelectMode by mutableStateOf(false)
+    var selectedTrackIds by mutableStateOf<List<String>>(emptyList())
+
+    var showCreatePlaylistDialog by mutableStateOf(false)
+    var renameTargetPlaylist by mutableStateOf<AudioPlaylist?>(null)
+    var playlistMenuTarget by mutableStateOf<AudioPlaylist?>(null)
+    var addTrackToPlaylistTarget by mutableStateOf<AudioTrackItem?>(null)
+    var addSongsTargetPlaylist by mutableStateOf<AudioPlaylist?>(null)
+    var lyricsDialogTrack by mutableStateOf<AudioTrackItem?>(null)
+    var metadataDialogTrack by mutableStateOf<AudioTrackItem?>(null)
+    var deleteTargetTrack by mutableStateOf<AudioTrackItem?>(null)
+
+    private val listStates: Map<AudioBrowseMode, LazyListState> =
+        AudioBrowseMode.entries.associateWith { LazyListState() }
+
+    fun listStateFor(mode: AudioBrowseMode): LazyListState =
+        listStates[mode] ?: LazyListState()
+
+    fun clearDrillDown() {
+        selectedFolderKey = null
+        selectedPlaylistId = null
+        selectedArtistKey = null
+    }
+
+    fun clearSelection() {
+        isSelectMode = false
+        selectedTrackIds = emptyList()
+    }
+}
+
+@Composable
+fun rememberAudioTabUiState(): AudioTabUiState = remember { AudioTabUiState() }
+
+private fun audioSubTabAccent(mode: AudioBrowseMode): Color = when (mode) {
+    AudioBrowseMode.RECENT -> SubcolabColors.AccentRecent
+    AudioBrowseMode.ALL_SONGS -> SubcolabColors.AccentAudio
+    AudioBrowseMode.FOLDERS -> SubcolabColors.AccentFolders
+    AudioBrowseMode.PLAYLISTS -> SubcolabColors.AccentPlaylists
+    AudioBrowseMode.ARTISTS -> SubcolabColors.AccentArtists
+}
+
+/**
+ * Shared stationary Audio header (Search bar + 5-tab bar) positioned above the unified
+ * `HorizontalPager`. Stays locked while sliding between `Audio` sub-tabs and slides in
+ * lockstep with `Audio(RECENT)` during the `Podcasts <-> Audio(RECENT)` boundary drag.
+ */
+@Composable
+fun AudioSubTabHeader(
+    uiState: AudioTabUiState,
+    continuousSubTabIndex: Float,
+    onSelectSubTab: (AudioBrowseMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val modes = AudioBrowseMode.entries
+    val count = modes.size
+    val clampedIdx = continuousSubTabIndex.coerceIn(0f, (count - 1).coerceAtLeast(0).toFloat())
+    val floorIdx = clampedIdx.toInt().coerceIn(0, (count - 1).coerceAtLeast(0))
+    val ceilIdx = (floorIdx + 1).coerceIn(0, (count - 1).coerceAtLeast(0))
+    val frac = (clampedIdx - floorIdx).coerceIn(0f, 1f)
+    val activeAccent = lerp(audioSubTabAccent(modes[floorIdx]), audioSubTabAccent(modes[ceilIdx]), frac)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(SubcolabColors.Obsidian),
+    ) {
+        // Bar 1: Always-Visible Clean Search Bar with Permanent Clear (X) Button
+        OutlinedTextField(
+            value = uiState.searchQuery,
+            onValueChange = { uiState.searchQuery = it },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
+            placeholder = { Text("Search songs, artist, folder, or playlist...", fontSize = 12.sp) },
+            singleLine = true,
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = SubcolabColors.TextSecondary,
+                )
+            },
+            trailingIcon = {
+                IconButton(
+                    onClick = { uiState.searchQuery = "" },
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Clear search",
+                        tint = if (uiState.searchQuery.isNotEmpty()) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.55f),
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+            },
+            shape = RoundedCornerShape(12.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = activeAccent,
+                unfocusedBorderColor = SubcolabColors.BorderSubtle,
+                focusedTextColor = SubcolabColors.TextPrimary,
+                unfocusedTextColor = SubcolabColors.TextPrimary,
+            ),
+        )
+
+        // Bar 2: Non-Scrolling Single-Screen 5-Tab Row with Continuous Gliding Indicator
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+        ) {
+            val gap = 4.dp
+            val itemWidth = (maxWidth - gap * (count - 1)) / count
+            Box(modifier = Modifier.fillMaxWidth()) {
+                // Gliding active pill tracks pager offset 1:1 beneath the finger
+                Box(modifier = Modifier.matchParentSize()) {
+                    Surface(
+                        color = activeAccent.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, activeAccent.copy(alpha = 0.62f)),
+                        modifier = Modifier
+                            .width(itemWidth)
+                            .fillMaxHeight()
+                            .graphicsLayer {
+                                translationX = clampedIdx * (itemWidth + gap).toPx()
+                            },
+                    ) {}
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    modes.forEachIndexed { index, mode ->
+                        val weight = (1f - kotlin.math.abs(clampedIdx - index)).coerceIn(0f, 1f)
+                        val tabAccent = audioSubTabAccent(mode)
+                        val tabIcon = when (mode) {
+                            AudioBrowseMode.RECENT -> Icons.Rounded.History
+                            AudioBrowseMode.ALL_SONGS -> Icons.Rounded.LibraryMusic
+                            AudioBrowseMode.FOLDERS -> Icons.Rounded.Folder
+                            AudioBrowseMode.PLAYLISTS -> Icons.AutoMirrored.Rounded.QueueMusic
+                            AudioBrowseMode.ARTISTS -> Icons.Rounded.Person
+                        }
+                        val inactiveBgAlpha = 0.5f * (1f - weight)
+                        val inactiveBorderAlpha = 0.35f * (1f - weight)
+                        val contentColor = lerp(SubcolabColors.TextSecondary, tabAccent, weight)
+
+                        Surface(
+                            onClick = {
+                                uiState.clearDrillDown()
+                                onSelectSubTab(mode)
+                            },
+                            color = SubcolabColors.SurfaceElevated.copy(alpha = inactiveBgAlpha),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                width = 0.75.dp,
+                                color = SubcolabColors.BorderSubtle.copy(alpha = inactiveBorderAlpha),
+                            ),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 2.dp, vertical = 7.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(
+                                    imageVector = tabIcon,
+                                    contentDescription = mode.label,
+                                    tint = contentColor,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                                Text(
+                                    text = mode.label,
+                                    color = contentColor,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = if (weight > 0.5f) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -230,34 +424,16 @@ fun AudioPlayerTabContent(
     onRescanAudio: () -> Unit,
     onOpenInFfmpegEditor: (AudioTrackItem) -> Unit = {},
     onOpenMultipleInFfmpegEditor: (List<AudioTrackItem>) -> Unit = {},
-    visibleTopTabs: List<MainTab> = listOf(MainTab.GENERAL, MainTab.VIDEOS, MainTab.PODCASTS, MainTab.AUDIO),
-    onSwipeToTopTab: (MainTab) -> Unit = {},
+    browseMode: AudioBrowseMode = AudioBrowseMode.RECENT,
+    uiState: AudioTabUiState = rememberAudioTabUiState(),
+    topHeaderPadding: Dp = 0.dp,
+    onNavigateToMode: (AudioBrowseMode) -> Unit = {},
+    manageDialogsInternally: Boolean = false,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val density = LocalDensity.current
-    val viewConfig = LocalViewConfiguration.current
-    val swipeTriggerPx = remember(density) { with(density) { 48.dp.toPx() } }
 
-    var browseMode by remember { mutableStateOf(AudioBrowseMode.RECENT) }
-    val latestBrowseMode by rememberUpdatedState(browseMode)
-    val latestVisibleTopTabs by rememberUpdatedState(visibleTopTabs)
-    val latestOnSwipeToTopTab by rememberUpdatedState(onSwipeToTopTab)
-    var selectedFolderKey by remember { mutableStateOf<String?>(null) }
-    var selectedPlaylistId by remember(playlists) { mutableStateOf<String?>(null) }
-    var selectedArtistKey by remember { mutableStateOf<String?>(null) }
-    var searchQuery by remember { mutableStateOf("") }
-    var isSelectMode by remember { mutableStateOf(false) }
-    var selectedTrackIds by remember { mutableStateOf<List<String>>(emptyList()) }
-
-    var showCreatePlaylistDialog by remember { mutableStateOf(false) }
-    var renameTargetPlaylist by remember { mutableStateOf<AudioPlaylist?>(null) }
-    var playlistMenuTarget by remember { mutableStateOf<AudioPlaylist?>(null) }
-    var addTrackToPlaylistTarget by remember { mutableStateOf<AudioTrackItem?>(null) }
-    var addSongsTargetPlaylist by remember { mutableStateOf<AudioPlaylist?>(null) }
-    var lyricsDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
-    var metadataDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
-    var deleteTargetTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
+    val searchQuery = uiState.searchQuery
 
     val musicTracks = remember(audioTracks) { audioTracks.filter { !it.isPodcast } }
     val tracksById = remember(musicTracks) { musicTracks.associateBy { it.id } }
@@ -281,22 +457,22 @@ fun AudioPlayerTabContent(
         AudioLibraryHelpers.groupTracksByArtist(musicTracks)
     }
 
-    val selectedPlaylist = remember(playlists, selectedPlaylistId) {
-        playlists.firstOrNull { it.id == selectedPlaylistId }
+    val selectedPlaylist = remember(playlists, uiState.selectedPlaylistId) {
+        playlists.firstOrNull { it.id == uiState.selectedPlaylistId }
     }
     LaunchedEffect(playlists, selectedPlaylist) {
-        if (selectedPlaylistId != null && selectedPlaylist == null) {
-            selectedPlaylistId = null
+        if (uiState.selectedPlaylistId != null && selectedPlaylist == null) {
+            uiState.selectedPlaylistId = null
         }
     }
-    LaunchedEffect(folderBuckets, selectedFolderKey) {
-        if (selectedFolderKey != null && folderBuckets.none { it.first == selectedFolderKey }) {
-            selectedFolderKey = null
+    LaunchedEffect(folderBuckets, uiState.selectedFolderKey) {
+        if (uiState.selectedFolderKey != null && folderBuckets.none { it.first == uiState.selectedFolderKey }) {
+            uiState.selectedFolderKey = null
         }
     }
-    LaunchedEffect(artistBuckets, selectedArtistKey) {
-        if (selectedArtistKey != null && artistBuckets.none { it.first == selectedArtistKey }) {
-            selectedArtistKey = null
+    LaunchedEffect(artistBuckets, uiState.selectedArtistKey) {
+        if (uiState.selectedArtistKey != null && artistBuckets.none { it.first == uiState.selectedArtistKey }) {
+            uiState.selectedArtistKey = null
         }
     }
 
@@ -312,17 +488,17 @@ fun AudioPlayerTabContent(
     val activeDrillTitle: String? = when (browseMode) {
         AudioBrowseMode.RECENT -> null
         AudioBrowseMode.ALL_SONGS -> null
-        AudioBrowseMode.FOLDERS -> selectedFolderKey
+        AudioBrowseMode.FOLDERS -> uiState.selectedFolderKey
         AudioBrowseMode.PLAYLISTS -> selectedPlaylist?.name
-        AudioBrowseMode.ARTISTS -> selectedArtistKey
+        AudioBrowseMode.ARTISTS -> uiState.selectedArtistKey
     }
 
     val baseTrackList: List<AudioTrackItem> = when (browseMode) {
         AudioBrowseMode.RECENT -> recentTracks
         AudioBrowseMode.ALL_SONGS -> musicTracks
         AudioBrowseMode.FOLDERS -> {
-            if (selectedFolderKey != null) {
-                folderBuckets.firstOrNull { it.first == selectedFolderKey }?.second.orEmpty()
+            if (uiState.selectedFolderKey != null) {
+                folderBuckets.firstOrNull { it.first == uiState.selectedFolderKey }?.second.orEmpty()
             } else {
                 musicTracks
             }
@@ -335,8 +511,8 @@ fun AudioPlayerTabContent(
             }
         }
         AudioBrowseMode.ARTISTS -> {
-            if (selectedArtistKey != null) {
-                artistBuckets.firstOrNull { it.first == selectedArtistKey }?.second.orEmpty()
+            if (uiState.selectedArtistKey != null) {
+                artistBuckets.firstOrNull { it.first == uiState.selectedArtistKey }?.second.orEmpty()
             } else {
                 musicTracks
             }
@@ -372,9 +548,9 @@ fun AudioPlayerTabContent(
     val isOverviewMode = when (browseMode) {
         AudioBrowseMode.RECENT -> false
         AudioBrowseMode.ALL_SONGS -> false
-        AudioBrowseMode.FOLDERS -> selectedFolderKey == null
+        AudioBrowseMode.FOLDERS -> uiState.selectedFolderKey == null
         AudioBrowseMode.PLAYLISTS -> selectedPlaylist == null
-        AudioBrowseMode.ARTISTS -> selectedArtistKey == null
+        AudioBrowseMode.ARTISTS -> uiState.selectedArtistKey == null
     }
 
     val activeSubTabAccent = when (browseMode) {
@@ -386,123 +562,8 @@ fun AudioPlayerTabContent(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Bar 1: Always-Visible Clean Search Bar with Permanent Clear (X) Button
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
-            placeholder = { Text("Search songs, artist, folder, or playlist...", fontSize = 12.sp) },
-            singleLine = true,
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = SubcolabColors.TextSecondary,
-                )
-            },
-            trailingIcon = {
-                IconButton(
-                    onClick = { searchQuery = "" },
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Clear search",
-                        tint = if (searchQuery.isNotEmpty()) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.55f),
-                        modifier = Modifier.size(17.dp),
-                    )
-                }
-            },
-            shape = RoundedCornerShape(12.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = activeSubTabAccent,
-                unfocusedBorderColor = SubcolabColors.BorderSubtle,
-                focusedTextColor = SubcolabColors.TextPrimary,
-                unfocusedTextColor = SubcolabColors.TextPrimary,
-            ),
-        )
-
-        // Bar 2: Non-Scrolling Single-Screen 5-Tab Row (Recent | All Songs | Folders | Playlists | Artists)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            AudioBrowseMode.entries.forEach { mode ->
-                val isSelected = browseMode == mode
-                val tabAccent = when (mode) {
-                    AudioBrowseMode.RECENT -> SubcolabColors.AccentRecent
-                    AudioBrowseMode.ALL_SONGS -> SubcolabColors.AccentAudio
-                    AudioBrowseMode.FOLDERS -> SubcolabColors.AccentFolders
-                    AudioBrowseMode.PLAYLISTS -> SubcolabColors.AccentPlaylists
-                    AudioBrowseMode.ARTISTS -> SubcolabColors.AccentArtists
-                }
-                val tabIcon = when (mode) {
-                    AudioBrowseMode.RECENT -> Icons.Rounded.History
-                    AudioBrowseMode.ALL_SONGS -> Icons.Rounded.LibraryMusic
-                    AudioBrowseMode.FOLDERS -> Icons.Rounded.Folder
-                    AudioBrowseMode.PLAYLISTS -> Icons.AutoMirrored.Rounded.QueueMusic
-                    AudioBrowseMode.ARTISTS -> Icons.Rounded.Person
-                }
-                val containerColor by animateColorAsState(
-                    targetValue = if (isSelected) tabAccent.copy(alpha = 0.16f) else SubcolabColors.SurfaceElevated.copy(alpha = 0.5f),
-                    animationSpec = tween(180),
-                    label = "audio_subtab_bg_${mode.name}",
-                )
-                val borderColor by animateColorAsState(
-                    targetValue = if (isSelected) tabAccent.copy(alpha = 0.55f) else SubcolabColors.BorderSubtle.copy(alpha = 0.35f),
-                    animationSpec = tween(180),
-                    label = "audio_subtab_border_${mode.name}",
-                )
-                val contentColor by animateColorAsState(
-                    targetValue = if (isSelected) tabAccent else SubcolabColors.TextSecondary,
-                    animationSpec = tween(180),
-                    label = "audio_subtab_fg_${mode.name}",
-                )
-
-                Surface(
-                    onClick = {
-                        browseMode = mode
-                        selectedFolderKey = null
-                        selectedPlaylistId = null
-                        selectedArtistKey = null
-                    },
-                    color = containerColor,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(if (isSelected) 1.dp else 0.75.dp, borderColor),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 2.dp, vertical = 7.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Icon(
-                            imageVector = tabIcon,
-                            contentDescription = mode.label,
-                            tint = contentColor,
-                            modifier = Modifier.size(17.dp),
-                        )
-                        Text(
-                            text = mode.label,
-                            color = contentColor,
-                            fontSize = 10.5.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                }
-            }
+        if (topHeaderPadding > 0.dp) {
+            Spacer(modifier = Modifier.height(topHeaderPadding))
         }
 
         // Bar 3: Clean Action Toolbar (Play All | Shuffle | + Playlist | Queue)
@@ -550,7 +611,7 @@ fun AudioPlayerTabContent(
             }
 
             OutlinedButton(
-                onClick = { showCreatePlaylistDialog = true },
+                onClick = { uiState.showCreatePlaylistDialog = true },
                 shape = RoundedCornerShape(10.dp),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.6f)),
@@ -563,24 +624,24 @@ fun AudioPlayerTabContent(
             if (displayedTracks.isNotEmpty()) {
                 OutlinedButton(
                     onClick = {
-                        if (isSelectMode) {
-                            isSelectMode = false
-                            selectedTrackIds = emptyList()
+                        if (uiState.isSelectMode) {
+                            uiState.isSelectMode = false
+                            uiState.selectedTrackIds = emptyList()
                         } else {
-                            isSelectMode = true
+                            uiState.isSelectMode = true
                         }
                     },
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    border = BorderStroke(1.dp, if (isSelectMode) SubcolabColors.BorderSubtle else SubcolabColors.GpuCyan.copy(alpha = 0.6f)),
+                    border = BorderStroke(1.dp, if (uiState.isSelectMode) SubcolabColors.BorderSubtle else SubcolabColors.GpuCyan.copy(alpha = 0.6f)),
                 ) {
-                    if (!isSelectMode) {
+                    if (!uiState.isSelectMode) {
                         Icon(Icons.Default.SelectAll, contentDescription = null, tint = SubcolabColors.GpuCyan, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(3.dp))
                     }
                     Text(
-                        text = if (isSelectMode) "Cancel" else "Select",
-                        color = if (isSelectMode) SubcolabColors.TextPrimary else SubcolabColors.GpuCyan,
+                        text = if (uiState.isSelectMode) "Cancel" else "Select",
+                        color = if (uiState.isSelectMode) SubcolabColors.TextPrimary else SubcolabColors.GpuCyan,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -618,9 +679,9 @@ fun AudioPlayerTabContent(
                 ) {
                     IconButton(
                         onClick = {
-                            selectedFolderKey = null
-                            selectedPlaylistId = null
-                            selectedArtistKey = null
+                            uiState.selectedFolderKey = null
+                            uiState.selectedPlaylistId = null
+                            uiState.selectedArtistKey = null
                         },
                         modifier = Modifier.size(32.dp),
                     ) {
@@ -644,7 +705,7 @@ fun AudioPlayerTabContent(
                 if (selectedPlaylist != null) {
                     Box {
                         IconButton(
-                            onClick = { playlistMenuTarget = selectedPlaylist },
+                            onClick = { uiState.playlistMenuTarget = selectedPlaylist },
                             modifier = Modifier.size(32.dp),
                         ) {
                             Icon(
@@ -655,22 +716,22 @@ fun AudioPlayerTabContent(
                             )
                         }
                         DropdownMenu(
-                            expanded = playlistMenuTarget?.id == selectedPlaylist.id,
-                            onDismissRequest = { playlistMenuTarget = null },
+                            expanded = uiState.playlistMenuTarget?.id == selectedPlaylist.id,
+                            onDismissRequest = { uiState.playlistMenuTarget = null },
                         ) {
                             DropdownMenuItem(
                                 text = { Text("Add Songs") },
                                 leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null) },
                                 onClick = {
-                                    playlistMenuTarget = null
-                                    addSongsTargetPlaylist = selectedPlaylist
+                                    uiState.playlistMenuTarget = null
+                                    uiState.addSongsTargetPlaylist = selectedPlaylist
                                 },
                             )
                             DropdownMenuItem(
                                 text = { Text("Play All") },
                                 leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null) },
                                 onClick = {
-                                    playlistMenuTarget = null
+                                    uiState.playlistMenuTarget = null
                                     if (displayedTracks.isNotEmpty()) {
                                         onPlayTrack(displayedTracks.first(), displayedTracks)
                                     }
@@ -680,16 +741,16 @@ fun AudioPlayerTabContent(
                                 text = { Text("Rename Playlist") },
                                 leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
                                 onClick = {
-                                    playlistMenuTarget = null
-                                    renameTargetPlaylist = selectedPlaylist
+                                    uiState.playlistMenuTarget = null
+                                    uiState.renameTargetPlaylist = selectedPlaylist
                                 },
                             )
                             DropdownMenuItem(
                                 text = { Text("Delete Playlist", color = SubcolabColors.DangerRed) },
                                 leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = SubcolabColors.DangerRed) },
                                 onClick = {
-                                    playlistMenuTarget = null
-                                    selectedPlaylistId = null
+                                    uiState.playlistMenuTarget = null
+                                    uiState.selectedPlaylistId = null
                                     onDeletePlaylist(selectedPlaylist.id)
                                 },
                             )
@@ -700,73 +761,13 @@ fun AudioPlayerTabContent(
         }
 
         // Scrollable Body Wrapped in Material 3 PullToRefreshBox (Pull Down Slowly -> Refresh Indicator -> Rescan)
+        // Horizontal drags flow straight to the unified top-level HorizontalPager with 1:1 physics.
         PullToRefreshBox(
             isRefreshing = audioScanStatus.isScanning,
             onRefresh = onRescanAudio,
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth()
-                .pointerInput(Unit) {
-                    val touchSlop = viewConfig.touchSlop
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val pointerId = down.id
-                        var totalDx = 0f
-                        var totalDy = 0f
-                        var lockedHorizontal = false
-                        var lockedVertical = false
-                        while (true) {
-                            val event = awaitPointerEvent(PointerEventPass.Main)
-                            if (event.changes.size > 1) break
-                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                            if (!change.pressed) {
-                                if (lockedHorizontal) {
-                                    val dir = AudioSwipeNavigation.resolveDragDirection(
-                                        totalDx = totalDx,
-                                        thresholdPx = swipeTriggerPx,
-                                    )
-                                    if (dir != null) {
-                                        when (val dest = AudioSwipeNavigation.resolveSwipeDestination(
-                                            currentMode = latestBrowseMode,
-                                            direction = dir,
-                                            visibleTopTabs = latestVisibleTopTabs,
-                                        )) {
-                                            is AudioSwipeDestination.SubTab -> {
-                                                browseMode = dest.mode
-                                                selectedFolderKey = null
-                                                selectedPlaylistId = null
-                                                selectedArtistKey = null
-                                            }
-                                            is AudioSwipeDestination.TopTab -> {
-                                                latestOnSwipeToTopTab(dest.tab)
-                                            }
-                                            AudioSwipeDestination.None -> Unit
-                                        }
-                                    }
-                                }
-                                break
-                            }
-                            if (change.isConsumed && !lockedHorizontal) {
-                                break
-                            }
-                            val delta = change.positionChange()
-                            totalDx += delta.x
-                            totalDy += delta.y
-                            if (!lockedHorizontal && !lockedVertical) {
-                                if (AudioSwipeNavigation.isHorizontalSwipeGesture(totalDx, totalDy, touchSlop)) {
-                                    lockedHorizontal = true
-                                    change.consume()
-                                } else if (kotlin.math.abs(totalDy) > touchSlop &&
-                                    kotlin.math.abs(totalDy) >= kotlin.math.abs(totalDx)
-                                ) {
-                                    lockedVertical = true
-                                }
-                            } else if (lockedHorizontal) {
-                                change.consume()
-                            }
-                        }
-                    }
-                },
+                .fillMaxWidth(),
         ) {
             when {
                 isOverviewMode && browseMode == AudioBrowseMode.FOLDERS -> {
@@ -780,6 +781,7 @@ fun AudioPlayerTabContent(
                         )
                     } else {
                         LazyColumn(
+                            state = uiState.listStateFor(AudioBrowseMode.FOLDERS),
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -790,7 +792,7 @@ fun AudioPlayerTabContent(
                                     subtitle = "${tracks.size} track${if (tracks.size == 1) "" else "s"}",
                                     icon = Icons.Rounded.Folder,
                                     accentColor = SubcolabColors.AccentFolders,
-                                    onOpen = { selectedFolderKey = folderName },
+                                    onOpen = { uiState.selectedFolderKey = folderName },
                                     onPlayAll = { if (tracks.isNotEmpty()) onPlayAllTracks(tracks) },
                                 )
                             }
@@ -808,10 +810,11 @@ fun AudioPlayerTabContent(
                             onOpenSettingsForFolders = onOpenSettingsForFolders,
                             onRescanAudio = onRescanAudio,
                             extraActionLabel = if (q.isBlank()) "Create Playlist" else null,
-                            onExtraAction = { showCreatePlaylistDialog = true },
+                            onExtraAction = { uiState.showCreatePlaylistDialog = true },
                         )
                     } else {
                         LazyColumn(
+                            state = uiState.listStateFor(AudioBrowseMode.PLAYLISTS),
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -823,7 +826,7 @@ fun AudioPlayerTabContent(
                                     subtitle = "${plTracks.size} song${if (plTracks.size == 1) "" else "s"}",
                                     icon = Icons.AutoMirrored.Rounded.QueueMusic,
                                     accentColor = SubcolabColors.AccentPlaylists,
-                                    onOpen = { selectedPlaylistId = pl.id },
+                                    onOpen = { uiState.selectedPlaylistId = pl.id },
                                     onPlayAll = { if (plTracks.isNotEmpty()) onPlayAllTracks(plTracks) },
                                 )
                             }
@@ -843,6 +846,7 @@ fun AudioPlayerTabContent(
                         )
                     } else {
                         LazyColumn(
+                            state = uiState.listStateFor(AudioBrowseMode.ARTISTS),
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -853,7 +857,7 @@ fun AudioPlayerTabContent(
                                     subtitle = "${tracks.size} track${if (tracks.size == 1) "" else "s"}",
                                     icon = Icons.Rounded.Person,
                                     accentColor = SubcolabColors.AccentArtists,
-                                    onOpen = { selectedArtistKey = artistName },
+                                    onOpen = { uiState.selectedArtistKey = artistName },
                                     onPlayAll = { if (tracks.isNotEmpty()) onPlayAllTracks(tracks) },
                                 )
                             }
@@ -891,10 +895,10 @@ fun AudioPlayerTabContent(
                         },
                         onExtraAction = when {
                             browseMode == AudioBrowseMode.RECENT && q.isBlank() -> {
-                                { browseMode = AudioBrowseMode.ALL_SONGS }
+                                { onNavigateToMode(AudioBrowseMode.ALL_SONGS) }
                             }
                             selectedPlaylist != null && musicTracks.isNotEmpty() -> {
-                                { addSongsTargetPlaylist = selectedPlaylist }
+                                { uiState.addSongsTargetPlaylist = selectedPlaylist }
                             }
                             else -> null
                         },
@@ -903,14 +907,20 @@ fun AudioPlayerTabContent(
 
                 else -> {
                     val isRecentMode = browseMode == AudioBrowseMode.RECENT
+                    val activeListState = if (activeDrillTitle == null) {
+                        uiState.listStateFor(browseMode)
+                    } else {
+                        rememberLazyListState()
+                    }
                     LazyColumn(
+                        state = activeListState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         items(displayedTracks, key = { it.id }) { track ->
                             val isCurrent = musicState.currentTrack?.id == track.id
-                            val isSelected = track.id in selectedTrackIds
+                            val isSelected = track.id in uiState.selectedTrackIds
                             CompactAudioTrackRow(
                                 track = track,
                                 isCurrent = isCurrent,
@@ -919,14 +929,14 @@ fun AudioPlayerTabContent(
                                 isDownloadJobRunning = isDownloadJobRunning,
                                 activeRunningPackId = activeRunningPackId,
                                 accentColor = activeSubTabAccent,
-                                isSelectMode = isSelectMode,
+                                isSelectMode = uiState.isSelectMode,
                                 isSelected = isSelected,
                                 onClick = {
-                                    if (isSelectMode) {
-                                        selectedTrackIds = if (isSelected) {
-                                            selectedTrackIds - track.id
+                                    if (uiState.isSelectMode) {
+                                        uiState.selectedTrackIds = if (isSelected) {
+                                            uiState.selectedTrackIds - track.id
                                         } else {
-                                            selectedTrackIds + track.id
+                                            uiState.selectedTrackIds + track.id
                                         }
                                     } else {
                                         onPlayTrack(track, displayedTracks)
@@ -957,7 +967,7 @@ fun AudioPlayerTabContent(
                                     }
                                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 },
-                                onAddToPlaylist = { addTrackToPlaylistTarget = track },
+                                onAddToPlaylist = { uiState.addTrackToPlaylistTarget = track },
                                 onRemoveFromPlaylist = {
                                     selectedPlaylist?.let { onRemoveTrackFromPlaylist(it.id, track.id) }
                                 },
@@ -971,7 +981,7 @@ fun AudioPlayerTabContent(
                                     if (isCurrent) {
                                         onOpenNowPlayingSheet(1)
                                     } else {
-                                        lyricsDialogTrack = track
+                                        uiState.lyricsDialogTrack = track
                                     }
                                 },
                                 onMoveToPodcasts = {
@@ -1000,9 +1010,9 @@ fun AudioPlayerTabContent(
                                         Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
                                     }
                                 },
-                                onEditMetadata = { metadataDialogTrack = track },
+                                onEditMetadata = { uiState.metadataDialogTrack = track },
                                 onOpenInFfmpegEditor = { onOpenInFfmpegEditor(track) },
-                                onDelete = { deleteTargetTrack = track },
+                                onDelete = { uiState.deleteTargetTrack = track },
                             )
                         }
                         item { Spacer(modifier = Modifier.height(76.dp)) }
@@ -1011,7 +1021,7 @@ fun AudioPlayerTabContent(
             }
         }
 
-        if (isSelectMode && selectedTrackIds.isNotEmpty()) {
+        if (uiState.isSelectMode && uiState.selectedTrackIds.isNotEmpty()) {
             Surface(
                 color = SubcolabColors.SurfaceDark,
                 tonalElevation = 6.dp,
@@ -1027,13 +1037,13 @@ fun AudioPlayerTabContent(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${selectedTrackIds.size} track${if (selectedTrackIds.size == 1) "" else "s"} selected",
+                            text = "${uiState.selectedTrackIds.size} track${if (uiState.selectedTrackIds.size == 1) "" else "s"} selected",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             color = SubcolabColors.TextPrimary,
                         )
                         Text(
-                            text = if (selectedTrackIds.size == 1) "Opens in Cut mode" else "Opens in Merge mode in selected order",
+                            text = if (uiState.selectedTrackIds.size == 1) "Opens in Cut mode" else "Opens in Merge mode in selected order",
                             fontSize = 11.sp,
                             color = SubcolabColors.TextSecondary,
                             maxLines = 1,
@@ -1042,10 +1052,10 @@ fun AudioPlayerTabContent(
                     }
                     Button(
                         onClick = {
-                            val ordered = selectedTrackIds.mapNotNull { id -> tracksById[id] }
+                            val ordered = uiState.selectedTrackIds.mapNotNull { id -> tracksById[id] }
                             if (ordered.isNotEmpty()) {
-                                isSelectMode = false
-                                selectedTrackIds = emptyList()
+                                uiState.isSelectMode = false
+                                uiState.selectedTrackIds = emptyList()
                                 onOpenMultipleInFfmpegEditor(ordered)
                             }
                         },
@@ -1073,11 +1083,68 @@ fun AudioPlayerTabContent(
         }
     }
 
+    if (manageDialogsInternally) {
+        AudioTabDialogs(
+            uiState = uiState,
+            audioTracks = audioTracks,
+            playlists = playlists,
+            trackLyricsStates = trackLyricsStates,
+            onNavigateToMode = onNavigateToMode,
+            onCreatePlaylist = onCreatePlaylist,
+            onRenamePlaylist = onRenamePlaylist,
+            onAddTrackToPlaylist = onAddTrackToPlaylist,
+            onAddTracksToPlaylist = onAddTracksToPlaylist,
+            onEditTrackMetadata = onEditTrackMetadata,
+            onDeleteTrack = onDeleteTrack,
+            onResolveLyricsQuery = onResolveLyricsQuery,
+            onLoadTrackLyricsState = onLoadTrackLyricsState,
+            onSearchLyricsOnline = onSearchLyricsOnline,
+            onSetActiveLyricsVariant = onSetActiveLyricsVariant,
+            onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+            onStopWhisperLyrics = onStopWhisperLyrics,
+            onDeleteTrackLyrics = onDeleteTrackLyrics,
+            onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
+        )
+    }
+}
+
+@Composable
+fun AudioTabDialogs(
+    uiState: AudioTabUiState,
+    audioTracks: List<AudioTrackItem>,
+    playlists: List<AudioPlaylist>,
+    trackLyricsStates: Map<String, TrackLyricsState>,
+    onNavigateToMode: (AudioBrowseMode) -> Unit,
+    onCreatePlaylist: (String, List<String>) -> AudioPlaylist?,
+    onRenamePlaylist: (String, String) -> Boolean,
+    onAddTrackToPlaylist: (String, String) -> Unit,
+    onAddTracksToPlaylist: (String, List<String>) -> Unit = { _, _ -> },
+    onEditTrackMetadata: (track: AudioTrackItem, title: String, artist: String?, album: String?, year: String?, renameFile: Boolean) -> Boolean = { _, _, _, _, _, _ -> false },
+    onDeleteTrack: (AudioTrackItem, Boolean) -> Unit,
+    onResolveLyricsQuery: suspend (AudioTrackItem) -> ExtractedTrackQuery,
+    onLoadTrackLyricsState: (AudioTrackItem, Boolean) -> Unit,
+    onSearchLyricsOnline: (AudioTrackItem, String?, String?) -> Unit,
+    onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit,
+    onGenerateWhisperLyrics: (AudioTrackItem) -> Unit,
+    onStopWhisperLyrics: (String) -> Unit = {},
+    onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
+    onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
+) {
+    val context = LocalContext.current
+    val musicTracks = remember(audioTracks) { audioTracks.filter { !it.isPodcast } }
+
+    LaunchedEffect(playlists, uiState.selectedPlaylistId) {
+        if (uiState.selectedPlaylistId != null && playlists.none { it.id == uiState.selectedPlaylistId }) {
+            uiState.selectedPlaylistId = null
+        }
+    }
+
+
     // Create Playlist Dialog
-    if (showCreatePlaylistDialog) {
+    if (uiState.showCreatePlaylistDialog) {
         var name by remember { mutableStateOf("") }
         AlertDialog(
-            onDismissRequest = { showCreatePlaylistDialog = false },
+            onDismissRequest = { uiState.showCreatePlaylistDialog = false },
             containerColor = SubcolabColors.SurfaceDark,
             title = { Text("New Playlist") },
             text = {
@@ -1095,10 +1162,10 @@ fun AudioPlayerTabContent(
                     onClick = {
                         val created = onCreatePlaylist(name.trim(), emptyList())
                         if (created != null) {
-                            browseMode = AudioBrowseMode.PLAYLISTS
-                            selectedPlaylistId = created.id
+                            uiState.selectedPlaylistId = created.id
+                            onNavigateToMode(AudioBrowseMode.PLAYLISTS)
                         }
-                        showCreatePlaylistDialog = false
+                        uiState.showCreatePlaylistDialog = false
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SubcolabColors.SagePrimary,
@@ -1109,7 +1176,7 @@ fun AudioPlayerTabContent(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showCreatePlaylistDialog = false }) {
+                TextButton(onClick = { uiState.showCreatePlaylistDialog = false }) {
                     Text("Cancel")
                 }
             },
@@ -1117,10 +1184,10 @@ fun AudioPlayerTabContent(
     }
 
     // Rename Playlist Dialog
-    renameTargetPlaylist?.let { target ->
+    uiState.renameTargetPlaylist?.let { target ->
         var newName by remember(target.id) { mutableStateOf(target.name) }
         AlertDialog(
-            onDismissRequest = { renameTargetPlaylist = null },
+            onDismissRequest = { uiState.renameTargetPlaylist = null },
             containerColor = SubcolabColors.SurfaceDark,
             title = { Text("Rename Playlist") },
             text = {
@@ -1137,14 +1204,14 @@ fun AudioPlayerTabContent(
                     enabled = newName.trim().isNotBlank(),
                     onClick = {
                         onRenamePlaylist(target.id, newName.trim())
-                        renameTargetPlaylist = null
+                        uiState.renameTargetPlaylist = null
                     },
                 ) {
                     Text("Save")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { renameTargetPlaylist = null }) {
+                TextButton(onClick = { uiState.renameTargetPlaylist = null }) {
                     Text("Cancel")
                 }
             },
@@ -1152,10 +1219,10 @@ fun AudioPlayerTabContent(
     }
 
     // Add Track to Playlist Picker Dialog
-    addTrackToPlaylistTarget?.let { targetTrack ->
+    uiState.addTrackToPlaylistTarget?.let { targetTrack ->
         var quickName by remember { mutableStateOf("") }
         AlertDialog(
-            onDismissRequest = { addTrackToPlaylistTarget = null },
+            onDismissRequest = { uiState.addTrackToPlaylistTarget = null },
             containerColor = SubcolabColors.SurfaceDark,
             title = { Text("Add to Playlist", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             text = {
@@ -1180,7 +1247,7 @@ fun AudioPlayerTabContent(
                                 onClick = {
                                     onAddTrackToPlaylist(pl.id, targetTrack.id)
                                     Toast.makeText(context, "Added to ${pl.name}", Toast.LENGTH_SHORT).show()
-                                    addTrackToPlaylistTarget = null
+                                    uiState.addTrackToPlaylistTarget = null
                                 },
                                 color = SubcolabColors.SurfaceElevated,
                                 shape = RoundedCornerShape(10.dp),
@@ -1219,7 +1286,7 @@ fun AudioPlayerTabContent(
                                 val created = onCreatePlaylist(quickName.trim(), listOf(targetTrack.id))
                                 if (created != null) {
                                     Toast.makeText(context, "Added to ${created.name}", Toast.LENGTH_SHORT).show()
-                                    addTrackToPlaylistTarget = null
+                                    uiState.addTrackToPlaylistTarget = null
                                 }
                             },
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
@@ -1230,7 +1297,7 @@ fun AudioPlayerTabContent(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { addTrackToPlaylistTarget = null }) {
+                TextButton(onClick = { uiState.addTrackToPlaylistTarget = null }) {
                     Text("Close")
                 }
             },
@@ -1238,12 +1305,12 @@ fun AudioPlayerTabContent(
     }
 
     // Multi-Select Add Songs to Playlist Dialog
-    addSongsTargetPlaylist?.let { targetPlaylist ->
+    uiState.addSongsTargetPlaylist?.let { targetPlaylist ->
         val livePlaylist = playlists.firstOrNull { it.id == targetPlaylist.id } ?: targetPlaylist
         AddSongsToPlaylistDialog(
             playlist = livePlaylist,
             allMusicTracks = musicTracks,
-            onDismiss = { addSongsTargetPlaylist = null },
+            onDismiss = { uiState.addSongsTargetPlaylist = null },
             onConfirmSelected = { selectedIds ->
                 if (selectedIds.isNotEmpty()) {
                     onAddTracksToPlaylist(livePlaylist.id, selectedIds)
@@ -1253,16 +1320,16 @@ fun AudioPlayerTabContent(
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
-                addSongsTargetPlaylist = null
+                uiState.addSongsTargetPlaylist = null
             },
         )
     }
 
     // Full Audio Metadata Editor Dialog (Title, Artist/Singer, Album, Year + optional file rename)
-    metadataDialogTrack?.let { targetTrack ->
+    uiState.metadataDialogTrack?.let { targetTrack ->
         EditAudioMetadataDialog(
             track = targetTrack,
-            onDismiss = { metadataDialogTrack = null },
+            onDismiss = { uiState.metadataDialogTrack = null },
             onConfirmSave = { title, artist, album, year, renameFile ->
                 val ok = onEditTrackMetadata(targetTrack, title, artist, album, year, renameFile)
                 if (ok) {
@@ -1270,30 +1337,30 @@ fun AudioPlayerTabContent(
                 } else {
                     Toast.makeText(context, "Title cannot be blank", Toast.LENGTH_SHORT).show()
                 }
-                if (ok) metadataDialogTrack = null
+                if (ok) uiState.metadataDialogTrack = null
             },
         )
     }
 
     // Two-Tier Delete Confirmation Dialog for Audio & Podcasts (app-only vs device storage)
-    deleteTargetTrack?.let { targetTrack ->
+    uiState.deleteTargetTrack?.let { targetTrack ->
         DeleteAudioTrackDialog(
             track = targetTrack,
-            onDismiss = { deleteTargetTrack = null },
+            onDismiss = { uiState.deleteTargetTrack = null },
             onConfirmDelete = { alsoDeleteFromStorage ->
-                deleteTargetTrack = null
+                uiState.deleteTargetTrack = null
                 onDeleteTrack(targetTrack, alsoDeleteFromStorage)
             },
         )
     }
 
     // Standalone Lyrics Viewer Dialog when inspecting lyrics for ANY track
-    lyricsDialogTrack?.let { target ->
+    uiState.lyricsDialogTrack?.let { target ->
         val lyricsState = trackLyricsStates[target.id] ?: TrackLyricsState(trackId = target.id)
         TrackLyricsDialog(
             track = target,
             lyricsState = lyricsState,
-            onDismiss = { lyricsDialogTrack = null },
+            onDismiss = { uiState.lyricsDialogTrack = null },
             onResolveLyricsQuery = onResolveLyricsQuery,
             onLoadTrackLyricsState = onLoadTrackLyricsState,
             onSearchLyricsOnline = onSearchLyricsOnline,

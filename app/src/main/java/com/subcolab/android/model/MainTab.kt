@@ -60,81 +60,150 @@ object MainTabLayout {
     }
 }
 
-enum class AudioSwipeDirection {
-    LEFT_NEXT,
-    RIGHT_PREV,
+/**
+ * Unified destination keys for the single flattened `HorizontalPager` in `HomeScreen`:
+ * `[(CANCELLED_ERROR?), (FFMPEG?), GENERAL, VIDEOS, PODCASTS, AUDIO(RECENT..ARTISTS)]`.
+ *
+ * Every top-level tab and Audio sub-tab has a stable key independent of list index so
+ * inserting or hiding dynamic left-side tabs never shifts the active screen.
+ */
+sealed interface PagerDestination {
+    val stableKey: String
+    val topTab: MainTab
+
+    data object CancelledError : PagerDestination {
+        override val stableKey: String = "CANCELLED_ERROR"
+        override val topTab: MainTab = MainTab.CANCELLED_ERROR
+    }
+
+    data object Ffmpeg : PagerDestination {
+        override val stableKey: String = "FFMPEG"
+        override val topTab: MainTab = MainTab.FFMPEG
+    }
+
+    data object General : PagerDestination {
+        override val stableKey: String = "GENERAL"
+        override val topTab: MainTab = MainTab.GENERAL
+    }
+
+    data object Videos : PagerDestination {
+        override val stableKey: String = "VIDEOS"
+        override val topTab: MainTab = MainTab.VIDEOS
+    }
+
+    data object Podcasts : PagerDestination {
+        override val stableKey: String = "PODCASTS"
+        override val topTab: MainTab = MainTab.PODCASTS
+    }
+
+    data class Audio(val mode: AudioBrowseMode) : PagerDestination {
+        override val stableKey: String = "AUDIO_${mode.name}"
+        override val topTab: MainTab = MainTab.AUDIO
+    }
 }
 
-sealed class AudioSwipeDestination {
-    data class SubTab(val mode: AudioBrowseMode) : AudioSwipeDestination()
-    data class TopTab(val tab: MainTab) : AudioSwipeDestination()
-    data object None : AudioSwipeDestination()
-}
-
-object AudioSwipeNavigation {
-    private val orderedModes = AudioBrowseMode.entries
+object UnifiedPagerLayout {
 
     /**
-     * Resolves a horizontal swipe inside the `Audio` tab:
-     * - Swipe LEFT (forward): `Recent -> All Songs -> Folders -> Playlists -> Artists -> next top tab (if any)`
-     * - Swipe RIGHT (backward): `Artists -> Playlists -> Folders -> All Songs -> Recent -> PODCASTS`
+     * Builds the ordered flattened pager list:
+     * `[(CANCELLED_ERROR?), (FFMPEG?), GENERAL, VIDEOS, PODCASTS, Audio(RECENT)..Audio(ARTISTS)]`.
      */
-    fun resolveSwipeDestination(
-        currentMode: AudioBrowseMode,
-        direction: AudioSwipeDirection,
-        visibleTopTabs: List<MainTab>,
-    ): AudioSwipeDestination {
-        val modeIdx = orderedModes.indexOf(currentMode).coerceAtLeast(0)
-        return when (direction) {
-            AudioSwipeDirection.LEFT_NEXT -> {
-                if (modeIdx < orderedModes.lastIndex) {
-                    AudioSwipeDestination.SubTab(orderedModes[modeIdx + 1])
-                } else {
-                    val audioIdx = visibleTopTabs.indexOf(MainTab.AUDIO)
-                    val nextTab = if (audioIdx >= 0 && audioIdx < visibleTopTabs.lastIndex) {
-                        visibleTopTabs[audioIdx + 1]
-                    } else {
-                        null
-                    }
-                    if (nextTab != null) AudioSwipeDestination.TopTab(nextTab) else AudioSwipeDestination.None
-                }
-            }
-            AudioSwipeDirection.RIGHT_PREV -> {
-                if (modeIdx > 0) {
-                    AudioSwipeDestination.SubTab(orderedModes[modeIdx - 1])
-                } else {
-                    val targetTab = when {
-                        MainTab.PODCASTS in visibleTopTabs -> MainTab.PODCASTS
-                        else -> {
-                            val audioIdx = visibleTopTabs.indexOf(MainTab.AUDIO)
-                            if (audioIdx > 0) visibleTopTabs[audioIdx - 1] else null
-                        }
-                    }
-                    if (targetTab != null) AudioSwipeDestination.TopTab(targetTab) else AudioSwipeDestination.None
-                }
+    fun computePages(
+        hasCancelledOrError: Boolean,
+        showFfmpegTab: Boolean,
+    ): List<PagerDestination> {
+        val audioModes = AudioBrowseMode.entries
+        return buildList(capacity = 5 + audioModes.size) {
+            if (hasCancelledOrError) add(PagerDestination.CancelledError)
+            if (showFfmpegTab) add(PagerDestination.Ffmpeg)
+            add(PagerDestination.General)
+            add(PagerDestination.Videos)
+            add(PagerDestination.Podcasts)
+            audioModes.forEach { mode ->
+                add(PagerDestination.Audio(mode))
             }
         }
     }
 
     /**
-     * Guards against stealing vertical LazyColumn drags: requires horizontal travel
-     * to exceed [touchSlopPx] and dominate vertical movement by [ratio] (default 1.25f).
+     * Tapping a top-level tab resolves to its default destination; tapping `AUDIO`
+     * always lands on `Audio(RECENT)`.
      */
-    fun isHorizontalSwipeGesture(
-        dx: Float,
-        dy: Float,
-        touchSlopPx: Float,
-        ratio: Float = 1.25f,
-    ): Boolean {
-        val absDx = kotlin.math.abs(dx)
-        val absDy = kotlin.math.abs(dy)
-        return absDx > touchSlopPx && absDx > absDy * ratio
+    fun defaultDestinationFor(tab: MainTab): PagerDestination = when (tab) {
+        MainTab.CANCELLED_ERROR -> PagerDestination.CancelledError
+        MainTab.FFMPEG -> PagerDestination.Ffmpeg
+        MainTab.GENERAL -> PagerDestination.General
+        MainTab.VIDEOS -> PagerDestination.Videos
+        MainTab.PODCASTS -> PagerDestination.Podcasts
+        MainTab.AUDIO -> PagerDestination.Audio(AudioBrowseMode.RECENT)
     }
 
-    fun resolveDragDirection(totalDx: Float, thresholdPx: Float): AudioSwipeDirection? = when {
-        totalDx <= -thresholdPx -> AudioSwipeDirection.LEFT_NEXT
-        totalDx >= thresholdPx -> AudioSwipeDirection.RIGHT_PREV
-        else -> null
+    /**
+     * Keeps [current] pinned if still present in [pages]; otherwise falls back to `GENERAL`
+     * (or the first available page).
+     */
+    fun resolveSafeDestination(
+        current: PagerDestination,
+        pages: List<PagerDestination>,
+    ): PagerDestination {
+        if (current in pages) return current
+        return if (PagerDestination.General in pages) PagerDestination.General else pages.first()
+    }
+
+    /**
+     * Resolves the pager index for [destination] inside [pages], falling back to `GENERAL`.
+     */
+    fun pageIndexOf(
+        destination: PagerDestination,
+        pages: List<PagerDestination>,
+    ): Int {
+        val exact = pages.indexOf(destination)
+        if (exact >= 0) return exact
+        return pages.indexOf(PagerDestination.General).coerceAtLeast(0)
+    }
+
+    /**
+     * Maps any [destination] (including all 5 `Audio(*)` sub-tabs) to its top-tab bar index.
+     */
+    fun topTabIndexOf(
+        destination: PagerDestination,
+        visibleTopTabs: List<MainTab>,
+    ): Int = MainTabLayout.pageIndexOf(destination.topTab, visibleTopTabs)
+
+    /**
+     * Returns the horizontal translation fraction (`0f..1f` of viewport width) for the stationary
+     * Audio header overlay:
+     * - `null` when completely off-screen (on `PODCASTS` or further left) so it isn't composed.
+     * - `0f` when on any `Audio(*)` page so it stays stationary while sliding between sub-tabs.
+     * - `(0f..1f)` during the `PODCASTS <-> Audio(RECENT)` drag so it tracks the finger 1:1.
+     */
+    fun audioHeaderTranslationFraction(
+        currentPage: Int,
+        currentPageOffsetFraction: Float,
+        pages: List<PagerDestination>,
+    ): Float? {
+        val firstAudioIdx = pages.indexOf(PagerDestination.Audio(AudioBrowseMode.RECENT))
+        if (firstAudioIdx < 0) return null
+        val pos = currentPage + currentPageOffsetFraction
+        return when {
+            pos >= firstAudioIdx -> 0f
+            pos <= firstAudioIdx - 1f -> null
+            else -> (firstAudioIdx - pos).coerceIn(0f, 1f)
+        }
+    }
+
+    /**
+     * Continuous active sub-tab index (`0f..4f`) across `RECENT..ARTISTS` derived directly
+     * from the pager's live drag offset so the indicator glides smoothly under the finger.
+     */
+    fun audioSubTabContinuousIndex(
+        currentPage: Int,
+        currentPageOffsetFraction: Float,
+        pages: List<PagerDestination>,
+    ): Float {
+        val firstAudioIdx = pages.indexOf(PagerDestination.Audio(AudioBrowseMode.RECENT))
+        if (firstAudioIdx < 0) return 0f
+        val maxIdx = (AudioBrowseMode.entries.size - 1).coerceAtLeast(0).toFloat()
+        return (currentPage + currentPageOffsetFraction - firstAudioIdx).coerceIn(0f, maxIdx)
     }
 }
-

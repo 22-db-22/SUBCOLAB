@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -139,6 +140,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -152,8 +154,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -170,6 +174,7 @@ import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.media.LocalAudioExtractor
 import com.subcolab.android.model.AiModelCatalog
 import com.subcolab.android.model.AppSettings
+import com.subcolab.android.model.AudioBrowseMode
 import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.AudioScanStatus
@@ -184,6 +189,8 @@ import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MainTab
 import com.subcolab.android.model.MainTabLayout
+import com.subcolab.android.model.PagerDestination
+import com.subcolab.android.model.UnifiedPagerLayout
 import com.subcolab.android.model.MediaClipDraftState
 import com.subcolab.android.model.MediaFolderTree
 import com.subcolab.android.model.MusicPlaybackState
@@ -430,38 +437,61 @@ fun HomeScreen(
             showFfmpegTab = showFfmpegTab,
         )
     }
+    val pages = remember(hasCancelledTab, showFfmpegTab) {
+        UnifiedPagerLayout.computePages(
+            hasCancelledOrError = hasCancelledTab,
+            showFfmpegTab = showFfmpegTab,
+        )
+    }
 
-    var selectedTab by remember { mutableStateOf(MainTab.GENERAL) }
+    var selectedDestination by remember { mutableStateOf<PagerDestination>(PagerDestination.General) }
+    val selectedTab = selectedDestination.topTab
+    var lastSettledPages by remember { mutableStateOf(pages) }
     val pagerState = rememberPagerState(
-        initialPage = MainTabLayout.pageIndexOf(MainTab.GENERAL, visibleTabs),
-        pageCount = { visibleTabs.size },
+        initialPage = UnifiedPagerLayout.pageIndexOf(PagerDestination.General, pages),
+        pageCount = { pages.size },
     )
+    val audioTabUiState = rememberAudioTabUiState()
+    var audioHeaderHeightPx by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val audioHeaderTopPadding = if (audioHeaderHeightPx > 0) {
+        with(density) { audioHeaderHeightPx.toDp() }
+    } else {
+        118.dp
+    }
 
-    // Keep selection pinned to the same MainTab enum whenever dynamic tabs appear/hide on the left.
-    LaunchedEffect(visibleTabs) {
-        val safeTab = MainTabLayout.resolveSafeSelectedTab(selectedTab, visibleTabs)
-        if (safeTab != selectedTab) {
-            selectedTab = safeTab
+    // Keep selection pinned to the exact PagerDestination key whenever dynamic left-side tabs appear/hide.
+    LaunchedEffect(pages) {
+        val safeDest = UnifiedPagerLayout.resolveSafeDestination(selectedDestination, pages)
+        if (safeDest != selectedDestination) {
+            selectedDestination = safeDest
         }
-        val targetIndex = MainTabLayout.pageIndexOf(safeTab, visibleTabs)
+        val targetIndex = UnifiedPagerLayout.pageIndexOf(safeDest, pages)
         if (pagerState.currentPage != targetIndex) {
             pagerState.scrollToPage(targetIndex)
         }
+        lastSettledPages = pages
     }
 
-    LaunchedEffect(pagerState.currentPage, visibleTabs) {
-        val currentEnum = visibleTabs.getOrNull(pagerState.currentPage)
-        if (currentEnum != null && currentEnum != selectedTab) {
-            selectedTab = currentEnum
+    LaunchedEffect(pagerState.currentPage, pages) {
+        // Ignore the transient frame where dynamic left tabs changed before scrollToPage finishes.
+        if (pages !== lastSettledPages) return@LaunchedEffect
+        val currentDest = pages.getOrNull(pagerState.currentPage)
+        if (currentDest != null && currentDest != selectedDestination) {
+            selectedDestination = currentDest
+        }
+    }
+
+    val navigateToDestination: (PagerDestination) -> Unit = { dest ->
+        if (dest in pages) {
+            selectedDestination = dest
+            val idx = UnifiedPagerLayout.pageIndexOf(dest, pages)
+            coroutineScope.launch { pagerState.animateScrollToPage(idx) }
         }
     }
 
     val navigateToTab: (MainTab) -> Unit = { tab ->
-        if (tab in visibleTabs) {
-            selectedTab = tab
-            val idx = MainTabLayout.pageIndexOf(tab, visibleTabs)
-            coroutineScope.launch { pagerState.animateScrollToPage(idx) }
-        }
+        navigateToDestination(UnifiedPagerLayout.defaultDestinationFor(tab))
     }
 
     var prewarmRequestedForTranslate by remember { mutableStateOf(false) }
@@ -809,7 +839,12 @@ fun HomeScreen(
                     },
                 )
 
-                val activeTabEnum = visibleTabs.getOrNull(pagerState.currentPage) ?: selectedTab
+                val activeDestination = if (pages === lastSettledPages) {
+                    pages.getOrNull(pagerState.currentPage) ?: selectedDestination
+                } else {
+                    selectedDestination
+                }
+                val activeTabEnum = activeDestination.topTab
                 val targetIndicatorColor = when (activeTabEnum) {
                     MainTab.CANCELLED_ERROR -> SubcolabColors.DangerRed
                     MainTab.FFMPEG -> if (ffmpegJobState.status == FfmpegJobStatus.FAILED) {
@@ -888,7 +923,8 @@ fun HomeScreen(
                     }
                 }
 
-                val safeSelectedIdx = pagerState.currentPage.coerceIn(0, (visibleTabs.size - 1).coerceAtLeast(0))
+                val safeSelectedIdx = UnifiedPagerLayout.topTabIndexOf(activeDestination, visibleTabs)
+                    .coerceIn(0, (visibleTabs.size - 1).coerceAtLeast(0))
                 if (useScrollableTabs) {
                     ScrollableTabRow(
                         selectedTabIndex = safeSelectedIdx,
@@ -965,28 +1001,32 @@ fun HomeScreen(
             }
         },
     ) { padding ->
-        HorizontalPager(
-            state = pagerState,
-            key = { page -> visibleTabs.getOrElse(page) { MainTab.GENERAL }.name },
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
+        ) {
+        HorizontalPager(
+            state = pagerState,
+            beyondViewportPageCount = 0,
+            key = { page -> pages.getOrElse(page) { PagerDestination.General }.stableKey },
+            modifier = Modifier.fillMaxSize(),
         ) { page ->
-            when (visibleTabs.getOrNull(page)) {
-                MainTab.CANCELLED_ERROR -> CanceledErrorTabContent(
+            when (val dest = pages.getOrNull(page)) {
+                PagerDestination.CancelledError -> CanceledErrorTabContent(
                     packs = cancelledOrErrorPacks,
                     onClearAll = onClearCancelledPacks,
                     onResumeFailedPack = onResumeFailedPack,
                 )
 
-                MainTab.FFMPEG -> FfmpegActiveTabContent(
+                PagerDestination.Ffmpeg -> FfmpegActiveTabContent(
                     jobState = ffmpegJobState,
                     onCancelJob = onCancelFfmpegJob,
                     onDismissError = onDismissFfmpegError,
                     onOpenEditor = onOpenFfmpegEditorFromTab,
                 )
 
-                MainTab.GENERAL -> GeneralTabContent(
+                PagerDestination.General -> GeneralTabContent(
                     urlInput = urlInput,
                     selectedLang = selectedLang,
                     selectedLocalVideoUri = selectedLocalVideoUri,
@@ -1049,7 +1089,7 @@ fun HomeScreen(
                     onOpenBatchList = { showBatchListSheet = true },
                 )
 
-                MainTab.VIDEOS -> VideosTabContent(
+                PagerDestination.Videos -> VideosTabContent(
                     savedPacks = videoPacks,
                     videoFolders = videoFolders,
                     activePackId = jobState.activePackId,
@@ -1179,7 +1219,7 @@ fun HomeScreen(
                     onSetItemVideoFolders = onSetItemVideoFolders,
                 )
 
-                MainTab.PODCASTS -> PodcastsTabContent(
+                PagerDestination.Podcasts -> PodcastsTabContent(
                     audioTracks = audioTracks,
                     videoPodcastTracks = videoPodcastTracks,
                     podcastFolders = podcastFolders,
@@ -1234,7 +1274,7 @@ fun HomeScreen(
                     onSetItemPodcastFolders = onSetItemPodcastFolders,
                 )
 
-                MainTab.AUDIO, null -> AudioPlayerTabContent(
+                is PagerDestination.Audio, null -> AudioPlayerTabContent(
                     audioTracks = audioTracks,
                     recentTracks = recentAudioTracks,
                     playlists = jobState.playlists,
@@ -1282,11 +1322,55 @@ fun HomeScreen(
                     onRescanAudio = onRescanAudioLibrary,
                     onOpenInFfmpegEditor = onOpenAudioInFfmpegEditor,
                     onOpenMultipleInFfmpegEditor = onOpenMultipleAudiosInFfmpegEditor,
-                    visibleTopTabs = visibleTabs,
-                    onSwipeToTopTab = navigateToTab,
+                    browseMode = (dest as? PagerDestination.Audio)?.mode ?: AudioBrowseMode.RECENT,
+                    uiState = audioTabUiState,
+                    topHeaderPadding = audioHeaderTopPadding,
+                    onNavigateToMode = { mode ->
+                        navigateToDestination(PagerDestination.Audio(mode))
+                    },
                 )
             }
         }
+
+            AudioSubTabHeaderOverlay(
+                pagerState = pagerState,
+                pages = pages,
+                uiState = audioTabUiState,
+                onHeightMeasuredPx = { heightPx ->
+                    if (heightPx != audioHeaderHeightPx) {
+                        audioHeaderHeightPx = heightPx
+                    }
+                },
+                onSelectSubTab = { mode ->
+                    navigateToDestination(PagerDestination.Audio(mode))
+                },
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
+        }
+
+        AudioTabDialogs(
+            uiState = audioTabUiState,
+            audioTracks = audioTracks,
+            playlists = jobState.playlists,
+            trackLyricsStates = trackLyricsStates,
+            onNavigateToMode = { mode ->
+                navigateToDestination(PagerDestination.Audio(mode))
+            },
+            onCreatePlaylist = onCreatePlaylist,
+            onRenamePlaylist = onRenamePlaylist,
+            onAddTrackToPlaylist = onAddTrackToPlaylist,
+            onAddTracksToPlaylist = onAddTracksToPlaylist,
+            onEditTrackMetadata = onEditAudioTrackMetadata,
+            onDeleteTrack = onDeleteAudioTrack,
+            onResolveLyricsQuery = onResolveLyricsQuery,
+            onLoadTrackLyricsState = onLoadTrackLyricsState,
+            onSearchLyricsOnline = onSearchLyricsOnline,
+            onSetActiveLyricsVariant = onSetActiveLyricsVariant,
+            onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+            onStopWhisperLyrics = onStopWhisperLyrics,
+            onDeleteTrackLyrics = onDeleteTrackLyrics,
+            onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
+        )
     }
 
         if (musicState.isActiveSession && sheetReveal.value > 0.005f) {
@@ -6588,4 +6672,52 @@ private fun HomeTopTabItem(
         }
     }
 }
+
+/**
+ * Isolates live `pagerState` offset reads so only the stationary Audio header recomposes
+ * while sliding between `Audio` sub-tabs or across the `Podcasts <-> Audio(RECENT)` boundary.
+ * Returns without composing when completely off-screen (on `Podcasts` or further left).
+ */
+@Composable
+private fun AudioSubTabHeaderOverlay(
+    pagerState: PagerState,
+    pages: List<PagerDestination>,
+    uiState: AudioTabUiState,
+    onHeightMeasuredPx: (Int) -> Unit,
+    onSelectSubTab: (AudioBrowseMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val translationFraction by remember(pagerState, pages) {
+        derivedStateOf {
+            UnifiedPagerLayout.audioHeaderTranslationFraction(
+                currentPage = pagerState.currentPage,
+                currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
+                pages = pages,
+            )
+        }
+    }
+    val fraction = translationFraction ?: return
+    val continuousSubIdx by remember(pagerState, pages) {
+        derivedStateOf {
+            UnifiedPagerLayout.audioSubTabContinuousIndex(
+                currentPage = pagerState.currentPage,
+                currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
+                pages = pages,
+            )
+        }
+    }
+    AudioSubTabHeader(
+        uiState = uiState,
+        continuousSubTabIndex = continuousSubIdx,
+        onSelectSubTab = onSelectSubTab,
+        modifier = modifier
+            .onSizeChanged { size ->
+                if (size.height > 0) onHeightMeasuredPx(size.height)
+            }
+            .graphicsLayer {
+                translationX = fraction * size.width
+            },
+    )
+}
+
 
