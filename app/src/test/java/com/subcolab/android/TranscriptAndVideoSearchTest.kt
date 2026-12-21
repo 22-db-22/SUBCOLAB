@@ -100,11 +100,15 @@ class TranscriptAndVideoSearchTest {
     }
 
     @Test
-    fun `Transcript font and text-size preferences clamp and round-trip via JSON`() {
+    fun `Transcript font and text-size preferences map bundled fonts, clamp, and round-trip via JSON`() {
         assertEquals(
             listOf("Sans", "Serif", "Mono", "System"),
             TranscriptFontFamily.entries.map { it.label },
         )
+        assertEquals("transcript_sans", TranscriptFontFamily.SANS.bundledFontResName)
+        assertEquals("transcript_serif", TranscriptFontFamily.SERIF.bundledFontResName)
+        assertEquals("transcript_mono", TranscriptFontFamily.MONO.bundledFontResName)
+        assertNull(TranscriptFontFamily.SYSTEM.bundledFontResName)
         assertEquals(TranscriptFontFamily.SANS, LibraryPrefsState().transcriptFontFamily)
         assertEquals(16, LibraryPrefsState().transcriptTextSizeSp)
 
@@ -129,6 +133,74 @@ class TranscriptAndVideoSearchTest {
         assertEquals(1.25f, legacy.podcastPlaybackSpeed, 0.001f)
         assertEquals(TranscriptFontFamily.SANS, legacy.transcriptFontFamily)
         assertEquals(16, legacy.transcriptTextSizeSp)
+    }
+
+    @Test
+    fun `TranscriptHelpers resolves target cue immediately on forward and backward 10s seeks`() {
+        val paragraphs = TranscriptHelpers.buildReaderParagraphs(
+            listOf(
+                LyricsLine(startMs = 5_000L, endMs = 12_000L, text = "Intro welcome to the show."),
+                LyricsLine(startMs = 13_000L, endMs = 20_000L, text = "First segment covers architecture."),
+                LyricsLine(startMs = 21_000L, endMs = 30_000L, text = "Second segment covers memory budgets."),
+                LyricsLine(startMs = 31_000L, endMs = 45_000L, text = "Third segment covers audio latency."),
+                LyricsLine(startMs = 46_000L, endMs = 60_000L, text = "Closing thoughts and summary."),
+            ),
+        )
+        val groups = listOf(
+            LyricsCueGroup(startMs = 5_000L, endMs = 12_000L, originalText = "Intro"),
+            LyricsCueGroup(startMs = 13_000L, endMs = 20_000L, originalText = "Seg 1"),
+            LyricsCueGroup(startMs = 21_000L, endMs = 30_000L, originalText = "Seg 2"),
+            LyricsCueGroup(startMs = 31_000L, endMs = 45_000L, originalText = "Seg 3"),
+            LyricsCueGroup(startMs = 46_000L, endMs = 60_000L, originalText = "Outro"),
+        )
+
+        // Forward +10s jumps directly to new sentence
+        assertEquals(
+            1,
+            TranscriptHelpers.findSeekTargetParagraphIndex(paragraphs, currentPositionMs = 6_000L, deltaMs = 10_000L, durationMs = 60_000L),
+        )
+        assertEquals(
+            3,
+            TranscriptHelpers.findSeekTargetParagraphIndex(paragraphs, currentPositionMs = 25_000L, deltaMs = 10_000L, durationMs = 60_000L),
+        )
+        assertEquals(
+            4,
+            TranscriptHelpers.findSeekTargetParagraphIndex(paragraphs, currentPositionMs = 55_000L, deltaMs = 10_000L, durationMs = 60_000L),
+        )
+
+        // Backward -10s jumps back cleanly, and clamps to 0ms before first cue (-1)
+        assertEquals(
+            2,
+            TranscriptHelpers.findSeekTargetParagraphIndex(paragraphs, currentPositionMs = 35_000L, deltaMs = -10_000L, durationMs = 60_000L),
+        )
+        assertEquals(
+            -1,
+            TranscriptHelpers.findSeekTargetParagraphIndex(paragraphs, currentPositionMs = 6_000L, deltaMs = -10_000L, durationMs = 60_000L),
+        )
+
+        // Gap fallback (between 20_000 and 21_000 -> lands on previous started cue 1)
+        assertEquals(
+            1,
+            TranscriptHelpers.findSeekTargetParagraphIndex(paragraphs, currentPositionMs = 10_500L, deltaMs = 10_000L, durationMs = 60_000L),
+        )
+
+        // Interleaved cue groups match identical seek math
+        assertEquals(
+            3,
+            TranscriptHelpers.findSeekTargetGroupIndex(groups, currentPositionMs = 25_000L, deltaMs = 10_000L, durationMs = 60_000L),
+        )
+        assertEquals(
+            0,
+            TranscriptHelpers.findSeekTargetGroupIndex(groups, currentPositionMs = 18_000L, deltaMs = -10_000L, durationMs = 60_000L),
+        )
+        assertEquals(
+            4,
+            TranscriptHelpers.findSeekTargetGroupIndex(groups, currentPositionMs = 58_000L, deltaMs = 10_000L, durationMs = 60_000L),
+        )
+        assertEquals(
+            -1,
+            TranscriptHelpers.findSeekTargetGroupIndex(emptyList(), currentPositionMs = 5_000L, deltaMs = 10_000L),
+        )
     }
 
     @Test

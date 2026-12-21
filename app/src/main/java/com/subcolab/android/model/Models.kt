@@ -750,6 +750,15 @@ enum class TranscriptFontFamily(val label: String) {
     SERIF("Serif"),
     MONO("Mono"),
     SYSTEM("System"),
+    ;
+
+    val bundledFontResName: String?
+        get() = when (this) {
+            SANS -> "transcript_sans"
+            SERIF -> "transcript_serif"
+            MONO -> "transcript_mono"
+            SYSTEM -> null
+        }
 }
 
 @Serializable
@@ -945,6 +954,48 @@ object TranscriptHelpers {
         val exact = paragraphs.indexOfLast { it.startMs >= 0L && positionMs in it.startMs..it.endMs }
         if (exact >= 0) return exact
         return paragraphs.indexOfLast { it.startMs >= 0L && it.startMs <= positionMs }
+    }
+
+    /**
+     * Finds the active interleaved cue group index for [positionMs] using exact startMs..endMs
+     * matching, falling back to the most recent started group when sitting inside a brief pause.
+     */
+    fun findActiveGroupIndex(groups: List<LyricsCueGroup>, positionMs: Long): Int {
+        if (groups.isEmpty() || positionMs < 0L) return -1
+        val exact = groups.indexOfLast { it.startMs >= 0L && positionMs in it.startMs..it.endMs }
+        if (exact >= 0) return exact
+        return groups.indexOfLast { it.startMs >= 0L && it.startMs <= positionMs }
+    }
+
+    /**
+     * Computes the target paragraph index directly from a user seek delta (e.g. -10s / +10s dock buttons),
+     * clamping the target timestamp to [0L, durationMs] when duration is known.
+     */
+    fun findSeekTargetParagraphIndex(
+        paragraphs: List<TranscriptParagraph>,
+        currentPositionMs: Long,
+        deltaMs: Long,
+        durationMs: Long = 0L,
+    ): Int {
+        if (paragraphs.isEmpty()) return -1
+        val rawTarget = currentPositionMs + deltaMs
+        val clamped = if (durationMs > 0L) rawTarget.coerceIn(0L, durationMs) else rawTarget.coerceAtLeast(0L)
+        return findActiveParagraphIndex(paragraphs, clamped)
+    }
+
+    /**
+     * Computes the target interleaved group index directly from a user seek delta.
+     */
+    fun findSeekTargetGroupIndex(
+        groups: List<LyricsCueGroup>,
+        currentPositionMs: Long,
+        deltaMs: Long,
+        durationMs: Long = 0L,
+    ): Int {
+        if (groups.isEmpty()) return -1
+        val rawTarget = currentPositionMs + deltaMs
+        val clamped = if (durationMs > 0L) rawTarget.coerceIn(0L, durationMs) else rawTarget.coerceAtLeast(0L)
+        return findActiveGroupIndex(groups, clamped)
     }
 
     /**

@@ -22,6 +22,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -88,7 +89,6 @@ import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Forward10
@@ -138,7 +138,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -157,6 +156,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -170,6 +170,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
+import com.subcolab.android.R
 import com.subcolab.android.SubcolabApp
 import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.media.LyricsResolver
@@ -3116,10 +3117,20 @@ private fun NowPlayingProgressSection(
     }
 }
 
+private val TranscriptSansFontFamily = FontFamily(
+    Font(resId = R.font.transcript_sans, weight = FontWeight.Normal, style = FontStyle.Normal),
+)
+private val TranscriptSerifFontFamily = FontFamily(
+    Font(resId = R.font.transcript_serif, weight = FontWeight.Normal, style = FontStyle.Normal),
+)
+private val TranscriptMonoFontFamily = FontFamily(
+    Font(resId = R.font.transcript_mono, weight = FontWeight.Normal, style = FontStyle.Normal),
+)
+
 private fun resolveComposeFontFamily(fontFamily: TranscriptFontFamily): FontFamily = when (fontFamily) {
-    TranscriptFontFamily.SANS -> FontFamily.SansSerif
-    TranscriptFontFamily.SERIF -> FontFamily.Serif
-    TranscriptFontFamily.MONO -> FontFamily.Monospace
+    TranscriptFontFamily.SANS -> TranscriptSansFontFamily
+    TranscriptFontFamily.SERIF -> TranscriptSerifFontFamily
+    TranscriptFontFamily.MONO -> TranscriptMonoFontFamily
     TranscriptFontFamily.SYSTEM -> FontFamily.Default
 }
 
@@ -3284,6 +3295,7 @@ private fun TranscriptPlaybackDock(
     playbackSpeed: Float,
     onSeekTo: (Long) -> Unit,
     onSeekBy: (Long) -> Unit,
+    onJumpToSeekTarget: (Long) -> Unit = {},
     onTogglePlayPause: () -> Unit,
     onSetSpeed: (Float) -> Unit,
     modifier: Modifier = Modifier,
@@ -3316,8 +3328,10 @@ private fun TranscriptPlaybackDock(
                     scrubMs = it
                 },
                 onValueChangeFinished = {
+                    val target = scrubMs.toLong().coerceIn(0L, durMs)
                     isScrubbing = false
-                    onSeekTo(scrubMs.toLong())
+                    onJumpToSeekTarget(target)
+                    onSeekTo(target)
                 },
                 valueRange = 0f..durMs.toFloat(),
                 modifier = Modifier
@@ -3354,7 +3368,15 @@ private fun TranscriptPlaybackDock(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(
-                    onClick = { onSeekBy(-MusicPlaybackController.SKIP_STEP_MS) },
+                    onClick = {
+                        val target = MusicPlaybackController.computeSeekTargetMs(
+                            currentPositionMs = livePosMs,
+                            durationMs = durMs,
+                            deltaMs = -MusicPlaybackController.SKIP_STEP_MS,
+                        )
+                        onJumpToSeekTarget(target)
+                        onSeekBy(-MusicPlaybackController.SKIP_STEP_MS)
+                    },
                     modifier = Modifier.size(44.dp),
                 ) {
                     Icon(
@@ -3382,7 +3404,15 @@ private fun TranscriptPlaybackDock(
                 }
 
                 IconButton(
-                    onClick = { onSeekBy(MusicPlaybackController.SKIP_STEP_MS) },
+                    onClick = {
+                        val target = MusicPlaybackController.computeSeekTargetMs(
+                            currentPositionMs = livePosMs,
+                            durationMs = durMs,
+                            deltaMs = MusicPlaybackController.SKIP_STEP_MS,
+                        )
+                        onJumpToSeekTarget(target)
+                        onSeekBy(MusicPlaybackController.SKIP_STEP_MS)
+                    },
                     modifier = Modifier.size(44.dp),
                 ) {
                     Icon(
@@ -3525,6 +3555,14 @@ private fun LyricsPanelContent(
     val podcastAccent = SubcolabColors.AccentPodcasts
     val displaySourceLabel = remember(lyricsState.sourceLabel, isPodcast) {
         TranscriptHelpers.formatSourceLabel(lyricsState.sourceLabel, isPodcast)
+    }
+    var userScrolledAway by remember(track.id, lyricsState.activeVariant) { mutableStateOf(false) }
+    var seekOverrideMs by remember(track.id, lyricsState.activeVariant) { mutableStateOf<Long?>(null) }
+    var seekJumpNonce by remember(track.id, lyricsState.activeVariant) { mutableIntStateOf(0) }
+    val triggerLiveJumpToMs: (Long) -> Unit = { targetMs ->
+        userScrolledAway = false
+        seekOverrideMs = targetMs.coerceAtLeast(0L)
+        seekJumpNonce++
     }
 
     Column(
@@ -3911,27 +3949,42 @@ private fun LyricsPanelContent(
                     } else {
                         currentPositionMs
                     }
-                    val activeIdx = remember(interleavedGroups, liveLyricsPosMs, isCurrentPlayingTrack) {
-                        if (!isCurrentPlayingTrack || liveLyricsPosMs < 0L) -1
-                        else interleavedGroups.indexOfLast {
-                            it.startMs >= 0L && liveLyricsPosMs in it.startMs..it.endMs
-                        }
+                    val effectiveLyricsPosMs = if (isPodcast) (seekOverrideMs ?: liveLyricsPosMs) else liveLyricsPosMs
+                    val activeIdx = remember(interleavedGroups, effectiveLyricsPosMs, isCurrentPlayingTrack) {
+                        if (!isCurrentPlayingTrack || effectiveLyricsPosMs < 0L) -1
+                        else TranscriptHelpers.findActiveGroupIndex(interleavedGroups, effectiveLyricsPosMs)
                     }
-                    var userScrolledAway by remember(track.id, lyricsState.activeVariant) { mutableStateOf(false) }
 
                     if (isPodcast) {
                         LaunchedEffect(lyricsListState) {
-                            snapshotFlow { lyricsListState.isScrollInProgress }.collect { scrolling ->
-                                if (scrolling) {
+                            lyricsListState.interactionSource.interactions.collect { interaction ->
+                                if (interaction is DragInteraction.Start) {
                                     userScrolledAway = true
+                                    seekOverrideMs = null
+                                }
+                            }
+                        }
+                        LaunchedEffect(seekOverrideMs, liveLyricsPosMs) {
+                            val target = seekOverrideMs ?: return@LaunchedEffect
+                            if (kotlin.math.abs(liveLyricsPosMs - target) <= 2_500L) {
+                                seekOverrideMs = null
+                            } else {
+                                kotlinx.coroutines.delay(1_500L)
+                                if (seekOverrideMs == target) {
+                                    seekOverrideMs = null
                                 }
                             }
                         }
                     }
-                    LaunchedEffect(activeIdx, track.id, lyricsState.activeVariant, userScrolledAway) {
-                        if (isCurrentPlayingTrack && activeIdx >= 0 && (!isPodcast || !userScrolledAway)) {
+                    LaunchedEffect(activeIdx, seekJumpNonce, track.id, lyricsState.activeVariant, userScrolledAway) {
+                        if (isCurrentPlayingTrack && (!isPodcast || !userScrolledAway)) {
+                            val scrollTarget = when {
+                                activeIdx >= 0 -> (activeIdx - 1).coerceAtLeast(0)
+                                isPodcast && seekJumpNonce > 0 -> 0
+                                else -> return@LaunchedEffect
+                            }
                             runCatching {
-                                lyricsListState.animateScrollToItem((activeIdx - 1).coerceAtLeast(0))
+                                lyricsListState.animateScrollToItem(scrollTarget)
                             }
                         }
                     }
@@ -3951,7 +4004,10 @@ private fun LyricsPanelContent(
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(if (isActive) podcastAccent.copy(alpha = 0.12f) else Color.Transparent)
-                                        .clickable(enabled = canSeek) { onSeekTo?.invoke(group.startMs) },
+                                        .clickable(enabled = canSeek) {
+                                            triggerLiveJumpToMs(group.startMs)
+                                            onSeekTo?.invoke(group.startMs)
+                                        },
                                 ) {
                                     Row(
                                         modifier = Modifier
@@ -4055,6 +4111,7 @@ private fun LyricsPanelContent(
                         Surface(
                             onClick = {
                                 userScrolledAway = false
+                                seekOverrideMs = null
                                 coroutineScope.launch {
                                     runCatching {
                                         lyricsListState.animateScrollToItem((activeIdx - 1).coerceAtLeast(0))
@@ -4069,24 +4126,13 @@ private fun LyricsPanelContent(
                                 .align(Alignment.BottomEnd)
                                 .padding(end = 6.dp, bottom = 10.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ArrowDownward,
-                                    contentDescription = "Jump to Live",
-                                    tint = podcastAccent,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Text(
-                                    text = "Live",
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = SubcolabColors.TextPrimary,
-                                )
-                            }
+                            Text(
+                                text = "Live",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SubcolabColors.TextPrimary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
                         }
                     }
                 }
@@ -4099,23 +4145,40 @@ private fun LyricsPanelContent(
                     } else {
                         currentPositionMs
                     }
-                    val activeIdx = remember(readerParagraphs, livePosMs, isCurrentPlayingTrack) {
+                    val effectivePosMs = seekOverrideMs ?: livePosMs
+                    val activeIdx = remember(readerParagraphs, effectivePosMs, isCurrentPlayingTrack) {
                         if (!isCurrentPlayingTrack) -1
-                        else TranscriptHelpers.findActiveParagraphIndex(readerParagraphs, livePosMs)
+                        else TranscriptHelpers.findActiveParagraphIndex(readerParagraphs, effectivePosMs)
                     }
-                    var userScrolledAway by remember(track.id, lyricsState.activeVariant) { mutableStateOf(false) }
 
                     LaunchedEffect(transcriptListState) {
-                        snapshotFlow { transcriptListState.isScrollInProgress }.collect { scrolling ->
-                            if (scrolling) {
+                        transcriptListState.interactionSource.interactions.collect { interaction ->
+                            if (interaction is DragInteraction.Start) {
                                 userScrolledAway = true
+                                seekOverrideMs = null
                             }
                         }
                     }
-                    LaunchedEffect(activeIdx, track.id, lyricsState.activeVariant, userScrolledAway) {
-                        if (isCurrentPlayingTrack && activeIdx >= 0 && !userScrolledAway) {
+                    LaunchedEffect(seekOverrideMs, livePosMs) {
+                        val target = seekOverrideMs ?: return@LaunchedEffect
+                        if (kotlin.math.abs(livePosMs - target) <= 2_500L) {
+                            seekOverrideMs = null
+                        } else {
+                            kotlinx.coroutines.delay(1_500L)
+                            if (seekOverrideMs == target) {
+                                seekOverrideMs = null
+                            }
+                        }
+                    }
+                    LaunchedEffect(activeIdx, seekJumpNonce, track.id, lyricsState.activeVariant, userScrolledAway) {
+                        if (isCurrentPlayingTrack && !userScrolledAway) {
+                            val scrollTarget = when {
+                                activeIdx >= 0 -> (activeIdx - 1).coerceAtLeast(0)
+                                seekJumpNonce > 0 -> 0
+                                else -> return@LaunchedEffect
+                            }
                             runCatching {
-                                transcriptListState.animateScrollToItem((activeIdx - 1).coerceAtLeast(0))
+                                transcriptListState.animateScrollToItem(scrollTarget)
                             }
                         }
                     }
@@ -4134,7 +4197,10 @@ private fun LyricsPanelContent(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (isActive) podcastAccent.copy(alpha = 0.12f) else Color.Transparent)
-                                    .clickable(enabled = canSeek) { onSeekTo?.invoke(para.startMs) },
+                                    .clickable(enabled = canSeek) {
+                                        triggerLiveJumpToMs(para.startMs)
+                                        onSeekTo?.invoke(para.startMs)
+                                    },
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -4173,6 +4239,7 @@ private fun LyricsPanelContent(
                         Surface(
                             onClick = {
                                 userScrolledAway = false
+                                seekOverrideMs = null
                                 coroutineScope.launch {
                                     runCatching {
                                         transcriptListState.animateScrollToItem((activeIdx - 1).coerceAtLeast(0))
@@ -4187,24 +4254,13 @@ private fun LyricsPanelContent(
                                 .align(Alignment.BottomEnd)
                                 .padding(end = 6.dp, bottom = 10.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ArrowDownward,
-                                    contentDescription = "Jump to Live",
-                                    tint = podcastAccent,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Text(
-                                    text = "Live",
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = SubcolabColors.TextPrimary,
-                                )
-                            }
+                            Text(
+                                text = "Live",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SubcolabColors.TextPrimary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
                         }
                     }
                 }
@@ -4353,6 +4409,7 @@ private fun LyricsPanelContent(
                 playbackSpeed = playbackSpeed,
                 onSeekTo = onSeekTo,
                 onSeekBy = resolvedSeekBy,
+                onJumpToSeekTarget = triggerLiveJumpToMs,
                 onTogglePlayPause = onTogglePlayPause,
                 onSetSpeed = onSetSpeed,
             )
