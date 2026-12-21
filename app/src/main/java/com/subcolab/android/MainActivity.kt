@@ -272,6 +272,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var pendingTranscriptExportContent: String? = null
+    private val exportTranscriptLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        val content = pendingTranscriptExportContent
+        pendingTranscriptExportContent = null
+        if (uri != null && !content.isNullOrBlank()) {
+            val ok = viewModel.writeTranscriptToUri(uri, content)
+            Toast.makeText(
+                this,
+                if (ok) "Transcript saved (.txt)" else "Could not save transcript file",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -646,6 +662,21 @@ class MainActivity : ComponentActivity() {
                                     onCycleMusicRepeat = viewModel::cycleMusicRepeat,
                                     onSetMusicSpeed = viewModel::setMusicSpeed,
                                     onSetPodcastPlaybackSpeed = viewModel::setPodcastPlaybackSpeed,
+                                    onSetTranscriptFontFamily = viewModel::setTranscriptFontFamily,
+                                    onSetTranscriptTextSizeSp = viewModel::setTranscriptTextSizeSp,
+                                    onExportTranscriptTxt = { fileName, content ->
+                                        val saved = viewModel.exportTranscriptAsTxt(fileName, content)
+                                        if (saved != null) {
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                "Saved to ${saved.displayPath}",
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        } else {
+                                            pendingTranscriptExportContent = content
+                                            exportTranscriptLauncher.launch(fileName)
+                                        }
+                                    },
                                     onStopMusic = viewModel::stopMusic,
                                     onCreatePlaylist = viewModel::createPlaylist,
                                     onRenamePlaylist = viewModel::renamePlaylist,

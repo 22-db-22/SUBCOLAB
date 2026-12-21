@@ -203,8 +203,10 @@ import com.subcolab.android.model.SavedPack
 import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.model.TrackLyricsState
+import com.subcolab.android.model.TranscriptFontFamily
 import com.subcolab.android.model.VideoFormatOption
 import com.subcolab.android.model.VideoFormatTier
+import com.subcolab.android.model.VideoSearchHelper
 import com.subcolab.android.model.WhisperLanguages
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
@@ -404,6 +406,9 @@ fun HomeScreen(
     onCancelFfmpegJob: () -> Unit = {},
     onDismissFfmpegError: () -> Unit = {},
     onOpenFfmpegEditorFromTab: () -> Unit = {},
+    onSetTranscriptFontFamily: (TranscriptFontFamily) -> Unit = {},
+    onSetTranscriptTextSizeSp: (Int) -> Unit = {},
+    onExportTranscriptTxt: (fileName: String, content: String) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -1252,6 +1257,11 @@ fun HomeScreen(
                     onMarkAsPlayed = onMarkPodcastAsPlayed,
                     onResetProgress = onResetPodcastProgress,
                     onSetPodcastSpeed = onSetPodcastPlaybackSpeed,
+                    transcriptFontFamily = libraryPrefs.transcriptFontFamily,
+                    transcriptTextSizeSp = libraryPrefs.transcriptTextSizeSp,
+                    onSetTranscriptFontFamily = onSetTranscriptFontFamily,
+                    onSetTranscriptTextSizeSp = onSetTranscriptTextSizeSp,
+                    onExportTranscriptTxt = onExportTranscriptTxt,
                     onOpenNowPlayingSheet = { tabIdx ->
                         nowPlayingInitialTab = tabIdx
                         coroutineScope.launch {
@@ -1370,6 +1380,11 @@ fun HomeScreen(
             onStopWhisperLyrics = onStopWhisperLyrics,
             onDeleteTrackLyrics = onDeleteTrackLyrics,
             onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
+            transcriptFontFamily = libraryPrefs.transcriptFontFamily,
+            transcriptTextSizeSp = libraryPrefs.transcriptTextSizeSp,
+            onSetTranscriptFontFamily = onSetTranscriptFontFamily,
+            onSetTranscriptTextSizeSp = onSetTranscriptTextSizeSp,
+            onExportTranscriptTxt = onExportTranscriptTxt,
         )
     }
 
@@ -1431,6 +1446,11 @@ fun HomeScreen(
                     onStopWhisperLyrics = onStopWhisperLyrics,
                     onDeleteTrackLyrics = onDeleteTrackLyrics,
                     onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
+                    transcriptFontFamily = libraryPrefs.transcriptFontFamily,
+                    transcriptTextSizeSp = libraryPrefs.transcriptTextSizeSp,
+                    onSetTranscriptFontFamily = onSetTranscriptFontFamily,
+                    onSetTranscriptTextSizeSp = onSetTranscriptTextSizeSp,
+                    onExportTranscriptTxt = onExportTranscriptTxt,
                 )
             }
         }
@@ -4044,6 +4064,7 @@ private fun VideosTabContent(
     onSetItemVideoFolders: (packId: String, folderIds: Set<String>) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
+    var searchQuery by remember { mutableStateOf("") }
     var activeFolderId by remember { mutableStateOf<String?>(null) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var renameFolderTarget by remember { mutableStateOf<PodcastFolder?>(null) }
@@ -4064,17 +4085,14 @@ private fun VideosTabContent(
     }
 
     val packsById = remember(savedPacks) { savedPacks.associateBy { it.effectiveId } }
-    val allFolderedIds = remember(videoFolders) { MediaFolderTree.allReferencedItemKeys(videoFolders) }
-    val childFolders = remember(videoFolders, activeFolder?.id) {
+    val rawChildFolders = remember(videoFolders, activeFolder?.id) {
         MediaFolderTree.childrenOf(videoFolders, activeFolder?.id)
     }
-    val displayedPacks = remember(savedPacks, activeFolder, allFolderedIds) {
-        if (activeFolder != null) {
-            val idSet = activeFolder.itemKeys.toSet()
-            savedPacks.filter { it.effectiveId in idSet }
-        } else {
-            savedPacks.filter { it.effectiveId !in allFolderedIds }
-        }
+    val childFolders = remember(videoFolders, rawChildFolders, packsById, searchQuery) {
+        VideoSearchHelper.filterChildFolders(videoFolders, rawChildFolders, packsById, searchQuery)
+    }
+    val displayedPacks = remember(savedPacks, videoFolders, activeFolder, searchQuery) {
+        VideoSearchHelper.filterPacksInScope(savedPacks, videoFolders, activeFolder, searchQuery)
     }
 
     if (savedPacks.isEmpty() && videoFolders.isEmpty()) {
@@ -4154,6 +4172,44 @@ private fun VideosTabContent(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
+            placeholder = { Text("Search videos, folder, or channel...", fontSize = 12.sp) },
+            singleLine = true,
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = SubcolabColors.TextSecondary,
+                )
+            },
+            trailingIcon = {
+                IconButton(
+                    onClick = { searchQuery = "" },
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Clear search",
+                        tint = if (searchQuery.isNotEmpty()) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.55f),
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+            },
+            shape = RoundedCornerShape(12.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = SubcolabColors.AccentVideos,
+                unfocusedBorderColor = SubcolabColors.BorderSubtle,
+                focusedTextColor = SubcolabColors.TextPrimary,
+                unfocusedTextColor = SubcolabColors.TextPrimary,
+            ),
+        )
+
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
@@ -4484,7 +4540,37 @@ private fun VideosTabContent(
                 }
             }
 
-            if (activeFolder != null && displayedPacks.isEmpty() && childFolders.isEmpty()) {
+            if (searchQuery.isNotBlank() && displayedPacks.isEmpty() && childFolders.isEmpty()) {
+                item(key = "videos_search_empty") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 36.dp, horizontal = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            tint = SubcolabColors.TextSecondary.copy(alpha = 0.7f),
+                            modifier = Modifier.size(30.dp),
+                        )
+                        Text(
+                            text = "No videos match \"${searchQuery.trim()}\"",
+                            color = SubcolabColors.TextPrimary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = "Try a different title, folder name, or channel.",
+                            color = SubcolabColors.TextSecondary,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            } else if (activeFolder != null && displayedPacks.isEmpty() && childFolders.isEmpty()) {
                 item(key = "vfolder_empty_${activeFolder.id}") {
                     Text(
                         text = "This folder is empty. Use a video's 3-dot menu → Move to Folder, or tap + Folder.",

@@ -555,6 +555,21 @@ class AppPrivateStateStore(private val context: Context) {
         }
     }
 
+    fun setTranscriptFontFamily(fontFamily: com.subcolab.android.model.TranscriptFontFamily) {
+        updateLibraryPrefs { cur ->
+            if (cur.transcriptFontFamily == fontFamily) cur
+            else cur.copy(transcriptFontFamily = fontFamily)
+        }
+    }
+
+    fun setTranscriptTextSizeSp(sizeSp: Int) {
+        val clamped = com.subcolab.android.model.TranscriptHelpers.clampTextSizeSp(sizeSp)
+        updateLibraryPrefs { cur ->
+            if (cur.transcriptTextSizeSp == clamped) cur
+            else cur.copy(transcriptTextSizeSp = clamped)
+        }
+    }
+
     fun createPodcastFolder(
         name: String,
         initialItemKeys: List<String> = emptyList(),
