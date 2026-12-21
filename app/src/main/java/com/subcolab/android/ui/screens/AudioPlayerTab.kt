@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -87,6 +88,8 @@ import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.History
@@ -135,6 +138,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -153,6 +157,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -175,8 +181,12 @@ import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MusicPlaybackState
+import com.subcolab.android.model.PlaybackSpeedOptions
 import com.subcolab.android.model.RepeatMode
 import com.subcolab.android.model.TrackLyricsState
+import com.subcolab.android.model.TranscriptFontFamily
+import com.subcolab.android.model.TranscriptHelpers
+import com.subcolab.android.model.TranscriptParagraph
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.rememberCachedImageBitmap
 import com.subcolab.android.player.MusicPlaybackController
@@ -1132,6 +1142,11 @@ fun AudioTabDialogs(
     onStopWhisperLyrics: (String) -> Unit = {},
     onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
     onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
+    transcriptFontFamily: TranscriptFontFamily = TranscriptFontFamily.SANS,
+    transcriptTextSizeSp: Int = TranscriptHelpers.DEFAULT_TEXT_SIZE_SP,
+    onSetTranscriptFontFamily: (TranscriptFontFamily) -> Unit = {},
+    onSetTranscriptTextSizeSp: (Int) -> Unit = {},
+    onExportTranscriptTxt: (fileName: String, content: String) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val musicTracks = remember(audioTracks) { audioTracks.filter { !it.isPodcast } }
@@ -1372,6 +1387,11 @@ fun AudioTabDialogs(
             onStopWhisperLyrics = onStopWhisperLyrics,
             onDeleteTrackLyrics = onDeleteTrackLyrics,
             onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
+            transcriptFontFamily = transcriptFontFamily,
+            transcriptTextSizeSp = transcriptTextSizeSp,
+            onSetTranscriptFontFamily = onSetTranscriptFontFamily,
+            onSetTranscriptTextSizeSp = onSetTranscriptTextSizeSp,
+            onExportTranscriptTxt = onExportTranscriptTxt,
         )
     }
 }
@@ -2023,12 +2043,18 @@ fun NowPlayingSheetDialog(
     onStopWhisperLyrics: (String) -> Unit = {},
     onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
     onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
+    transcriptFontFamily: TranscriptFontFamily = TranscriptFontFamily.SANS,
+    transcriptTextSizeSp: Int = TranscriptHelpers.DEFAULT_TEXT_SIZE_SP,
+    onSetTranscriptFontFamily: (TranscriptFontFamily) -> Unit = {},
+    onSetTranscriptTextSizeSp: (Int) -> Unit = {},
+    onExportTranscriptTxt: (fileName: String, content: String) -> Unit = { _, _ -> },
 ) {
     val track = musicState.currentTrack
     if (track == null) {
         LaunchedEffect(Unit) { onDismiss() }
         return
     }
+    val isPodcastTrack = track.isPodcast
 
     val coroutineScope = rememberCoroutineScope()
     var activeTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
@@ -2131,13 +2157,17 @@ fun NowPlayingSheetDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("Player", "Lyrics", "Up Next (${musicState.queue.size})").forEachIndexed { idx, label ->
+                        listOf(
+                            "Player",
+                            if (isPodcastTrack) "Transcript" else "Lyrics",
+                            "Up Next (${musicState.queue.size})",
+                        ).forEachIndexed { idx, label ->
                             FilterChip(
                                 selected = activeTab == idx,
                                 onClick = { activeTab = idx },
                                 label = { Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
                                 colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = SubcolabColors.SagePrimary,
+                                    selectedContainerColor = if (isPodcastTrack) SubcolabColors.AccentPodcasts else SubcolabColors.SagePrimary,
                                     selectedLabelColor = Color.White,
                                     containerColor = SubcolabColors.SurfaceElevated,
                                     labelColor = SubcolabColors.TextPrimary,
@@ -2513,13 +2543,20 @@ fun NowPlayingSheetDialog(
                                     ) {
                                         Icon(Icons.Default.Subtitles, contentDescription = null, modifier = Modifier.size(16.dp), tint = SubcolabColors.GpuCyan)
                                         Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Lyrics", fontSize = 12.sp, color = SubcolabColors.GpuCyan)
+                                        Text(
+                                            text = if (isPodcastTrack) "Transcript" else "Lyrics",
+                                            fontSize = 11.5.sp,
+                                            color = SubcolabColors.GpuCyan,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
                                     }
 
-                                    val speedOptions = listOf(1.0f, 1.25f, 1.5f, 0.75f)
+                                    val speedOptions = PlaybackSpeedOptions.ALL
                                     OutlinedButton(
                                         onClick = {
-                                            val nextSpeedIdx = (speedOptions.indexOfFirst { kotlin.math.abs(it - musicState.playbackSpeed) < 0.05f } + 1) % speedOptions.size
+                                            val curIdx = speedOptions.indexOfFirst { kotlin.math.abs(it - musicState.playbackSpeed) < 0.05f }
+                                            val nextSpeedIdx = ((if (curIdx >= 0) curIdx else speedOptions.indexOf(1.0f)) + 1) % speedOptions.size
                                             onSetSpeed(speedOptions[nextSpeedIdx])
                                         },
                                         modifier = Modifier.weight(1f),
@@ -2528,7 +2565,7 @@ fun NowPlayingSheetDialog(
                                     ) {
                                         Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.width(4.dp))
-                                        Text("${musicState.playbackSpeed}x", fontSize = 12.sp)
+                                        Text(PlaybackSpeedOptions.format(musicState.playbackSpeed), fontSize = 12.sp, maxLines = 1, softWrap = false)
                                     }
 
                                     OutlinedButton(
@@ -2623,7 +2660,7 @@ fun NowPlayingSheetDialog(
                         }
                     }
 
-                    // Tab 1: Embedded / Cached .lrc & .txt / Key-Free Online Search / Colab Whisper AI Lyrics
+                    // Tab 1: Embedded / Cached .lrc & .txt / Key-Free Online Search / Colab Whisper AI Lyrics (or Podcast Transcript Reader)
                     1 -> {
                         val state = trackLyricsStates[track.id] ?: TrackLyricsState(trackId = track.id)
                         LyricsPanelContent(
@@ -2631,8 +2668,16 @@ fun NowPlayingSheetDialog(
                             fallbackLines = musicState.lyrics,
                             lyricsState = state,
                             currentPositionMs = musicState.positionMs,
+                            durationMs = musicState.durationMs.coerceAtLeast(track.durationMs),
+                            isPlaying = musicState.isPlaying,
+                            playbackSpeed = musicState.playbackSpeed,
                             livePositionMsFlow = livePositionMsFlow,
                             isCurrentPlayingTrack = true,
+                            transcriptFontFamily = transcriptFontFamily,
+                            transcriptTextSizeSp = transcriptTextSizeSp,
+                            onSetTranscriptFontFamily = onSetTranscriptFontFamily,
+                            onSetTranscriptTextSizeSp = onSetTranscriptTextSizeSp,
+                            onExportTranscriptTxt = onExportTranscriptTxt,
                             onResolveLyricsQuery = onResolveLyricsQuery,
                             onLoadTrackLyricsState = onLoadTrackLyricsState,
                             onSearchLyricsOnline = onSearchLyricsOnline,
@@ -2642,6 +2687,9 @@ fun NowPlayingSheetDialog(
                             onDeleteTrackLyrics = onDeleteTrackLyrics,
                             onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
                             onSeekTo = onSeekTo,
+                            onSeekBy = onSeekBy,
+                            onTogglePlayPause = onTogglePlayPause,
+                            onSetSpeed = onSetSpeed,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -3068,14 +3116,353 @@ private fun NowPlayingProgressSection(
     }
 }
 
+private fun resolveComposeFontFamily(fontFamily: TranscriptFontFamily): FontFamily = when (fontFamily) {
+    TranscriptFontFamily.SANS -> FontFamily.SansSerif
+    TranscriptFontFamily.SERIF -> FontFamily.Serif
+    TranscriptFontFamily.MONO -> FontFamily.Monospace
+    TranscriptFontFamily.SYSTEM -> FontFamily.Default
+}
+
+@Composable
+private fun TranscriptDisplayOptionsButton(
+    fontFamily: TranscriptFontFamily,
+    textSizeSp: Int,
+    onSelectFontFamily: (TranscriptFontFamily) -> Unit,
+    onChangeTextSizeSp: (Int) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val clampedSize = TranscriptHelpers.clampTextSizeSp(textSizeSp)
+    val accent = SubcolabColors.AccentPodcasts
+
+    Box {
+        IconButton(
+            onClick = { expanded = true },
+            modifier = Modifier.size(34.dp),
+        ) {
+            Text(
+                text = "Aa",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = resolveComposeFontFamily(fontFamily),
+                fontStyle = FontStyle.Normal,
+                color = if (expanded) accent else SubcolabColors.TextPrimary,
+            )
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = SubcolabColors.SurfaceDark,
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(236.dp)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Reading Font",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SubcolabColors.TextSecondary,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    TranscriptFontFamily.entries.forEach { option ->
+                        val selected = option == fontFamily
+                        Surface(
+                            onClick = { onSelectFontFamily(option) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (selected) accent.copy(alpha = 0.2f) else SubcolabColors.SurfaceElevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) accent else SubcolabColors.BorderSubtle,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(vertical = 7.dp, horizontal = 2.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = option.label,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    fontFamily = resolveComposeFontFamily(option),
+                                    fontStyle = FontStyle.Normal,
+                                    color = if (selected) accent else SubcolabColors.TextPrimary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.5f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Text Size",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SubcolabColors.TextSecondary,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Surface(
+                            onClick = {
+                                if (clampedSize > TranscriptHelpers.MIN_TEXT_SIZE_SP) {
+                                    onChangeTextSizeSp(clampedSize - 1)
+                                }
+                            },
+                            enabled = clampedSize > TranscriptHelpers.MIN_TEXT_SIZE_SP,
+                            shape = RoundedCornerShape(8.dp),
+                            color = SubcolabColors.SurfaceElevated,
+                            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                        ) {
+                            Text(
+                                text = "A\u2212",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (clampedSize > TranscriptHelpers.MIN_TEXT_SIZE_SP) {
+                                    SubcolabColors.TextPrimary
+                                } else {
+                                    SubcolabColors.TextSecondary.copy(alpha = 0.4f)
+                                },
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            )
+                        }
+                        Text(
+                            text = "${clampedSize}sp",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SubcolabColors.TextPrimary,
+                        )
+                        Surface(
+                            onClick = {
+                                if (clampedSize < TranscriptHelpers.MAX_TEXT_SIZE_SP) {
+                                    onChangeTextSizeSp(clampedSize + 1)
+                                }
+                            },
+                            enabled = clampedSize < TranscriptHelpers.MAX_TEXT_SIZE_SP,
+                            shape = RoundedCornerShape(8.dp),
+                            color = SubcolabColors.SurfaceElevated,
+                            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                        ) {
+                            Text(
+                                text = "A+",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (clampedSize < TranscriptHelpers.MAX_TEXT_SIZE_SP) {
+                                    SubcolabColors.TextPrimary
+                                } else {
+                                    SubcolabColors.TextSecondary.copy(alpha = 0.4f)
+                                },
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TranscriptPlaybackDock(
+    trackId: String,
+    durationMs: Long,
+    fallbackPositionMs: Long,
+    livePositionMsFlow: StateFlow<Long>?,
+    isPlaying: Boolean,
+    playbackSpeed: Float,
+    onSeekTo: (Long) -> Unit,
+    onSeekBy: (Long) -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onSetSpeed: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var isScrubbing by remember(trackId) { mutableStateOf(false) }
+    var scrubMs by remember(trackId) { mutableFloatStateOf(0f) }
+    var speedMenuExpanded by remember { mutableStateOf(false) }
+
+    val livePosMs = livePositionMsFlow?.collectAsState()?.value ?: fallbackPositionMs
+    val durMs = durationMs.coerceAtLeast(1L)
+    val displayPos = if (isScrubbing) scrubMs else livePosMs.coerceIn(0L, durMs).toFloat()
+    val accent = SubcolabColors.AccentPodcasts
+
+    Surface(
+        color = SubcolabColors.SurfaceDark,
+        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+        border = BorderStroke(1.dp, SubcolabColors.BorderSubtle.copy(alpha = 0.7f)),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Slider(
+                value = displayPos.coerceIn(0f, durMs.toFloat()),
+                onValueChange = {
+                    isScrubbing = true
+                    scrubMs = it
+                },
+                onValueChangeFinished = {
+                    isScrubbing = false
+                    onSeekTo(scrubMs.toLong())
+                },
+                valueRange = 0f..durMs.toFloat(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(22.dp),
+                colors = SliderDefaults.colors(
+                    thumbColor = accent,
+                    activeTrackColor = accent,
+                    inactiveTrackColor = SubcolabColors.SurfaceElevated,
+                ),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = formatDurationMs(displayPos.toLong()),
+                    fontSize = 10.5.sp,
+                    color = SubcolabColors.TextSecondary,
+                )
+                Text(
+                    text = formatDurationMs(durMs),
+                    fontSize = 10.5.sp,
+                    color = SubcolabColors.TextSecondary,
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp, bottom = 2.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = { onSeekBy(-MusicPlaybackController.SKIP_STEP_MS) },
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Replay10,
+                        contentDescription = "Skip back 10 seconds",
+                        tint = SubcolabColors.TextPrimary,
+                        modifier = Modifier.size(26.dp),
+                    )
+                }
+
+                Surface(
+                    onClick = onTogglePlayPause,
+                    shape = CircleShape,
+                    color = accent,
+                    modifier = Modifier.size(46.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = "Play or Pause",
+                            tint = Color.White,
+                            modifier = Modifier.size(26.dp),
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = { onSeekBy(MusicPlaybackController.SKIP_STEP_MS) },
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Forward10,
+                        contentDescription = "Skip forward 10 seconds",
+                        tint = SubcolabColors.TextPrimary,
+                        modifier = Modifier.size(26.dp),
+                    )
+                }
+
+                Box {
+                    val speedActive = kotlin.math.abs(playbackSpeed - 1.0f) > 0.01f
+                    Surface(
+                        onClick = { speedMenuExpanded = true },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (speedActive) accent.copy(alpha = 0.18f) else SubcolabColors.SurfaceElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (speedActive) accent.copy(alpha = 0.65f) else SubcolabColors.BorderSubtle,
+                        ),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = PlaybackSpeedOptions.format(playbackSpeed),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (speedActive) accent else SubcolabColors.TextPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                    DropdownMenu(
+                        expanded = speedMenuExpanded,
+                        onDismissRequest = { speedMenuExpanded = false },
+                        containerColor = SubcolabColors.SurfaceDark,
+                    ) {
+                        PlaybackSpeedOptions.ALL.forEach { spd ->
+                            val isSelected = kotlin.math.abs(spd - playbackSpeed) < 0.01f
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = PlaybackSpeedOptions.format(spd),
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) accent else SubcolabColors.TextPrimary,
+                                        fontSize = 13.sp,
+                                    )
+                                },
+                                onClick = {
+                                    speedMenuExpanded = false
+                                    onSetSpeed(spd)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun LyricsPanelContent(
     track: AudioTrackItem,
     fallbackLines: List<LyricsLine>,
     lyricsState: TrackLyricsState,
     currentPositionMs: Long,
+    durationMs: Long = track.durationMs,
+    isPlaying: Boolean = false,
+    playbackSpeed: Float = 1.0f,
     livePositionMsFlow: StateFlow<Long>? = null,
     isCurrentPlayingTrack: Boolean,
+    transcriptFontFamily: TranscriptFontFamily = TranscriptFontFamily.SANS,
+    transcriptTextSizeSp: Int = TranscriptHelpers.DEFAULT_TEXT_SIZE_SP,
+    onSetTranscriptFontFamily: (TranscriptFontFamily) -> Unit = {},
+    onSetTranscriptTextSizeSp: (Int) -> Unit = {},
+    onExportTranscriptTxt: (fileName: String, content: String) -> Unit = { _, _ -> },
     onResolveLyricsQuery: suspend (AudioTrackItem) -> ExtractedTrackQuery,
     onLoadTrackLyricsState: (AudioTrackItem, Boolean) -> Unit,
     onSearchLyricsOnline: (AudioTrackItem, String?, String?) -> Unit,
@@ -3085,10 +3472,15 @@ private fun LyricsPanelContent(
     onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
     onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
     onSeekTo: ((Long) -> Unit)?,
+    onSeekBy: ((Long) -> Unit)? = null,
+    onTogglePlayPause: (() -> Unit)? = null,
+    onSetSpeed: ((Float) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val coroutineScope = rememberCoroutineScope()
+    val isPodcast = track.isPodcast
 
     var titleQuery by remember(track.id) { mutableStateOf(LyricsResolver.cleanQueryTitle(track.title)) }
     var artistQuery by remember(track.id) { mutableStateOf(track.artist?.trim().orEmpty()) }
@@ -3124,66 +3516,167 @@ private fun LyricsPanelContent(
         } else emptyList()
     }
 
+    val readerParagraphs: List<TranscriptParagraph> = remember(effectiveLines, isPodcast) {
+        if (isPodcast) TranscriptHelpers.buildReaderParagraphs(effectiveLines) else emptyList()
+    }
+    val readerFontFamily = resolveComposeFontFamily(transcriptFontFamily)
+    val readerFontSizeSp = TranscriptHelpers.clampTextSizeSp(transcriptTextSizeSp)
+    val readerLineHeightSp = (readerFontSizeSp * 1.48f).toInt().coerceAtLeast(readerFontSizeSp + 6)
+    val podcastAccent = SubcolabColors.AccentPodcasts
+    val displaySourceLabel = remember(lyricsState.sourceLabel, isPodcast) {
+        TranscriptHelpers.formatSourceLabel(lyricsState.sourceLabel, isPodcast)
+    }
+
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
+        if (isPodcast) {
+            // Podcast Header: Full-width title (up to 2 lines) + slim metadata row below
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
                     text = track.title,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                     color = SubcolabColors.TextPrimary,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
+                    lineHeight = 20.sp,
+                    fontFamily = readerFontFamily,
+                    fontStyle = FontStyle.Normal,
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                lyricsState.sourceLabel?.let { src ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        text = src,
-                        fontSize = 11.sp,
-                        color = SubcolabColors.GpuCyan,
+                        text = displaySourceLabel ?: "Transcript",
+                        fontSize = 11.5.sp,
+                        color = SubcolabColors.TextSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                    if (effectiveLines.isNotEmpty() || interleavedGroups.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            TranscriptDisplayOptionsButton(
+                                fontFamily = transcriptFontFamily,
+                                textSizeSp = readerFontSizeSp,
+                                onSelectFontFamily = onSetTranscriptFontFamily,
+                                onChangeTextSizeSp = onSetTranscriptTextSizeSp,
+                            )
+                            TextButton(
+                                onClick = { showSearchEditor = !showSearchEditor },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.height(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(13.dp),
+                                    tint = SubcolabColors.TextSecondary,
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = if (showSearchEditor) "Hide" else "Edit",
+                                    fontSize = 11.5.sp,
+                                    color = SubcolabColors.TextSecondary,
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    val txt = TranscriptHelpers.buildPlainTextExport(
+                                        lines = effectiveLines,
+                                        interleavedGroups = interleavedGroups,
+                                        isPodcast = true,
+                                    )
+                                    if (txt.isBlank()) {
+                                        Toast.makeText(context, "Transcript is empty", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        val fileName = TranscriptHelpers.sanitizeTranscriptFileName(track.title)
+                                        onExportTranscriptTxt(fileName, txt)
+                                    }
+                                },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = "Save transcript as .txt",
+                                    tint = SubcolabColors.TextPrimary,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
-            if (effectiveLines.isNotEmpty() || interleavedGroups.isNotEmpty()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(
-                        onClick = { showSearchEditor = !showSearchEditor },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                    ) {
-                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp), tint = SubcolabColors.GpuCyan)
-                        Spacer(modifier = Modifier.width(3.dp))
+        } else {
+            // Music Header (unchanged)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = track.title,
+                        fontWeight = FontWeight.Bold,
+                        color = SubcolabColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontSize = 14.sp,
+                    )
+                    displaySourceLabel?.let { src ->
                         Text(
-                            text = if (showSearchEditor) "Hide" else "Edit Lyrics",
+                            text = src,
                             fontSize = 11.sp,
                             color = SubcolabColors.GpuCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    TextButton(
-                        onClick = {
-                            val fullText = if (interleavedGroups.isNotEmpty()) {
-                                interleavedGroups.joinToString("\n\n") { grp ->
-                                    listOfNotNull(grp.originalText, grp.englishText, grp.translitText)
-                                        .joinToString("\n")
+                }
+                if (effectiveLines.isNotEmpty() || interleavedGroups.isNotEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = { showSearchEditor = !showSearchEditor },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp), tint = SubcolabColors.GpuCyan)
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = if (showSearchEditor) "Hide" else "Edit Lyrics",
+                                fontSize = 11.sp,
+                                color = SubcolabColors.GpuCyan,
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                val fullText = if (interleavedGroups.isNotEmpty()) {
+                                    interleavedGroups.joinToString("\n\n") { grp ->
+                                        listOfNotNull(grp.originalText, grp.englishText, grp.translitText)
+                                            .joinToString("\n")
+                                    }
+                                } else {
+                                    effectiveLines.joinToString("\n") { it.text }
                                 }
-                            } else {
-                                effectiveLines.joinToString("\n") { it.text }
-                            }
-                            clipboard.setText(AnnotatedString(fullText))
-                            Toast.makeText(context, "Lyrics copied", Toast.LENGTH_SHORT).show()
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                    ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text("Copy", fontSize = 11.sp)
+                                clipboard.setText(AnnotatedString(fullText))
+                                Toast.makeText(context, "Lyrics copied", Toast.LENGTH_SHORT).show()
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text("Copy", fontSize = 11.sp)
+                        }
                     }
                 }
             }
@@ -3207,7 +3700,7 @@ private fun LyricsPanelContent(
                             )
                         },
                         colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = SubcolabColors.SagePrimary,
+                            selectedContainerColor = if (isPodcast) podcastAccent else SubcolabColors.SagePrimary,
                             selectedLabelColor = Color.White,
                             containerColor = SubcolabColors.SurfaceElevated,
                             labelColor = SubcolabColors.TextPrimary,
@@ -3263,7 +3756,7 @@ private fun LyricsPanelContent(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = SubcolabColors.SagePrimary,
+                                containerColor = if (isPodcast) podcastAccent else SubcolabColors.SagePrimary,
                                 contentColor = Color.White,
                             ),
                         ) {
@@ -3305,7 +3798,7 @@ private fun LyricsPanelContent(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "Delete Lyrics",
+                                    text = if (isPodcast) "Delete" else "Delete Lyrics",
                                     color = SubcolabColors.DangerRed,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 11.sp,
@@ -3330,269 +3823,539 @@ private fun LyricsPanelContent(
             }
         }
 
-        when {
-            lyricsState.isLoading && effectiveLines.isEmpty() && interleavedGroups.isEmpty() -> {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            when {
+                lyricsState.isLoading && effectiveLines.isEmpty() && interleavedGroups.isEmpty() -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        CircularProgressIndicator(color = SubcolabColors.SagePrimary, modifier = Modifier.size(28.dp))
-                        Text(
-                            text = "Checking embedded audio tags & local .lrc / .txt cache...",
-                            fontSize = 12.sp,
-                            color = SubcolabColors.TextSecondary,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                }
-            }
-
-            lyricsState.isGeneratingWhisper -> {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.padding(16.dp),
-                    ) {
-                        CircularProgressIndicator(color = SubcolabColors.SubtitleYellow, modifier = Modifier.size(34.dp))
-                        Text(
-                            text = "Generating AI Lyrics",
-                            color = SubcolabColors.SubtitleYellow,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
-                            textAlign = TextAlign.Center,
-                        )
-                        Text(
-                            text = lyricsState.whisperStatusText ?: "Transcribing Original, English & Transliteration...",
-                            color = SubcolabColors.TextSecondary,
-                            fontSize = 12.sp,
-                            textAlign = TextAlign.Center,
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        OutlinedButton(
-                            onClick = { onStopWhisperLyrics(track.id) },
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.85f)),
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Stop,
-                                contentDescription = "Stop AI Lyrics",
-                                tint = SubcolabColors.DangerRed,
-                                modifier = Modifier.size(17.dp),
+                            CircularProgressIndicator(
+                                color = if (isPodcast) podcastAccent else SubcolabColors.SagePrimary,
+                                modifier = Modifier.size(28.dp),
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Stop",
-                                color = SubcolabColors.DangerRed,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
+                                text = if (isPodcast) {
+                                    "Checking embedded transcript & local cache..."
+                                } else {
+                                    "Checking embedded audio tags & local .lrc / .txt cache..."
+                                },
+                                fontSize = 12.sp,
+                                color = SubcolabColors.TextSecondary,
+                                textAlign = TextAlign.Center,
                             )
                         }
                     }
                 }
-            }
 
-            interleavedGroups.isNotEmpty() -> {
-                val lyricsListState = rememberLazyListState()
-                val liveLyricsPosMs = if (isCurrentPlayingTrack && livePositionMsFlow != null) {
-                    livePositionMsFlow.collectAsState().value
-                } else {
-                    currentPositionMs
-                }
-                val activeIdx = remember(interleavedGroups, liveLyricsPosMs, isCurrentPlayingTrack) {
-                    if (!isCurrentPlayingTrack || liveLyricsPosMs < 0L) -1
-                    else interleavedGroups.indexOfLast {
-                        it.startMs >= 0L && liveLyricsPosMs in it.startMs..it.endMs
-                    }
-                }
-                LaunchedEffect(activeIdx, track.id, lyricsState.activeVariant) {
-                    if (isCurrentPlayingTrack && activeIdx >= 0) {
-                        runCatching {
-                            lyricsListState.animateScrollToItem((activeIdx - 1).coerceAtLeast(0))
+                lyricsState.isGeneratingWhisper -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(16.dp),
+                        ) {
+                            CircularProgressIndicator(color = SubcolabColors.SubtitleYellow, modifier = Modifier.size(34.dp))
+                            Text(
+                                text = if (isPodcast) "Generating AI Transcript" else "Generating AI Lyrics",
+                                color = SubcolabColors.SubtitleYellow,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                            Text(
+                                text = lyricsState.whisperStatusText ?: "Transcribing Original, English & Transliteration...",
+                                color = SubcolabColors.TextSecondary,
+                                fontSize = 12.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            OutlinedButton(
+                                onClick = { onStopWhisperLyrics(track.id) },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, SubcolabColors.DangerRed.copy(alpha = 0.85f)),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Stop,
+                                    contentDescription = if (isPodcast) "Stop AI Transcript" else "Stop AI Lyrics",
+                                    tint = SubcolabColors.DangerRed,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Stop",
+                                    color = SubcolabColors.DangerRed,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                )
+                            }
                         }
                     }
                 }
-                LazyColumn(
-                    state = lyricsListState,
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    itemsIndexed(interleavedGroups) { idx, group ->
-                        val canSeek = isCurrentPlayingTrack && onSeekTo != null && group.startMs >= 0L
-                        val isActive = idx == activeIdx
+
+                interleavedGroups.isNotEmpty() -> {
+                    val lyricsListState = rememberLazyListState()
+                    val liveLyricsPosMs = if (isCurrentPlayingTrack && livePositionMsFlow != null) {
+                        livePositionMsFlow.collectAsState().value
+                    } else {
+                        currentPositionMs
+                    }
+                    val activeIdx = remember(interleavedGroups, liveLyricsPosMs, isCurrentPlayingTrack) {
+                        if (!isCurrentPlayingTrack || liveLyricsPosMs < 0L) -1
+                        else interleavedGroups.indexOfLast {
+                            it.startMs >= 0L && liveLyricsPosMs in it.startMs..it.endMs
+                        }
+                    }
+                    var userScrolledAway by remember(track.id, lyricsState.activeVariant) { mutableStateOf(false) }
+
+                    if (isPodcast) {
+                        LaunchedEffect(lyricsListState) {
+                            snapshotFlow { lyricsListState.isScrollInProgress }.collect { scrolling ->
+                                if (scrolling) {
+                                    userScrolledAway = true
+                                }
+                            }
+                        }
+                    }
+                    LaunchedEffect(activeIdx, track.id, lyricsState.activeVariant, userScrolledAway) {
+                        if (isCurrentPlayingTrack && activeIdx >= 0 && (!isPodcast || !userScrolledAway)) {
+                            runCatching {
+                                lyricsListState.animateScrollToItem((activeIdx - 1).coerceAtLeast(0))
+                            }
+                        }
+                    }
+
+                    LazyColumn(
+                        state = lyricsListState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(top = 4.dp, bottom = if (isPodcast) 56.dp else 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (isPodcast) 12.dp else 10.dp),
+                    ) {
+                        itemsIndexed(interleavedGroups) { idx, group ->
+                            val canSeek = isCurrentPlayingTrack && onSeekTo != null && group.startMs >= 0L
+                            val isActive = idx == activeIdx
+                            if (isPodcast) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isActive) podcastAccent.copy(alpha = 0.12f) else Color.Transparent)
+                                        .clickable(enabled = canSeek) { onSeekTo?.invoke(group.startMs) },
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(IntrinsicSize.Min),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(3.dp)
+                                                .fillMaxHeight()
+                                                .background(if (isActive) podcastAccent else Color.Transparent),
+                                        )
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                                        ) {
+                                            group.originalText?.let { txt ->
+                                                Text(
+                                                    text = TranscriptHelpers.stripCueMetadata(txt),
+                                                    color = if (isActive) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.68f),
+                                                    fontWeight = if (isActive) FontWeight.Medium else FontWeight.Normal,
+                                                    fontSize = readerFontSizeSp.sp,
+                                                    lineHeight = readerLineHeightSp.sp,
+                                                    fontFamily = readerFontFamily,
+                                                    fontStyle = FontStyle.Normal,
+                                                )
+                                            }
+                                            group.englishText?.let { txt ->
+                                                Text(
+                                                    text = TranscriptHelpers.stripCueMetadata(txt),
+                                                    color = if (isActive) SubcolabColors.TextPrimary.copy(alpha = 0.9f) else SubcolabColors.TextSecondary.copy(alpha = 0.6f),
+                                                    fontWeight = FontWeight.Normal,
+                                                    fontSize = (readerFontSizeSp - 1).coerceAtLeast(13).sp,
+                                                    lineHeight = (readerLineHeightSp - 2).coerceAtLeast(18).sp,
+                                                    fontFamily = readerFontFamily,
+                                                    fontStyle = FontStyle.Normal,
+                                                )
+                                            }
+                                            group.translitText?.let { txt ->
+                                                Text(
+                                                    text = TranscriptHelpers.stripCueMetadata(txt),
+                                                    color = if (isActive) SubcolabColors.TextSecondary else SubcolabColors.TextSecondary.copy(alpha = 0.5f),
+                                                    fontWeight = FontWeight.Normal,
+                                                    fontSize = (readerFontSizeSp - 2).coerceAtLeast(12).sp,
+                                                    lineHeight = (readerLineHeightSp - 4).coerceAtLeast(16).sp,
+                                                    fontFamily = readerFontFamily,
+                                                    fontStyle = FontStyle.Normal,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Surface(
+                                    onClick = { if (canSeek) onSeekTo?.invoke(group.startMs) },
+                                    enabled = canSeek,
+                                    color = if (isActive) SubcolabColors.SagePrimary.copy(alpha = 0.16f) else Color.Transparent,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        group.originalText?.let { txt ->
+                                            Text(
+                                                text = txt,
+                                                color = if (isActive) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary.copy(alpha = 0.68f),
+                                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.SemiBold,
+                                                fontSize = if (isActive) 16.sp else 13.sp,
+                                                lineHeight = if (isActive) 22.sp else 18.sp,
+                                            )
+                                        }
+                                        group.englishText?.let { txt ->
+                                            Text(
+                                                text = txt,
+                                                color = if (isActive) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.72f),
+                                                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                                fontSize = if (isActive) 15.sp else 12.sp,
+                                                lineHeight = if (isActive) 20.sp else 17.sp,
+                                            )
+                                        }
+                                        group.translitText?.let { txt ->
+                                            Text(
+                                                text = txt,
+                                                color = if (isActive) SubcolabColors.GpuCyan else SubcolabColors.TextSecondary.copy(alpha = 0.55f),
+                                                fontWeight = FontWeight.Normal,
+                                                fontSize = if (isActive) 13.sp else 11.sp,
+                                                lineHeight = if (isActive) 18.sp else 15.sp,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (isPodcast && userScrolledAway && isCurrentPlayingTrack && activeIdx >= 0) {
                         Surface(
-                            onClick = { if (canSeek) onSeekTo?.invoke(group.startMs) },
-                            enabled = canSeek,
-                            color = if (isActive) SubcolabColors.SagePrimary.copy(alpha = 0.16f) else Color.Transparent,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                userScrolledAway = false
+                                coroutineScope.launch {
+                                    runCatching {
+                                        lyricsListState.animateScrollToItem((activeIdx - 1).coerceAtLeast(0))
+                                    }
+                                }
+                            },
+                            color = SubcolabColors.SurfaceDark,
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(1.dp, podcastAccent.copy(alpha = 0.65f)),
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 6.dp, bottom = 10.dp),
                         ) {
-                            Column(
+                            Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                group.originalText?.let { txt ->
-                                    Text(
-                                        text = txt,
-                                        color = if (isActive) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary.copy(alpha = 0.68f),
-                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.SemiBold,
-                                        fontSize = if (isActive) 16.sp else 13.sp,
-                                        lineHeight = if (isActive) 22.sp else 18.sp,
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowDownward,
+                                    contentDescription = "Jump to Live",
+                                    tint = podcastAccent,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "Live",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = SubcolabColors.TextPrimary,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                isPodcast && readerParagraphs.isNotEmpty() -> {
+                    // Option A: Calm Reader-Flow Podcast Transcript (zero timestamps, 3dp left accent bar)
+                    val transcriptListState = rememberLazyListState()
+                    val livePosMs = if (isCurrentPlayingTrack && livePositionMsFlow != null) {
+                        livePositionMsFlow.collectAsState().value
+                    } else {
+                        currentPositionMs
+                    }
+                    val activeIdx = remember(readerParagraphs, livePosMs, isCurrentPlayingTrack) {
+                        if (!isCurrentPlayingTrack) -1
+                        else TranscriptHelpers.findActiveParagraphIndex(readerParagraphs, livePosMs)
+                    }
+                    var userScrolledAway by remember(track.id, lyricsState.activeVariant) { mutableStateOf(false) }
+
+                    LaunchedEffect(transcriptListState) {
+                        snapshotFlow { transcriptListState.isScrollInProgress }.collect { scrolling ->
+                            if (scrolling) {
+                                userScrolledAway = true
+                            }
+                        }
+                    }
+                    LaunchedEffect(activeIdx, track.id, lyricsState.activeVariant, userScrolledAway) {
+                        if (isCurrentPlayingTrack && activeIdx >= 0 && !userScrolledAway) {
+                            runCatching {
+                                transcriptListState.animateScrollToItem((activeIdx - 1).coerceAtLeast(0))
+                            }
+                        }
+                    }
+
+                    LazyColumn(
+                        state = transcriptListState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(top = 6.dp, bottom = 56.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        itemsIndexed(readerParagraphs) { idx, para ->
+                            val canSeek = isCurrentPlayingTrack && onSeekTo != null && para.startMs >= 0L
+                            val isActive = idx == activeIdx
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isActive) podcastAccent.copy(alpha = 0.12f) else Color.Transparent)
+                                    .clickable(enabled = canSeek) { onSeekTo?.invoke(para.startMs) },
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(IntrinsicSize.Min),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(3.dp)
+                                            .fillMaxHeight()
+                                            .background(if (isActive) podcastAccent else Color.Transparent),
                                     )
-                                }
-                                group.englishText?.let { txt ->
                                     Text(
-                                        text = txt,
-                                        color = if (isActive) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.72f),
-                                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                                        fontSize = if (isActive) 15.sp else 12.sp,
-                                        lineHeight = if (isActive) 20.sp else 17.sp,
-                                    )
-                                }
-                                group.translitText?.let { txt ->
-                                    Text(
-                                        text = txt,
-                                        color = if (isActive) SubcolabColors.GpuCyan else SubcolabColors.TextSecondary.copy(alpha = 0.55f),
-                                        fontWeight = FontWeight.Normal,
-                                        fontSize = if (isActive) 13.sp else 11.sp,
-                                        lineHeight = if (isActive) 18.sp else 15.sp,
+                                        text = para.text,
+                                        color = if (isActive) {
+                                            SubcolabColors.TextPrimary
+                                        } else {
+                                            SubcolabColors.TextSecondary.copy(alpha = 0.68f)
+                                        },
+                                        fontWeight = if (isActive) FontWeight.Medium else FontWeight.Normal,
+                                        fontSize = readerFontSizeSp.sp,
+                                        lineHeight = readerLineHeightSp.sp,
+                                        fontFamily = readerFontFamily,
+                                        fontStyle = FontStyle.Normal,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(horizontal = 12.dp, vertical = 9.dp),
                                     )
                                 }
                             }
                         }
                     }
-                }
-            }
 
-            effectiveLines.isNotEmpty() -> {
-                val lyricsListState = rememberLazyListState()
-                val liveLyricsPosMs = if (isCurrentPlayingTrack && livePositionMsFlow != null) {
-                    livePositionMsFlow.collectAsState().value
-                } else {
-                    currentPositionMs
-                }
-                val activeIdx = remember(effectiveLines, liveLyricsPosMs, isCurrentPlayingTrack) {
-                    if (!isCurrentPlayingTrack || liveLyricsPosMs < 0L) -1
-                    else effectiveLines.indexOfLast {
-                        it.startMs >= 0L && liveLyricsPosMs in it.startMs..it.endMs
-                    }
-                }
-                LaunchedEffect(activeIdx, track.id, lyricsState.activeVariant) {
-                    if (isCurrentPlayingTrack && activeIdx >= 0) {
-                        runCatching {
-                            lyricsListState.animateScrollToItem((activeIdx - 1).coerceAtLeast(0))
+                    if (userScrolledAway && isCurrentPlayingTrack && activeIdx >= 0) {
+                        Surface(
+                            onClick = {
+                                userScrolledAway = false
+                                coroutineScope.launch {
+                                    runCatching {
+                                        transcriptListState.animateScrollToItem((activeIdx - 1).coerceAtLeast(0))
+                                    }
+                                }
+                            },
+                            color = SubcolabColors.SurfaceDark,
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(1.dp, podcastAccent.copy(alpha = 0.65f)),
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 6.dp, bottom = 10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowDownward,
+                                    contentDescription = "Jump to Live",
+                                    tint = podcastAccent,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "Live",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = SubcolabColors.TextPrimary,
+                                )
+                            }
                         }
                     }
                 }
-                LazyColumn(
-                    state = lyricsListState,
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    itemsIndexed(effectiveLines) { idx, line ->
-                        val canSeek = isCurrentPlayingTrack && onSeekTo != null && line.startMs >= 0L
-                        val isActive = idx == activeIdx
+
+                effectiveLines.isNotEmpty() -> {
+                    // Music Lyrics view (unchanged)
+                    val lyricsListState = rememberLazyListState()
+                    val liveLyricsPosMs = if (isCurrentPlayingTrack && livePositionMsFlow != null) {
+                        livePositionMsFlow.collectAsState().value
+                    } else {
+                        currentPositionMs
+                    }
+                    val activeIdx = remember(effectiveLines, liveLyricsPosMs, isCurrentPlayingTrack) {
+                        if (!isCurrentPlayingTrack || liveLyricsPosMs < 0L) -1
+                        else effectiveLines.indexOfLast {
+                            it.startMs >= 0L && liveLyricsPosMs in it.startMs..it.endMs
+                        }
+                    }
+                    LaunchedEffect(activeIdx, track.id, lyricsState.activeVariant) {
+                        if (isCurrentPlayingTrack && activeIdx >= 0) {
+                            runCatching {
+                                lyricsListState.animateScrollToItem((activeIdx - 1).coerceAtLeast(0))
+                            }
+                        }
+                    }
+                    LazyColumn(
+                        state = lyricsListState,
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        itemsIndexed(effectiveLines) { idx, line ->
+                            val canSeek = isCurrentPlayingTrack && onSeekTo != null && line.startMs >= 0L
+                            val isActive = idx == activeIdx
+                            Surface(
+                                onClick = { if (canSeek) onSeekTo?.invoke(line.startMs) },
+                                enabled = canSeek,
+                                color = if (isActive) SubcolabColors.SagePrimary.copy(alpha = 0.18f) else Color.Transparent,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = line.text,
+                                    color = if (isActive) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary.copy(alpha = 0.65f),
+                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                                    fontSize = if (isActive) 17.sp else 14.sp,
+                                    lineHeight = if (isActive) 24.sp else 20.sp,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                         Surface(
-                            onClick = { if (canSeek) onSeekTo?.invoke(line.startMs) },
-                            enabled = canSeek,
-                            color = if (isActive) SubcolabColors.SagePrimary.copy(alpha = 0.18f) else Color.Transparent,
-                            shape = RoundedCornerShape(10.dp),
+                            color = if (lyricsState.notFoundOnline) {
+                                SubcolabColors.SubtitleYellowDark
+                            } else {
+                                SubcolabColors.SurfaceElevated
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (lyricsState.notFoundOnline) {
+                                    SubcolabColors.SubtitleYellow.copy(alpha = 0.65f)
+                                } else {
+                                    SubcolabColors.BorderSubtle.copy(alpha = 0.6f)
+                                },
+                            ),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(
-                                text = line.text,
-                                color = if (isActive) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary.copy(alpha = 0.65f),
-                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
-                                fontSize = if (isActive) 17.sp else 14.sp,
-                                lineHeight = if (isActive) 24.sp else 20.sp,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                            )
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = when {
+                                        lyricsState.notFoundOnline -> "Not found online"
+                                        isPodcast -> "No local or embedded transcript found"
+                                        else -> "No local or embedded lyrics found"
+                                    },
+                                    color = if (lyricsState.notFoundOnline) {
+                                        SubcolabColors.SubtitleYellow
+                                    } else {
+                                        SubcolabColors.TextPrimary
+                                    },
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                )
+                                Text(
+                                    text = when {
+                                        lyricsState.notFoundOnline ->
+                                            "Edit the title / artist below to retry online search, or generate a transcript via Gemini API / Whisper AI."
+                                        isPodcast ->
+                                            "Generate a synced transcript via Gemini API / Whisper AI, or search online sources below."
+                                        else ->
+                                            "Search online lyrics sources (LRCLIB, Lyrics.ovh, ChartLyrics) or generate synced Original + English + Transliteration via Gemini API / Whisper AI."
+                                    },
+                                    color = SubcolabColors.TextSecondary,
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp,
+                                )
+                            }
                         }
+
+                        LyricsSearchAndWhisperCard(
+                            titleQuery = titleQuery,
+                            artistQuery = artistQuery,
+                            onTitleChange = { titleQuery = it },
+                            onArtistChange = { artistQuery = it },
+                            isSearchingOnline = lyricsState.isSearchingOnline,
+                            notFoundOnline = lyricsState.notFoundOnline,
+                            showWhisperOption = true,
+                            errorMessage = lyricsState.errorMessage,
+                            onSearchOnline = { onSearchLyricsOnline(track, titleQuery, artistQuery) },
+                            onGenerateWhisper = { onGenerateWhisperLyrics(track) },
+                        )
                     }
                 }
             }
+        }
 
-            else -> {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Surface(
-                        color = if (lyricsState.notFoundOnline) {
-                            SubcolabColors.SubtitleYellowDark
-                        } else {
-                            SubcolabColors.SurfaceElevated
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(
-                            1.dp,
-                            if (lyricsState.notFoundOnline) {
-                                SubcolabColors.SubtitleYellow.copy(alpha = 0.65f)
-                            } else {
-                                SubcolabColors.BorderSubtle.copy(alpha = 0.6f)
-                            },
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                text = if (lyricsState.notFoundOnline) {
-                                    "Not found online"
-                                } else {
-                                    "No local or embedded lyrics found"
-                                },
-                                color = if (lyricsState.notFoundOnline) {
-                                    SubcolabColors.SubtitleYellow
-                                } else {
-                                    SubcolabColors.TextPrimary
-                                },
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                            )
-                            Text(
-                                text = if (lyricsState.notFoundOnline) {
-                                    "Edit the song title / artist below to retry online search, or generate Original + English + Transliteration lyrics via Gemini API / Whisper AI."
-                                } else {
-                                    "Search online lyrics sources (LRCLIB, Lyrics.ovh, ChartLyrics) or generate synced Original + English + Transliteration via Gemini API / Whisper AI."
-                                },
-                                color = SubcolabColors.TextSecondary,
-                                fontSize = 11.sp,
-                                lineHeight = 16.sp,
-                            )
-                        }
-                    }
-
-                    LyricsSearchAndWhisperCard(
-                        titleQuery = titleQuery,
-                        artistQuery = artistQuery,
-                        onTitleChange = { titleQuery = it },
-                        onArtistChange = { artistQuery = it },
-                        isSearchingOnline = lyricsState.isSearchingOnline,
-                        notFoundOnline = lyricsState.notFoundOnline,
-                        showWhisperOption = true,
-                        errorMessage = lyricsState.errorMessage,
-                        onSearchOnline = { onSearchLyricsOnline(track, titleQuery, artistQuery) },
-                        onGenerateWhisper = { onGenerateWhisperLyrics(track) },
-                    )
-                }
+        // Pinned compact bottom playback dock on Podcast Transcript screen
+        if (isPodcast && isCurrentPlayingTrack && onSeekTo != null && onTogglePlayPause != null && onSetSpeed != null) {
+            val resolvedSeekBy = onSeekBy ?: { delta ->
+                onSeekTo(
+                    MusicPlaybackController.computeSeekTargetMs(
+                        currentPositionMs,
+                        durationMs,
+                        delta,
+                    ),
+                )
             }
+            TranscriptPlaybackDock(
+                trackId = track.id,
+                durationMs = durationMs.coerceAtLeast(track.durationMs).coerceAtLeast(1L),
+                fallbackPositionMs = currentPositionMs,
+                livePositionMsFlow = livePositionMsFlow,
+                isPlaying = isPlaying,
+                playbackSpeed = playbackSpeed,
+                onSeekTo = onSeekTo,
+                onSeekBy = resolvedSeekBy,
+                onTogglePlayPause = onTogglePlayPause,
+                onSetSpeed = onSetSpeed,
+            )
         }
     }
 
@@ -3600,10 +4363,14 @@ private fun LyricsPanelContent(
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             containerColor = SubcolabColors.SurfaceDark,
-            title = { Text("Delete Lyrics?") },
+            title = { Text(if (isPodcast) "Delete Transcript?" else "Delete Lyrics?") },
             text = {
                 Text(
-                    text = "Remove saved lyrics for \"${track.title}\"? You can search online or regenerate with AI anytime.",
+                    text = if (isPodcast) {
+                        "Remove saved transcript for \"${track.title}\"? You can regenerate it with AI anytime."
+                    } else {
+                        "Remove saved lyrics for \"${track.title}\"? You can search online or regenerate with AI anytime."
+                    },
                     color = SubcolabColors.TextSecondary,
                     fontSize = 13.sp,
                 )
@@ -3614,7 +4381,11 @@ private fun LyricsPanelContent(
                         showDeleteConfirm = false
                         showSearchEditor = false
                         onDeleteTrackLyrics(track)
-                        Toast.makeText(context, "Lyrics deleted", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            if (isPodcast) "Transcript deleted" else "Lyrics deleted",
+                            Toast.LENGTH_SHORT,
+                        ).show()
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SubcolabColors.DangerRed,
@@ -4059,6 +4830,11 @@ internal fun TrackLyricsDialog(
     onStopWhisperLyrics: (String) -> Unit = {},
     onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
     onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
+    transcriptFontFamily: TranscriptFontFamily = TranscriptFontFamily.SANS,
+    transcriptTextSizeSp: Int = TranscriptHelpers.DEFAULT_TEXT_SIZE_SP,
+    onSetTranscriptFontFamily: (TranscriptFontFamily) -> Unit = {},
+    onSetTranscriptTextSizeSp: (Int) -> Unit = {},
+    onExportTranscriptTxt: (fileName: String, content: String) -> Unit = { _, _ -> },
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -4079,14 +4855,19 @@ internal fun TrackLyricsDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Lyrics", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = track.title,
-                            fontSize = 12.sp,
-                            color = SubcolabColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            text = if (track.isPodcast) "Transcript" else "Lyrics",
+                            style = MaterialTheme.typography.titleMedium,
                         )
+                        if (!track.isPodcast) {
+                            Text(
+                                text = track.title,
+                                fontSize = 12.sp,
+                                color = SubcolabColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Default.Close, contentDescription = "Close")
@@ -4102,6 +4883,11 @@ internal fun TrackLyricsDialog(
                     lyricsState = lyricsState,
                     currentPositionMs = -1L,
                     isCurrentPlayingTrack = false,
+                    transcriptFontFamily = transcriptFontFamily,
+                    transcriptTextSizeSp = transcriptTextSizeSp,
+                    onSetTranscriptFontFamily = onSetTranscriptFontFamily,
+                    onSetTranscriptTextSizeSp = onSetTranscriptTextSizeSp,
+                    onExportTranscriptTxt = onExportTranscriptTxt,
                     onResolveLyricsQuery = onResolveLyricsQuery,
                     onLoadTrackLyricsState = onLoadTrackLyricsState,
                     onSearchLyricsOnline = onSearchLyricsOnline,

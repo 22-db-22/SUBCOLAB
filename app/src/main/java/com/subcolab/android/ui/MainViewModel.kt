@@ -41,6 +41,7 @@ import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.model.ThemeMode
 import com.subcolab.android.model.TrackLyricsState
+import com.subcolab.android.model.TranscriptFontFamily
 import com.subcolab.android.model.WhisperModels
 import com.subcolab.android.model.WorkflowMode
 import com.subcolab.android.player.MusicPlaybackController
@@ -811,6 +812,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setPodcastPlaybackSpeed(speed: Float) {
         musicController.setPodcastPlaybackSpeed(speed)
+    }
+
+    fun setTranscriptFontFamily(fontFamily: TranscriptFontFamily) {
+        app.privateStateStore.setTranscriptFontFamily(fontFamily)
+    }
+
+    fun setTranscriptTextSizeSp(sizeSp: Int) {
+        app.privateStateStore.setTranscriptTextSizeSp(sizeSp)
+    }
+
+    fun exportTranscriptAsTxt(fileName: String, content: String): SavedMediaResult? {
+        return MediaStoreSaver.savePublicDownloadTextFile(app, fileName, content)
+    }
+
+    fun writeTranscriptToUri(uri: Uri, content: String): Boolean {
+        return runCatching {
+            app.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(content.toByteArray(Charsets.UTF_8))
+            } ?: return@runCatching false
+            true
+        }.getOrDefault(false)
     }
 
     fun stopMusic() {

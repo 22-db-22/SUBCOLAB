@@ -745,6 +745,14 @@ data class PodcastFolder(
 )
 
 @Serializable
+enum class TranscriptFontFamily(val label: String) {
+    SANS("Sans"),
+    SERIF("Serif"),
+    MONO("Mono"),
+    SYSTEM("System"),
+}
+
+@Serializable
 data class LibraryPrefsState(
     val podcastKeys: Set<String> = emptySet(),
     val hiddenAudioKeys: Set<String> = emptySet(),
@@ -757,7 +765,319 @@ data class LibraryPrefsState(
     val musicPlaybackSpeed: Float = 1.0f,
     val podcastFolders: List<PodcastFolder> = emptyList(),
     val videoFolders: List<PodcastFolder> = emptyList(),
+    val transcriptFontFamily: TranscriptFontFamily = TranscriptFontFamily.SANS,
+    val transcriptTextSizeSp: Int = TranscriptHelpers.DEFAULT_TEXT_SIZE_SP,
 )
+
+/**
+ * Canonical 7-step playback speed list and formatter shared across Player, Transcript dock,
+ * and Podcasts speed selector.
+ */
+object PlaybackSpeedOptions {
+    val ALL: List<Float> = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+
+    fun format(speed: Float): String {
+        val rounded = (Math.round(speed * 100f) / 100f)
+        return when {
+            kotlin.math.abs(rounded - 0.5f) < 0.01f -> "0.5x"
+            kotlin.math.abs(rounded - 0.75f) < 0.01f -> "0.75x"
+            kotlin.math.abs(rounded - 1.0f) < 0.01f -> "1.0x"
+            kotlin.math.abs(rounded - 1.25f) < 0.01f -> "1.25x"
+            kotlin.math.abs(rounded - 1.5f) < 0.01f -> "1.5x"
+            kotlin.math.abs(rounded - 1.75f) < 0.01f -> "1.75x"
+            kotlin.math.abs(rounded - 2.0f) < 0.01f -> "2.0x"
+            rounded % 1.0f == 0f -> "${rounded.toInt()}.0x"
+            else -> "${rounded}x".replace(Regex("0+x$"), "x").replace(".x", ".0x")
+        }
+    }
+}
+
+data class TranscriptParagraph(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+)
+
+/**
+ * Pure JVM-testable helpers for the Podcast Reader-Flow Transcript view:
+ * - Source label mapping ("Embedded / Video Subtitles" -> "Embedded Transcript")
+ * - Display-only orphan fragment merging (preserves underlying startMs seek target; never mutates disk files)
+ * - Clean plain-text `.txt` export (strips SRT indices and `-->` timestamp lines)
+ * - Safe filename sanitization (`<sanitized_title>_transcript.txt`)
+ * - Text-size clamping (`14sp..22sp`, default `16sp`)
+ */
+object TranscriptHelpers {
+    const val MIN_TEXT_SIZE_SP = 14
+    const val MAX_TEXT_SIZE_SP = 22
+    const val DEFAULT_TEXT_SIZE_SP = 16
+
+    private val SRT_INDEX_REGEX = Regex("^\\d+$")
+    private val TIMESTAMP_ARROW_REGEX = Regex("^\\d{1,2}:\\d{2}(:\\d{2})?[.,]\\d{1,3}\\s*-->\\s*\\d{1,2}:\\d{2}(:\\d{2})?[.,]\\d{1,3}.*$")
+    private val INLINE_LRC_TAG_REGEX = Regex("\\[\\d{1,2}:\\d{2}([.:]\\d{1,3})?]")
+    private val MULTISPACE_REGEX = Regex("\\s+")
+    private val UNSAFE_FILENAME_REGEX = Regex("[^A-Za-z0-9._-]+")
+    private val EDGE_PUNCT_REGEX = Regex("^[_.-]+|[_.-]+$")
+
+    fun clampTextSizeSp(sizeSp: Int): Int = sizeSp.coerceIn(MIN_TEXT_SIZE_SP, MAX_TEXT_SIZE_SP)
+
+    fun formatSourceLabel(sourceLabel: String?, isPodcast: Boolean): String? {
+        val raw = sourceLabel?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (!isPodcast) return raw
+        return when {
+            raw.equals("Embedded / Video Subtitles", ignoreCase = true) -> "Embedded Transcript"
+            raw.equals("Embedded Audio Tag", ignoreCase = true) -> "Embedded Transcript"
+            raw.equals("Whisper AI (Cached)", ignoreCase = true) -> "Whisper Transcript"
+            raw.equals("Synced Lyrics (Cached)", ignoreCase = true) -> "Synced Transcript"
+            raw.equals("Synced .lrc", ignoreCase = true) -> "Synced Transcript"
+            raw.equals("Local .txt", ignoreCase = true) -> "Local Transcript"
+            raw.equals("Cached .txt", ignoreCase = true) -> "Cached Transcript"
+            else -> raw.replace("Lyrics", "Transcript").replace("Subtitles", "Transcript")
+        }
+    }
+
+    /**
+     * Strips stray cue indices, `-->` timestamp arrows, and inline LRC tags from a cue string.
+     */
+    fun stripCueMetadata(rawText: String): String {
+        val kept = rawText
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .lineSequence()
+            .map { it.trim() }
+            .filter { line ->
+                line.isNotEmpty() &&
+                    !SRT_INDEX_REGEX.matches(line) &&
+                    !TIMESTAMP_ARROW_REGEX.matches(line)
+            }
+            .map { line -> line.replace(INLINE_LRC_TAG_REGEX, "").trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+        return MULTISPACE_REGEX.replace(kept, " ").trim()
+    }
+
+    private fun isTerminalPunctuation(text: String): Boolean {
+        val last = text.trimEnd('"', '\'', '”', '’', ')', ']', '}').lastOrNull() ?: return false
+        return last == '.' || last == '!' || last == '?' || last == '…' || last == '。' || last == '！' || last == '？'
+    }
+
+    private fun isShortOrphanFragment(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val words = trimmed.split(MULTISPACE_REGEX).filter { it.isNotBlank() }
+        return words.size <= 1 || (words.size <= 2 && trimmed.length <= 16)
+    }
+
+    /**
+     * Display-only cleanup for Podcast transcript cues:
+     * - Strips any leaked cue numbers / `-->` timestamps
+     * - Merges tiny 1-word / short orphan fragments onto an adjacent paragraph so reading flows calmly
+     * - Always preserves the first cue's underlying `startMs` seek timestamp (and never touches disk files)
+     */
+    fun buildReaderParagraphs(lines: List<LyricsLine>): List<TranscriptParagraph> {
+        if (lines.isEmpty()) return emptyList()
+
+        val cleaned = ArrayList<TranscriptParagraph>(lines.size)
+        for (line in lines) {
+            val txt = stripCueMetadata(line.text)
+            if (txt.isEmpty()) continue
+            val start = line.startMs
+            val end = maxOf(line.endMs, start)
+            cleaned.add(TranscriptParagraph(startMs = start, endMs = end, text = txt))
+        }
+        if (cleaned.size <= 1) return cleaned
+
+        val merged = ArrayList<TranscriptParagraph>(cleaned.size)
+        var i = 0
+        while (i < cleaned.size) {
+            var cur = cleaned[i]
+            // If current cue starts with a tiny orphan fragment and there is a following cue,
+            // attach it to the next cue while preserving cur.startMs for tap-to-seek.
+            if (merged.isEmpty() && isShortOrphanFragment(cur.text) && i + 1 < cleaned.size) {
+                val next = cleaned[i + 1]
+                cur = TranscriptParagraph(
+                    startMs = if (cur.startMs >= 0L) cur.startMs else next.startMs,
+                    endMs = maxOf(cur.endMs, next.endMs),
+                    text = "${cur.text} ${next.text}".trim(),
+                )
+                merged.add(cur)
+                i += 2
+                continue
+            }
+
+            if (isShortOrphanFragment(cur.text) && merged.isNotEmpty()) {
+                val prev = merged.removeAt(merged.lastIndex)
+                val joinWithSpace = !prev.text.endsWith("-")
+                val combined = if (joinWithSpace) "${prev.text} ${cur.text}" else "${prev.text.dropLast(1)}${cur.text}"
+                merged.add(
+                    TranscriptParagraph(
+                        startMs = prev.startMs,
+                        endMs = maxOf(prev.endMs, cur.endMs),
+                        text = MULTISPACE_REGEX.replace(combined, " ").trim(),
+                    ),
+                )
+            } else if (!isTerminalPunctuation(cur.text) && i + 1 < cleaned.size && isShortOrphanFragment(cleaned[i + 1].text)) {
+                val next = cleaned[i + 1]
+                val joinWithSpace = !cur.text.endsWith("-")
+                val combined = if (joinWithSpace) "${cur.text} ${next.text}" else "${cur.text.dropLast(1)}${next.text}"
+                merged.add(
+                    TranscriptParagraph(
+                        startMs = cur.startMs,
+                        endMs = maxOf(cur.endMs, next.endMs),
+                        text = MULTISPACE_REGEX.replace(combined, " ").trim(),
+                    ),
+                )
+                i += 2
+                continue
+            } else {
+                merged.add(cur)
+            }
+            i++
+        }
+        return merged
+    }
+
+    /**
+     * Finds the active paragraph index for [positionMs] using underlying startMs/endMs ranges,
+     * falling back to the most recent started paragraph if playback sits in a tiny gap between cues.
+     */
+    fun findActiveParagraphIndex(paragraphs: List<TranscriptParagraph>, positionMs: Long): Int {
+        if (paragraphs.isEmpty() || positionMs < 0L) return -1
+        val exact = paragraphs.indexOfLast { it.startMs >= 0L && positionMs in it.startMs..it.endMs }
+        if (exact >= 0) return exact
+        return paragraphs.indexOfLast { it.startMs >= 0L && it.startMs <= positionMs }
+    }
+
+    /**
+     * Builds a clean plain-text `.txt` export without SRT index numbers or `-->` timestamp codes.
+     */
+    fun buildPlainTextExport(
+        lines: List<LyricsLine>,
+        interleavedGroups: List<LyricsCueGroup> = emptyList(),
+        isPodcast: Boolean = true,
+    ): String {
+        if (interleavedGroups.isNotEmpty()) {
+            return interleavedGroups.mapNotNull { grp ->
+                val block = listOfNotNull(grp.originalText, grp.englishText, grp.translitText)
+                    .map { stripCueMetadata(it) }
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n")
+                block.takeIf { it.isNotEmpty() }
+            }.joinToString("\n\n").trim()
+        }
+        return if (isPodcast) {
+            buildReaderParagraphs(lines)
+                .map { it.text }
+                .filter { it.isNotBlank() }
+                .joinToString("\n\n")
+                .trim()
+        } else {
+            lines.map { stripCueMetadata(it.text) }
+                .filter { it.isNotBlank() }
+                .joinToString("\n\n")
+                .trim()
+        }
+    }
+
+    fun sanitizeTranscriptFileName(title: String): String {
+        val cleaned = title
+            .trim()
+            .replace(UNSAFE_FILENAME_REGEX, "_")
+            .replace(Regex("_+"), "_")
+            .replace(EDGE_PUNCT_REGEX, "")
+            .take(80)
+            .trimEnd('_', '.', '-')
+            .ifBlank { "episode" }
+        return "${cleaned}_transcript.txt"
+    }
+}
+
+/**
+ * Pure JVM-testable in-memory search filter for `VideosTab` (works across root and nested folders).
+ */
+object VideoSearchHelper {
+    fun buildFolderNamesByPackId(folders: List<PodcastFolder>): Map<String, String> {
+        if (folders.isEmpty()) return emptyMap()
+        val map = HashMap<String, MutableList<String>>()
+        for (folder in folders) {
+            for (key in folder.itemKeys) {
+                map.getOrPut(key) { ArrayList(1) }.add(folder.name)
+            }
+        }
+        return map.mapValues { it.value.joinToString(" ") }
+    }
+
+    fun matchesPack(
+        pack: SavedPack,
+        normalizedQuery: String,
+        folderNamesByPackId: Map<String, String> = emptyMap(),
+    ): Boolean {
+        if (normalizedQuery.isEmpty()) return true
+        val folderNames = folderNamesByPackId[pack.effectiveId].orEmpty()
+        return pack.displayName.contains(normalizedQuery, ignoreCase = true) ||
+            pack.titleSlug.contains(normalizedQuery, ignoreCase = true) ||
+            pack.effectiveFolder.contains(normalizedQuery, ignoreCase = true) ||
+            pack.artist.orEmpty().contains(normalizedQuery, ignoreCase = true) ||
+            pack.album.orEmpty().contains(normalizedQuery, ignoreCase = true) ||
+            pack.playlistGroupName.orEmpty().contains(normalizedQuery, ignoreCase = true) ||
+            pack.sourceLang.contains(normalizedQuery, ignoreCase = true) ||
+            pack.detectedLang.orEmpty().contains(normalizedQuery, ignoreCase = true) ||
+            folderNames.contains(normalizedQuery, ignoreCase = true)
+    }
+
+    fun filterChildFolders(
+        allFolders: List<PodcastFolder>,
+        childFolders: List<PodcastFolder>,
+        allPacksById: Map<String, SavedPack>,
+        query: String,
+    ): List<PodcastFolder> {
+        val q = query.trim()
+        if (q.isEmpty()) return childFolders
+        val folderNamesByPackId = buildFolderNamesByPackId(allFolders)
+        return childFolders.filter { folder ->
+            if (folder.name.contains(q, ignoreCase = true)) return@filter true
+            val scopeIds = MediaFolderTree.descendantIds(allFolders, folder.id) + folder.id
+            allFolders.any { f ->
+                f.id in scopeIds && (
+                    f.name.contains(q, ignoreCase = true) ||
+                        f.itemKeys.any { key ->
+                            val pack = allPacksById[key]
+                            pack != null && matchesPack(pack, q, folderNamesByPackId)
+                        }
+                    )
+            }
+        }
+    }
+
+    fun filterPacksInScope(
+        allPacks: List<SavedPack>,
+        allFolders: List<PodcastFolder>,
+        activeFolder: PodcastFolder?,
+        query: String,
+    ): List<SavedPack> {
+        val q = query.trim()
+        if (q.isEmpty()) {
+            return if (activeFolder != null) {
+                val idSet = activeFolder.itemKeys.toSet()
+                allPacks.filter { it.effectiveId in idSet }
+            } else {
+                val allFolderedIds = MediaFolderTree.allReferencedItemKeys(allFolders)
+                allPacks.filter { it.effectiveId !in allFolderedIds }
+            }
+        }
+        val folderNamesByPackId = buildFolderNamesByPackId(allFolders)
+        return if (activeFolder != null) {
+            val scopeIds = MediaFolderTree.descendantIds(allFolders, activeFolder.id) + activeFolder.id
+            val candidateKeys = allFolders
+                .asSequence()
+                .filter { it.id in scopeIds }
+                .flatMap { it.itemKeys.asSequence() }
+                .toSet()
+            allPacks.filter { it.effectiveId in candidateKeys && matchesPack(it, q, folderNamesByPackId) }
+        } else {
+            allPacks.filter { matchesPack(it, q, folderNamesByPackId) }
+        }
+    }
+}
 
 /**
  * Pure JVM-testable nested virtual folder tree helpers shared by BOTH `Videos` and `Podcasts`.

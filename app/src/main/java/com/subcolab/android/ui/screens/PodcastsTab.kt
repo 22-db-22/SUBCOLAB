@@ -99,9 +99,12 @@ import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MediaFolderTree
 import com.subcolab.android.model.MusicPlaybackState
+import com.subcolab.android.model.PlaybackSpeedOptions
 import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.PodcastResumeState
 import com.subcolab.android.model.TrackLyricsState
+import com.subcolab.android.model.TranscriptFontFamily
+import com.subcolab.android.model.TranscriptHelpers
 import com.subcolab.android.player.MusicPlaybackController
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.MediaDateFormatter
@@ -110,7 +113,7 @@ import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 import kotlin.math.abs
 
-private val PODCAST_SPEED_OPTIONS = listOf(1.0f, 1.25f, 1.5f, 2.0f)
+private val PODCAST_SPEED_OPTIONS = PlaybackSpeedOptions.ALL
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -150,6 +153,11 @@ fun PodcastsTabContent(
     onMarkAsPlayed: (AudioTrackItem) -> Unit,
     onResetProgress: (AudioTrackItem) -> Unit,
     onSetPodcastSpeed: (Float) -> Unit,
+    transcriptFontFamily: TranscriptFontFamily = TranscriptFontFamily.SANS,
+    transcriptTextSizeSp: Int = TranscriptHelpers.DEFAULT_TEXT_SIZE_SP,
+    onSetTranscriptFontFamily: (TranscriptFontFamily) -> Unit = {},
+    onSetTranscriptTextSizeSp: (Int) -> Unit = {},
+    onExportTranscriptTxt: (fileName: String, content: String) -> Unit = { _, _ -> },
     onCreatePodcastFolder: (name: String, initialItemKeys: List<String>, parentFolderId: String?) -> PodcastFolder? = { _, _, _ -> null },
     onRenamePodcastFolder: (folderId: String, newName: String) -> Boolean = { _, _ -> false },
     onMovePodcastFolder: (folderId: String, targetParentId: String?) -> Boolean = { _, _ -> false },
@@ -1012,6 +1020,11 @@ fun PodcastsTabContent(
             onStopWhisperLyrics = onStopWhisperLyrics,
             onDeleteTrackLyrics = onDeleteTrackLyrics,
             onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
+            transcriptFontFamily = transcriptFontFamily,
+            transcriptTextSizeSp = transcriptTextSizeSp,
+            onSetTranscriptFontFamily = onSetTranscriptFontFamily,
+            onSetTranscriptTextSizeSp = onSetTranscriptTextSizeSp,
+            onExportTranscriptTxt = onExportTranscriptTxt,
         )
     }
 }
@@ -2137,13 +2150,4 @@ internal fun formatPodcastDurationMs(ms: Long): String {
     }
 }
 
-internal fun formatPodcastSpeedLabel(speed: Float): String {
-    val rounded = ((speed * 100f).toInt() / 100f)
-    return if (abs(rounded - rounded.toInt()) < 0.01f) {
-        "${rounded.toInt()}.0x"
-    } else if (abs(rounded * 10f - (rounded * 10f).toInt()) < 0.05f) {
-        String.format(Locale.US, "%.1fx", rounded)
-    } else {
-        String.format(Locale.US, "%.2fx", rounded)
-    }
-}
+internal fun formatPodcastSpeedLabel(speed: Float): String = PlaybackSpeedOptions.format(speed)
