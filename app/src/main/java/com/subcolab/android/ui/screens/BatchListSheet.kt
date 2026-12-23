@@ -147,7 +147,8 @@ fun BatchListSheetDialog(
         }.onSuccess { text ->
             if (!text.isNullOrBlank()) {
                 rawInput = text
-                Toast.makeText(context, "Loaded text list", Toast.LENGTH_SHORT).show()
+                val label = if (BatchListEngine.isCsvInput(text)) "Loaded CSV playlist" else "Loaded text list"
+                Toast.makeText(context, label, Toast.LENGTH_SHORT).show()
             }
         }.onFailure { err ->
             Toast.makeText(context, "Could not read file: ${err.message}", Toast.LENGTH_SHORT).show()
@@ -239,6 +240,7 @@ fun BatchListSheetDialog(
                     item = item,
                     requestedMode = cur.outputMode,
                     addPoliteDelay = idx > 0 && !item.isDirectUrl,
+                    cookiesFile = app.settingsRepository.cookiesFile,
                 )
                 if (item.id in skippedItemIds) {
                     val skippedUpdated = item.copy(
@@ -315,7 +317,7 @@ fun BatchListSheetDialog(
     fun parseInputAndRun() {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) {
-            Toast.makeText(context, "Paste a list or import a .txt file first.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Paste a list or import a .txt / .csv file first.", Toast.LENGTH_SHORT).show()
             return
         }
         runnerJob?.cancel()
@@ -492,7 +494,7 @@ fun BatchListSheetDialog(
                         onValueChange = { rawInput = it },
                         placeholder = {
                             Text(
-                                "Paste links (one per line), numbered titles, or mixed .txt...",
+                                "Paste links (one per line), numbered titles, or import .txt / .csv playlist...",
                                 fontSize = 11.5.sp,
                             )
                         },
@@ -507,13 +509,23 @@ fun BatchListSheetDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
-                            onClick = { txtPicker.launch(arrayOf("text/plain")) },
+                            onClick = {
+                                txtPicker.launch(
+                                    arrayOf(
+                                        "text/plain",
+                                        "text/csv",
+                                        "text/comma-separated-values",
+                                        "application/csv",
+                                        "application/vnd.ms-excel",
+                                    ),
+                                )
+                            },
                             enabled = !isWorking,
                             shape = RoundedCornerShape(10.dp),
                         ) {
                             Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Import .txt", fontSize = 12.sp)
+                            Text("Import .txt / .csv", fontSize = 12.sp)
                         }
                         Button(
                             onClick = { parseInputAndRun() },
@@ -840,6 +852,22 @@ private fun BatchItemCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                }
+            }
+
+            if (!item.duplicateWarning.isNullOrBlank()) {
+                Surface(
+                    color = SubcolabColors.SubtitleYellow.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(4.dp),
+                    border = BorderStroke(0.5.dp, SubcolabColors.SubtitleYellow.copy(alpha = 0.55f)),
+                ) {
+                    Text(
+                        text = item.duplicateWarning,
+                        color = SubcolabColors.SubtitleYellow,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
                 }
             }
 

@@ -1530,7 +1530,8 @@ class SubcolabCoordinator(
 
                     val entries = inspection.entries
                     if (entries.isEmpty()) {
-                        val errMsg = "No downloadable entries found in playlist link."
+                        val errMsg = inspection.errorMessage?.takeIf { it.isNotBlank() }
+                            ?: "No downloadable entries found in playlist link."
                         if (!hadActive) {
                             handlePipelineFailure(playlistToken, IllegalStateException(errMsg), fromExternalShare)
                         } else {

@@ -45,7 +45,57 @@ object UrlUnwrapper {
             return "https://www.youtube.com/watch?v=$id"
         }
 
+        // Normalize share.echomusic.fun wrapper links -> canonical music.youtube.com URLs
+        normalizeShareWrapperUrl(current)?.let { return it }
+
         return current
+    }
+
+    private fun parseQueryParams(rawQuery: String?): Map<String, String> {
+        if (rawQuery.isNullOrBlank()) return emptyMap()
+        return rawQuery.split("&").mapNotNull { pair ->
+            val idx = pair.indexOf('=')
+            if (idx <= 0) null
+            else runCatching {
+                pair.substring(0, idx) to URLDecoder.decode(
+                    pair.substring(idx + 1),
+                    StandardCharsets.UTF_8.name(),
+                )
+            }.getOrNull()
+        }.toMap()
+    }
+
+    fun normalizeShareWrapperUrl(url: String): String? {
+        val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase() ?: return null
+        if (host != "share.echomusic.fun" && !host.endsWith(".echomusic.fun")) return null
+        val path = uri.path?.lowercase().orEmpty()
+        val params = parseQueryParams(uri.rawQuery)
+        val listId = params["list"]?.trim()?.takeIf { it.isNotBlank() }
+        val videoId = params["v"]?.trim()?.takeIf { it.isNotBlank() }
+        return when {
+            path.startsWith("/playlist") && listId != null ->
+                "https://music.youtube.com/playlist?list=$listId"
+            path.startsWith("/watch") && videoId != null -> {
+                if (listId != null) {
+                    "https://music.youtube.com/watch?v=$videoId&list=$listId"
+                } else {
+                    "https://music.youtube.com/watch?v=$videoId"
+                }
+            }
+            listId != null -> "https://music.youtube.com/playlist?list=$listId"
+            videoId != null -> "https://music.youtube.com/watch?v=$videoId"
+            else -> null
+        }
+    }
+
+    fun isAccountOnlyPlaylistUrl(url: String): Boolean {
+        val normalized = unwrap(url)
+        val uri = runCatching { URI(normalized.trim()) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase().orEmpty()
+        if (!host.contains("youtube.com") && !host.contains("youtu.be")) return false
+        val listId = parseQueryParams(uri.rawQuery)["list"]?.trim()?.uppercase().orEmpty()
+        return listId == "LM" || listId == "WL" || listId == "LL"
     }
 
     private fun unwrapSingleHop(url: String): String? {
@@ -62,16 +112,7 @@ object UrlUnwrapper {
 
         if (!isRedirectWrapper) return null
 
-        val query = uri.rawQuery ?: return null
-        val params = query.split("&").mapNotNull { pair ->
-            val idx = pair.indexOf('=')
-            if (idx <= 0) null
-            else pair.substring(0, idx) to URLDecoder.decode(
-                pair.substring(idx + 1),
-                StandardCharsets.UTF_8.name(),
-            )
-        }.toMap()
-
+        val params = parseQueryParams(uri.rawQuery)
         val target = params["url"] ?: params["q"] ?: params["u"]
         return target?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
     }
@@ -88,7 +129,8 @@ object UrlUnwrapper {
      * Intentionally ignores `/watch?v=...&list=RD...` radio mix URLs so single-track shares stay fast.
      */
     fun isExplicitPlaylistUrl(url: String): Boolean {
-        val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+        val normalized = unwrap(url)
+        val uri = runCatching { URI(normalized.trim()) }.getOrNull() ?: return false
         val host = uri.host?.lowercase().orEmpty()
         val path = uri.path?.lowercase().orEmpty()
         val query = uri.rawQuery?.lowercase().orEmpty()

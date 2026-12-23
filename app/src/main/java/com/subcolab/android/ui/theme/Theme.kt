@@ -13,8 +13,67 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.subcolab.android.model.ThemeMode
+import com.subcolab.android.model.UiStyle
+
+@Immutable
+data class SubcolabStyleTokens(
+    val uiStyle: UiStyle = UiStyle.CURRENT,
+    val cardCornerDp: Dp = 14.dp,
+    val chipCornerDp: Dp = 10.dp,
+    val sheetCornerDp: Dp = 24.dp,
+    val borderWidthDp: Dp = 1.dp,
+    val isGlass: Boolean = false,
+    val isIndustrial: Boolean = false,
+    val isMinimal: Boolean = false,
+    val useTechnicalLabels: Boolean = false,
+    val accentGradientAlpha: Float = 0.14f,
+    val rimHighlightAlpha: Float = 0f,
+)
+
+private val CurrentStyleTokens = SubcolabStyleTokens(
+    uiStyle = UiStyle.CURRENT,
+    cardCornerDp = 14.dp,
+    chipCornerDp = 10.dp,
+    sheetCornerDp = 24.dp,
+    borderWidthDp = 1.dp,
+    accentGradientAlpha = 0.14f,
+)
+
+private val IndustrialStyleTokens = SubcolabStyleTokens(
+    uiStyle = UiStyle.INDUSTRIAL_CYBERPUNK,
+    cardCornerDp = 3.dp,
+    chipCornerDp = 2.dp,
+    sheetCornerDp = 4.dp,
+    borderWidthDp = 1.25.dp,
+    isIndustrial = true,
+    useTechnicalLabels = true,
+    accentGradientAlpha = 0.08f,
+)
+
+private val LiquidGlassStyleTokens = SubcolabStyleTokens(
+    uiStyle = UiStyle.LIQUID_GLASS,
+    cardCornerDp = 22.dp,
+    chipCornerDp = 18.dp,
+    sheetCornerDp = 28.dp,
+    borderWidthDp = 1.dp,
+    isGlass = true,
+    accentGradientAlpha = 0.22f,
+    rimHighlightAlpha = 0.26f,
+)
+
+private val MinimalStyleTokens = SubcolabStyleTokens(
+    uiStyle = UiStyle.MINIMAL,
+    cardCornerDp = 10.dp,
+    chipCornerDp = 8.dp,
+    sheetCornerDp = 20.dp,
+    borderWidthDp = 0.5.dp,
+    isMinimal = true,
+    accentGradientAlpha = 0.06f,
+)
 
 @Immutable
 data class SubcolabPalette(
@@ -117,7 +176,126 @@ private val SoftDarkPalette = SubcolabPalette(
     accentFfmpeg = Color(0xFFF49D60),
 )
 
+// Industrial Cyberpunk / Mecha / Cassette-Futurism palettes (flat modular surfaces, stark ink borders)
+private val IndustrialLightPalette = SubcolabPalette(
+    creamBg = Color(0xFFECE7DA),
+    cardSurface = Color(0xFFF5F1E6),
+    cardSurfaceAlt = Color(0xFFE1DAC9),
+    warmBorder = Color(0xFF0E1013),
+    sagePrimary = Color(0xFFF2541B),
+    sageContainer = Color(0xFFFAD8CA),
+    skyAccent = Color(0xFF3E5C76),
+    skyContainer = Color(0xFFD6DFE8),
+    skyTextStrong = Color(0xFF162038),
+    textPrimary = Color(0xFF0E1013),
+    textSecondary = Color(0xFF4A4E54),
+    successGreen = Color(0xFF6E7D4A),
+    dangerRed = Color(0xFFE11D2E),
+    accentGeneral = Color(0xFFF2541B),
+    accentVideos = Color(0xFF3E5C76),
+    accentPodcasts = Color(0xFFE11D2E),
+    accentAudio = Color(0xFF8A9666),
+    accentRecent = Color(0xFF5E6A75),
+    accentFolders = Color(0xFFF2541B),
+    accentPlaylists = Color(0xFF3E5C76),
+    accentArtists = Color(0xFFC96A7D),
+    accentFfmpeg = Color(0xFFE11D2E),
+)
+
+private val IndustrialDarkPalette = SubcolabPalette(
+    creamBg = Color(0xFF11151E),
+    cardSurface = Color(0xFF162038),
+    cardSurfaceAlt = Color(0xFF1D2944),
+    warmBorder = Color(0xFF3A4252),
+    sagePrimary = Color(0xFFF2541B),
+    sageContainer = Color(0xFF3B1E14),
+    skyAccent = Color(0xFF8F96A0),
+    skyContainer = Color(0xFF232C3F),
+    skyTextStrong = Color(0xFFECE7DA),
+    textPrimary = Color(0xFFECE7DA),
+    textSecondary = Color(0xFF8F96A0),
+    successGreen = Color(0xFF8A9666),
+    dangerRed = Color(0xFFE11D2E),
+    accentGeneral = Color(0xFFF2541B),
+    accentVideos = Color(0xFF8F96A0),
+    accentPodcasts = Color(0xFFE11D2E),
+    accentAudio = Color(0xFF8A9666),
+    accentRecent = Color(0xFF9EA8B3),
+    accentFolders = Color(0xFFF2541B),
+    accentPlaylists = Color(0xFF7FA1C3),
+    accentArtists = Color(0xFFF4B6C2),
+    accentFfmpeg = Color(0xFFE11D2E),
+)
+
+// Liquid Glass palettes (pure-Compose translucent layered surfaces + crisp rim borders, zero GPU blur stalls)
+private val LiquidGlassLightPalette = LightPalette.copy(
+    creamBg = Color(0xFFF2F5FA),
+    cardSurface = Color(0xCCFFFFFF),
+    cardSurfaceAlt = Color(0xB8E8EEF8),
+    warmBorder = Color(0x99FFFFFF),
+    sagePrimary = Color(0xFF2563EB),
+    sageContainer = Color(0xFFDCEAFE),
+    accentAudio = Color(0xFF0EA5E9),
+)
+
+private val LiquidGlassDarkPalette = DarkPalette.copy(
+    creamBg = Color(0xFF0A0F1A),
+    cardSurface = Color(0xB8182235),
+    cardSurfaceAlt = Color(0xA624324B),
+    warmBorder = Color(0x47FFFFFF),
+    sagePrimary = Color(0xFF5FA8FF),
+    sageContainer = Color(0xFF1A355C),
+    accentAudio = Color(0xFF4CD9A4),
+)
+
+// Minimal palettes (OLED true-black in dark mode, restrained single-color active accents, subtle hairlines)
+private val MinimalLightPalette = LightPalette.copy(
+    creamBg = Color(0xFFFFFFFF),
+    cardSurface = Color(0xFFF9FAFB),
+    cardSurfaceAlt = Color(0xFFF3F4F6),
+    warmBorder = Color(0xFFE5E7EB),
+    sagePrimary = Color(0xFF111827),
+    sageContainer = Color(0xFFE5E7EB),
+    skyAccent = Color(0xFF374151),
+    skyContainer = Color(0xFFF3F4F6),
+    skyTextStrong = Color(0xFF111827),
+    accentGeneral = Color(0xFF374151),
+    accentVideos = Color(0xFF2563EB),
+    accentPodcasts = Color(0xFF6D28D9),
+    accentAudio = Color(0xFF111827),
+    accentRecent = Color(0xFF374151),
+    accentFolders = Color(0xFF4B5563),
+    accentPlaylists = Color(0xFF1F2937),
+    accentArtists = Color(0xFF4B5563),
+    accentFfmpeg = Color(0xFF374151),
+)
+
+private val MinimalDarkPalette = DarkPalette.copy(
+    creamBg = Color(0xFF000000),
+    cardSurface = Color(0xFF0A0A0C),
+    cardSurfaceAlt = Color(0xFF141418),
+    warmBorder = Color(0xFF232329),
+    sagePrimary = Color(0xFFE5E7EB),
+    sageContainer = Color(0xFF22222A),
+    skyAccent = Color(0xFF9CA3AF),
+    skyContainer = Color(0xFF18181D),
+    skyTextStrong = Color(0xFFF9FAFB),
+    textPrimary = Color(0xFFF5F5F7),
+    textSecondary = Color(0xFF8E8E93),
+    accentGeneral = Color(0xFFD4D4D8),
+    accentVideos = Color(0xFF60A5FA),
+    accentPodcasts = Color(0xFFA78BFA),
+    accentAudio = Color(0xFFE5E7EB),
+    accentRecent = Color(0xFFD4D4D8),
+    accentFolders = Color(0xFFA1A1AA),
+    accentPlaylists = Color(0xFFE4E4E7),
+    accentArtists = Color(0xFFD4D4D8),
+    accentFfmpeg = Color(0xFFA1A1AA),
+)
+
 private val LocalSubcolabPalette = staticCompositionLocalOf { SoftDarkPalette }
+val LocalUiStyle = staticCompositionLocalOf { UiStyle.CURRENT }
+val LocalSubcolabStyle = staticCompositionLocalOf { CurrentStyleTokens }
 
 object SubcolabColors {
     val CreamBg: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.creamBg
@@ -162,71 +340,51 @@ object SubcolabColors {
     val GpuCyanDark: Color @Composable @ReadOnlyComposable get() = SkyContainer
 }
 
-private val LightColorScheme = lightColorScheme(
-    primary = LightPalette.sagePrimary,
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = LightPalette.sageContainer,
-    onPrimaryContainer = LightPalette.sagePrimary,
-    secondary = LightPalette.skyAccent,
-    onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = LightPalette.skyContainer,
-    onSecondaryContainer = LightPalette.skyTextStrong,
-    tertiary = LightPalette.successGreen,
-    onTertiary = Color(0xFFFFFFFF),
-    background = LightPalette.creamBg,
-    onBackground = LightPalette.textPrimary,
-    surface = LightPalette.cardSurface,
-    onSurface = LightPalette.textPrimary,
-    surfaceVariant = LightPalette.cardSurfaceAlt,
-    onSurfaceVariant = LightPalette.textSecondary,
-    outline = LightPalette.warmBorder,
-    error = LightPalette.dangerRed,
-    onError = Color(0xFFFFFFFF),
-)
-
-private val DarkColorScheme = darkColorScheme(
-    primary = DarkPalette.sagePrimary,
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = DarkPalette.sageContainer,
-    onPrimaryContainer = DarkPalette.skyTextStrong,
-    secondary = DarkPalette.skyAccent,
-    onSecondary = Color(0xFF001F2E),
-    secondaryContainer = DarkPalette.skyContainer,
-    onSecondaryContainer = DarkPalette.skyAccent,
-    tertiary = DarkPalette.successGreen,
-    onTertiary = Color(0xFF002114),
-    background = DarkPalette.creamBg,
-    onBackground = DarkPalette.textPrimary,
-    surface = DarkPalette.cardSurface,
-    onSurface = DarkPalette.textPrimary,
-    surfaceVariant = DarkPalette.cardSurfaceAlt,
-    onSurfaceVariant = DarkPalette.textSecondary,
-    outline = DarkPalette.warmBorder,
-    error = DarkPalette.dangerRed,
-    onError = Color(0xFF1A0000),
-)
-
-private val SoftDarkColorScheme = darkColorScheme(
-    primary = SoftDarkPalette.sagePrimary,
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = SoftDarkPalette.sageContainer,
-    onPrimaryContainer = SoftDarkPalette.skyTextStrong,
-    secondary = SoftDarkPalette.skyAccent,
-    onSecondary = Color(0xFF0E1726),
-    secondaryContainer = SoftDarkPalette.skyContainer,
-    onSecondaryContainer = SoftDarkPalette.skyTextStrong,
-    tertiary = SoftDarkPalette.successGreen,
-    onTertiary = Color(0xFF0B2418),
-    background = SoftDarkPalette.creamBg,
-    onBackground = SoftDarkPalette.textPrimary,
-    surface = SoftDarkPalette.cardSurface,
-    onSurface = SoftDarkPalette.textPrimary,
-    surfaceVariant = SoftDarkPalette.cardSurfaceAlt,
-    onSurfaceVariant = SoftDarkPalette.textSecondary,
-    outline = SoftDarkPalette.warmBorder,
-    error = SoftDarkPalette.dangerRed,
-    onError = Color(0xFFFFFFFF),
-)
+private fun buildColorScheme(palette: SubcolabPalette, isDark: Boolean) = if (isDark) {
+    darkColorScheme(
+        primary = palette.sagePrimary,
+        onPrimary = if (palette === MinimalDarkPalette) Color(0xFF0A0A0C) else Color(0xFFFFFFFF),
+        primaryContainer = palette.sageContainer,
+        onPrimaryContainer = palette.skyTextStrong,
+        secondary = palette.skyAccent,
+        onSecondary = Color(0xFF0E1726),
+        secondaryContainer = palette.skyContainer,
+        onSecondaryContainer = palette.skyTextStrong,
+        tertiary = palette.successGreen,
+        onTertiary = Color(0xFF0B2418),
+        background = palette.creamBg,
+        onBackground = palette.textPrimary,
+        surface = palette.cardSurface,
+        onSurface = palette.textPrimary,
+        surfaceVariant = palette.cardSurfaceAlt,
+        onSurfaceVariant = palette.textSecondary,
+        outline = palette.warmBorder,
+        error = palette.dangerRed,
+        onError = Color(0xFFFFFFFF),
+    )
+} else {
+    lightColorScheme(
+        primary = palette.sagePrimary,
+        onPrimary = Color(0xFFFFFFFF),
+        primaryContainer = palette.sageContainer,
+        onPrimaryContainer = palette.sagePrimary,
+        secondary = palette.skyAccent,
+        onSecondary = Color(0xFFFFFFFF),
+        secondaryContainer = palette.skyContainer,
+        onSecondaryContainer = palette.skyTextStrong,
+        tertiary = palette.successGreen,
+        onTertiary = Color(0xFFFFFFFF),
+        background = palette.creamBg,
+        onBackground = palette.textPrimary,
+        surface = palette.cardSurface,
+        onSurface = palette.textPrimary,
+        surfaceVariant = palette.cardSurfaceAlt,
+        onSurfaceVariant = palette.textSecondary,
+        outline = palette.warmBorder,
+        error = palette.dangerRed,
+        onError = Color(0xFFFFFFFF),
+    )
+}
 
 private fun buildTypography(palette: SubcolabPalette): Typography = Typography(
     headlineMedium = TextStyle(
@@ -270,26 +428,45 @@ fun isSubcolabDarkTheme(themeMode: ThemeMode): Boolean = when (themeMode) {
     ThemeMode.SYSTEM -> isSystemInDarkTheme()
 }
 
+fun resolveSubcolabStyleTokens(uiStyle: UiStyle): SubcolabStyleTokens = when (uiStyle) {
+    UiStyle.CURRENT -> CurrentStyleTokens
+    UiStyle.INDUSTRIAL_CYBERPUNK -> IndustrialStyleTokens
+    UiStyle.LIQUID_GLASS -> LiquidGlassStyleTokens
+    UiStyle.MINIMAL -> MinimalStyleTokens
+}
+
 @Composable
 fun SubcolabTheme(
     themeMode: ThemeMode = ThemeMode.SYSTEM,
+    uiStyle: UiStyle = UiStyle.CURRENT,
     content: @Composable () -> Unit,
 ) {
     val systemDark = isSystemInDarkTheme()
-    val palette = when (themeMode) {
-        ThemeMode.SOFT_DARK -> SoftDarkPalette
-        ThemeMode.LIGHT -> LightPalette
-        ThemeMode.DARK -> DarkPalette
-        ThemeMode.SYSTEM -> if (systemDark) DarkPalette else LightPalette
+    val isDark = when (themeMode) {
+        ThemeMode.SOFT_DARK -> true
+        ThemeMode.DARK -> true
+        ThemeMode.LIGHT -> false
+        ThemeMode.SYSTEM -> systemDark
     }
-    val colorScheme = when (themeMode) {
-        ThemeMode.SOFT_DARK -> SoftDarkColorScheme
-        ThemeMode.LIGHT -> LightColorScheme
-        ThemeMode.DARK -> DarkColorScheme
-        ThemeMode.SYSTEM -> if (systemDark) DarkColorScheme else LightColorScheme
+    val palette = when (uiStyle) {
+        UiStyle.CURRENT -> when (themeMode) {
+            ThemeMode.SOFT_DARK -> SoftDarkPalette
+            ThemeMode.LIGHT -> LightPalette
+            ThemeMode.DARK -> DarkPalette
+            ThemeMode.SYSTEM -> if (systemDark) DarkPalette else LightPalette
+        }
+        UiStyle.INDUSTRIAL_CYBERPUNK -> if (isDark) IndustrialDarkPalette else IndustrialLightPalette
+        UiStyle.LIQUID_GLASS -> if (isDark) LiquidGlassDarkPalette else LiquidGlassLightPalette
+        UiStyle.MINIMAL -> if (isDark) MinimalDarkPalette else MinimalLightPalette
     }
+    val styleTokens = resolveSubcolabStyleTokens(uiStyle)
+    val colorScheme = buildColorScheme(palette, isDark)
 
-    CompositionLocalProvider(LocalSubcolabPalette provides palette) {
+    CompositionLocalProvider(
+        LocalSubcolabPalette provides palette,
+        LocalUiStyle provides uiStyle,
+        LocalSubcolabStyle provides styleTokens,
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = buildTypography(palette),

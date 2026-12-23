@@ -143,6 +143,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -188,6 +189,7 @@ import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.model.TranscriptFontFamily
 import com.subcolab.android.model.TranscriptHelpers
 import com.subcolab.android.model.TranscriptParagraph
+import com.subcolab.android.ui.theme.LocalSubcolabStyle
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.rememberCachedImageBitmap
 import com.subcolab.android.player.MusicPlaybackController
@@ -236,7 +238,7 @@ fun rememberAudioTabUiState(): AudioTabUiState = remember { AudioTabUiState() }
 
 @Composable
 @ReadOnlyComposable
-private fun audioSubTabAccent(mode: AudioBrowseMode): Color = when (mode) {
+internal fun audioSubTabAccent(mode: AudioBrowseMode): Color = when (mode) {
     AudioBrowseMode.RECENT -> SubcolabColors.AccentRecent
     AudioBrowseMode.ALL_SONGS -> SubcolabColors.AccentAudio
     AudioBrowseMode.FOLDERS -> SubcolabColors.AccentFolders
@@ -1851,8 +1853,15 @@ fun MusicMiniPlayerBar(
     onOpenNowPlaying: () -> Unit,
     onVerticalDragDeltaPx: (Float) -> Unit = {},
     onVerticalDragEnd: () -> Unit = {},
+    accentColor: Color = Color.Unspecified,
 ) {
     val track = musicState.currentTrack ?: return
+    val styleTokens = LocalSubcolabStyle.current
+    val effectiveAccent = when {
+        accentColor != Color.Unspecified -> accentColor
+        track.isPodcast -> SubcolabColors.AccentPodcasts
+        else -> SubcolabColors.SagePrimary
+    }
     val latestOnDragDelta by rememberUpdatedState(onVerticalDragDeltaPx)
     val latestOnDragEnd by rememberUpdatedState(onVerticalDragEnd)
     val artBitmap = rememberCachedImageBitmap(track.coverArtPath, maxSizePx = 128)
@@ -1861,8 +1870,8 @@ fun MusicMiniPlayerBar(
     Surface(
         color = SubcolabColors.SurfaceElevated,
         tonalElevation = 6.dp,
-        border = BorderStroke(1.dp, SubcolabColors.SagePrimary.copy(alpha = 0.55f)),
-        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+        border = BorderStroke(styleTokens.borderWidthDp, effectiveAccent.copy(alpha = if (styleTokens.isGlass) 0.45f else 0.55f)),
+        shape = RoundedCornerShape(topStart = styleTokens.sheetCornerDp, topEnd = styleTokens.sheetCornerDp),
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
@@ -1878,7 +1887,18 @@ fun MusicMiniPlayerBar(
             }
             .clickable { onOpenNowPlaying() },
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            effectiveAccent.copy(alpha = styleTokens.accentGradientAlpha * 0.65f),
+                            Color.Transparent,
+                        ),
+                    ),
+                ),
+        ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1890,13 +1910,14 @@ fun MusicMiniPlayerBar(
                         .width(34.dp)
                         .height(3.dp)
                         .clip(CircleShape)
-                        .background(SubcolabColors.BorderSubtle.copy(alpha = 0.85f)),
+                        .background(effectiveAccent.copy(alpha = 0.45f)),
                 )
             }
             MiniPlayerProgressBar(
                 livePositionMsFlow = livePositionMsFlow,
                 fallbackPositionMs = musicState.positionMs,
                 durationMs = dur,
+                accentColor = effectiveAccent,
             )
             Row(
                 modifier = Modifier
@@ -1975,7 +1996,9 @@ private fun MiniPlayerProgressBar(
     livePositionMsFlow: StateFlow<Long>?,
     fallbackPositionMs: Long,
     durationMs: Long,
+    accentColor: Color = Color.Unspecified,
 ) {
+    val barColor = if (accentColor != Color.Unspecified) accentColor else SubcolabColors.SagePrimary
     val posMs = livePositionMsFlow?.collectAsState()?.value ?: fallbackPositionMs
     val fraction = if (durationMs > 0L) (posMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
     LinearProgressIndicator(
@@ -1983,7 +2006,7 @@ private fun MiniPlayerProgressBar(
         modifier = Modifier
             .fillMaxWidth()
             .height(2.5.dp),
-        color = SubcolabColors.SagePrimary,
+        color = barColor,
         trackColor = SubcolabColors.BorderSubtle.copy(alpha = 0.4f),
     )
 }
@@ -2049,6 +2072,7 @@ fun NowPlayingSheetDialog(
     onSetTranscriptFontFamily: (TranscriptFontFamily) -> Unit = {},
     onSetTranscriptTextSizeSp: (Int) -> Unit = {},
     onExportTranscriptTxt: (fileName: String, content: String) -> Unit = { _, _ -> },
+    accentColor: Color = Color.Unspecified,
 ) {
     val track = musicState.currentTrack
     if (track == null) {
@@ -2056,6 +2080,12 @@ fun NowPlayingSheetDialog(
         return
     }
     val isPodcastTrack = track.isPodcast
+    val styleTokens = LocalSubcolabStyle.current
+    val effectiveAccent = when {
+        accentColor != Color.Unspecified -> accentColor
+        isPodcastTrack -> SubcolabColors.AccentPodcasts
+        else -> SubcolabColors.SagePrimary
+    }
 
     val coroutineScope = rememberCoroutineScope()
     var activeTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
@@ -2089,8 +2119,8 @@ fun NowPlayingSheetDialog(
 
     Surface(
         color = SubcolabColors.Obsidian,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+        shape = RoundedCornerShape(topStart = styleTokens.sheetCornerDp, topEnd = styleTokens.sheetCornerDp),
+        border = BorderStroke(styleTokens.borderWidthDp, effectiveAccent.copy(alpha = if (styleTokens.isMinimal) 0.25f else 0.35f)),
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
@@ -2099,6 +2129,15 @@ fun NowPlayingSheetDialog(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            effectiveAccent.copy(alpha = styleTokens.accentGradientAlpha),
+                            SubcolabColors.Obsidian,
+                            SubcolabColors.Obsidian,
+                        ),
+                    ),
+                )
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 10.dp),
         ) {
@@ -2168,7 +2207,7 @@ fun NowPlayingSheetDialog(
                                 onClick = { activeTab = idx },
                                 label = { Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
                                 colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = if (isPodcastTrack) SubcolabColors.AccentPodcasts else SubcolabColors.SagePrimary,
+                                    selectedContainerColor = effectiveAccent,
                                     selectedLabelColor = Color.White,
                                     containerColor = SubcolabColors.SurfaceElevated,
                                     labelColor = SubcolabColors.TextPrimary,
@@ -2403,6 +2442,7 @@ fun NowPlayingSheetDialog(
                                     livePositionMsFlow = livePositionMsFlow,
                                     fallbackPositionMs = musicState.positionMs,
                                     onSeekTo = onSeekTo,
+                                    accentColor = effectiveAccent,
                                 )
 
                                 // Main Transport Buttons: [Previous] [-10s] [Play/Pause] [+10s] [Next]
@@ -2433,8 +2473,8 @@ fun NowPlayingSheetDialog(
                                     }
                                     Surface(
                                         onClick = onTogglePlayPause,
-                                        shape = CircleShape,
-                                        color = SubcolabColors.SagePrimary,
+                                        shape = if (styleTokens.isIndustrial) RoundedCornerShape(styleTokens.chipCornerDp) else CircleShape,
+                                        color = effectiveAccent,
                                         modifier = Modifier.size(64.dp),
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
@@ -3082,7 +3122,9 @@ private fun NowPlayingProgressSection(
     livePositionMsFlow: StateFlow<Long>?,
     fallbackPositionMs: Long,
     onSeekTo: (Long) -> Unit,
+    accentColor: Color = Color.Unspecified,
 ) {
+    val barColor = if (accentColor != Color.Unspecified) accentColor else SubcolabColors.SagePrimary
     var isScrubbing by remember(trackId) { mutableStateOf(false) }
     var scrubMs by remember(trackId) { mutableFloatStateOf(0f) }
     val livePosMs = livePositionMsFlow?.collectAsState()?.value ?: fallbackPositionMs
@@ -3102,8 +3144,8 @@ private fun NowPlayingProgressSection(
             },
             valueRange = 0f..durMs.toFloat(),
             colors = SliderDefaults.colors(
-                thumbColor = SubcolabColors.SagePrimary,
-                activeTrackColor = SubcolabColors.SagePrimary,
+                thumbColor = barColor,
+                activeTrackColor = barColor,
                 inactiveTrackColor = SubcolabColors.SurfaceElevated,
             ),
         )

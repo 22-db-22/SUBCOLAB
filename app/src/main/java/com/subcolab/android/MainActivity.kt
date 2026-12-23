@@ -312,7 +312,7 @@ class MainActivity : ComponentActivity() {
             val enginesReady by app.enginesReady.collectAsState()
             val isDarkTheme = isSubcolabDarkTheme(settings.themeMode)
 
-            SubcolabTheme(themeMode = settings.themeMode) {
+            SubcolabTheme(themeMode = settings.themeMode, uiStyle = settings.uiStyle) {
                 val rootView = LocalView.current
                 LaunchedEffect(keepScreenAwake, currentRoute) {
                     if (keepScreenAwake || currentRoute == "player") {
@@ -1002,6 +1002,7 @@ class MainActivity : ComponentActivity() {
                                     onSetSubtitleFontSize = viewModel::setSubtitleFontSize,
                                     onSetModelId = viewModel::setModelId,
                                     onSetThemeMode = viewModel::setThemeMode,
+                                    onSetUiStyle = viewModel::setUiStyle,
                                     onSetAudioQualityPreference = viewModel::setAudioQualityPreference,
                                     onSetFloatingBarOpacity = viewModel::setFloatingBarOpacity,
                                     onSaveGeminiApiKey = viewModel::saveGeminiApiKey,

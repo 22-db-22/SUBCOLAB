@@ -109,8 +109,18 @@ class SettingsRepository(private val context: Context) {
         coerceInputValues = true
     }
 
-    val cookiesFile: File
+    private val noBackupCookiesFile: File
+        get() = File(context.noBackupFilesDir, "yt_cookies.txt")
+
+    private val legacyCookiesFile: File
         get() = File(context.filesDir, "cookies.txt")
+
+    val cookiesFile: File
+        get() = when {
+            noBackupCookiesFile.exists() && noBackupCookiesFile.length() > 0L -> noBackupCookiesFile
+            legacyCookiesFile.exists() && legacyCookiesFile.length() > 0L -> legacyCookiesFile
+            else -> noBackupCookiesFile
+        }
 
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -166,19 +176,25 @@ class SettingsRepository(private val context: Context) {
 
     fun importCookiesUri(uri: Uri): Boolean {
         return runCatching {
+            val target = noBackupCookiesFile
+            target.parentFile?.mkdirs()
             context.contentResolver.openInputStream(uri)?.use { input ->
-                cookiesFile.outputStream().use { output ->
+                target.outputStream().use { output ->
                     input.copyTo(output)
                 }
             } ?: return false
-            val valid = cookiesFile.exists() && cookiesFile.length() > 0L
+            if (legacyCookiesFile.exists() && legacyCookiesFile != target) {
+                runCatching { legacyCookiesFile.delete() }
+            }
+            val valid = target.exists() && target.length() > 0L
             update { it.copy(hasCookiesFile = valid) }
             valid
         }.getOrDefault(false)
     }
 
     fun clearCookies() {
-        if (cookiesFile.exists()) cookiesFile.delete()
+        if (noBackupCookiesFile.exists()) noBackupCookiesFile.delete()
+        if (legacyCookiesFile.exists()) legacyCookiesFile.delete()
         update { it.copy(hasCookiesFile = false) }
     }
 }

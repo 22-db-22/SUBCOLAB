@@ -72,6 +72,7 @@ object SettingsSearchCatalog {
 
         // Display & Subtitles
         SettingsSearchItem("app_theme", SettingsCategoryId.DISPLAY_AND_SUBTITLES, "App Theme", "appearance theme mode system soft dark light"),
+        SettingsSearchItem("ui_style", SettingsCategoryId.DISPLAY_AND_SUBTITLES, "UI Style", "ui style theme engine current industrial cyberpunk mecha cassette liquid glass minimal oled"),
         SettingsSearchItem("subtitle_font_size", SettingsCategoryId.DISPLAY_AND_SUBTITLES, "Subtitle Font Size", "subtitle font size px caption text"),
         SettingsSearchItem("subtitle_border", SettingsCategoryId.DISPLAY_AND_SUBTITLES, "Subtitle Outline Width", "subtitle border outline stroke thickness"),
         SettingsSearchItem("subtitle_box", SettingsCategoryId.DISPLAY_AND_SUBTITLES, "Subtitle Dark Background Box", "subtitle box background dark box"),

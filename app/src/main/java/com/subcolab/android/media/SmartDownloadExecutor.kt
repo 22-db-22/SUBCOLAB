@@ -213,6 +213,30 @@ object SmartDownloadExecutor {
         }
     }
 
+    const val ACTIONABLE_PLAYLIST_ERROR =
+        "Playlist is private or account-only (like Liked Music LM). Set it to Unlisted/Public, export as CSV, or import cookies.txt in Settings."
+
+    fun isPlaylistOrPrivacyFatalError(errorText: String): Boolean {
+        val lower = errorText.lowercase()
+        return lower.contains("the playlist does not exist") ||
+            lower.contains("this playlist is private") ||
+            lower.contains("playlist is private") ||
+            lower.contains("this playlist is unviewable") ||
+            lower.contains("playlist is unviewable") ||
+            lower.contains("private video") ||
+            lower.contains("this video is private") ||
+            lower.contains("sign in to confirm") ||
+            lower.contains("login required")
+    }
+
+    fun buildPlaylistAccessErrorMessage(rawError: String, url: String? = null): String? {
+        val lower = rawError.lowercase()
+        val isAccountOnlyUrl = !url.isNullOrBlank() &&
+            com.subcolab.android.util.UrlUnwrapper.isAccountOnlyPlaylistUrl(url)
+        val isPlaylistError = isAccountOnlyUrl || isPlaylistOrPrivacyFatalError(lower)
+        return if (isPlaylistError) ACTIONABLE_PLAYLIST_ERROR else null
+    }
+
     fun classifyDownloadError(
         errorText: String,
         hadDownloadedBytes: Boolean,
@@ -221,10 +245,9 @@ object SmartDownloadExecutor {
         val lower = errorText.lowercase()
 
         // Fatal Guard — stop immediately, never retry
-        val isFatal = lower.contains("video unavailable") ||
+        val isFatal = isPlaylistOrPrivacyFatalError(lower) ||
+            lower.contains("video unavailable") ||
             lower.contains("this video is unavailable") ||
-            lower.contains("private video") ||
-            lower.contains("this video is private") ||
             lower.contains("copyright") ||
             lower.contains("blocked it in your country") ||
             lower.contains("unsupported url") ||
@@ -250,7 +273,6 @@ object SmartDownloadExecutor {
         val isRateLimitOrBot = lower.contains("429") ||
             lower.contains("too many requests") ||
             lower.contains("rate limit") ||
-            lower.contains("sign in to confirm") ||
             lower.contains("not a bot") ||
             lower.contains("captcha") ||
             lower.contains("bot check") ||

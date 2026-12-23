@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
@@ -507,36 +508,71 @@ fun PodcastsTabContent(
                     }
                 }
 
-                // Independent Podcast Speed Toggle Pill (1.0x / 1.25x / 1.5x / 2.0x)
-                val currentIdx = PODCAST_SPEED_OPTIONS.indexOfFirst { abs(it - podcastPlaybackSpeed) < 0.05f }
-                val nextSpeed = PODCAST_SPEED_OPTIONS[((if (currentIdx >= 0) currentIdx else 0) + 1) % PODCAST_SPEED_OPTIONS.size]
+                // Direct 7-Speed Picker DropdownMenu (0.5x..2.0x, synced with Transcript & Player)
+                var speedMenuExpanded by remember { mutableStateOf(false) }
                 val speedLabel = formatPodcastSpeedLabel(podcastPlaybackSpeed)
-                Surface(
-                    onClick = { onSetPodcastSpeed(nextSpeed) },
-                    color = if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent.copy(alpha = 0.18f) else SubcolabColors.SurfaceElevated,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(
-                        1.dp,
-                        if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent.copy(alpha = 0.6f) else SubcolabColors.BorderSubtle,
-                    ),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                val isNonDefaultSpeed = abs(podcastPlaybackSpeed - 1.0f) > 0.05f
+                Box {
+                    Surface(
+                        onClick = { speedMenuExpanded = true },
+                        color = if (isNonDefaultSpeed) accent.copy(alpha = 0.18f) else SubcolabColors.SurfaceElevated,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isNonDefaultSpeed) accent.copy(alpha = 0.6f) else SubcolabColors.BorderSubtle,
+                        ),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Speed,
-                            contentDescription = "Podcast playback speed",
-                            tint = if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent else SubcolabColors.TextPrimary,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Text(
-                            text = speedLabel,
-                            color = if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent else SubcolabColors.TextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Speed,
+                                contentDescription = "Podcast playback speed",
+                                tint = if (isNonDefaultSpeed) accent else SubcolabColors.TextPrimary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = speedLabel,
+                                color = if (isNonDefaultSpeed) accent else SubcolabColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                    DropdownMenu(
+                        expanded = speedMenuExpanded,
+                        onDismissRequest = { speedMenuExpanded = false },
+                        containerColor = SubcolabColors.SurfaceElevated,
+                    ) {
+                        PODCAST_SPEED_OPTIONS.forEach { spd ->
+                            val selected = abs(podcastPlaybackSpeed - spd) < 0.05f
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = formatPodcastSpeedLabel(spd),
+                                        color = if (selected) accent else SubcolabColors.TextPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    )
+                                },
+                                trailingIcon = if (selected) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Selected speed",
+                                            tint = accent,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                } else null,
+                                onClick = {
+                                    onSetPodcastSpeed(spd)
+                                    speedMenuExpanded = false
+                                },
+                            )
+                        }
                     }
                 }
             }

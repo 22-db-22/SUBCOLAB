@@ -125,6 +125,9 @@ data class BatchListItem(
     val canonicalUrlKey: String? = null,
     val durationSec: Int = 0,
     val uploadDate: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    val duplicateWarning: String? = null,
 )
 
 @Serializable
@@ -255,7 +258,8 @@ object BatchListEngine {
     }
 
     fun canonicalMediaUrlKey(url: String): String {
-        val clean = trimUrlTrailingPunctuation(url)
+        val rawClean = trimUrlTrailingPunctuation(url)
+        val clean = com.subcolab.android.util.UrlUnwrapper.normalizeShareWrapperUrl(rawClean) ?: rawClean
         YT_ID_REGEX.find(clean)?.groupValues?.getOrNull(1)?.let { ytId ->
             return "yt:$ytId"
         }
@@ -407,11 +411,229 @@ object BatchListEngine {
         return cleaned.replace(Regex("\\s+"), " ").trim() to hint
     }
 
+    /**
+     * RFC-4180 compliant CSV tokenizer supporting:
+     * - Quoted fields containing commas (e.g. `"Tammi Terrell, Marvin Gaye"`)
+     * - Escaped double quotes inside quoted fields (`""Blackmail""`)
+     * - UTF-8 Unicode text & CRLF/LF newlines inside quoted fields
+     */
+    fun parseCsvRows(rawText: String): List<List<String>> {
+        val text = rawText
+            .removePrefix("\uFEFF")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+        val rows = ArrayList<List<String>>()
+        var row = ArrayList<String>()
+        val field = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            when {
+                inQuotes -> {
+                    if (ch == '"') {
+                        if (i + 1 < text.length && text[i + 1] == '"') {
+                            field.append('"')
+                            i++
+                        } else {
+                            inQuotes = false
+                        }
+                    } else {
+                        field.append(ch)
+                    }
+                }
+                ch == '"' -> {
+                    inQuotes = true
+                }
+                ch == ',' -> {
+                    row.add(field.toString().trim())
+                    field.setLength(0)
+                }
+                ch == '\n' -> {
+                    row.add(field.toString().trim())
+                    field.setLength(0)
+                    if (row.any { it.isNotEmpty() }) {
+                        rows.add(row)
+                    }
+                    row = ArrayList()
+                }
+                else -> {
+                    field.append(ch)
+                }
+            }
+            i++
+        }
+        if (field.isNotEmpty() || row.isNotEmpty()) {
+            row.add(field.toString().trim())
+            if (row.any { it.isNotEmpty() }) {
+                rows.add(row)
+            }
+        }
+        return rows
+    }
+
+    fun isCsvInput(rawText: String): Boolean {
+        val firstNonBlank = rawText
+            .removePrefix("\uFEFF")
+            .lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() }
+            ?: return false
+        if (!firstNonBlank.contains(',')) return false
+        val headerCols = parseCsvRows(firstNonBlank).firstOrNull()
+            ?.map { it.trim().lowercase(Locale.US) }
+            ?: return false
+        val known = setOf("title", "artist", "album", "duration", "url", "link", "track", "name")
+        val matches = headerCols.count { it in known }
+        return headerCols.size >= 2 && matches >= 2 && ("title" in headerCols || "track" in headerCols || "name" in headerCols)
+    }
+
+    fun parseDurationToSeconds(raw: String?): Int {
+        val clean = raw?.trim().orEmpty()
+        if (clean.isEmpty()) return 0
+        if (clean.contains(':')) {
+            val parts = clean.split(':').mapNotNull { it.trim().toIntOrNull() }
+            return when (parts.size) {
+                2 -> (parts[0] * 60 + parts[1]).coerceAtLeast(0)
+                3 -> (parts[0] * 3600 + parts[1] * 60 + parts[2]).coerceAtLeast(0)
+                else -> 0
+            }
+        }
+        return clean.toDoubleOrNull()?.toInt()?.coerceAtLeast(0) ?: 0
+    }
+
+    private fun normalizePossibleShareUrl(rawUrl: String): String {
+        val trimmed = trimUrlTrailingPunctuation(rawUrl)
+        return com.subcolab.android.util.UrlUnwrapper.normalizeShareWrapperUrl(trimmed) ?: trimmed
+    }
+
+    private fun normalizeTitleArtistKey(title: String, artist: String?): String? {
+        val normTitle = title.lowercase(Locale.US).replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+        val normArtist = artist.orEmpty().lowercase(Locale.US).replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+        if (normTitle.length < 2) return null
+        return if (normArtist.isNotEmpty()) "$normTitle|$normArtist" else null
+    }
+
+    private fun parseCsvItems(rawText: String): BatchOfflineParseResult {
+        val rows = parseCsvRows(rawText)
+        if (rows.size < 2) return BatchOfflineParseResult(emptyList(), emptyList())
+
+        val header = rows.first().map { it.trim().lowercase(Locale.US) }
+        fun colIdx(vararg names: String): Int = header.indexOfFirst { h -> names.any { h == it } }
+        val titleIdx = colIdx("title", "track", "name")
+        val artistIdx = colIdx("artist", "artists", "creator", "uploader", "channel")
+        val albumIdx = colIdx("album")
+        val durationIdx = colIdx("duration", "length")
+        val urlIdx = colIdx("url", "link", "href")
+
+        val items = ArrayList<BatchListItem>(rows.size - 1)
+        val seenCanonicalUrls = HashSet<String>()
+        val firstSeenTitleArtist = HashMap<String, String>()
+        var seq = 1
+
+        for (r in rows.drop(1)) {
+            fun cell(idx: Int): String = if (idx in r.indices) r[idx].trim() else ""
+            val rawTitle = cell(titleIdx)
+            val rawArtist = cell(artistIdx).takeIf { it.isNotBlank() }
+            val rawAlbum = cell(albumIdx).takeIf { it.isNotBlank() }
+            val durationSec = parseDurationToSeconds(cell(durationIdx))
+            val rawUrl = cell(urlIdx)
+            val normalizedUrl = rawUrl.takeIf { it.isNotBlank() }?.let { normalizePossibleShareUrl(it) }
+            val validDirectUrl = normalizedUrl?.takeIf { isLikelyDirectMediaUrl(it) }
+
+            if (rawTitle.isBlank() && validDirectUrl == null) continue
+
+            if (validDirectUrl != null) {
+                val canonicalKey = canonicalMediaUrlKey(validDirectUrl)
+                if (!seenCanonicalUrls.add(canonicalKey)) {
+                    // Deduplicate identical canonical URLs preserving order
+                    continue
+                }
+                val displayTitle = when {
+                    rawTitle.isNotBlank() && rawArtist != null -> "$rawTitle - $rawArtist"
+                    rawTitle.isNotBlank() -> rawTitle
+                    else -> fallbackTitleForDirectUrl(validDirectUrl)
+                }.take(140)
+                val taKey = normalizeTitleArtistKey(rawTitle, rawArtist)
+                var dupWarn: String? = null
+                if (taKey != null) {
+                    val prevCanonical = firstSeenTitleArtist[taKey]
+                    if (prevCanonical != null && prevCanonical != canonicalKey) {
+                        dupWarn = "Possible duplicate track (different ID)"
+                    } else if (prevCanonical == null) {
+                        firstSeenTitleArtist[taKey] = canonicalKey
+                    }
+                }
+                val hint = inferSourceHintFromUrl(validDirectUrl)
+                items.add(
+                    BatchListItem(
+                        number = seq,
+                        rawLine = r.joinToString(" | ").take(260),
+                        title = displayTitle,
+                        query = validDirectUrl,
+                        sourceHint = hint,
+                        status = BatchListItemStatus.PENDING,
+                        needsGeminiRefine = false,
+                        isDirectUrl = true,
+                        directUrl = validDirectUrl,
+                        canonicalUrlKey = canonicalKey,
+                        durationSec = durationSec,
+                        artist = rawArtist,
+                        album = rawAlbum,
+                        duplicateWarning = dupWarn,
+                    ),
+                )
+                seq++
+            } else {
+                // URL blank/missing -> fall back cleanly to searching "$title $artist"
+                val searchQuery = listOfNotNull(
+                    rawTitle.takeIf { it.isNotBlank() },
+                    rawArtist,
+                ).joinToString(" ").trim()
+                if (searchQuery.length < 2) continue
+                val displayTitle = when {
+                    rawTitle.isNotBlank() && rawArtist != null -> "$rawTitle - $rawArtist"
+                    else -> rawTitle.ifBlank { searchQuery }
+                }.take(140)
+                val taKey = normalizeTitleArtistKey(rawTitle, rawArtist)
+                val dupWarn = if (taKey != null && firstSeenTitleArtist.containsKey(taKey)) {
+                    "Possible duplicate track"
+                } else {
+                    if (taKey != null) firstSeenTitleArtist[taKey] = "search:$taKey"
+                    null
+                }
+                items.add(
+                    BatchListItem(
+                        number = seq,
+                        rawLine = r.joinToString(" | ").take(260),
+                        title = displayTitle,
+                        query = searchQuery.take(140),
+                        sourceHint = BatchSourceHint.YTM,
+                        status = BatchListItemStatus.PENDING,
+                        needsGeminiRefine = false,
+                        durationSec = durationSec,
+                        artist = rawArtist,
+                        album = rawAlbum,
+                        duplicateWarning = dupWarn,
+                    ),
+                )
+                seq++
+            }
+        }
+        return BatchOfflineParseResult(items = items, ambiguousIndices = emptyList())
+    }
+
     fun parseLinesOffline(rawText: String): BatchOfflineParseResult {
         val normalized = rawText
+            .removePrefix("\uFEFF")
             .replace("\r\n", "\n")
             .replace('\r', '\n')
         if (normalized.isBlank()) return BatchOfflineParseResult(emptyList(), emptyList())
+
+        if (isCsvInput(normalized)) {
+            val csvResult = parseCsvItems(normalized)
+            if (csvResult.items.isNotEmpty()) return csvResult
+        }
 
         // Split multi-line entries gently: merge orphan "Search: ..." / "(Watch on ...)" lines with previous entry
         val mergedLines = ArrayList<String>()
@@ -439,7 +661,8 @@ object BatchListEngine {
                 .filter { !isJunkSearchOrRedirectUrl(it) }
                 .toList()
 
-            val directMediaUrl = candidateUrls.firstOrNull { isLikelyDirectMediaUrl(it) }
+            val directMediaUrl = candidateUrls.firstOrNull { isLikelyDirectMediaUrl(normalizePossibleShareUrl(it)) }
+                ?.let { normalizePossibleShareUrl(it) }
             if (directMediaUrl != null) {
                 val canonicalKey = canonicalMediaUrlKey(directMediaUrl)
                 if (!seenCanonicalUrls.add(canonicalKey)) {
@@ -643,7 +866,7 @@ object BatchListEngine {
         outputMode: BatchOutputMode,
     ): Int {
         if (isRejectedPlaylistOrChannel(cand.url, cand.title, cand.uploader)) return -100
-        if (isTrailerOrTooShort(cand.durationSec, outputMode, item.query)) return -50
+        if (!cand.isDirectMediaUrl && isTrailerOrTooShort(cand.durationSec, outputMode, item.query)) return -50
 
         val qTokens = normalizeTokens("${item.title} ${item.query}")
         val cTokens = normalizeTokens("${cand.title} ${cand.uploader}")
@@ -871,6 +1094,7 @@ object BatchListEngine {
         item: BatchListItem,
         outputMode: BatchOutputMode,
         addPoliteDelay: Boolean = true,
+        cookiesFile: File? = null,
     ): List<BatchSearchCandidate> = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         if (addPoliteDelay) {
@@ -891,7 +1115,7 @@ object BatchListEngine {
         }
 
         // Source 1: YouTube via yt-dlp ytsearch5
-        mergeCandidates(runYtDlpSearch(context, "ytsearch5:${item.query}", "YouTube", processKey = "batch_item_${item.id}"))
+        mergeCandidates(runYtDlpSearch(context, "ytsearch5:${item.query}", "YouTube", processKey = "batch_item_${item.id}", cookiesFile = cookiesFile))
         if (all.values.any { it.score >= HIGH_CONFIDENCE_SCORE }) {
             return@withContext all.values.sortedByDescending { it.score }.take(5)
         }
@@ -901,13 +1125,13 @@ object BatchListEngine {
         if (outputMode == BatchOutputMode.AUDIO || item.sourceHint == BatchSourceHint.YTM || item.sourceHint == BatchSourceHint.SC) {
             val secondaryPrefix = if (item.sourceHint == BatchSourceHint.SC) "scsearch5:" else "ytmsearch5:"
             val secondaryLabel = if (item.sourceHint == BatchSourceHint.SC) "SoundCloud" else "YT Music"
-            mergeCandidates(runYtDlpSearch(context, "$secondaryPrefix${item.query}", secondaryLabel, processKey = "batch_item_${item.id}"))
+            mergeCandidates(runYtDlpSearch(context, "$secondaryPrefix${item.query}", secondaryLabel, processKey = "batch_item_${item.id}", cookiesFile = cookiesFile))
             if (all.values.any { it.score >= HIGH_CONFIDENCE_SCORE }) {
                 return@withContext all.values.sortedByDescending { it.score }.take(5)
             }
             if (item.sourceHint != BatchSourceHint.SC && outputMode == BatchOutputMode.AUDIO) {
                 currentCoroutineContext().ensureActive()
-                mergeCandidates(runYtDlpSearch(context, "scsearch5:${item.query}", "SoundCloud", processKey = "batch_item_${item.id}"))
+                mergeCandidates(runYtDlpSearch(context, "scsearch5:${item.query}", "SoundCloud", processKey = "batch_item_${item.id}", cookiesFile = cookiesFile))
             }
         }
 
@@ -939,9 +1163,10 @@ object BatchListEngine {
         context: Context?,
         url: String,
         processKey: String? = null,
+        cookiesFile: File? = null,
     ): BatchSearchCandidate? = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
-        val clean = trimUrlTrailingPunctuation(url)
+        val clean = normalizePossibleShareUrl(url)
         if (isDirectAudioExtensionUrl(clean)) {
             return@withContext BatchSearchCandidate(
                 title = fallbackTitleForDirectUrl(clean),
@@ -956,12 +1181,14 @@ object BatchListEngine {
         }
         try {
             context?.let { com.subcolab.android.SubcolabApp.ensureDownloadEnginesInitializedBlocking(it) }
+            val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0L }?.absolutePath
             val req = YoutubeDLRequest(clean).apply {
                 addOption("--dump-json")
                 addOption("--no-download")
                 addOption("--no-playlist")
                 addOption("--no-warnings")
                 addOption("--socket-timeout", "12")
+                if (cookiesArg != null) addOption("--cookies", cookiesArg)
             }
             val effectiveId = processKey ?: "batch_probe_${UUID.randomUUID().toString().take(8)}"
             val resp = YoutubeDL.getInstance().execute(req, effectiveId, null)
@@ -1024,6 +1251,7 @@ object BatchListEngine {
         item: BatchListItem,
         requestedMode: BatchOutputMode,
         addPoliteDelay: Boolean = true,
+        cookiesFile: File? = null,
     ): BatchResolutionResult = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         val initialMode = if (requestedMode == BatchOutputMode.AUTO) {
@@ -1033,12 +1261,17 @@ object BatchListEngine {
         }
 
         if (item.isDirectUrl && !item.directUrl.isNullOrBlank()) {
-            val probed = probeDirectUrlMetadata(context, item.directUrl, processKey = "batch_item_${item.id}")
+            val probed = probeDirectUrlMetadata(
+                context = context,
+                url = item.directUrl,
+                processKey = "batch_item_${item.id}",
+                cookiesFile = cookiesFile,
+            )
             if (probed == null) {
-                // Keep direct link usable even if offline probe timed out; fallback hint matches initialMode
+                // Keep direct link usable even if offline probe timed out; preserve CSV metadata fallback
                 val fallbackCand = BatchSearchCandidate(
                     title = item.title,
-                    uploader = "",
+                    uploader = item.artist.orEmpty(),
                     url = item.directUrl,
                     durationSec = item.durationSec,
                     uploadDate = item.uploadDate,
@@ -1061,7 +1294,7 @@ object BatchListEngine {
                 resolvedMode = resolvedMode,
                 usedAudioFallback = shouldFallback,
                 probedTitle = probed.title,
-                probedDurationSec = probed.durationSec,
+                probedDurationSec = if (probed.durationSec > 0) probed.durationSec else item.durationSec,
                 probedUploadDate = probed.uploadDate,
             )
         }
@@ -1071,6 +1304,7 @@ object BatchListEngine {
             item = item,
             outputMode = initialMode,
             addPoliteDelay = addPoliteDelay,
+            cookiesFile = cookiesFile,
         )
         if (primary.isNotEmpty()) {
             val top = primary.first()
@@ -1091,6 +1325,7 @@ object BatchListEngine {
                 item = item,
                 outputMode = BatchOutputMode.AUDIO,
                 addPoliteDelay = false,
+                cookiesFile = cookiesFile,
             )
             if (audioRetry.isNotEmpty()) {
                 val top = audioRetry.first()
@@ -1117,14 +1352,17 @@ object BatchListEngine {
         spec: String,
         sourceLabel: String,
         processKey: String? = null,
+        cookiesFile: File? = null,
     ): List<BatchSearchCandidate> {
         return try {
             context?.let { com.subcolab.android.SubcolabApp.ensureDownloadEnginesInitializedBlocking(it) }
+            val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0L }?.absolutePath
             val req = YoutubeDLRequest(spec).apply {
                 addOption("--flat-playlist")
                 addOption("--dump-json")
                 addOption("--no-playlist")
                 addOption("--no-warnings")
+                if (cookiesArg != null) addOption("--cookies", cookiesArg)
             }
             val effectiveId = processKey ?: "batch_search_${UUID.randomUUID().toString().take(8)}"
             val resp = YoutubeDL.getInstance().execute(req, effectiveId, null)

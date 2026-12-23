@@ -976,9 +976,22 @@ fun HomeScreen(
         },
         bottomBar = {
             if (musicState.isActiveSession) {
+                val activeDestForAccent = if (pages === lastSettledPages) {
+                    pages.getOrNull(pagerState.currentPage) ?: selectedDestination
+                } else {
+                    selectedDestination
+                }
+                val playerAccentColor = when {
+                    musicState.currentTrack?.isPodcast == true -> SubcolabColors.AccentPodcasts
+                    activeDestForAccent is PagerDestination.Audio -> audioSubTabAccent(activeDestForAccent.mode)
+                    activeDestForAccent == PagerDestination.Videos -> SubcolabColors.AccentVideos
+                    activeDestForAccent == PagerDestination.Podcasts -> SubcolabColors.AccentPodcasts
+                    else -> SubcolabColors.AccentAudio
+                }
                 MusicMiniPlayerBar(
                     musicState = musicState,
                     livePositionMsFlow = liveMusicPositionMsFlow,
+                    accentColor = playerAccentColor,
                     onTogglePlayPause = onToggleMusicPlayPause,
                     onNext = onNextMusic,
                     onStop = onStopMusic,
@@ -1401,12 +1414,25 @@ fun HomeScreen(
                         translationY = (1f - sheetReveal.value) * sheetMaxHeightPx
                     },
             ) {
+                val sheetDestForAccent = if (pages === lastSettledPages) {
+                    pages.getOrNull(pagerState.currentPage) ?: selectedDestination
+                } else {
+                    selectedDestination
+                }
+                val sheetAccentColor = when {
+                    musicState.currentTrack?.isPodcast == true -> SubcolabColors.AccentPodcasts
+                    sheetDestForAccent is PagerDestination.Audio -> audioSubTabAccent(sheetDestForAccent.mode)
+                    sheetDestForAccent == PagerDestination.Videos -> SubcolabColors.AccentVideos
+                    sheetDestForAccent == PagerDestination.Podcasts -> SubcolabColors.AccentPodcasts
+                    else -> SubcolabColors.AccentAudio
+                }
                 NowPlayingSheetDialog(
                     musicState = musicState,
                     livePositionMsFlow = liveMusicPositionMsFlow,
                     trackLyricsStates = trackLyricsStates,
                     initialTab = nowPlayingInitialTab,
                     sheetRevealFraction = sheetReveal.value,
+                    accentColor = sheetAccentColor,
                     onDragSheetDeltaPx = { deltaY ->
                         coroutineScope.launch {
                             sheetReveal.snapTo((sheetReveal.value - deltaY / sheetMaxHeightPx).coerceIn(0f, 1f))

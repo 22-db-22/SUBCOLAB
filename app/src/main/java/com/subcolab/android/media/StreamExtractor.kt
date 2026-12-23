@@ -110,6 +110,7 @@ data class PlaylistEntry(
 data class PlaylistInspectionResult(
     val title: String? = null,
     val entries: List<PlaylistEntry> = emptyList(),
+    val errorMessage: String? = null,
 )
 
 data class YtDlpTransferProgress(
@@ -2789,7 +2790,8 @@ class StreamExtractor(private val appContext: Context? = null) {
 
             if (diagnosis == DownloadErrorDiagnosis.FATAL_NO_RETRY) {
                 TempCacheSweeper.cleanupPartialDownloadSiblings(outputMp4, deleteTargetToo = true)
-                throw err
+                val friendly = SmartDownloadExecutor.buildPlaylistAccessErrorMessage(errSummary, url)
+                throw if (friendly != null) IllegalStateException(friendly, err) else err
             }
 
             if (!autoResumeEnabled) {
@@ -2916,6 +2918,7 @@ class StreamExtractor(private val appContext: Context? = null) {
         val cookiesArg = cookiesFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath
         val isYt = isYouTubeUrl(url)
         val cap = maxItems.coerceIn(1, 50)
+        val isAccountOnly = com.subcolab.android.util.UrlUnwrapper.isAccountOnlyPlaylistUrl(url)
         val reqResult = runCatching {
             currentCoroutineContext().ensureActive()
             val req = YoutubeDLRequest(url).apply {
@@ -2935,12 +2938,21 @@ class StreamExtractor(private val appContext: Context? = null) {
             }
             val rawOut = executeYtDlpCancellable(req, processId).out
             currentCoroutineContext().ensureActive()
-            parseFlatPlaylistWithTitle(rawOut, sourcePlaylistUrl = url, maxItems = cap)
-        }.onFailure { err ->
-            if (err is CancellationException) throw err
-            AppLogger.w(TAG, "extractPlaylistWithTitle failed: ${err.message}")
+            val parsed = parseFlatPlaylistWithTitle(rawOut, sourcePlaylistUrl = url, maxItems = cap)
+            if (parsed.entries.isEmpty() && isAccountOnly && cookiesArg == null) {
+                parsed.copy(errorMessage = SmartDownloadExecutor.ACTIONABLE_PLAYLIST_ERROR)
+            } else {
+                parsed
+            }
         }
-        reqResult.getOrDefault(PlaylistInspectionResult())
+        reqResult.getOrElse { err ->
+            if (err is CancellationException) throw err
+            val msg = err.message.orEmpty()
+            AppLogger.w(TAG, "extractPlaylistWithTitle failed: $msg")
+            val friendly = SmartDownloadExecutor.buildPlaylistAccessErrorMessage(msg, url)
+                ?: if (isAccountOnly) SmartDownloadExecutor.ACTIONABLE_PLAYLIST_ERROR else null
+            PlaylistInspectionResult(errorMessage = friendly ?: msg.takeIf { it.isNotBlank() })
+        }
     }
 
     suspend fun resolveBilingualTitle(rawTitle: String): String = withContext(Dispatchers.IO) {
@@ -3153,7 +3165,8 @@ class StreamExtractor(private val appContext: Context? = null) {
 
             if (diagnosis == DownloadErrorDiagnosis.FATAL_NO_RETRY) {
                 TempCacheSweeper.cleanupDownloadWorkDirPartials(outputDir, listOf("raw_audio_"))
-                throw err
+                val friendly = SmartDownloadExecutor.buildPlaylistAccessErrorMessage(errSummary, url)
+                throw if (friendly != null) IllegalStateException(friendly, err) else err
             }
 
             if (!autoResumeEnabled) {

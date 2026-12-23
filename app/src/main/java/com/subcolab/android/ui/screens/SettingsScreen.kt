@@ -132,6 +132,7 @@ import com.subcolab.android.model.SettingsSearchCatalog
 import com.subcolab.android.model.SettingsTarget
 import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.ThemeMode
+import com.subcolab.android.model.UiStyle
 import com.subcolab.android.model.WhisperLanguages
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.vault.VaultPinCrypto
@@ -167,6 +168,7 @@ fun SettingsScreen(
     onSetSubtitleFontSize: (Int) -> Unit,
     onSetModelId: (String) -> Unit,
     onSetThemeMode: (ThemeMode) -> Unit = {},
+    onSetUiStyle: (UiStyle) -> Unit = {},
     onSetAudioQualityPreference: (AudioQualityPreference) -> Unit = {},
     onSetFloatingBarOpacity: (Float) -> Unit = {},
     onSaveGeminiApiKey: (String) -> Unit = {},
@@ -672,7 +674,7 @@ fun SettingsScreen(
                                     }
                                     CollapsibleSettingsCategoryCard(
                                         title = category.title,
-                                        summary = "${settings.themeMode.label} • Sub ${settings.subtitleFontSize}px • Seek ${settings.playerSeekStepSec}s • $floatingLabel",
+                                        summary = "${settings.themeMode.label} • ${settings.uiStyle.label} • Sub ${settings.subtitleFontSize}px • Seek ${settings.playerSeekStepSec}s • $floatingLabel",
                                         icon = Icons.Default.Palette,
                                         accentColor = SubcolabColors.GpuCyan,
                                         expanded = isExpanded,
@@ -683,6 +685,7 @@ fun SettingsScreen(
                                             canDrawOverlays = canDrawOverlays,
                                             visibleKeys = visibleKeys,
                                             onSetThemeMode = onSetThemeMode,
+                                            onSetUiStyle = onSetUiStyle,
                                             onSetSubtitleFontSize = onSetSubtitleFontSize,
                                             onSetFloatingBarOpacity = onSetFloatingBarOpacity,
                                             onUpdateSettings = onUpdateSettings,
@@ -2019,6 +2022,7 @@ private fun DisplayAndSubtitlesSectionContent(
     canDrawOverlays: Boolean,
     visibleKeys: Set<String>,
     onSetThemeMode: (ThemeMode) -> Unit,
+    onSetUiStyle: (UiStyle) -> Unit,
     onSetSubtitleFontSize: (Int) -> Unit,
     onSetFloatingBarOpacity: (Float) -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
@@ -2050,6 +2054,51 @@ private fun DisplayAndSubtitlesSectionContent(
                             label = {
                                 Text(
                                     text = mode.label,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = SubcolabColors.SagePrimary,
+                                selectedLabelColor = Color.White,
+                                containerColor = SubcolabColors.SurfaceElevated,
+                                labelColor = SubcolabColors.TextPrimary,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if ("ui_style" in visibleKeys) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "UI Style",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SubcolabColors.TextPrimary,
+            )
+            Text(
+                text = "Switch between Current, Industrial, Liquid Glass (zero blur lag), or Minimal (OLED true-black in dark mode). No library rescan needed.",
+                color = SubcolabColors.TextSecondary,
+                fontSize = 11.sp,
+            )
+            UiStyle.entries.chunked(2).forEach { rowStyles ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    rowStyles.forEach { style ->
+                        val selected = settings.uiStyle == style
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSetUiStyle(style) },
+                            label = {
+                                Text(
+                                    text = style.label,
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                     fontSize = 13.sp,
                                     maxLines = 1,
@@ -2370,9 +2419,9 @@ private fun VideoAndTranslationSectionContent(
             }
             Text(
                 text = if (settings.hasCookiesFile) {
-                    "cookies.txt loaded in private app storage."
+                    "yt_cookies.txt stored in app no-backup storage. Never included in Layout .json backups or logs. Cookies expire periodically — re-import if private or Liked Music (LM) playlists stop working."
                 } else {
-                    "Only needed if YouTube requires sign-in for age-restricted or heavily rate-limited videos."
+                    "Optional: only needed for private/account-only playlists (like Liked Music LM), age-restricted, or rate-limited links. Stored in app no-backup storage; never included in Layout .json backups or logs."
                 },
                 color = if (settings.hasCookiesFile) SubcolabColors.SuccessGreen else SubcolabColors.TextSecondary,
                 fontSize = 11.sp,

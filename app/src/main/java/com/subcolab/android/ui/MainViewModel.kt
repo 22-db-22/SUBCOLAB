@@ -40,6 +40,7 @@ import com.subcolab.android.model.SavedPack
 import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.model.ThemeMode
+import com.subcolab.android.model.UiStyle
 import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.model.TranscriptFontFamily
 import com.subcolab.android.model.WhisperModels
@@ -1786,6 +1787,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setThemeMode(mode: ThemeMode) {
         settingsRepo.update { it.copy(themeMode = mode) }
+    }
+
+    fun setUiStyle(style: UiStyle) {
+        settingsRepo.update { it.copy(uiStyle = style) }
     }
 
     fun setAudioQualityPreference(pref: AudioQualityPreference) {

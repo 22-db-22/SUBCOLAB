@@ -2028,6 +2028,14 @@ enum class ThemeMode(val label: String) {
 }
 
 @Serializable
+enum class UiStyle(val label: String) {
+    CURRENT("Current"),
+    INDUSTRIAL_CYBERPUNK("Industrial"),
+    LIQUID_GLASS("Liquid Glass"),
+    MINIMAL("Minimal"),
+}
+
+@Serializable
 data class AppSettings(
     val cleanAudio: Boolean = false,
     val modelId: String = WhisperModels.DEFAULT_MODEL_ID,
@@ -2042,6 +2050,7 @@ data class AppSettings(
     val subtitleBorderSize: Int = 3,
     val subtitleBoxEnabled: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val uiStyle: UiStyle = UiStyle.CURRENT,
     val quickTipsDismissed: Boolean = false,
     val customAudioFolders: List<SavedAudioFolder> = emptyList(),
     val audioQualityPreference: AudioQualityPreference = AudioQualityPreference.BEST_OPUS,
