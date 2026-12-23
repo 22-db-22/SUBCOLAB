@@ -218,6 +218,7 @@ object SmartDownloadExecutor {
 
     fun isPlaylistOrPrivacyFatalError(errorText: String): Boolean {
         val lower = errorText.lowercase()
+        val isBotCheck = lower.contains("not a bot") || lower.contains("captcha") || lower.contains("bot check")
         return lower.contains("the playlist does not exist") ||
             lower.contains("this playlist is private") ||
             lower.contains("playlist is private") ||
@@ -225,7 +226,7 @@ object SmartDownloadExecutor {
             lower.contains("playlist is unviewable") ||
             lower.contains("private video") ||
             lower.contains("this video is private") ||
-            lower.contains("sign in to confirm") ||
+            (lower.contains("sign in to confirm") && !isBotCheck) ||
             lower.contains("login required")
     }
 

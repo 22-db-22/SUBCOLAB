@@ -32,9 +32,9 @@ class BatchCsvThemeAndPlaylistTest {
             appendLine("Title,Artist,Album,Duration,URL")
             appendLine("""Ain't No Mountain High Enough,"Tammi Terrell, Marvin Gaye",United,2:29,https://share.echomusic.fun/watch?v=dQw4w9WgXcQ""")
             appendLine("""You Make My Dreams,"John Oates, Daryl Hall",Voices,3:10,https://music.youtube.com/watch?v=EErSKhC0CZs""")
-            appendLine(""""Blackmail"" Theme","𝐥𝐲𝐫𝐢𝐜𝐬𝟒𝐿𝑖𝑓𝑒",Singles,0:27,https://www.youtube.com/watch?v=abcDEF12345""")
+            appendLine("\"\"\"Blackmail\"\" Theme\",\"𝐥𝐲𝐫𝐢𝐜𝐬𝟒𝐿𝑖𝑓𝑒\",Singles,0:27,https://www.youtube.com/watch?v=abcDEF12345")
             appendLine("""Duplicate Canonical,"Tammi Terrell, Marvin Gaye",United,2:29,https://youtu.be/dQw4w9WgXcQ""")
-            appendLine("""Same Song Diff ID,"Tammi Terrell, Marvin Gaye",Live,2:35,https://www.youtube.com/watch?v=zzzYYY99999""")
+            appendLine("""Ain't No Mountain High Enough,"Tammi Terrell, Marvin Gaye",Live,2:35,https://www.youtube.com/watch?v=zzzYYY99999""")
             appendLine("""Missing Url Track,The Temptations,Cloud Nine,3:45,""")
         }
 
