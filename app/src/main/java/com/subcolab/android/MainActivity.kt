@@ -172,6 +172,7 @@ class MainActivity : ComponentActivity() {
     private var currentRoute by mutableStateOf("home")
     private var isAudioTabSelectedInHome by mutableStateOf(false)
     private var hasRequestedAudioPermission by mutableStateOf(false)
+    private var scrollSnapshotProvider: (() -> Map<String, com.subcolab.android.model.ListScrollPosition>)? = null
 
     private val startupPermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -935,6 +936,71 @@ class MainActivity : ComponentActivity() {
                                             startActivity(Intent(this@MainActivity, FFmpegEditorActivity::class.java))
                                         }
                                     },
+                                    onStartDirectVideoJobTo = { maxH, dest, folderId ->
+                                        viewModel.startDirectVideoJob(
+                                            maxHeight = maxH,
+                                            targetDestination = dest,
+                                            targetFolderId = folderId,
+                                        )
+                                    },
+                                    onStartDirectAudioJobTo = { audioPref, dest, folderId ->
+                                        viewModel.startDirectAudioJob(
+                                            audioQualityOverride = audioPref,
+                                            targetDestination = dest,
+                                            targetFolderId = folderId,
+                                        )
+                                    },
+                                    onMoveTrackToDestination = viewModel::moveTrackToDestination,
+                                    onMoveVideoPackToDestination = viewModel::moveVideoPackToDestination,
+                                    onSetAudioDownloadDestination = viewModel::setAudioDownloadDestination,
+                                    onSetVideoDownloadDestination = viewModel::setVideoDownloadDestination,
+                                    onUpdateColdLaunchState = viewModel::updateColdLaunchState,
+                                    onRestoreLastPlayingMediaIfIdle = viewModel::restoreLastPlayingMediaIfIdle,
+                                    onRegisterScrollSnapshotProvider = { provider ->
+                                        scrollSnapshotProvider = provider
+                                    },
+                                    onImportLocalVideosIntoFolder = { uris, targetFolderId ->
+                                        viewModel.importLocalVideosIntoFolder(uris, targetFolderId) { added, dups, failed ->
+                                            val msg = when {
+                                                added > 0 && dups > 0 -> "Added $added video(s) ($dups already in library)"
+                                                added > 0 -> "Added $added video(s)"
+                                                dups > 0 -> "Already in library"
+                                                failed > 0 -> "Could not add selected video(s)"
+                                                else -> null
+                                            }
+                                            if (msg != null) {
+                                                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
+                                    onImportPodcastUrisIntoFolder = { uris, targetFolderId ->
+                                        viewModel.importPodcastUrisIntoFolder(uris, targetFolderId) { added, dups, failed ->
+                                            val msg = when {
+                                                added > 0 && dups > 0 -> "Added $added podcast(s) ($dups already in library)"
+                                                added > 0 -> "Added $added podcast(s)"
+                                                dups > 0 -> "Already in library"
+                                                failed > 0 -> "Could not add selected file(s)"
+                                                else -> null
+                                            }
+                                            if (msg != null) {
+                                                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
+                                    onImportMultipleAudioUris = { uris ->
+                                        viewModel.importMultipleAudioUris(uris) { added, dups, failed ->
+                                            val msg = when {
+                                                added > 0 && dups > 0 -> "Added $added track(s) ($dups already in library)"
+                                                added > 0 -> "Added $added track(s)"
+                                                dups > 0 -> "Already in library"
+                                                failed > 0 -> "Could not add selected audio"
+                                                else -> null
+                                            }
+                                            if (msg != null) {
+                                                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
                                 )
                             }
 
@@ -1121,6 +1187,31 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val app = application as? SubcolabApp ?: return
+        val scrollSnaps = scrollSnapshotProvider?.invoke().orEmpty()
+        val musicSt = app.musicController.state.value
+        val curTrack = musicSt.currentTrack
+        val livePos = app.musicController.positionMs.value.takeIf { it > 0L } ?: musicSt.positionMs
+        app.privateStateStore.updateColdLaunchState { cur ->
+            val nextScrolls = if (scrollSnaps.isNotEmpty()) cur.scrollPositions + scrollSnaps else cur.scrollPositions
+            if (curTrack != null) {
+                cur.copy(
+                    scrollPositions = nextScrolls,
+                    lastMediaItemKey = curTrack.id,
+                    lastMediaType = if (curTrack.isVideo) "video" else "audio",
+                    lastMediaPositionMs = livePos.coerceAtLeast(0L),
+                    lastMediaDurationMs = maxOf(musicSt.durationMs, curTrack.durationMs).coerceAtLeast(0L),
+                    lastMediaTitle = curTrack.title,
+                )
+            } else {
+                cur.copy(scrollPositions = nextScrolls)
+            }
+        }
+        runCatching { app.privateStateStore.flushLibraryPrefsBlocking() }
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -373,6 +373,38 @@ class MusicPlaybackController(
         loadAndStartTrack(cleanQueue[idx])
     }
 
+    /**
+     * Restores the last playing item from cold-launch state strictly in a PAUSED,
+     * ready-to-resume UI state without allocating MediaPlayer, requesting AudioFocus,
+     * or auto-playing audio. Tapping Play triggers [resume], which lazily loads & plays.
+     */
+    fun restorePausedTrack(
+        track: AudioTrackItem,
+        positionMs: Long = 0L,
+        durationMs: Long = track.durationMs,
+    ) {
+        if (_state.value.currentTrack != null || _state.value.isPlaying) return
+        val safeDuration = maxOf(durationMs, track.durationMs).coerceAtLeast(0L)
+        val safePos = if (safeDuration > 0L) positionMs.coerceIn(0L, safeDuration) else positionMs.coerceAtLeast(0L)
+        val speed = resolveSpeedForTrack(track)
+        _state.update {
+            it.copy(
+                queue = listOf(track),
+                currentIndex = 0,
+                currentTrack = track,
+                isPrepared = false,
+                isPreparing = false,
+                isPlaying = false,
+                isPaused = true,
+                positionMs = safePos,
+                durationMs = safeDuration,
+                playbackSpeed = speed,
+                statusNotice = null,
+            )
+        }
+        loadLyricsAsync(track.lyricsPath)
+    }
+
     fun jumpToQueueIndex(index: Int) {
         persistCurrentPodcastPositionSnapshot()
         val q = _state.value.queue
@@ -866,15 +898,51 @@ class MusicPlaybackController(
         packId: String? = null,
         uriString: String? = null,
     ) {
-        if (trackId.isNullOrBlank() && packId.isNullOrBlank() && uriString.isNullOrBlank()) return
+        val ids = linkedSetOf<String>().apply {
+            trackId?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+            packId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                add(it)
+                add("pack:$it")
+            }
+        }
+        val uris = linkedSetOf<String>().apply {
+            uriString?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+        }
+        removeTracksByKeys(targetIds = ids, matchKeys = emptySet(), uriStrings = uris)
+    }
+
+    /**
+     * Removes any queue/currentTrack entry matching [targetIds], [matchKeys], or [uriStrings].
+     * If the deleted track was currently loaded or playing, stops cleanly when queue becomes empty
+     * or advances to the next remaining item.
+     */
+    fun removeTracksByKeys(
+        targetIds: Set<String>,
+        matchKeys: Set<String> = emptySet(),
+        uriStrings: Set<String> = emptySet(),
+    ) {
+        if (targetIds.isEmpty() && matchKeys.isEmpty() && uriStrings.isEmpty()) return
         val cur = _state.value
         if (cur.queue.isEmpty() && cur.currentTrack == null) return
+        val normUris = uriStrings.mapNotNull {
+            com.subcolab.android.model.CanonicalMediaIdentity.normalizeUriOrPath(it)
+        }.toSet()
+
         fun matches(tr: AudioTrackItem): Boolean {
-            if (!trackId.isNullOrBlank() && tr.id == trackId) return true
-            if (!packId.isNullOrBlank() && tr.packId == packId) return true
-            if (!uriString.isNullOrBlank() && tr.uriString == uriString) return true
+            if (tr.id in targetIds) return true
+            if (!tr.packId.isNullOrBlank() && (tr.packId in targetIds || "pack:${tr.packId}" in targetIds)) return true
+            if (tr.uriString in uriStrings) return true
+            val trNormUri = com.subcolab.android.model.CanonicalMediaIdentity.normalizeUriOrPath(tr.uriString)
+            if (trNormUri != null && trNormUri in normUris) return true
+            val trNormPath = com.subcolab.android.model.CanonicalMediaIdentity.normalizeUriOrPath(tr.filePath)
+            if (trNormPath != null && trNormPath in normUris) return true
+            if (matchKeys.isNotEmpty()) {
+                val trKeys = AppPrivateStateStore.buildTrackMatchKeys(tr)
+                if (trKeys.any { it in matchKeys }) return true
+            }
             return false
         }
+
         val remaining = cur.queue.filterNot(::matches)
         val currentRemoved = cur.currentTrack?.let(::matches) == true
         if (currentRemoved) {
@@ -884,7 +952,16 @@ class MusicPlaybackController(
                 val nextIdx = cur.currentIndex.coerceIn(0, remaining.lastIndex)
                 val nextTr = remaining[nextIdx]
                 _state.update { it.copy(queue = remaining, currentIndex = nextIdx, currentTrack = nextTr) }
-                loadAndStartTrack(nextTr)
+                if (cur.isPlaying) {
+                    loadAndStartTrack(nextTr)
+                } else {
+                    stopTicker()
+                    releasePlayer()
+                    _state.update {
+                        it.copy(positionMs = 0L, durationMs = nextTr.durationMs.coerceAtLeast(0L), isPlaying = false)
+                    }
+                    notifyService()
+                }
             }
         } else if (remaining.size != cur.queue.size) {
             val newIdx = cur.currentTrack?.let { ct -> remaining.indexOfFirst { it.id == ct.id } } ?: -1

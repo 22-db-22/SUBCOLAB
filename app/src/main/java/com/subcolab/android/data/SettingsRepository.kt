@@ -110,7 +110,23 @@ class SettingsRepository(private val context: Context) {
     }
 
     val cookiesFile: File
-        get() = File(context.filesDir, "cookies.txt")
+        get() {
+            val noBackupTarget = File(context.noBackupFilesDir, "yt_cookies.txt")
+            if (noBackupTarget.exists() && noBackupTarget.length() > 0L) return noBackupTarget
+            val legacy = File(context.filesDir, "cookies.txt")
+            if (legacy.exists() && legacy.length() > 0L) {
+                runCatching {
+                    noBackupTarget.parentFile?.mkdirs()
+                    legacy.copyTo(noBackupTarget, overwrite = true)
+                    if (noBackupTarget.exists() && noBackupTarget.length() > 0L) {
+                        legacy.delete()
+                        return noBackupTarget
+                    }
+                }
+                return legacy
+            }
+            return noBackupTarget
+        }
 
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -166,19 +182,26 @@ class SettingsRepository(private val context: Context) {
 
     fun importCookiesUri(uri: Uri): Boolean {
         return runCatching {
+            val target = File(context.noBackupFilesDir, "yt_cookies.txt")
+            target.parentFile?.mkdirs()
             context.contentResolver.openInputStream(uri)?.use { input ->
-                cookiesFile.outputStream().use { output ->
+                target.outputStream().use { output ->
                     input.copyTo(output)
                 }
             } ?: return false
-            val valid = cookiesFile.exists() && cookiesFile.length() > 0L
+            val legacy = File(context.filesDir, "cookies.txt")
+            if (legacy.exists()) runCatching { legacy.delete() }
+            val valid = target.exists() && target.length() > 0L
             update { it.copy(hasCookiesFile = valid) }
             valid
         }.getOrDefault(false)
     }
 
     fun clearCookies() {
-        if (cookiesFile.exists()) cookiesFile.delete()
+        val target = File(context.noBackupFilesDir, "yt_cookies.txt")
+        if (target.exists()) runCatching { target.delete() }
+        val legacy = File(context.filesDir, "cookies.txt")
+        if (legacy.exists()) runCatching { legacy.delete() }
         update { it.copy(hasCookiesFile = false) }
     }
 }

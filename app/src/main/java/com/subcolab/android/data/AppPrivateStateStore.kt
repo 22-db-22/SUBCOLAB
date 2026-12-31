@@ -248,7 +248,8 @@ class AppPrivateStateStore(private val context: Context) {
         return synchronized(lock) {
             runCatching {
                 if (!libraryPrefsFile.exists()) return@runCatching LibraryPrefsState()
-                json.decodeFromString<LibraryPrefsState>(libraryPrefsFile.readText(Charsets.UTF_8))
+                val decoded = json.decodeFromString<LibraryPrefsState>(libraryPrefsFile.readText(Charsets.UTF_8))
+                com.subcolab.android.model.ItemStatePurgeHelper.dedupeAndPruneFolders(decoded, knownPackIds = null)
             }.onFailure { err ->
                 AppLogger.w(TAG, "Failed loading library prefs: ${err.message}")
             }.getOrDefault(LibraryPrefsState())
@@ -373,6 +374,55 @@ class AppPrivateStateStore(private val context: Context) {
             val nextHidden = cur.hiddenAudioKeys.toMutableSet()
             nextHidden.removeAll(keys)
             cur.copy(hiddenAudioKeys = nextHidden)
+        }
+    }
+
+    /**
+     * Atomically purges ALL saved metadata, folder memberships, resume timestamps, recent history,
+     * metadata overrides, and cold-launch last-playing pointer matching the deleted item/pack.
+     */
+    fun purgeItemState(
+        targetIds: Set<String>,
+        targetMatchKeys: Set<String>,
+        targetFolderKeys: Set<String> = emptySet(),
+        clearHiddenKeys: Boolean = false,
+    ) {
+        if (targetIds.isEmpty() && targetMatchKeys.isEmpty() && targetFolderKeys.isEmpty()) return
+        updateLibraryPrefs { cur ->
+            com.subcolab.android.model.ItemStatePurgeHelper.purgeFromLibraryPrefs(
+                prefs = cur,
+                targetIds = targetIds,
+                targetMatchKeys = targetMatchKeys,
+                targetFolderKeys = targetFolderKeys,
+                clearHiddenKeys = clearHiddenKeys,
+            )
+        }
+    }
+
+    /**
+     * Clears hidden flags plus any stale resume/recent/metadata flags when the user explicitly
+     * re-imports a file via `+` so it starts fresh with 0ms resume and no ghost state.
+     */
+    fun clearItemStateForReimport(
+        targetIds: Set<String>,
+        targetMatchKeys: Set<String>,
+        targetFolderKeys: Set<String> = emptySet(),
+    ) {
+        purgeItemState(
+            targetIds = targetIds,
+            targetMatchKeys = targetMatchKeys,
+            targetFolderKeys = targetFolderKeys,
+            clearHiddenKeys = true,
+        )
+    }
+
+    /**
+     * Startup migration pass removing exact duplicate keys inside saved folders and pruning
+     * orphaned pack IDs whose owning pack was already deleted (never touches user files or unmounted SAF items).
+     */
+    fun dedupeAndPruneFoldersOnStartup(knownPackIds: Set<String>?) {
+        updateLibraryPrefs { cur ->
+            com.subcolab.android.model.ItemStatePurgeHelper.dedupeAndPruneFolders(cur, knownPackIds)
         }
     }
 
@@ -688,13 +738,19 @@ class AppPrivateStateStore(private val context: Context) {
                 when {
                     shouldContain && !alreadyContains -> {
                         changed = true
-                        folder.copy(itemKeys = folder.itemKeys + clean, updatedAtMs = now)
+                        folder.copy(itemKeys = (folder.itemKeys + clean).distinct(), updatedAtMs = now)
                     }
                     !shouldContain && alreadyContains -> {
                         changed = true
-                        folder.copy(itemKeys = folder.itemKeys.filterNot { it == clean }, updatedAtMs = now)
+                        folder.copy(itemKeys = folder.itemKeys.filterNot { it == clean }.distinct(), updatedAtMs = now)
                     }
-                    else -> folder
+                    else -> {
+                        val deduped = folder.itemKeys.distinct()
+                        if (deduped.size != folder.itemKeys.size) {
+                            changed = true
+                            folder.copy(itemKeys = deduped, updatedAtMs = now)
+                        } else folder
+                    }
                 }
             }
             if (!changed) cur else cur.copy(podcastFolders = next)
@@ -835,16 +891,184 @@ class AppPrivateStateStore(private val context: Context) {
                 when {
                     shouldContain && !alreadyContains -> {
                         changed = true
-                        folder.copy(itemKeys = folder.itemKeys + clean, updatedAtMs = now)
+                        folder.copy(itemKeys = (folder.itemKeys + clean).distinct(), updatedAtMs = now)
                     }
                     !shouldContain && alreadyContains -> {
                         changed = true
-                        folder.copy(itemKeys = folder.itemKeys.filterNot { it == clean }, updatedAtMs = now)
+                        folder.copy(itemKeys = folder.itemKeys.filterNot { it == clean }.distinct(), updatedAtMs = now)
                     }
-                    else -> folder
+                    else -> {
+                        val deduped = folder.itemKeys.distinct()
+                        if (deduped.size != folder.itemKeys.size) {
+                            changed = true
+                            folder.copy(itemKeys = deduped, updatedAtMs = now)
+                        } else folder
+                    }
                 }
             }
             if (!changed) cur else cur.copy(videoFolders = next)
+        }
+    }
+
+    // ---- Cold-Launch UI State & 1-Tap Download Destinations ----
+
+    fun updateColdLaunchState(
+        transform: (com.subcolab.android.model.ColdLaunchUiState) -> com.subcolab.android.model.ColdLaunchUiState,
+    ) {
+        updateLibraryPrefs { cur ->
+            val nextRaw = transform(cur.coldLaunchState)
+            val sanitized = com.subcolab.android.model.ColdLaunchStateResolver.sanitizeForSave(
+                raw = nextRaw,
+                previousTabName = cur.coldLaunchState.lastTabName,
+            )
+            if (sanitized == cur.coldLaunchState) cur else cur.copy(coldLaunchState = sanitized)
+        }
+    }
+
+    fun setAudioDownloadDestination(
+        dest: com.subcolab.android.model.MediaDownloadDestination,
+        folderId: String? = null,
+    ) {
+        val resolved = com.subcolab.android.model.DownloadDestinationRouter.resolveAudioDestination(dest)
+        updateLibraryPrefs { cur ->
+            val validFolder = com.subcolab.android.model.DownloadDestinationRouter.resolveValidFolderId(
+                destination = resolved,
+                folderId = folderId,
+                videoFolders = cur.videoFolders,
+                podcastFolders = cur.podcastFolders,
+            )
+            if (cur.lastAudioDownloadDest == resolved && cur.lastAudioDownloadFolderId == validFolder) cur
+            else cur.copy(lastAudioDownloadDest = resolved, lastAudioDownloadFolderId = validFolder)
+        }
+    }
+
+    fun setVideoDownloadDestination(
+        dest: com.subcolab.android.model.MediaDownloadDestination,
+        folderId: String? = null,
+    ) {
+        val resolved = com.subcolab.android.model.DownloadDestinationRouter.resolveVideoDestination(dest)
+        updateLibraryPrefs { cur ->
+            val validFolder = com.subcolab.android.model.DownloadDestinationRouter.resolveValidFolderId(
+                destination = resolved,
+                folderId = folderId,
+                videoFolders = cur.videoFolders,
+                podcastFolders = cur.podcastFolders,
+            )
+            if (cur.lastVideoDownloadDest == resolved && cur.lastVideoDownloadFolderId == validFolder) cur
+            else cur.copy(lastVideoDownloadDest = resolved, lastVideoDownloadFolderId = validFolder)
+        }
+    }
+
+    /**
+     * Strictly virtual metadata move for an audio or video-podcast track across `Audio`, `Podcasts`,
+     * and `Videos` (with optional target folder ID inside `Videos` / `Podcasts`).
+     * Zero physical file moves, zero deletions, zero disk rescans.
+     */
+    fun moveTrackToDestination(
+        track: AudioTrackItem,
+        targetTab: com.subcolab.android.model.MoveDestinationTab,
+        targetFolderId: String? = null,
+    ) {
+        if (track.isVideo && !track.packId.isNullOrBlank()) {
+            moveVideoPackToDestination(track.packId, targetTab, targetFolderId)
+            return
+        }
+        val keys = buildTrackMatchKeys(track)
+        val canonicalKey = canonicalPodcastFolderKey(track)
+        if (keys.isEmpty() || canonicalKey.isBlank()) return
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val nextPods = cur.podcastKeys.toMutableSet()
+            var nextPodcastFolders = cur.podcastFolders
+            when (targetTab) {
+                com.subcolab.android.model.MoveDestinationTab.PODCASTS -> {
+                    nextPods.addAll(keys)
+                    nextPodcastFolders = cur.podcastFolders.map { folder ->
+                        val shouldContain = targetFolderId != null && folder.id == targetFolderId
+                        val hasItem = canonicalKey in folder.itemKeys
+                        when {
+                            shouldContain && !hasItem -> folder.copy(itemKeys = (folder.itemKeys + canonicalKey).distinct(), updatedAtMs = now)
+                            !shouldContain && hasItem -> folder.copy(itemKeys = folder.itemKeys.filterNot { it == canonicalKey }.distinct(), updatedAtMs = now)
+                            else -> folder
+                        }
+                    }
+                }
+                com.subcolab.android.model.MoveDestinationTab.AUDIO -> {
+                    nextPods.removeAll(keys)
+                    nextPodcastFolders = cur.podcastFolders.map { folder ->
+                        if (canonicalKey in folder.itemKeys) {
+                            folder.copy(itemKeys = folder.itemKeys.filterNot { it == canonicalKey }.distinct(), updatedAtMs = now)
+                        } else folder
+                    }
+                }
+                com.subcolab.android.model.MoveDestinationTab.VIDEOS -> return@updateLibraryPrefs cur
+            }
+            cur.copy(podcastKeys = nextPods, podcastFolders = nextPodcastFolders)
+        }
+    }
+
+    /**
+     * Strictly virtual metadata move for a video pack between `Videos` and `Podcasts`,
+     * placing it into [targetFolderId] (or Root when null). Zero file operations.
+     */
+    fun moveVideoPackToDestination(
+        packId: String,
+        targetTab: com.subcolab.android.model.MoveDestinationTab,
+        targetFolderId: String? = null,
+    ) {
+        val clean = packId.trim()
+        if (clean.isEmpty()) return
+        val vpodKey = videoPodcastKeyForPack(clean)
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            val nextPods = cur.podcastKeys.toMutableSet()
+            when (targetTab) {
+                com.subcolab.android.model.MoveDestinationTab.PODCASTS -> {
+                    nextPods.add(vpodKey)
+                    val nextVideoFolders = cur.videoFolders.map { folder ->
+                        if (clean in folder.itemKeys) {
+                            folder.copy(itemKeys = folder.itemKeys.filterNot { it == clean }.distinct(), updatedAtMs = now)
+                        } else folder
+                    }
+                    val nextPodcastFolders = cur.podcastFolders.map { folder ->
+                        val shouldContain = targetFolderId != null && folder.id == targetFolderId
+                        val hasItem = vpodKey in folder.itemKeys
+                        when {
+                            shouldContain && !hasItem -> folder.copy(itemKeys = (folder.itemKeys + vpodKey).distinct(), updatedAtMs = now)
+                            !shouldContain && hasItem -> folder.copy(itemKeys = folder.itemKeys.filterNot { it == vpodKey }.distinct(), updatedAtMs = now)
+                            else -> folder
+                        }
+                    }
+                    cur.copy(
+                        podcastKeys = nextPods,
+                        videoFolders = nextVideoFolders,
+                        podcastFolders = nextPodcastFolders,
+                    )
+                }
+                com.subcolab.android.model.MoveDestinationTab.VIDEOS -> {
+                    nextPods.remove(vpodKey)
+                    val nextPodcastFolders = cur.podcastFolders.map { folder ->
+                        if (vpodKey in folder.itemKeys) {
+                            folder.copy(itemKeys = folder.itemKeys.filterNot { it == vpodKey }.distinct(), updatedAtMs = now)
+                        } else folder
+                    }
+                    val nextVideoFolders = cur.videoFolders.map { folder ->
+                        val shouldContain = targetFolderId != null && folder.id == targetFolderId
+                        val hasItem = clean in folder.itemKeys
+                        when {
+                            shouldContain && !hasItem -> folder.copy(itemKeys = (folder.itemKeys + clean).distinct(), updatedAtMs = now)
+                            !shouldContain && hasItem -> folder.copy(itemKeys = folder.itemKeys.filterNot { it == clean }.distinct(), updatedAtMs = now)
+                            else -> folder
+                        }
+                    }
+                    cur.copy(
+                        podcastKeys = nextPods,
+                        videoFolders = nextVideoFolders,
+                        podcastFolders = nextPodcastFolders,
+                    )
+                }
+                com.subcolab.android.model.MoveDestinationTab.AUDIO -> cur
+            }
         }
     }
 

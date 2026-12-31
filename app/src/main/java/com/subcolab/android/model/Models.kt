@@ -762,6 +762,201 @@ enum class TranscriptFontFamily(val label: String) {
 }
 
 @Serializable
+data class ListScrollPosition(
+    val firstVisibleItemIndex: Int = 0,
+    val firstVisibleItemScrollOffset: Int = 0,
+)
+
+@Serializable
+data class ColdLaunchUiState(
+    val lastTabName: String = MainTab.GENERAL.name,
+    val lastAudioSubTabName: String = AudioBrowseMode.RECENT.name,
+    val lastVideosFolderId: String? = null,
+    val lastPodcastsFolderId: String? = null,
+    val scrollPositions: Map<String, ListScrollPosition> = emptyMap(),
+    val lastMediaItemKey: String? = null,
+    val lastMediaType: String? = null,
+    val lastMediaPositionMs: Long = 0L,
+    val lastMediaDurationMs: Long = 0L,
+    val lastMediaTitle: String? = null,
+)
+
+@Serializable
+enum class MediaDownloadDestination(val label: String) {
+    AUDIO("Audio"),
+    VIDEO("Videos"),
+    PODCASTS("Podcasts"),
+}
+
+enum class MoveItemKind {
+    AUDIO,
+    VIDEO,
+    VIDEO_FOLDER,
+    PODCAST_FOLDER,
+}
+
+enum class MoveDestinationTab(val label: String) {
+    AUDIO("Audio"),
+    VIDEOS("Videos"),
+    PODCASTS("Podcasts"),
+}
+
+data class MoveDestinationSelection(
+    val tab: MoveDestinationTab,
+    val folderId: String? = null,
+)
+
+object MoveDestinationResolver {
+    fun validTabsFor(kind: MoveItemKind): List<MoveDestinationTab> = when (kind) {
+        MoveItemKind.AUDIO -> listOf(MoveDestinationTab.AUDIO, MoveDestinationTab.PODCASTS)
+        MoveItemKind.VIDEO -> listOf(MoveDestinationTab.VIDEOS, MoveDestinationTab.PODCASTS)
+        MoveItemKind.VIDEO_FOLDER -> listOf(MoveDestinationTab.VIDEOS)
+        MoveItemKind.PODCAST_FOLDER -> listOf(MoveDestinationTab.PODCASTS)
+    }
+
+    fun validFolderTargets(
+        kind: MoveItemKind,
+        tab: MoveDestinationTab,
+        videoFolders: List<PodcastFolder>,
+        podcastFolders: List<PodcastFolder>,
+        movingFolderId: String? = null,
+    ): List<PodcastFolder> {
+        val pool = when (tab) {
+            MoveDestinationTab.VIDEOS -> videoFolders
+            MoveDestinationTab.PODCASTS -> podcastFolders
+            MoveDestinationTab.AUDIO -> return emptyList()
+        }
+        val filtered = if ((kind == MoveItemKind.VIDEO_FOLDER || kind == MoveItemKind.PODCAST_FOLDER) &&
+            !movingFolderId.isNullOrBlank()
+        ) {
+            pool.filter { candidate ->
+                MediaFolderTree.canMoveFolderTo(pool, movingFolderId, candidate.id)
+            }
+        } else {
+            pool
+        }
+        return filtered.sortedBy { MediaFolderTree.breadcrumbLabel(pool, it.id).lowercase() }
+    }
+
+    fun canMoveTo(
+        kind: MoveItemKind,
+        target: MoveDestinationSelection,
+        videoFolders: List<PodcastFolder>,
+        podcastFolders: List<PodcastFolder>,
+        movingFolderId: String? = null,
+    ): Boolean {
+        if (target.tab !in validTabsFor(kind)) return false
+        val targetFolderId = target.folderId?.takeIf { it.isNotBlank() } ?: return true
+        val pool = when (target.tab) {
+            MoveDestinationTab.VIDEOS -> videoFolders
+            MoveDestinationTab.PODCASTS -> podcastFolders
+            MoveDestinationTab.AUDIO -> return false
+        }
+        if ((kind == MoveItemKind.VIDEO_FOLDER || kind == MoveItemKind.PODCAST_FOLDER) &&
+            !movingFolderId.isNullOrBlank()
+        ) {
+            return MediaFolderTree.canMoveFolderTo(pool, movingFolderId, targetFolderId)
+        }
+        return pool.any { it.id == targetFolderId }
+    }
+}
+
+object DownloadDestinationRouter {
+    fun validDestinationsForAudio(): List<MediaDownloadDestination> =
+        listOf(MediaDownloadDestination.AUDIO, MediaDownloadDestination.PODCASTS)
+
+    fun validDestinationsForVideo(): List<MediaDownloadDestination> =
+        listOf(MediaDownloadDestination.VIDEO, MediaDownloadDestination.PODCASTS)
+
+    fun resolveAudioDestination(raw: MediaDownloadDestination?): MediaDownloadDestination =
+        if (raw == MediaDownloadDestination.PODCASTS) MediaDownloadDestination.PODCASTS else MediaDownloadDestination.AUDIO
+
+    fun resolveVideoDestination(raw: MediaDownloadDestination?): MediaDownloadDestination =
+        if (raw == MediaDownloadDestination.PODCASTS) MediaDownloadDestination.PODCASTS else MediaDownloadDestination.VIDEO
+
+    fun resolveValidFolderId(
+        destination: MediaDownloadDestination,
+        folderId: String?,
+        videoFolders: List<PodcastFolder>,
+        podcastFolders: List<PodcastFolder>,
+    ): String? {
+        val clean = folderId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val pool = when (destination) {
+            MediaDownloadDestination.VIDEO -> videoFolders
+            MediaDownloadDestination.PODCASTS -> podcastFolders
+            MediaDownloadDestination.AUDIO -> return null
+        }
+        return clean.takeIf { id -> pool.any { it.id == id } }
+    }
+}
+
+object ColdLaunchStateResolver {
+    private val PERSISTABLE_TABS = setOf(
+        MainTab.GENERAL,
+        MainTab.VIDEOS,
+        MainTab.PODCASTS,
+        MainTab.AUDIO,
+    )
+
+    fun sanitizeTabForPersistence(tab: MainTab, fallback: MainTab = MainTab.GENERAL): MainTab {
+        if (tab in PERSISTABLE_TABS) return tab
+        return if (fallback in PERSISTABLE_TABS) fallback else MainTab.GENERAL
+    }
+
+    fun restoreTopTab(rawTabName: String?): MainTab {
+        val clean = rawTabName?.trim()?.uppercase().orEmpty()
+        val matched = MainTab.entries.firstOrNull { it.name == clean }
+        return if (matched != null && matched in PERSISTABLE_TABS) matched else MainTab.GENERAL
+    }
+
+    fun restoreAudioSubTab(rawSubTabName: String?): AudioBrowseMode {
+        val clean = rawSubTabName?.trim()?.uppercase().orEmpty()
+        return AudioBrowseMode.entries.firstOrNull { it.name == clean } ?: AudioBrowseMode.RECENT
+    }
+
+    fun restoreFolderId(folderId: String?, folders: List<PodcastFolder>): String? {
+        val clean = folderId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return clean.takeIf { id -> folders.any { it.id == id } }
+    }
+
+    fun restoreDestination(state: ColdLaunchUiState): PagerDestination {
+        val tab = restoreTopTab(state.lastTabName)
+        return when (tab) {
+            MainTab.GENERAL -> PagerDestination.General
+            MainTab.VIDEOS -> PagerDestination.Videos
+            MainTab.PODCASTS -> PagerDestination.Podcasts
+            MainTab.AUDIO -> PagerDestination.Audio(restoreAudioSubTab(state.lastAudioSubTabName))
+            MainTab.CANCELLED_ERROR, MainTab.FFMPEG -> PagerDestination.General
+        }
+    }
+
+    fun sanitizeForSave(
+        raw: ColdLaunchUiState,
+        previousTabName: String = MainTab.GENERAL.name,
+    ): ColdLaunchUiState {
+        val fallbackTab = restoreTopTab(previousTabName)
+        val parsedTab = MainTab.entries.firstOrNull { it.name == raw.lastTabName.trim().uppercase() }
+        val safeTab = if (parsedTab != null) sanitizeTabForPersistence(parsedTab, fallbackTab) else fallbackTab
+        val safeSubTab = restoreAudioSubTab(raw.lastAudioSubTabName)
+        val safeScrolls = raw.scrollPositions.entries
+            .filter { (k, v) -> k.isNotBlank() && (v.firstVisibleItemIndex >= 0 || v.firstVisibleItemScrollOffset >= 0) }
+            .associate { (k, v) ->
+                k to ListScrollPosition(
+                    firstVisibleItemIndex = v.firstVisibleItemIndex.coerceAtLeast(0),
+                    firstVisibleItemScrollOffset = v.firstVisibleItemScrollOffset.coerceAtLeast(0),
+                )
+            }
+        return raw.copy(
+            lastTabName = safeTab.name,
+            lastAudioSubTabName = safeSubTab.name,
+            scrollPositions = safeScrolls,
+            lastMediaPositionMs = raw.lastMediaPositionMs.coerceAtLeast(0L),
+            lastMediaDurationMs = raw.lastMediaDurationMs.coerceAtLeast(0L),
+        )
+    }
+}
+
+@Serializable
 data class LibraryPrefsState(
     val podcastKeys: Set<String> = emptySet(),
     val hiddenAudioKeys: Set<String> = emptySet(),
@@ -776,6 +971,11 @@ data class LibraryPrefsState(
     val videoFolders: List<PodcastFolder> = emptyList(),
     val transcriptFontFamily: TranscriptFontFamily = TranscriptFontFamily.SANS,
     val transcriptTextSizeSp: Int = TranscriptHelpers.DEFAULT_TEXT_SIZE_SP,
+    val coldLaunchState: ColdLaunchUiState = ColdLaunchUiState(),
+    val lastAudioDownloadDest: MediaDownloadDestination = MediaDownloadDestination.AUDIO,
+    val lastAudioDownloadFolderId: String? = null,
+    val lastVideoDownloadDest: MediaDownloadDestination = MediaDownloadDestination.VIDEO,
+    val lastVideoDownloadFolderId: String? = null,
 )
 
 /**
@@ -1455,6 +1655,8 @@ data class QueuedJobItem(
     val enqueuedAtMs: Long = System.currentTimeMillis(),
     val clipSection: MediaClipSection? = null,
     val audioQualityOverride: AudioQualityPreference? = null,
+    val targetDestination: MediaDownloadDestination? = null,
+    val targetFolderId: String? = null,
 )
 
 data class ReadyQueuedOffer(
@@ -2107,3 +2309,272 @@ data class JobLaneStatus(
         return false
     }
 }
+
+/**
+ * Pure JVM-testable canonical identity & deduplication helper used across scans,
+ * `+` in-tab imports, virtual `Move to…` operations, and folder `itemKeys` storage.
+ */
+object CanonicalMediaIdentity {
+    fun normalizeUriOrPath(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val noFragment = trimmed.substringBefore('#').trim()
+        return noFragment
+            .replace('\\', '/')
+            .trimEnd('/')
+            .lowercase()
+            .takeIf { it.isNotEmpty() }
+    }
+
+    fun fallbackNameSizeKey(displayName: String?, fileSizeBytes: Long): String? {
+        if (fileSizeBytes <= 0L) return null
+        val base = displayName
+            ?.substringAfterLast('/')
+            ?.substringAfterLast('\\')
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return null
+        return "ns:$base|$fileSizeBytes"
+    }
+
+    fun buildKeysForCandidate(
+        uriString: String?,
+        filePath: String?,
+        displayName: String?,
+        fileSizeBytes: Long = 0L,
+    ): Set<String> {
+        val keys = LinkedHashSet<String>()
+        normalizeUriOrPath(filePath)?.let { keys.add("path:$it") }
+        normalizeUriOrPath(uriString)?.let { norm ->
+            keys.add("uri:$norm")
+            if (norm.startsWith("file://")) {
+                keys.add("path:${norm.removePrefix("file://")}")
+            }
+        }
+        fallbackNameSizeKey(displayName, fileSizeBytes)?.let { keys.add(it) }
+        return keys
+    }
+
+    fun deduplicateFolderItemKeys(keys: List<String>): List<String> {
+        if (keys.isEmpty()) return emptyList()
+        val seen = LinkedHashSet<String>(keys.size)
+        for (raw in keys) {
+            val clean = raw.trim()
+            if (clean.isNotEmpty()) seen.add(clean)
+        }
+        return seen.toList()
+    }
+
+    fun deduplicateTracks(tracks: List<AudioTrackItem>): List<AudioTrackItem> {
+        if (tracks.size <= 1) return tracks
+        val seenIds = HashSet<String>(tracks.size)
+        val seenCanonical = HashSet<String>(tracks.size * 2)
+        val result = ArrayList<AudioTrackItem>(tracks.size)
+        for (tr in tracks) {
+            val idKey = tr.id.trim()
+            if (idKey.isNotEmpty() && idKey in seenIds) continue
+            val canonKeys = buildKeysForCandidate(
+                uriString = tr.uriString,
+                filePath = tr.filePath,
+                displayName = tr.title,
+                fileSizeBytes = 0L,
+            ).toMutableSet()
+            tr.matchKeys.forEach { mk ->
+                if (mk.startsWith("canon:") && mk.contains('|')) canonKeys.add(mk)
+                if (mk.startsWith("pack:")) canonKeys.add(mk)
+            }
+            if (canonKeys.any { it in seenCanonical }) continue
+            if (idKey.isNotEmpty()) seenIds.add(idKey)
+            seenCanonical.addAll(canonKeys)
+            result.add(tr)
+        }
+        return result
+    }
+
+    fun deduplicatePacks(packs: List<SavedPack>): List<SavedPack> {
+        if (packs.size <= 1) return packs
+        val seenIds = HashSet<String>(packs.size)
+        val seenUris = HashSet<String>(packs.size * 2)
+        val result = ArrayList<SavedPack>(packs.size)
+        for (pack in packs) {
+            val id = pack.effectiveId.trim()
+            if (id.isNotEmpty() && id in seenIds) continue
+            val uriKeys = LinkedHashSet<String>()
+            if (pack.isLocalVideo) {
+                normalizeUriOrPath(pack.mp4UriString)?.let { uriKeys.add("uri:$it") }
+                normalizeUriOrPath(pack.sourceUrl)?.let { uriKeys.add("uri:$it") }
+                normalizeUriOrPath(pack.originalPublicUri)?.let { uriKeys.add("uri:$it") }
+            }
+            if (uriKeys.isNotEmpty() && uriKeys.any { it in seenUris }) continue
+            if (id.isNotEmpty()) seenIds.add(id)
+            seenUris.addAll(uriKeys)
+            result.add(pack)
+        }
+        return result
+    }
+
+    fun keysOverlap(a: Set<String>, b: Set<String>): Boolean {
+        if (a.isEmpty() || b.isEmpty()) return false
+        return a.any { it in b }
+    }
+}
+
+/**
+ * Pure JVM-testable atomic state purge helper ensuring deleting an item/pack clears
+ * EVERY folder reference, override, resume timestamp, recent history entry, and cold-launch pointer.
+ */
+object ItemStatePurgeHelper {
+    fun purgeFromLibraryPrefs(
+        prefs: LibraryPrefsState,
+        targetIds: Set<String> = emptySet(),
+        targetMatchKeys: Set<String> = emptySet(),
+        targetFolderKeys: Set<String> = emptySet(),
+        clearHiddenKeys: Boolean = false,
+    ): LibraryPrefsState {
+        val cleanIds = targetIds.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        val cleanMatchKeys = targetMatchKeys.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        val cleanFolderKeys = LinkedHashSet<String>().apply {
+            targetFolderKeys.map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
+            cleanIds.forEach { add(it) }
+        }
+
+        val allTokens = LinkedHashSet<String>().apply {
+            addAll(cleanIds)
+            addAll(cleanMatchKeys)
+            addAll(cleanFolderKeys)
+        }
+        if (allTokens.isEmpty()) return prefs
+
+        fun keyMatches(storedKey: String): Boolean {
+            if (storedKey in allTokens) return true
+            val colonStripped = storedKey.substringAfter(':', storedKey)
+            return colonStripped in cleanIds ||
+                cleanMatchKeys.any { mk ->
+                    mk == storedKey ||
+                        (mk.startsWith("id:") && storedKey == mk.removePrefix("id:")) ||
+                        (mk.startsWith("pack:") && storedKey == mk.removePrefix("pack:")) ||
+                        (mk.startsWith("uri:") && storedKey == mk.removePrefix("uri:"))
+                }
+        }
+
+        val nextPodcastKeys = prefs.podcastKeys.filterNot(::keyMatches).toSet()
+        val nextHiddenKeys = if (clearHiddenKeys) {
+            prefs.hiddenAudioKeys.filterNot(::keyMatches).toSet()
+        } else {
+            prefs.hiddenAudioKeys
+        }
+        val nextResume = prefs.podcastResume.filterKeys { !keyMatches(it) }
+        val nextMetadata = prefs.metadataOverrides.filterKeys { !keyMatches(it) }
+        val nextRecent = prefs.recentTracks.filterKeys { !keyMatches(it) }
+        val nextRemovedRecent = prefs.removedRecentKeys.filterNot(::keyMatches).toSet()
+
+        val nextPodcastFolders = prefs.podcastFolders.map { folder ->
+            val filtered = CanonicalMediaIdentity.deduplicateFolderItemKeys(
+                folder.itemKeys.filterNot { it in cleanFolderKeys || keyMatches(it) },
+            )
+            if (filtered == folder.itemKeys) folder else folder.copy(itemKeys = filtered)
+        }
+        val nextVideoFolders = prefs.videoFolders.map { folder ->
+            val filtered = CanonicalMediaIdentity.deduplicateFolderItemKeys(
+                folder.itemKeys.filterNot { it in cleanFolderKeys || keyMatches(it) },
+            )
+            if (filtered == folder.itemKeys) folder else folder.copy(itemKeys = filtered)
+        }
+
+        val lastMediaKey = prefs.coldLaunchState.lastMediaItemKey
+        val clearColdLaunchMedia = lastMediaKey != null && keyMatches(lastMediaKey)
+        val nextColdLaunch = if (clearColdLaunchMedia) {
+            prefs.coldLaunchState.copy(
+                lastMediaItemKey = null,
+                lastMediaPositionMs = 0L,
+                lastMediaDurationMs = 0L,
+                lastMediaIsVideo = false,
+            )
+        } else {
+            prefs.coldLaunchState
+        }
+
+        return prefs.copy(
+            podcastKeys = nextPodcastKeys,
+            hiddenAudioKeys = nextHiddenKeys,
+            podcastResume = nextResume,
+            metadataOverrides = nextMetadata,
+            recentTracks = nextRecent,
+            removedRecentKeys = nextRemovedRecent,
+            podcastFolders = nextPodcastFolders,
+            videoFolders = nextVideoFolders,
+            coldLaunchState = nextColdLaunch,
+        )
+    }
+
+    /**
+     * Deduplicates exact duplicate keys inside every video & podcast folder and optionally
+     * prunes orphaned pack keys (`vpack:<id>`, `pack:<id>`, or known-prefix pack IDs) when [knownPackIds] is supplied.
+     */
+    fun dedupeAndPruneFolders(
+        prefs: LibraryPrefsState,
+        knownPackIds: Set<String>? = null,
+    ): LibraryPrefsState {
+        val nextVideoFolders = prefs.videoFolders.map { folder ->
+            val deduped = CanonicalMediaIdentity.deduplicateFolderItemKeys(folder.itemKeys)
+            val pruned = if (knownPackIds != null) {
+                deduped.filter { key -> key in knownPackIds }
+            } else {
+                deduped
+            }
+            if (pruned == folder.itemKeys) folder else folder.copy(itemKeys = pruned)
+        }
+        val nextPodcastFolders = prefs.podcastFolders.map { folder ->
+            val deduped = CanonicalMediaIdentity.deduplicateFolderItemKeys(folder.itemKeys)
+            val pruned = if (knownPackIds != null) {
+                deduped.filter { key ->
+                    when {
+                        key.startsWith("vpack:") -> key.removePrefix("vpack:") in knownPackIds
+                        key.startsWith("pack:") -> key.removePrefix("pack:") in knownPackIds
+                        else -> true // Preserve SAF / MediaStore audio keys even if unmounted or not yet scanned
+                    }
+                }
+            } else {
+                deduped
+            }
+            if (pruned == folder.itemKeys) folder else folder.copy(itemKeys = pruned)
+        }
+        return if (nextVideoFolders == prefs.videoFolders && nextPodcastFolders == prefs.podcastFolders) {
+            prefs
+        } else {
+            prefs.copy(videoFolders = nextVideoFolders, podcastFolders = nextPodcastFolders)
+        }
+    }
+}
+
+/**
+ * Pure JVM-testable spec for the compact in-tab `+` icon button actions on Videos, Podcasts, and Audio.
+ */
+enum class InTabAddMenuAction(val label: String) {
+    ADD_VIDEO("Add Video"),
+    ADD_PODCAST("Add Podcast"),
+    ADD_MUSIC("Add Music"),
+    NEW_FOLDER("New Folder"),
+}
+
+object InTabAddMenuSpec {
+    fun menuActionsForTab(tab: MainTab): List<InTabAddMenuAction> = when (tab) {
+        MainTab.VIDEOS -> listOf(InTabAddMenuAction.ADD_VIDEO, InTabAddMenuAction.NEW_FOLDER)
+        MainTab.PODCASTS -> listOf(InTabAddMenuAction.ADD_PODCAST, InTabAddMenuAction.NEW_FOLDER)
+        MainTab.AUDIO -> listOf(InTabAddMenuAction.ADD_MUSIC)
+        else -> emptyList()
+    }
+
+    fun mimeTypesForAction(action: InTabAddMenuAction): Array<String> = when (action) {
+        InTabAddMenuAction.ADD_VIDEO -> arrayOf("video/*")
+        InTabAddMenuAction.ADD_PODCAST -> arrayOf("audio/*", "video/*")
+        InTabAddMenuAction.ADD_MUSIC -> arrayOf("audio/*")
+        InTabAddMenuAction.NEW_FOLDER -> emptyArray()
+    }
+
+    fun targetFolderIdForImport(activeFolderId: String?, availableFolders: List<PodcastFolder>): String? {
+        val clean = activeFolderId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return clean.takeIf { id -> availableFolders.any { it.id == id } }
+    }
+}
+

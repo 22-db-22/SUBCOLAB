@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -46,6 +47,8 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
@@ -84,8 +87,12 @@ import com.subcolab.android.media.LocalAudioExtractor
 import com.subcolab.android.model.AiModelCatalog
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.ColabModelRecipe
+import com.subcolab.android.model.DownloadDestinationRouter
 import com.subcolab.android.model.MediaClipDraftState
 import com.subcolab.android.model.MediaClipSection
+import com.subcolab.android.model.MediaDownloadDestination
+import com.subcolab.android.model.MediaFolderTree
+import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.SubtitleQualityMode
 import com.subcolab.android.model.SubtitleRetranslateOptions
 import com.subcolab.android.model.VideoFormatOption
@@ -316,6 +323,7 @@ class SharePromptActivity : ComponentActivity() {
                         }
                         WatchNowStartedNotice(onDismiss = { finish() })
                     } else {
+                        val libraryPrefs by app.privateStateStore.libraryPrefs.collectAsState()
                         ShareOverlayCard(
                             sharedUrl = cleanUrl,
                             initialLang = initialLang,
@@ -331,8 +339,45 @@ class SharePromptActivity : ComponentActivity() {
                             whisperJavVersion = settings.whisperJavVersion,
                             defaultQualityMode = settings.subtitleQualityMode,
                             defaultAudioQuality = settings.audioQualityPreference,
+                            videoFolders = libraryPrefs.videoFolders,
+                            podcastFolders = libraryPrefs.podcastFolders,
+                            initialVideoDest = DownloadDestinationRouter.resolveVideoDestination(libraryPrefs.lastVideoDownloadDest),
+                            initialVideoFolderId = DownloadDestinationRouter.resolveValidFolderId(
+                                destination = DownloadDestinationRouter.resolveVideoDestination(libraryPrefs.lastVideoDownloadDest),
+                                folderId = libraryPrefs.lastVideoDownloadFolderId,
+                                videoFolders = libraryPrefs.videoFolders,
+                                podcastFolders = libraryPrefs.podcastFolders,
+                            ),
+                            initialAudioDest = DownloadDestinationRouter.resolveAudioDestination(libraryPrefs.lastAudioDownloadDest),
+                            initialAudioFolderId = DownloadDestinationRouter.resolveValidFolderId(
+                                destination = DownloadDestinationRouter.resolveAudioDestination(libraryPrefs.lastAudioDownloadDest),
+                                folderId = libraryPrefs.lastAudioDownloadFolderId,
+                                videoFolders = libraryPrefs.videoFolders,
+                                podcastFolders = libraryPrefs.podcastFolders,
+                            ),
+                            onSetVideoDest = { dest, folderId ->
+                                app.privateStateStore.setVideoDownloadDestination(dest, folderId)
+                            },
+                            onSetAudioDest = { dest, folderId ->
+                                app.privateStateStore.setAudioDownloadDestination(dest, folderId)
+                            },
                             onInspectFormats = { app.coordinator.inspectFormatsForUrl(cleanUrl) },
                             onCancel = { finish() },
+                            onStartSaveMedia = { workflowMode, videoMaxHeight, clipSection, audioQualityOverride, targetDest, targetFolderId ->
+                                val queuePos = app.coordinator.startUrlJob(
+                                    rawUrl = cleanUrl,
+                                    sourceLang = initialLang,
+                                    workflowMode = workflowMode,
+                                    fromExternalShare = true,
+                                    reusePreviousCache = false,
+                                    videoMaxHeight = videoMaxHeight,
+                                    audioQualityOverride = audioQualityOverride,
+                                    clipSection = clipSection,
+                                    targetDestination = targetDest,
+                                    targetFolderId = targetFolderId,
+                                )
+                                if (queuePos > 0) queuedNoticePosition = queuePos else finish()
+                            },
                             onStart = { selectedOptions, workflowMode, videoMaxHeight, clipSection, audioQualityOverride ->
                                 val queuePos = app.coordinator.startUrlJob(
                                     rawUrl = cleanUrl,
@@ -580,8 +625,17 @@ private fun ShareOverlayCard(
     whisperJavVersion: String = AiModelCatalog.DEFAULT_WHISPERJAV_VERSION,
     defaultQualityMode: SubtitleQualityMode,
     defaultAudioQuality: AudioQualityPreference,
+    videoFolders: List<PodcastFolder> = emptyList(),
+    podcastFolders: List<PodcastFolder> = emptyList(),
+    initialVideoDest: MediaDownloadDestination = MediaDownloadDestination.VIDEO,
+    initialVideoFolderId: String? = null,
+    initialAudioDest: MediaDownloadDestination = MediaDownloadDestination.AUDIO,
+    initialAudioFolderId: String? = null,
+    onSetVideoDest: (MediaDownloadDestination, String?) -> Unit = { _, _ -> },
+    onSetAudioDest: (MediaDownloadDestination, String?) -> Unit = { _, _ -> },
     onInspectFormats: suspend () -> Result<InspectedMediaFormats>,
     onCancel: () -> Unit,
+    onStartSaveMedia: ((WorkflowMode, Int, MediaClipSection?, AudioQualityPreference?, MediaDownloadDestination, String?) -> Unit)? = null,
     onStart: (SubtitleRetranslateOptions, WorkflowMode, Int, MediaClipSection?, AudioQualityPreference?) -> Unit,
 ) {
     var selectedLang by remember { mutableStateOf(initialLang) }
@@ -1359,19 +1413,179 @@ private fun ShareOverlayCard(
                             compact = true,
                         )
 
+                        // Compact 1-tap destination chips (remembered per type; zero extra dialog)
+                        var selectedVideoDest by remember(initialVideoDest) { mutableStateOf(initialVideoDest) }
+                        var selectedVideoFolderId by remember(initialVideoDest, initialVideoFolderId) { mutableStateOf(initialVideoFolderId) }
+                        var selectedAudioDest by remember(initialAudioDest) { mutableStateOf(initialAudioDest) }
+                        var selectedAudioFolderId by remember(initialAudioDest, initialAudioFolderId) { mutableStateOf(initialAudioFolderId) }
+                        var showVideoFolderDropdown by remember { mutableStateOf(false) }
+                        var showAudioFolderDropdown by remember { mutableStateOf(false) }
+                        val videoFolderPool = if (selectedVideoDest == MediaDownloadDestination.PODCASTS) podcastFolders else videoFolders
+                        val audioFolderPool = if (selectedAudioDest == MediaDownloadDestination.PODCASTS) podcastFolders else emptyList()
+
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Video →", color = SubcolabColors.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                                DownloadDestinationRouter.validDestinationsForVideo().forEach { dest ->
+                                    val isSel = selectedVideoDest == dest
+                                    Surface(
+                                        onClick = {
+                                            selectedVideoDest = dest
+                                            selectedVideoFolderId = null
+                                            onSetVideoDest(dest, null)
+                                        },
+                                        shape = RoundedCornerShape(7.dp),
+                                        color = if (isSel) SubcolabColors.GpuCyanDark else SubcolabColors.SurfaceElevated,
+                                        border = BorderStroke(1.dp, if (isSel) SubcolabColors.GpuCyan else SubcolabColors.BorderSubtle.copy(alpha = 0.55f)),
+                                        modifier = Modifier.height(24.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                            Text(
+                                                text = dest.label,
+                                                color = if (isSel) SubcolabColors.GpuCyan else SubcolabColors.TextPrimary,
+                                                fontSize = 10.sp,
+                                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (videoFolderPool.isNotEmpty()) {
+                                    Box {
+                                        val fname = selectedVideoFolderId?.let { id -> videoFolderPool.firstOrNull { it.id == id }?.name } ?: "Root"
+                                        Surface(
+                                            onClick = { showVideoFolderDropdown = true },
+                                            shape = RoundedCornerShape(7.dp),
+                                            color = SubcolabColors.SurfaceElevated,
+                                            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle.copy(alpha = 0.55f)),
+                                            modifier = Modifier.height(24.dp),
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 6.dp)) {
+                                                Icon(Icons.Default.Folder, contentDescription = null, tint = SubcolabColors.TextSecondary, modifier = Modifier.size(11.dp))
+                                                Spacer(modifier = Modifier.width(3.dp))
+                                                Text(fname, color = SubcolabColors.TextSecondary, fontSize = 9.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                        DropdownMenu(expanded = showVideoFolderDropdown, onDismissRequest = { showVideoFolderDropdown = false }) {
+                                            DropdownMenuItem(
+                                                text = { Text("Root") },
+                                                onClick = {
+                                                    showVideoFolderDropdown = false
+                                                    selectedVideoFolderId = null
+                                                    onSetVideoDest(selectedVideoDest, null)
+                                                },
+                                            )
+                                            videoFolderPool.sortedBy { MediaFolderTree.breadcrumbLabel(videoFolderPool, it.id).lowercase() }.forEach { f ->
+                                                DropdownMenuItem(
+                                                    text = { Text(MediaFolderTree.breadcrumbLabel(videoFolderPool, f.id)) },
+                                                    onClick = {
+                                                        showVideoFolderDropdown = false
+                                                        selectedVideoFolderId = f.id
+                                                        onSetVideoDest(selectedVideoDest, f.id)
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Audio →", color = SubcolabColors.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                                DownloadDestinationRouter.validDestinationsForAudio().forEach { dest ->
+                                    val isSel = selectedAudioDest == dest
+                                    Surface(
+                                        onClick = {
+                                            selectedAudioDest = dest
+                                            selectedAudioFolderId = null
+                                            onSetAudioDest(dest, null)
+                                        },
+                                        shape = RoundedCornerShape(7.dp),
+                                        color = if (isSel) SubcolabColors.SagePrimary.copy(alpha = 0.22f) else SubcolabColors.SurfaceElevated,
+                                        border = BorderStroke(1.dp, if (isSel) SubcolabColors.SagePrimary else SubcolabColors.BorderSubtle.copy(alpha = 0.55f)),
+                                        modifier = Modifier.height(24.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                            Text(
+                                                text = dest.label,
+                                                color = if (isSel) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary,
+                                                fontSize = 10.sp,
+                                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (audioFolderPool.isNotEmpty()) {
+                                    Box {
+                                        val fname = selectedAudioFolderId?.let { id -> audioFolderPool.firstOrNull { it.id == id }?.name } ?: "Root"
+                                        Surface(
+                                            onClick = { showAudioFolderDropdown = true },
+                                            shape = RoundedCornerShape(7.dp),
+                                            color = SubcolabColors.SurfaceElevated,
+                                            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle.copy(alpha = 0.55f)),
+                                            modifier = Modifier.height(24.dp),
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 6.dp)) {
+                                                Icon(Icons.Default.Folder, contentDescription = null, tint = SubcolabColors.TextSecondary, modifier = Modifier.size(11.dp))
+                                                Spacer(modifier = Modifier.width(3.dp))
+                                                Text(fname, color = SubcolabColors.TextSecondary, fontSize = 9.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                        DropdownMenu(expanded = showAudioFolderDropdown, onDismissRequest = { showAudioFolderDropdown = false }) {
+                                            DropdownMenuItem(
+                                                text = { Text("Root") },
+                                                onClick = {
+                                                    showAudioFolderDropdown = false
+                                                    selectedAudioFolderId = null
+                                                    onSetAudioDest(selectedAudioDest, null)
+                                                },
+                                            )
+                                            audioFolderPool.sortedBy { MediaFolderTree.breadcrumbLabel(audioFolderPool, it.id).lowercase() }.forEach { f ->
+                                                DropdownMenuItem(
+                                                    text = { Text(MediaFolderTree.breadcrumbLabel(audioFolderPool, f.id)) },
+                                                    onClick = {
+                                                        showAudioFolderDropdown = false
+                                                        selectedAudioFolderId = f.id
+                                                        onSetAudioDest(selectedAudioDest, f.id)
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Button(
                                 onClick = {
-                                    onStart(
-                                        buildOptions(),
-                                        WorkflowMode.DIRECT_VIDEO_ONLY,
-                                        selectedVideoHeight,
-                                        resolvedClipSection,
-                                        null,
-                                    )
+                                    if (onStartSaveMedia != null) {
+                                        onStartSaveMedia(
+                                            WorkflowMode.DIRECT_VIDEO_ONLY,
+                                            selectedVideoHeight,
+                                            resolvedClipSection,
+                                            null,
+                                            selectedVideoDest,
+                                            selectedVideoFolderId,
+                                        )
+                                    } else {
+                                        onStart(
+                                            buildOptions(),
+                                            WorkflowMode.DIRECT_VIDEO_ONLY,
+                                            selectedVideoHeight,
+                                            resolvedClipSection,
+                                            null,
+                                        )
+                                    }
                                 },
                                 enabled = clipError == null,
                                 modifier = Modifier
@@ -1396,13 +1610,24 @@ private fun ShareOverlayCard(
                             }
                             Button(
                                 onClick = {
-                                    onStart(
-                                        buildOptions(),
-                                        WorkflowMode.DIRECT_AUDIO_ONLY,
-                                        VideoFormatTier.BEST.maxHeight,
-                                        resolvedClipSection,
-                                        selectedAudioPref,
-                                    )
+                                    if (onStartSaveMedia != null) {
+                                        onStartSaveMedia(
+                                            WorkflowMode.DIRECT_AUDIO_ONLY,
+                                            VideoFormatTier.BEST.maxHeight,
+                                            resolvedClipSection,
+                                            selectedAudioPref,
+                                            selectedAudioDest,
+                                            selectedAudioFolderId,
+                                        )
+                                    } else {
+                                        onStart(
+                                            buildOptions(),
+                                            WorkflowMode.DIRECT_AUDIO_ONLY,
+                                            VideoFormatTier.BEST.maxHeight,
+                                            resolvedClipSection,
+                                            selectedAudioPref,
+                                        )
+                                    }
                                 },
                                 enabled = clipError == null,
                                 modifier = Modifier

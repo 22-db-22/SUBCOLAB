@@ -225,6 +225,10 @@ object SmartDownloadExecutor {
             lower.contains("this video is unavailable") ||
             lower.contains("private video") ||
             lower.contains("this video is private") ||
+            lower.contains("the playlist does not exist") ||
+            lower.contains("playlist does not exist") ||
+            lower.contains("list=lm") ||
+            lower.contains("private playlist") ||
             lower.contains("copyright") ||
             lower.contains("blocked it in your country") ||
             lower.contains("unsupported url") ||

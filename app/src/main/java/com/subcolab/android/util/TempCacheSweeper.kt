@@ -46,6 +46,7 @@ object TempCacheSweeper {
         "huggingface",
         "thumbs",
         "cookies.txt",
+        "yt_cookies.txt",
         "mpv_fonts",
     )
 

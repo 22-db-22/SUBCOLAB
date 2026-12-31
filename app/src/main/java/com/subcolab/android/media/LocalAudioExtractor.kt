@@ -37,6 +37,7 @@ data class LocalMediaProbe(
     val mimeType: String?,
     val displayName: String,
     val durationMs: Long,
+    val sizeBytes: Long = 0L,
 )
 
 /**
@@ -81,6 +82,19 @@ object LocalAudioExtractor {
     fun inspectLocalMediaUri(context: Context, uri: Uri): LocalMediaProbe {
         val displayName = resolveDisplayName(context, uri)
         val resolvedMime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+        val sizeBytes = runCatching {
+            var sz = 0L
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (idx >= 0 && !c.isNull(idx)) sz = c.getLong(idx).coerceAtLeast(0L)
+                }
+            }
+            if (sz <= 0L && uri.scheme.equals("file", ignoreCase = true)) {
+                uri.path?.let { sz = File(it).length().coerceAtLeast(0L) }
+            }
+            sz
+        }.getOrDefault(0L)
         var hasVideo = false
         var hasAudio = false
         var durationMs = 0L
@@ -139,6 +153,7 @@ object LocalAudioExtractor {
             mimeType = resolvedMime,
             displayName = displayName,
             durationMs = durationMs,
+            sizeBytes = sizeBytes,
         )
     }
 

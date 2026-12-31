@@ -36,7 +36,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
@@ -93,6 +95,7 @@ import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -139,6 +142,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -191,8 +195,16 @@ import com.subcolab.android.model.MainTab
 import com.subcolab.android.model.MainTabLayout
 import com.subcolab.android.model.PagerDestination
 import com.subcolab.android.model.UnifiedPagerLayout
+import com.subcolab.android.model.CanonicalMediaIdentity
+import com.subcolab.android.model.ColdLaunchStateResolver
+import com.subcolab.android.model.ColdLaunchUiState
+import com.subcolab.android.model.DownloadDestinationRouter
+import com.subcolab.android.model.ListScrollPosition
 import com.subcolab.android.model.MediaClipDraftState
+import com.subcolab.android.model.MediaDownloadDestination
 import com.subcolab.android.model.MediaFolderTree
+import com.subcolab.android.model.MoveDestinationTab
+import com.subcolab.android.model.MoveItemKind
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.PodcastResumeState
@@ -214,6 +226,7 @@ import com.subcolab.android.service.FfmpegJobState
 import com.subcolab.android.service.FfmpegJobStatus
 import com.subcolab.android.ui.FormatProbeUiState
 import com.subcolab.android.ui.components.ClipSectionSelector
+import com.subcolab.android.ui.components.MoveToDialog
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.MediaDateFormatter
 import com.subcolab.android.util.MediaStoreSaver
@@ -409,21 +422,54 @@ fun HomeScreen(
     onSetTranscriptFontFamily: (TranscriptFontFamily) -> Unit = {},
     onSetTranscriptTextSizeSp: (Int) -> Unit = {},
     onExportTranscriptTxt: (fileName: String, content: String) -> Unit = { _, _ -> },
+    onStartDirectVideoJobTo: (maxHeight: Int, dest: MediaDownloadDestination, folderId: String?) -> Unit = { h, _, _ ->
+        onStartDirectVideoJob(h)
+    },
+    onStartDirectAudioJobTo: (AudioQualityPreference?, MediaDownloadDestination, String?) -> Unit = { q, _, _ ->
+        onStartDirectAudioJob(q)
+    },
+    onMoveTrackToDestination: (AudioTrackItem, MoveDestinationTab, String?) -> Unit = { _, _, _ -> },
+    onMoveVideoPackToDestination: (String, MoveDestinationTab, String?) -> Unit = { _, _, _ -> },
+    onSetAudioDownloadDestination: (MediaDownloadDestination, String?) -> Unit = { _, _ -> },
+    onSetVideoDownloadDestination: (MediaDownloadDestination, String?) -> Unit = { _, _ -> },
+    onUpdateColdLaunchState: ((ColdLaunchUiState) -> ColdLaunchUiState) -> Unit = {},
+    onRestoreLastPlayingMediaIfIdle: () -> Unit = {},
+    onRegisterScrollSnapshotProvider: ((() -> Map<String, ListScrollPosition>)?) -> Unit = {},
+    onImportLocalVideosIntoFolder: (uris: List<Uri>, targetFolderId: String?) -> Unit = { _, _ -> },
+    onImportPodcastUrisIntoFolder: (uris: List<Uri>, targetFolderId: String?) -> Unit = { _, _ -> },
+    onImportMultipleAudioUris: (uris: List<Uri>) -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val uriHandler = LocalUriHandler.current
     val coroutineScope = rememberCoroutineScope()
+    val audioAddMusicLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            uris.forEach { uri ->
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+            onImportMultipleAudioUris(uris)
+        }
+    }
 
     val cancelledOrErrorPacks = remember(jobState.savedPacks) {
         jobState.savedPacks.filter { it.isCancelled || it.isError }
     }
     val videoPacks = remember(jobState.savedPacks, isVaultUnlocked, highlightedVideoPackId, libraryPrefs.podcastKeys) {
-        val visible = jobState.savedPacks.filter {
-            !it.isCancelled && !it.isError && (it.hasVideo || it.hasSubtitles) &&
-                (!it.isHiddenInVault || isVaultUnlocked) &&
-                AppPrivateStateStore.videoPodcastKeyForPack(it.effectiveId) !in libraryPrefs.podcastKeys
-        }
+        val visible = CanonicalMediaIdentity.deduplicatePacks(
+            jobState.savedPacks.filter {
+                !it.isCancelled && !it.isError && (it.hasVideo || it.hasSubtitles) &&
+                    (!it.isHiddenInVault || isVaultUnlocked) &&
+                    AppPrivateStateStore.videoPodcastKeyForPack(it.effectiveId) !in libraryPrefs.podcastKeys
+            },
+        )
         val hl = highlightedVideoPackId
         if (hl.isNullOrBlank()) visible
         else visible.sortedByDescending { it.effectiveId == hl }
@@ -449,14 +495,93 @@ fun HomeScreen(
         )
     }
 
-    var selectedDestination by remember { mutableStateOf<PagerDestination>(PagerDestination.General) }
+    val initialColdDest = remember {
+        val restored = ColdLaunchStateResolver.restoreDestination(libraryPrefs.coldLaunchState)
+        UnifiedPagerLayout.resolveSafeDestination(restored, pages)
+    }
+    var selectedDestination by remember { mutableStateOf<PagerDestination>(initialColdDest) }
     val selectedTab = selectedDestination.topTab
     var lastSettledPages by remember { mutableStateOf(pages) }
     val pagerState = rememberPagerState(
-        initialPage = UnifiedPagerLayout.pageIndexOf(PagerDestination.General, pages),
+        initialPage = UnifiedPagerLayout.pageIndexOf(initialColdDest, pages),
         pageCount = { pages.size },
     )
+    val initialVideosScroll = remember { libraryPrefs.coldLaunchState.scrollPositions["videos"] }
+    val videosListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialVideosScroll?.firstVisibleItemIndex?.coerceAtLeast(0) ?: 0,
+        initialFirstVisibleItemScrollOffset = initialVideosScroll?.firstVisibleItemScrollOffset?.coerceAtLeast(0) ?: 0,
+    )
     val audioTabUiState = rememberAudioTabUiState()
+    LaunchedEffect(Unit) {
+        val savedScrolls = libraryPrefs.coldLaunchState.scrollPositions
+        AudioBrowseMode.entries.forEach { mode ->
+            savedScrolls["audio:${mode.name}"]?.let { pos ->
+                if (pos.firstVisibleItemIndex > 0 || pos.firstVisibleItemScrollOffset > 0) {
+                    runCatching {
+                        audioTabUiState.listStateFor(mode).scrollToItem(
+                            pos.firstVisibleItemIndex.coerceAtLeast(0),
+                            pos.firstVisibleItemScrollOffset.coerceAtLeast(0),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    var lastSavedTopTabName by remember { mutableStateOf(initialColdDest.topTab.name) }
+    LaunchedEffect(selectedDestination) {
+        val topTab = selectedDestination.topTab
+        val safeTop = ColdLaunchStateResolver.sanitizeTabForPersistence(topTab)
+        val audioSubName = (selectedDestination as? PagerDestination.Audio)?.mode?.name
+        if (topTab == safeTop && (safeTop.name != lastSavedTopTabName || audioSubName != null)) {
+            lastSavedTopTabName = safeTop.name
+            onUpdateColdLaunchState { cur ->
+                cur.copy(
+                    lastTabName = safeTop.name,
+                    lastAudioSubTabName = audioSubName ?: cur.lastAudioSubTabName,
+                )
+            }
+        }
+    }
+    var coldMediaRestoreAttempted by remember { mutableStateOf(false) }
+    LaunchedEffect(audioTracks.size, videoPodcastTracks.size) {
+        if (!coldMediaRestoreAttempted && (audioTracks.isNotEmpty() || videoPodcastTracks.isNotEmpty())) {
+            coldMediaRestoreAttempted = true
+            onRestoreLastPlayingMediaIfIdle()
+        }
+    }
+    val collectScrollPositions: () -> Map<String, ListScrollPosition> = remember(videosListState, audioTabUiState) {
+        {
+            buildMap {
+                put(
+                    "videos",
+                    ListScrollPosition(
+                        firstVisibleItemIndex = videosListState.firstVisibleItemIndex,
+                        firstVisibleItemScrollOffset = videosListState.firstVisibleItemScrollOffset,
+                    ),
+                )
+                AudioBrowseMode.entries.forEach { mode ->
+                    val st = audioTabUiState.listStateFor(mode)
+                    put(
+                        "audio:${mode.name}",
+                        ListScrollPosition(
+                            firstVisibleItemIndex = st.firstVisibleItemIndex,
+                            firstVisibleItemScrollOffset = st.firstVisibleItemScrollOffset,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    DisposableEffect(collectScrollPositions) {
+        onRegisterScrollSnapshotProvider(collectScrollPositions)
+        onDispose {
+            val snaps = collectScrollPositions()
+            onUpdateColdLaunchState { cur ->
+                cur.copy(scrollPositions = cur.scrollPositions + snaps)
+            }
+            onRegisterScrollSnapshotProvider(null)
+        }
+    }
     var audioHeaderHeightPx by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     val audioHeaderTopPadding = if (audioHeaderHeightPx > 0) {
@@ -1056,6 +1181,12 @@ fun HomeScreen(
                     onStartDownloadJob = onStartDownloadJob,
                     onStartDirectVideoJob = onStartDirectVideoJob,
                     onStartDirectAudioJob = onStartDirectAudioJob,
+                    onStartDirectVideoJobTo = onStartDirectVideoJobTo,
+                    onStartDirectAudioJobTo = onStartDirectAudioJobTo,
+                    videoFolders = videoFolders,
+                    podcastFolders = podcastFolders,
+                    onSetAudioDownloadDestination = onSetAudioDownloadDestination,
+                    onSetVideoDownloadDestination = onSetVideoDownloadDestination,
                     formatProbeState = formatProbeState,
                     onProbeFormats = onProbeFormats,
                     onSetProcessingEngine = onSetProcessingEngine,
@@ -1222,12 +1353,32 @@ fun HomeScreen(
                     onAddItemsToVideoFolder = onAddItemsToVideoFolder,
                     onRemoveItemFromVideoFolder = onRemoveItemFromVideoFolder,
                     onSetItemVideoFolders = onSetItemVideoFolders,
+                    podcastFolders = podcastFolders,
+                    initialActiveFolderId = ColdLaunchStateResolver.restoreFolderId(
+                        libraryPrefs.coldLaunchState.lastVideosFolderId,
+                        videoFolders,
+                    ),
+                    onActiveFolderChanged = { folderId ->
+                        onUpdateColdLaunchState { cur -> cur.copy(lastVideosFolderId = folderId) }
+                    },
+                    videosListState = videosListState,
+                    onMoveVideoPackToDestination = onMoveVideoPackToDestination,
+                    onCreatePodcastFolder = onCreatePodcastFolder,
+                    onImportVideoUris = onImportLocalVideosIntoFolder,
                 )
 
                 PagerDestination.Podcasts -> PodcastsTabContent(
                     audioTracks = audioTracks,
                     videoPodcastTracks = videoPodcastTracks,
                     podcastFolders = podcastFolders,
+                    videoFolders = videoFolders,
+                    initialActiveFolderId = ColdLaunchStateResolver.restoreFolderId(
+                        libraryPrefs.coldLaunchState.lastPodcastsFolderId,
+                        podcastFolders,
+                    ),
+                    onActiveFolderChanged = { folderId ->
+                        onUpdateColdLaunchState { cur -> cur.copy(lastPodcastsFolderId = folderId) }
+                    },
                     podcastResumeStates = podcastResumeStates,
                     podcastPositionsMs = podcastPositionsMs,
                     podcastPlaybackSpeed = libraryPrefs.podcastPlaybackSpeed,
@@ -1282,12 +1433,19 @@ fun HomeScreen(
                     onAddItemsToPodcastFolder = onAddItemsToPodcastFolder,
                     onRemoveItemFromPodcastFolder = onRemoveItemFromPodcastFolder,
                     onSetItemPodcastFolders = onSetItemPodcastFolders,
+                    onMoveTrackToDestination = onMoveTrackToDestination,
+                    onCreateVideoFolder = onCreateVideoFolder,
+                    onImportPodcastUris = onImportPodcastUrisIntoFolder,
                 )
 
                 is PagerDestination.Audio, null -> AudioPlayerTabContent(
                     audioTracks = audioTracks,
                     recentTracks = recentAudioTracks,
                     playlists = jobState.playlists,
+                    podcastFolders = podcastFolders,
+                    videoFolders = videoFolders,
+                    onMoveTrackToDestination = onMoveTrackToDestination,
+                    onCreatePodcastFolder = onCreatePodcastFolder,
                     musicState = musicState,
                     trackLyricsStates = trackLyricsStates,
                     audioScanStatus = audioScanStatus,
@@ -1353,6 +1511,9 @@ fun HomeScreen(
                 },
                 onSelectSubTab = { mode ->
                     navigateToDestination(PagerDestination.Audio(mode))
+                },
+                onAddMusicClick = {
+                    audioAddMusicLauncher.launch(arrayOf("audio/*"))
                 },
                 modifier = Modifier.align(Alignment.TopCenter),
             )
@@ -2004,6 +2165,16 @@ private fun GeneralTabContent(
     onStartDownloadJob: (cleanAudio: Boolean, vocalBoost: Boolean, highPrecisionBeam: Boolean) -> Unit,
     onStartDirectVideoJob: (maxHeight: Int) -> Unit,
     onStartDirectAudioJob: (AudioQualityPreference?) -> Unit,
+    onStartDirectVideoJobTo: (maxHeight: Int, dest: MediaDownloadDestination, folderId: String?) -> Unit = { h, _, _ ->
+        onStartDirectVideoJob(h)
+    },
+    onStartDirectAudioJobTo: (AudioQualityPreference?, MediaDownloadDestination, String?) -> Unit = { q, _, _ ->
+        onStartDirectAudioJob(q)
+    },
+    videoFolders: List<PodcastFolder> = emptyList(),
+    podcastFolders: List<PodcastFolder> = emptyList(),
+    onSetAudioDownloadDestination: (MediaDownloadDestination, String?) -> Unit = { _, _ -> },
+    onSetVideoDownloadDestination: (MediaDownloadDestination, String?) -> Unit = { _, _ -> },
     formatProbeState: FormatProbeUiState,
     onProbeFormats: () -> Unit,
     onSetProcessingEngine: (ProcessingEngine) -> Unit,
@@ -3561,12 +3732,190 @@ private fun GeneralTabContent(
                                     )
                                 }
 
+                                // Compact 1-tap destination chips (remembered per type; no blocking dialog)
+                                val selectedVideoDest = DownloadDestinationRouter.resolveVideoDestination(libraryPrefs.lastVideoDownloadDest)
+                                val selectedVideoFolderId = DownloadDestinationRouter.resolveValidFolderId(
+                                    destination = selectedVideoDest,
+                                    folderId = libraryPrefs.lastVideoDownloadFolderId,
+                                    videoFolders = videoFolders,
+                                    podcastFolders = podcastFolders,
+                                )
+                                val selectedAudioDest = DownloadDestinationRouter.resolveAudioDestination(libraryPrefs.lastAudioDownloadDest)
+                                val selectedAudioFolderId = DownloadDestinationRouter.resolveValidFolderId(
+                                    destination = selectedAudioDest,
+                                    folderId = libraryPrefs.lastAudioDownloadFolderId,
+                                    videoFolders = videoFolders,
+                                    podcastFolders = podcastFolders,
+                                )
+                                val videoFolderPool = if (selectedVideoDest == MediaDownloadDestination.PODCASTS) podcastFolders else videoFolders
+                                val audioFolderPool = if (selectedAudioDest == MediaDownloadDestination.PODCASTS) podcastFolders else emptyList()
+                                var showVideoFolderMenu by remember { mutableStateOf(false) }
+                                var showAudioFolderMenu by remember { mutableStateOf(false) }
+
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("Video →", color = SubcolabColors.TextSecondary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                                        DownloadDestinationRouter.validDestinationsForVideo().forEach { dest ->
+                                            val isSelected = selectedVideoDest == dest
+                                            Surface(
+                                                onClick = { onSetVideoDownloadDestination(dest, null) },
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (isSelected) SubcolabColors.GpuCyanDark else SubcolabColors.SurfaceElevated,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (isSelected) SubcolabColors.GpuCyan else SubcolabColors.BorderSubtle.copy(alpha = 0.55f),
+                                                ),
+                                                modifier = Modifier.height(24.dp),
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                                    Text(
+                                                        text = dest.label,
+                                                        color = if (isSelected) SubcolabColors.GpuCyan else SubcolabColors.TextPrimary,
+                                                        fontSize = 10.5.sp,
+                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (videoFolderPool.isNotEmpty()) {
+                                            Box {
+                                                val folderName = selectedVideoFolderId?.let { id ->
+                                                    videoFolderPool.firstOrNull { it.id == id }?.name
+                                                } ?: "Root"
+                                                Surface(
+                                                    onClick = { showVideoFolderMenu = true },
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = SubcolabColors.SurfaceElevated,
+                                                    border = BorderStroke(1.dp, SubcolabColors.BorderSubtle.copy(alpha = 0.55f)),
+                                                    modifier = Modifier.height(24.dp),
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier.padding(horizontal = 6.dp),
+                                                    ) {
+                                                        Icon(Icons.Default.Folder, contentDescription = null, tint = SubcolabColors.TextSecondary, modifier = Modifier.size(12.dp))
+                                                        Spacer(modifier = Modifier.width(3.dp))
+                                                        Text(folderName, color = SubcolabColors.TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    }
+                                                }
+                                                DropdownMenu(
+                                                    expanded = showVideoFolderMenu,
+                                                    onDismissRequest = { showVideoFolderMenu = false },
+                                                ) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("Root") },
+                                                        onClick = {
+                                                            showVideoFolderMenu = false
+                                                            onSetVideoDownloadDestination(selectedVideoDest, null)
+                                                        },
+                                                    )
+                                                    videoFolderPool.sortedBy { MediaFolderTree.breadcrumbLabel(videoFolderPool, it.id).lowercase() }.forEach { f ->
+                                                        DropdownMenuItem(
+                                                            text = { Text(MediaFolderTree.breadcrumbLabel(videoFolderPool, f.id)) },
+                                                            onClick = {
+                                                                showVideoFolderMenu = false
+                                                                onSetVideoDownloadDestination(selectedVideoDest, f.id)
+                                                            },
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("Audio →", color = SubcolabColors.TextSecondary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                                        DownloadDestinationRouter.validDestinationsForAudio().forEach { dest ->
+                                            val isSelected = selectedAudioDest == dest
+                                            Surface(
+                                                onClick = { onSetAudioDownloadDestination(dest, null) },
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (isSelected) SubcolabColors.SagePrimary.copy(alpha = 0.22f) else SubcolabColors.SurfaceElevated,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (isSelected) SubcolabColors.SagePrimary else SubcolabColors.BorderSubtle.copy(alpha = 0.55f),
+                                                ),
+                                                modifier = Modifier.height(24.dp),
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                                    Text(
+                                                        text = dest.label,
+                                                        color = if (isSelected) SubcolabColors.SagePrimary else SubcolabColors.TextPrimary,
+                                                        fontSize = 10.5.sp,
+                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (audioFolderPool.isNotEmpty()) {
+                                            Box {
+                                                val folderName = selectedAudioFolderId?.let { id ->
+                                                    audioFolderPool.firstOrNull { it.id == id }?.name
+                                                } ?: "Root"
+                                                Surface(
+                                                    onClick = { showAudioFolderMenu = true },
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = SubcolabColors.SurfaceElevated,
+                                                    border = BorderStroke(1.dp, SubcolabColors.BorderSubtle.copy(alpha = 0.55f)),
+                                                    modifier = Modifier.height(24.dp),
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier.padding(horizontal = 6.dp),
+                                                    ) {
+                                                        Icon(Icons.Default.Folder, contentDescription = null, tint = SubcolabColors.TextSecondary, modifier = Modifier.size(12.dp))
+                                                        Spacer(modifier = Modifier.width(3.dp))
+                                                        Text(folderName, color = SubcolabColors.TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    }
+                                                }
+                                                DropdownMenu(
+                                                    expanded = showAudioFolderMenu,
+                                                    onDismissRequest = { showAudioFolderMenu = false },
+                                                ) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("Root") },
+                                                        onClick = {
+                                                            showAudioFolderMenu = false
+                                                            onSetAudioDownloadDestination(selectedAudioDest, null)
+                                                        },
+                                                    )
+                                                    audioFolderPool.sortedBy { MediaFolderTree.breadcrumbLabel(audioFolderPool, it.id).lowercase() }.forEach { f ->
+                                                        DropdownMenuItem(
+                                                            text = { Text(MediaFolderTree.breadcrumbLabel(audioFolderPool, f.id)) },
+                                                            onClick = {
+                                                                showAudioFolderMenu = false
+                                                                onSetAudioDownloadDestination(selectedAudioDest, f.id)
+                                                            },
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     OutlinedButton(
-                                        onClick = { onStartDirectVideoJob(selectedDirectVideoHeight) },
+                                        onClick = {
+                                            onStartDirectVideoJobTo(
+                                                selectedDirectVideoHeight,
+                                                selectedVideoDest,
+                                                selectedVideoFolderId,
+                                            )
+                                        },
                                         enabled = urlInput.isNotBlank() && clipError == null,
                                         modifier = Modifier
                                             .weight(1f)
@@ -3593,7 +3942,13 @@ private fun GeneralTabContent(
                                     }
 
                                     Button(
-                                        onClick = { onStartDirectAudioJob(selectedDirectAudioPref) },
+                                        onClick = {
+                                            onStartDirectAudioJobTo(
+                                                selectedDirectAudioPref,
+                                                selectedAudioDest,
+                                                selectedAudioFolderId,
+                                            )
+                                        },
                                         enabled = urlInput.isNotBlank() && clipError == null,
                                         modifier = Modifier
                                             .weight(1f)
@@ -4062,23 +4417,49 @@ private fun VideosTabContent(
     onAddItemsToVideoFolder: (folderId: String, packIds: List<String>) -> Unit = { _, _ -> },
     onRemoveItemFromVideoFolder: (folderId: String, packId: String) -> Unit = { _, _ -> },
     onSetItemVideoFolders: (packId: String, folderIds: Set<String>) -> Unit = { _, _ -> },
+    podcastFolders: List<PodcastFolder> = emptyList(),
+    initialActiveFolderId: String? = null,
+    onActiveFolderChanged: (String?) -> Unit = {},
+    videosListState: LazyListState = rememberLazyListState(),
+    onMoveVideoPackToDestination: (String, MoveDestinationTab, String?) -> Unit = { _, _, _ -> },
+    onCreatePodcastFolder: (name: String, initialItemKeys: List<String>, parentFolderId: String?) -> PodcastFolder? = { _, _, _ -> null },
+    onImportVideoUris: (List<Uri>, targetFolderId: String?) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     var searchQuery by remember { mutableStateOf("") }
-    var activeFolderId by remember { mutableStateOf<String?>(null) }
+    var activeFolderId by remember { mutableStateOf<String?>(initialActiveFolderId) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
+    var showAddMenu by remember { mutableStateOf(false) }
     var renameFolderTarget by remember { mutableStateOf<PodcastFolder?>(null) }
     var moveFolderTarget by remember { mutableStateOf<PodcastFolder?>(null) }
     var deleteFolderTarget by remember { mutableStateOf<PodcastFolder?>(null) }
-    var assignFoldersTargetPack by remember { mutableStateOf<SavedPack?>(null) }
+    var movePacksTargets by remember { mutableStateOf<List<SavedPack>>(emptyList()) }
 
     val activeFolder = remember(videoFolders, activeFolderId) {
         activeFolderId?.let { id -> videoFolders.firstOrNull { it.id == id } }
+    }
+    val videoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            uris.forEach { uri ->
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+            onImportVideoUris(uris, activeFolder?.id)
+        }
     }
     LaunchedEffect(activeFolderId, videoFolders) {
         if (activeFolderId != null && activeFolder == null) {
             activeFolderId = null
         }
+    }
+    LaunchedEffect(activeFolder?.id) {
+        onActiveFolderChanged(activeFolder?.id)
     }
     BackHandler(enabled = activeFolder != null && !isSelectMode) {
         activeFolderId = activeFolder?.parentFolderId
@@ -4092,11 +4473,96 @@ private fun VideosTabContent(
         VideoSearchHelper.filterChildFolders(videoFolders, rawChildFolders, packsById, searchQuery)
     }
     val displayedPacks = remember(savedPacks, videoFolders, activeFolder, searchQuery) {
-        VideoSearchHelper.filterPacksInScope(savedPacks, videoFolders, activeFolder, searchQuery)
+        CanonicalMediaIdentity.deduplicatePacks(
+            VideoSearchHelper.filterPacksInScope(savedPacks, videoFolders, activeFolder, searchQuery),
+        )
     }
 
-    if (savedPacks.isEmpty() && videoFolders.isEmpty()) {
-        Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier.weight(1f),
+                placeholder = { Text("Search videos, folder, or channel...", fontSize = 12.sp, maxLines = 1) },
+                singleLine = true,
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = SubcolabColors.TextSecondary,
+                    )
+                },
+                trailingIcon = {
+                    IconButton(
+                        onClick = { searchQuery = "" },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear search",
+                            tint = if (searchQuery.isNotEmpty()) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.55f),
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = SubcolabColors.AccentVideos,
+                    unfocusedBorderColor = SubcolabColors.BorderSubtle,
+                    focusedTextColor = SubcolabColors.TextPrimary,
+                    unfocusedTextColor = SubcolabColors.TextPrimary,
+                ),
+            )
+            Box {
+                Surface(
+                    onClick = { showAddMenu = true },
+                    shape = RoundedCornerShape(10.dp),
+                    color = SubcolabColors.AccentVideos.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, SubcolabColors.AccentVideos.copy(alpha = 0.42f)),
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Add video or folder",
+                            tint = SubcolabColors.AccentVideos,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                DropdownMenu(
+                    expanded = showAddMenu,
+                    onDismissRequest = { showAddMenu = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Add Video") },
+                        leadingIcon = { Icon(Icons.Default.VideoLibrary, contentDescription = null, tint = SubcolabColors.AccentVideos, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            showAddMenu = false
+                            videoPickerLauncher.launch(arrayOf("video/*"))
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("New Folder") },
+                        leadingIcon = { Icon(Icons.Default.CreateNewFolder, contentDescription = null, tint = SubcolabColors.AccentVideos, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            showAddMenu = false
+                            showNewFolderDialog = true
+                        },
+                    )
+                }
+            }
+        }
+
+        if (savedPacks.isEmpty() && videoFolders.isEmpty()) {
             if (batchSubtitleState.hasVisibleBanner) {
                 Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
                     BatchSubtitleBanner(
@@ -4160,57 +4626,15 @@ private fun VideosTabContent(
                         style = MaterialTheme.typography.titleLarge,
                     )
                     Text(
-                        text = "Downloaded videos, opened device videos, and translated subtitle packs appear here so you can play in libmpv, generate subtitles, extract audio, rename, or hide them in your vault.",
+                        text = "Tap + above to add device videos or create a folder. Downloaded videos and translated subtitle packs also appear here.",
                         fontSize = 13.sp,
                         color = SubcolabColors.TextSecondary,
                         textAlign = TextAlign.Center,
                     )
                 }
             }
-        }
-        return
-    }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
-            placeholder = { Text("Search videos, folder, or channel...", fontSize = 12.sp) },
-            singleLine = true,
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = SubcolabColors.TextSecondary,
-                )
-            },
-            trailingIcon = {
-                IconButton(
-                    onClick = { searchQuery = "" },
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Clear search",
-                        tint = if (searchQuery.isNotEmpty()) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.55f),
-                        modifier = Modifier.size(17.dp),
-                    )
-                }
-            },
-            shape = RoundedCornerShape(12.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = SubcolabColors.AccentVideos,
-                unfocusedBorderColor = SubcolabColors.BorderSubtle,
-                focusedTextColor = SubcolabColors.TextPrimary,
-                unfocusedTextColor = SubcolabColors.TextPrimary,
-            ),
-        )
-
-        LazyColumn(
+        } else LazyColumn(
+            state = videosListState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
@@ -4293,27 +4717,6 @@ private fun VideosTabContent(
                                 )
                             }
                         } else {
-                            OutlinedButton(
-                                onClick = { showNewFolderDialog = true },
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                modifier = Modifier.height(30.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.CreateNewFolder,
-                                    contentDescription = null,
-                                    tint = SubcolabColors.GpuCyan,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Spacer(modifier = Modifier.width(3.dp))
-                                Text(
-                                    text = if (activeFolder == null) "New Folder" else "Folder",
-                                    color = SubcolabColors.TextPrimary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
                             OutlinedButton(
                                 onClick = { onEnterSelectMode(null) },
                                 shape = RoundedCornerShape(10.dp),
@@ -4518,7 +4921,7 @@ private fun VideosTabContent(
                                         },
                                     )
                                     DropdownMenuItem(
-                                        text = { Text("Move to Folder") },
+                                        text = { Text("Move to…") },
                                         leadingIcon = { Icon(Icons.Default.DriveFileMove, contentDescription = null) },
                                         onClick = {
                                             folderMenuExpanded = false
@@ -4573,7 +4976,7 @@ private fun VideosTabContent(
             } else if (activeFolder != null && displayedPacks.isEmpty() && childFolders.isEmpty()) {
                 item(key = "vfolder_empty_${activeFolder.id}") {
                     Text(
-                        text = "This folder is empty. Use a video's 3-dot menu → Move to Folder, or tap + Folder.",
+                        text = "This folder is empty. Use a video's 3-dot menu → Move to…, or tap + Folder.",
                         color = SubcolabColors.TextSecondary,
                         fontSize = 12.sp,
                         modifier = Modifier.padding(vertical = 20.dp, horizontal = 8.dp),
@@ -4828,11 +5231,11 @@ private fun VideosTabContent(
                                                 },
                                             )
                                             DropdownMenuItem(
-                                                text = { Text("Move to Folder") },
+                                                text = { Text("Move to…") },
                                                 leadingIcon = { Icon(Icons.Default.DriveFileMove, contentDescription = null) },
                                                 onClick = {
                                                     menuExpanded = false
-                                                    assignFoldersTargetPack = pack
+                                                    movePacksTargets = listOf(pack)
                                                 },
                                             )
                                             if (activeFolder != null) {
@@ -4845,16 +5248,6 @@ private fun VideosTabContent(
                                                     },
                                                 )
                                             }
-                                            val isVideoPodcast = AppPrivateStateStore.videoPodcastKeyForPack(pack.effectiveId) in podcastKeys
-                                            DropdownMenuItem(
-                                                text = { Text(if (isVideoPodcast) "Move to Videos" else "Move to Podcasts") },
-                                                leadingIcon = { Icon(Icons.Rounded.Podcasts, contentDescription = null) },
-                                                enabled = hasVideo,
-                                                onClick = {
-                                                    menuExpanded = false
-                                                    onTogglePodcastPack(pack, !isVideoPodcast)
-                                                },
-                                            )
                                             DropdownMenuItem(
                                                 text = { Text("Open in FFmpeg Editor") },
                                                 leadingIcon = { Icon(Icons.Default.ContentCut, contentDescription = null) },
@@ -5170,6 +5563,34 @@ private fun VideosTabContent(
                         OutlinedButton(
                             onClick = {
                                 val orderedPacks = selectedPackIds.mapNotNull { id -> packsById[id] }
+                                if (orderedPacks.isNotEmpty()) {
+                                    movePacksTargets = orderedPacks
+                                }
+                            },
+                            modifier = Modifier.weight(0.95f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, SubcolabColors.BorderSubtle),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DriveFileMove,
+                                contentDescription = null,
+                                tint = SubcolabColors.TextPrimary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Move to…",
+                                color = SubcolabColors.TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val orderedPacks = selectedPackIds.mapNotNull { id -> packsById[id] }
                                     .filter { it.hasVideo }
                                 if (orderedPacks.isEmpty()) {
                                     Toast.makeText(context, "Select videos with a video file for FFmpeg Editor.", Toast.LENGTH_SHORT).show()
@@ -5177,23 +5598,23 @@ private fun VideosTabContent(
                                     onOpenMultipleInFfmpegEditor(orderedPacks)
                                 }
                             },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(0.9f),
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.7f)),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Default.ContentCut,
                                 contentDescription = null,
                                 tint = SubcolabColors.GpuCyan,
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(15.dp),
                             )
-                            Spacer(modifier = Modifier.width(5.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "Edit in FFmpeg",
+                                text = "FFmpeg",
                                 color = SubcolabColors.GpuCyan,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -5201,9 +5622,9 @@ private fun VideosTabContent(
                         Button(
                             onClick = onOpenBatchSubtitleOptions,
                             enabled = !isColabBusy,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1.15f),
                             shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = SubcolabColors.SubtitleYellow,
                                 contentColor = SubcolabColors.Obsidian,
@@ -5212,13 +5633,13 @@ private fun VideosTabContent(
                             Icon(
                                 imageVector = Icons.Default.ClosedCaption,
                                 contentDescription = null,
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(15.dp),
                             )
-                            Spacer(modifier = Modifier.width(5.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "Get Subtitles (${selectedPackIds.size})",
+                                text = "Subtitles (${selectedPackIds.size})",
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -5296,16 +5717,24 @@ private fun VideosTabContent(
     }
 
     moveFolderTarget?.let { folder ->
-        MoveFolderToParentDialog(
-            folderToMove = folder,
-            allFolders = videoFolders,
+        MoveToDialog(
+            itemKind = MoveItemKind.VIDEO_FOLDER,
+            itemTitle = folder.name,
+            videoFolders = videoFolders,
+            podcastFolders = podcastFolders,
+            initialTab = MoveDestinationTab.VIDEOS,
+            initialFolderId = folder.parentFolderId,
+            movingFolderId = folder.id,
             accentColor = SubcolabColors.GpuCyan,
             onDismiss = { moveFolderTarget = null },
-            onMoveToParent = { newParentId ->
+            onCreateFolder = { tab, name, parentId ->
+                if (tab == MoveDestinationTab.VIDEOS) onCreateVideoFolder(name, emptyList(), parentId) else null
+            },
+            onConfirm = { _, newParentId ->
                 val ok = onMoveVideoFolder(folder.id, newParentId)
                 moveFolderTarget = null
                 if (!ok) {
-                    Toast.makeText(context, "Cannot move a folder inside itself.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Cannot move a folder inside itself or its descendant.", Toast.LENGTH_SHORT).show()
                 }
             },
         )
@@ -5341,94 +5770,47 @@ private fun VideosTabContent(
         )
     }
 
-    assignFoldersTargetPack?.let { pack ->
-        val initialFolderIds = remember(pack.effectiveId, videoFolders) {
-            videoFolders.filter { pack.effectiveId in it.itemKeys }.mapTo(LinkedHashSet()) { it.id }
+    if (movePacksTargets.isNotEmpty()) {
+        val label = if (movePacksTargets.size == 1) {
+            movePacksTargets.first().displayName
+        } else {
+            "${movePacksTargets.size} videos"
         }
-        var selectedIds by remember(pack.effectiveId) { mutableStateOf(initialFolderIds.toSet()) }
-        var inlineFolderName by remember(pack.effectiveId) { mutableStateOf("") }
-        val sortedFolders = remember(videoFolders) {
-            videoFolders.sortedBy { MediaFolderTree.breadcrumbLabel(videoFolders, it.id).lowercase() }
-        }
-        AlertDialog(
-            onDismissRequest = { assignFoldersTargetPack = null },
-            containerColor = SubcolabColors.SurfaceDark,
-            title = { Text("Move to Folder", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedTextField(
-                            value = inlineFolderName,
-                            onValueChange = { inlineFolderName = it },
-                            placeholder = { Text("New folder name", fontSize = 11.5.sp) },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(
-                            enabled = inlineFolderName.trim().isNotBlank(),
-                            onClick = {
-                                val created = onCreateVideoFolder(inlineFolderName.trim(), listOf(pack.effectiveId), activeFolder?.id)
-                                if (created != null) {
-                                    selectedIds = selectedIds + created.id
-                                    inlineFolderName = ""
-                                }
-                            },
-                        ) {
-                            Text("Add", color = SubcolabColors.GpuCyan, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    if (sortedFolders.isEmpty()) {
-                        Text("Create a folder above to organize this video.", color = SubcolabColors.TextSecondary, fontSize = 12.sp)
-                    } else {
-                        LazyColumn(modifier = Modifier.heightIn(max = 260.dp)) {
-                            items(sortedFolders, key = { it.id }) { f ->
-                                val checked = f.id in selectedIds
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            selectedIds = if (checked) selectedIds - f.id else selectedIds + f.id
-                                        }
-                                        .padding(vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Checkbox(
-                                        checked = checked,
-                                        onCheckedChange = {
-                                            selectedIds = if (it) selectedIds + f.id else selectedIds - f.id
-                                        },
-                                        colors = CheckboxDefaults.colors(checkedColor = SubcolabColors.GpuCyan),
-                                    )
-                                    Text(
-                                        text = MediaFolderTree.breadcrumbLabel(videoFolders, f.id),
-                                        color = SubcolabColors.TextPrimary,
-                                        fontSize = 12.5.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    }
+        MoveToDialog(
+            itemKind = MoveItemKind.VIDEO,
+            itemTitle = label,
+            videoFolders = videoFolders,
+            podcastFolders = podcastFolders,
+            initialTab = MoveDestinationTab.VIDEOS,
+            initialFolderId = activeFolder?.id,
+            accentColor = SubcolabColors.GpuCyan,
+            onDismiss = { movePacksTargets = emptyList() },
+            onCreateFolder = { tab, name, parentId ->
+                when (tab) {
+                    MoveDestinationTab.VIDEOS -> onCreateVideoFolder(name, emptyList(), parentId)
+                    MoveDestinationTab.PODCASTS -> onCreatePodcastFolder(name, emptyList(), parentId)
+                    MoveDestinationTab.AUDIO -> null
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { assignFoldersTargetPack = null }) { Text("Cancel") }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onSetItemVideoFolders(pack.effectiveId, selectedIds)
-                        assignFoldersTargetPack = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = SubcolabColors.GpuCyan, contentColor = SubcolabColors.Obsidian),
-                ) {
-                    Text("Save")
+            onConfirm = { targetTab, targetFolderId ->
+                val targets = movePacksTargets
+                movePacksTargets = emptyList()
+                targets.forEach { pack ->
+                    onMoveVideoPackToDestination(pack.effectiveId, targetTab, targetFolderId)
                 }
+                if (isSelectMode) {
+                    onExitSelectMode()
+                }
+                val destName = targetTab.label + (targetFolderId?.let { id ->
+                    val pool = if (targetTab == MoveDestinationTab.PODCASTS) podcastFolders else videoFolders
+                    pool.firstOrNull { it.id == id }?.name?.let { " / $it" }
+                }.orEmpty())
+                val msg = if (targets.size == 1) {
+                    "Moved \"${targets.first().displayName}\" to $destName"
+                } else {
+                    "Moved ${targets.size} videos to $destName"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             },
         )
     }
@@ -6771,6 +7153,7 @@ private fun AudioSubTabHeaderOverlay(
     uiState: AudioTabUiState,
     onHeightMeasuredPx: (Int) -> Unit,
     onSelectSubTab: (AudioBrowseMode) -> Unit,
+    onAddMusicClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val translationFraction by remember(pagerState, pages) {
@@ -6796,6 +7179,7 @@ private fun AudioSubTabHeaderOverlay(
         uiState = uiState,
         continuousSubTabIndex = continuousSubIdx,
         onSelectSubTab = onSelectSubTab,
+        onAddMusicClick = onAddMusicClick,
         modifier = modifier
             .onSizeChanged { size ->
                 if (size.height > 0) onHeightMeasuredPx(size.height)

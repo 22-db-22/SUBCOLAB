@@ -119,6 +119,40 @@ object ImageBitmapCache {
         }
     }
 
+    /**
+     * Evicts all in-memory LRU entries for [path] AND deletes matching disk thumbnails in
+     * `cacheDir/thumbs` without scanning unrelated media or touching Vault files.
+     */
+    fun invalidateWithDisk(path: String?, knownLastModifiedMs: Long? = null) {
+        val clean = path?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val prefix = "$clean@"
+        val capturedModTimes = LinkedHashSet<Long>()
+        knownLastModifiedMs?.takeIf { it > 0L }?.let { capturedModTimes.add(it) }
+        val snapshot = lruCache.snapshot()
+        for ((k, entry) in snapshot) {
+            if (k.startsWith(prefix)) {
+                if (entry.lastModifiedMs > 0L) capturedModTimes.add(entry.lastModifiedMs)
+                lruCache.remove(k)
+            }
+        }
+        val cfg = diskConfigRef.get() ?: return
+        if (!cfg.dir.exists() || !cfg.dir.isDirectory) return
+        val canonicalPath = runCatching { File(clean).canonicalPath }.getOrElse { clean }
+        val fileMod = runCatching { File(clean).takeIf { it.exists() }?.lastModified() ?: 0L }.getOrDefault(0L)
+        if (fileMod > 0L) capturedModTimes.add(fileMod)
+        if (capturedModTimes.isEmpty()) return
+        val candidateSizes = intArrayOf(MAX_DISK_THUMB_PX, 128, 160, 180, 200, 256)
+        runCatching {
+            for (mod in capturedModTimes) {
+                for (sz in candidateSizes) {
+                    val key = buildDiskCacheKey(canonicalPath, mod, sz)
+                    val diskFile = File(cfg.dir, "$key.webp")
+                    if (diskFile.exists()) diskFile.delete()
+                }
+            }
+        }
+    }
+
     fun clear() {
         lruCache.evictAll()
     }

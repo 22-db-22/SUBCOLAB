@@ -532,6 +532,189 @@ object BatchListEngine {
     }
 
     /**
+     * Parses RFC-4180 `.csv` batch lists alongside `.txt`:
+     * supports quoted commas, doubled-quote escapes (`""`), Unicode, BOM removal,
+     * header auto-detection (`title`, `artist`, `url`, `link`, `source`, `query`),
+     * short direct URLs kept intact, missing-URL search fallback, and canonical URL dedup.
+     */
+    fun parseCsvLinesOffline(rawCsv: String): BatchOfflineParseResult {
+        val cleaned = rawCsv
+            .removePrefix("\uFEFF")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+        if (cleaned.isBlank()) return BatchOfflineParseResult(emptyList(), emptyList())
+
+        val rows = parseRfc4180Rows(cleaned).filter { row -> row.any { it.isNotBlank() } }
+        if (rows.isEmpty()) return BatchOfflineParseResult(emptyList(), emptyList())
+
+        val firstLower = rows.first().map { it.trim().lowercase(Locale.US) }
+        val knownHeaderTokens = setOf(
+            "title", "name", "song", "track", "episode", "artist", "author", "channel",
+            "creator", "url", "link", "href", "media_url", "source", "platform", "query", "search",
+        )
+        val hasHeader = firstLower.size >= 2 && firstLower.count { it in knownHeaderTokens } >= 2
+        val header = if (hasHeader) firstLower else emptyList()
+        val dataRows = if (hasHeader) rows.drop(1) else rows
+
+        fun colIndex(vararg names: String): Int {
+            if (header.isEmpty()) return -1
+            return header.indexOfFirst { h -> names.any { h == it || h.contains(it) } }
+        }
+
+        val urlCol = colIndex("media_url", "url", "link", "href")
+        val titleCol = colIndex("title", "name", "song", "track", "episode")
+        val artistCol = colIndex("artist", "author", "channel", "creator")
+        val sourceCol = colIndex("source", "platform")
+        val queryCol = colIndex("query", "search")
+
+        val items = ArrayList<BatchListItem>(dataRows.size)
+        val ambiguous = ArrayList<Int>()
+        val seenCanonicalUrls = HashSet<String>()
+        val seenSearchQueries = HashSet<String>()
+        var seq = 1
+
+        for (row in dataRows) {
+            val trimmedCells = row.map { it.trim() }
+            if (trimmedCells.all { it.isEmpty() }) continue
+
+            val rawSource = sourceCol.takeIf { it in trimmedCells.indices }?.let { trimmedCells[it] }
+            val explicitUrl = urlCol.takeIf { it in trimmedCells.indices }?.let { cell ->
+                ANY_URL_REGEX.find(cell)?.value?.let { trimUrlTrailingPunctuation(it) }
+            }
+            val fallbackUrl = trimmedCells.firstNotNullOfOrNull { cell ->
+                ANY_URL_REGEX.findAll(cell)
+                    .map { trimUrlTrailingPunctuation(it.value) }
+                    .firstOrNull { !isJunkSearchOrRedirectUrl(it) && isLikelyDirectMediaUrl(it) }
+            }
+            val directUrl = listOfNotNull(explicitUrl, fallbackUrl)
+                .firstOrNull { !isJunkSearchOrRedirectUrl(it) && isLikelyDirectMediaUrl(it) }
+
+            val rawTitle = titleCol.takeIf { it in trimmedCells.indices }?.let { trimmedCells[it] }.orEmpty()
+                .ifBlank {
+                    trimmedCells.firstOrNull { cell ->
+                        cell.isNotBlank() &&
+                            ANY_URL_REGEX.find(cell) == null &&
+                            cell != rawSource
+                    }.orEmpty()
+                }
+            val rawArtist = artistCol.takeIf { it in trimmedCells.indices }?.let { trimmedCells[it] }.orEmpty()
+            val rawQuery = queryCol.takeIf { it in trimmedCells.indices }?.let { trimmedCells[it] }.orEmpty()
+            val joinedRaw = trimmedCells.filter { it.isNotEmpty() }.joinToString(" | ").take(260)
+
+            val parsedSourceHint = BatchSourceHint.fromCode(rawSource)
+            if (directUrl != null) {
+                val canonicalKey = canonicalMediaUrlKey(directUrl)
+                if (!seenCanonicalUrls.add(canonicalKey)) continue
+                val displayTitle = listOf(rawTitle, rawArtist)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" - ")
+                    .take(120)
+                    .ifBlank { fallbackTitleForDirectUrl(directUrl) }
+                val hint = if (parsedSourceHint != BatchSourceHint.ANY) parsedSourceHint else inferSourceHintFromUrl(directUrl)
+                items.add(
+                    BatchListItem(
+                        number = seq++,
+                        rawLine = joinedRaw,
+                        title = displayTitle,
+                        query = directUrl,
+                        sourceHint = hint,
+                        status = BatchListItemStatus.PENDING,
+                        needsGeminiRefine = false,
+                        isDirectUrl = true,
+                        directUrl = directUrl,
+                        canonicalUrlKey = canonicalKey,
+                    ),
+                )
+            } else {
+                val baseTitle = listOf(rawTitle, rawArtist)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" - ")
+                    .replace(ANY_URL_REGEX, " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                val query = rawQuery.ifBlank { baseTitle }
+                    .replace(ANY_URL_REGEX, " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                if (query.length < 2) continue
+                val dedupKey = query.lowercase(Locale.US)
+                if (!seenSearchQueries.add(dedupKey)) continue
+                items.add(
+                    BatchListItem(
+                        number = seq++,
+                        rawLine = joinedRaw,
+                        title = baseTitle.ifBlank { query }.take(120),
+                        query = query.take(140),
+                        sourceHint = parsedSourceHint,
+                        status = BatchListItemStatus.PENDING,
+                        needsGeminiRefine = false,
+                    ),
+                )
+            }
+        }
+
+        return BatchOfflineParseResult(items = items, ambiguousIndices = ambiguous)
+    }
+
+    internal fun looksLikeCsv(rawText: String): Boolean {
+        val sample = rawText.removePrefix("\uFEFF").trimStart()
+        if (sample.isEmpty()) return false
+        val firstLine = sample.lineSequence().firstOrNull { it.isNotBlank() } ?: return false
+        val lower = firstLine.lowercase(Locale.US)
+        if (firstLine.contains(',') && (
+                lower.contains("title") || lower.contains("url") || lower.contains("link") ||
+                    lower.contains("artist") || firstLine.contains('"')
+                )
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun parseRfc4180Rows(input: String): List<List<String>> {
+        val rows = ArrayList<List<String>>()
+        val currentRow = ArrayList<String>()
+        val field = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        while (i < input.length) {
+            val ch = input[i]
+            when {
+                inQuotes -> {
+                    if (ch == '"') {
+                        if (i + 1 < input.length && input[i + 1] == '"') {
+                            field.append('"')
+                            i++
+                        } else {
+                            inQuotes = false
+                        }
+                    } else {
+                        field.append(ch)
+                    }
+                }
+                ch == '"' -> inQuotes = true
+                ch == ',' -> {
+                    currentRow.add(field.toString())
+                    field.setLength(0)
+                }
+                ch == '\n' -> {
+                    currentRow.add(field.toString())
+                    field.setLength(0)
+                    rows.add(currentRow.toList())
+                    currentRow.clear()
+                }
+                else -> field.append(ch)
+            }
+            i++
+        }
+        if (field.isNotEmpty() || currentRow.isNotEmpty()) {
+            currentRow.add(field.toString())
+            rows.add(currentRow.toList())
+        }
+        return rows
+    }
+
+    /**
      * Strips URLs/filler and packs ONLY items needing AI cleanup into ONE single batched prompt.
      */
     fun buildBatchedGeminiPrompt(ambiguousEntries: List<Pair<Int, String>>): String {

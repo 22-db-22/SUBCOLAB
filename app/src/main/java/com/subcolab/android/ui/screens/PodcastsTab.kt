@@ -1,7 +1,11 @@
 package com.subcolab.android.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -48,6 +52,7 @@ import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.rounded.Folder
@@ -73,6 +78,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -96,8 +102,11 @@ import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.model.AudioLibraryHelpers
 import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.CanonicalMediaIdentity
 import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MediaFolderTree
+import com.subcolab.android.model.MoveDestinationTab
+import com.subcolab.android.model.MoveItemKind
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.PlaybackSpeedOptions
 import com.subcolab.android.model.PodcastFolder
@@ -106,6 +115,7 @@ import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.model.TranscriptFontFamily
 import com.subcolab.android.model.TranscriptHelpers
 import com.subcolab.android.player.MusicPlaybackController
+import com.subcolab.android.ui.components.MoveToDialog
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.MediaDateFormatter
 import com.subcolab.android.util.rememberCachedImageBitmap
@@ -167,13 +177,19 @@ fun PodcastsTabContent(
     onSetItemPodcastFolders: (itemKey: String, folderIds: Set<String>) -> Unit = { _, _ -> },
     onOpenNowPlayingSheet: (initialTab: Int) -> Unit,
     onBrowseAudioTab: () -> Unit,
+    videoFolders: List<PodcastFolder> = emptyList(),
+    initialActiveFolderId: String? = null,
+    onActiveFolderChanged: (String?) -> Unit = {},
+    onMoveTrackToDestination: (AudioTrackItem, MoveDestinationTab, String?) -> Unit = { _, _, _ -> },
+    onCreateVideoFolder: (String, List<String>, String?) -> PodcastFolder? = { _, _, _ -> null },
+    onImportPodcastUris: (List<Uri>, targetFolderId: String?) -> Unit = { _, _ -> },
     onRescanAudio: () -> Unit,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
 
     var searchQuery by remember { mutableStateOf("") }
-    var activeFolderId by remember { mutableStateOf<String?>(null) }
+    var activeFolderId by remember(initialActiveFolderId) { mutableStateOf<String?>(initialActiveFolderId) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var renameFolderTarget by remember { mutableStateOf<PodcastFolder?>(null) }
     var moveFolderTarget by remember { mutableStateOf<PodcastFolder?>(null) }
@@ -183,6 +199,7 @@ fun PodcastsTabContent(
 
     var isSelectMode by remember { mutableStateOf(false) }
     var selectedTrackIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var multiMoveTargets by remember { mutableStateOf<List<AudioTrackItem>>(emptyList()) }
 
     var lyricsDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
     var metadataDialogTrack by remember { mutableStateOf<AudioTrackItem?>(null) }
@@ -191,6 +208,9 @@ fun PodcastsTabContent(
 
     val activeFolder = remember(podcastFolders, activeFolderId) {
         activeFolderId?.let { id -> podcastFolders.firstOrNull { it.id == id } }
+    }
+    LaunchedEffect(activeFolder?.id) {
+        onActiveFolderChanged(activeFolder?.id)
     }
     val breadcrumbPath = remember(podcastFolders, activeFolderId) {
         MediaFolderTree.breadcrumbLabel(podcastFolders, activeFolderId)
@@ -206,8 +226,7 @@ fun PodcastsTabContent(
 
     val podcastTracks = remember(audioTracks, videoPodcastTracks, podcastResumeStates) {
         val audioPods = audioTracks.filter { it.isPodcast }
-        (audioPods + videoPodcastTracks)
-            .distinctBy { it.id }
+        CanonicalMediaIdentity.deduplicateTracks(audioPods + videoPodcastTracks)
             .sortedWith(
                 compareByDescending<AudioTrackItem> { tr ->
                     maxOf(tr.lastPlayedAtMs, podcastResumeStates[tr.id]?.updatedAtMs ?: 0L)
@@ -289,50 +308,111 @@ fun PodcastsTabContent(
     }
 
     val accent = SubcolabColors.AccentPodcasts
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        // Search Bar
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
-            placeholder = { Text("Search podcasts, host, or show...", fontSize = 12.sp) },
-            singleLine = true,
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = SubcolabColors.TextSecondary,
-                )
-            },
-            trailingIcon = {
-                IconButton(
-                    onClick = { searchQuery = "" },
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Clear search",
-                        tint = if (searchQuery.isNotEmpty()) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.55f),
-                        modifier = Modifier.size(17.dp),
+    var showAddMenu by remember { mutableStateOf(false) }
+    val podcastPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            uris.forEach { uri ->
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
                     )
                 }
-            },
-            shape = RoundedCornerShape(12.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = accent,
-                unfocusedBorderColor = SubcolabColors.BorderSubtle,
-                focusedTextColor = SubcolabColors.TextPrimary,
-                unfocusedTextColor = SubcolabColors.TextPrimary,
-            ),
-        )
+            }
+            onImportPodcastUris(uris, activeFolder?.id)
+        }
+    }
 
-        // Header Toolbar: Folder Back / Episode Count + "+ New Folder" + Speed Toggle
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Search Bar + Compact + (Add Podcast / New Folder) Button
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier.weight(1f),
+                placeholder = { Text("Search podcasts, host, or show...", fontSize = 12.sp, maxLines = 1) },
+                singleLine = true,
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = SubcolabColors.TextSecondary,
+                    )
+                },
+                trailingIcon = {
+                    IconButton(
+                        onClick = { searchQuery = "" },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear search",
+                            tint = if (searchQuery.isNotEmpty()) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.55f),
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = accent,
+                    unfocusedBorderColor = SubcolabColors.BorderSubtle,
+                    focusedTextColor = SubcolabColors.TextPrimary,
+                    unfocusedTextColor = SubcolabColors.TextPrimary,
+                ),
+            )
+            Box {
+                Surface(
+                    onClick = { showAddMenu = true },
+                    shape = RoundedCornerShape(10.dp),
+                    color = accent.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, accent.copy(alpha = 0.42f)),
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Add podcast or folder",
+                            tint = accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                DropdownMenu(
+                    expanded = showAddMenu,
+                    onDismissRequest = { showAddMenu = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Add Podcast") },
+                        leadingIcon = { Icon(Icons.Rounded.Podcasts, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            showAddMenu = false
+                            podcastPickerLauncher.launch(arrayOf("audio/*", "video/*"))
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("New Folder") },
+                        leadingIcon = { Icon(Icons.Default.CreateNewFolder, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            showAddMenu = false
+                            showNewFolderDialog = true
+                        },
+                    )
+                }
+            }
+        }
+
+        // Header Toolbar: Folder Back / Episode Count + Speed Toggle
         if (activeFolder != null) {
-            val allInFolder = activeFolder.itemKeys.mapNotNull { tracksByFolderKey[it] }
+            val allInFolder = activeFolder.itemKeys.distinct().mapNotNull { tracksByFolderKey[it] }.distinctBy { it.id }
             val audioCnt = allInFolder.count { !it.isVideo }
             val videoCnt = allInFolder.count { it.isVideo }
             val breakdown = buildFolderBreakdownLabel(allInFolder.size, audioCnt, videoCnt)
@@ -396,17 +476,6 @@ fun PodcastsTabContent(
                             Text("Play All", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
-                            onClick = { showNewFolderDialog = true },
-                            border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
-                            modifier = Modifier.height(32.dp),
-                        ) {
-                            Icon(Icons.Default.CreateNewFolder, contentDescription = null, tint = accent, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(3.dp))
-                            Text("+ Folder", color = accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        OutlinedButton(
                             onClick = { addEpisodesFolderTarget = activeFolder },
                             border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
                             shape = RoundedCornerShape(10.dp),
@@ -455,27 +524,6 @@ fun PodcastsTabContent(
                                 fontWeight = FontWeight.Bold,
                             )
                         }
-                    }
-                    OutlinedButton(
-                        onClick = { showNewFolderDialog = true },
-                        border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
-                        shape = RoundedCornerShape(9.dp),
-                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 3.dp),
-                        modifier = Modifier.height(30.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CreateNewFolder,
-                            contentDescription = "New Folder",
-                            tint = accent,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "+ New Folder",
-                            color = accent,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
                     }
                     OutlinedButton(
                         onClick = {
@@ -820,6 +868,19 @@ fun PodcastsTabContent(
                             )
                         }
                     }
+                    OutlinedButton(
+                        onClick = {
+                            if (selectedTracks.isNotEmpty()) {
+                                multiMoveTargets = selectedTracks
+                            }
+                        },
+                        enabled = selectedTracks.isNotEmpty(),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.65f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text("Move to…", color = accent, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
                     Button(
                         onClick = {
                             if (hasMixedMedia) {
@@ -840,11 +901,42 @@ fun PodcastsTabContent(
                     ) {
                         Icon(Icons.Default.ContentCut, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(5.dp))
-                        Text("Edit in FFmpeg", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        Text("FFmpeg", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
         }
+    }
+
+    if (multiMoveTargets.isNotEmpty()) {
+        val targets = multiMoveTargets
+        val allVideo = targets.all { it.isVideo }
+        val kind = if (allVideo) MoveItemKind.VIDEO else MoveItemKind.AUDIO
+        MoveToDialog(
+            title = "Move to…",
+            subtitle = "${targets.size} selected item(s)",
+            itemKind = kind,
+            initialTab = MoveDestinationTab.PODCASTS,
+            initialFolderId = activeFolder?.id,
+            videoFolders = videoFolders,
+            podcastFolders = podcastFolders,
+            accentColor = accent,
+            onDismiss = { multiMoveTargets = emptyList() },
+            onCreateFolder = { tab, folderName, parentId ->
+                when (tab) {
+                    MoveDestinationTab.PODCASTS -> onCreatePodcastFolder(folderName, emptyList(), parentId)
+                    MoveDestinationTab.VIDEOS -> onCreateVideoFolder(folderName, emptyList(), parentId)
+                    MoveDestinationTab.AUDIO -> null
+                }
+            },
+            onConfirm = { targetTab, targetFolderId ->
+                targets.forEach { tr -> onMoveTrackToDestination(tr, targetTab, targetFolderId) }
+                multiMoveTargets = emptyList()
+                isSelectMode = false
+                selectedTrackIds = emptyList()
+                Toast.makeText(context, "Moved ${targets.size} item(s)", Toast.LENGTH_SHORT).show()
+            },
+        )
     }
 
     if (showNewFolderDialog) {
@@ -883,17 +975,29 @@ fun PodcastsTabContent(
     }
 
     moveFolderTarget?.let { target ->
-        MoveFolderToParentDialog(
-            folderToMove = target,
-            allFolders = podcastFolders,
+        MoveToDialog(
+            title = "Move to…",
+            subtitle = "Folder: ${target.name}",
+            itemKind = MoveItemKind.PODCAST_FOLDER,
+            initialTab = MoveDestinationTab.PODCASTS,
+            initialFolderId = target.parentFolderId,
+            videoFolders = videoFolders,
+            podcastFolders = podcastFolders,
+            movingFolderId = target.id,
             accentColor = accent,
             onDismiss = { moveFolderTarget = null },
-            onMoveToParent = { newParentId ->
+            onCreateFolder = { tab, folderName, parentId ->
+                if (tab == MoveDestinationTab.PODCASTS) onCreatePodcastFolder(folderName, emptyList(), parentId)
+                else null
+            },
+            onConfirm = { _, newParentId ->
                 val ok = onMovePodcastFolder(target.id, newParentId)
                 moveFolderTarget = null
                 if (ok) {
                     val destLabel = newParentId?.let { MediaFolderTree.breadcrumbLabel(podcastFolders, it) } ?: "Root"
                     Toast.makeText(context, "Moved \"${target.name}\" to $destLabel", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Cannot move a folder inside itself or its subfolder.", Toast.LENGTH_SHORT).show()
                 }
             },
         )
@@ -932,26 +1036,33 @@ fun PodcastsTabContent(
 
     addToFolderTarget?.let { track ->
         val itemKey = AppPrivateStateStore.canonicalPodcastFolderKey(track)
-        AddToPodcastFolderDialog(
-            track = track,
-            folders = podcastFolders,
-            itemKey = itemKey,
+        val currentFolderId = podcastFolders.firstOrNull { itemKey in it.itemKeys }?.id
+        MoveToDialog(
+            title = "Move to…",
+            subtitle = track.title,
+            itemKind = if (track.isVideo) MoveItemKind.VIDEO else MoveItemKind.AUDIO,
+            initialTab = MoveDestinationTab.PODCASTS,
+            initialFolderId = currentFolderId,
+            videoFolders = videoFolders,
+            podcastFolders = podcastFolders,
             accentColor = accent,
             onDismiss = { addToFolderTarget = null },
-            onSaveSelection = { selectedIds ->
-                onSetItemPodcastFolders(itemKey, selectedIds)
-                addToFolderTarget = null
-                Toast.makeText(context, "Updated folder membership", Toast.LENGTH_SHORT).show()
-            },
-            onCreateFolderWithItem = { folderName ->
-                val created = onCreatePodcastFolder(folderName, listOf(itemKey), activeFolder?.id)
-                if (created != null) {
-                    Toast.makeText(context, "Added to \"${created.name}\"", Toast.LENGTH_SHORT).show()
-                    true
-                } else {
-                    Toast.makeText(context, "Folder name cannot be blank", Toast.LENGTH_SHORT).show()
-                    false
+            onCreateFolder = { tab, folderName, parentId ->
+                when (tab) {
+                    MoveDestinationTab.PODCASTS -> onCreatePodcastFolder(folderName, emptyList(), parentId)
+                    MoveDestinationTab.VIDEOS -> onCreateVideoFolder(folderName, emptyList(), parentId)
+                    MoveDestinationTab.AUDIO -> null
                 }
+            },
+            onConfirm = { targetTab, targetFolderId ->
+                onMoveTrackToDestination(track, targetTab, targetFolderId)
+                addToFolderTarget = null
+                val destLabel = when (targetTab) {
+                    MoveDestinationTab.AUDIO -> "Audio"
+                    MoveDestinationTab.VIDEOS -> targetFolderId?.let { id -> videoFolders.firstOrNull { it.id == id }?.name }?.let { "Videos / $it" } ?: "Videos"
+                    MoveDestinationTab.PODCASTS -> targetFolderId?.let { id -> podcastFolders.firstOrNull { it.id == id }?.name }?.let { "Podcasts / $it" } ?: "Podcasts"
+                }
+                Toast.makeText(context, "Moved to $destLabel", Toast.LENGTH_SHORT).show()
             },
         )
     }
@@ -1171,7 +1282,7 @@ private fun PodcastFolderCard(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Move to Folder") },
+                        text = { Text("Move to…") },
                         leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null) },
                         onClick = {
                             menuExpanded = false
@@ -1779,7 +1890,7 @@ private fun PodcastEpisodeCard(
                             )
                         }
                         DropdownMenuItem(
-                            text = { Text("Add to Folder") },
+                            text = { Text("Move to…") },
                             leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null) },
                             onClick = {
                                 menuExpanded = false
@@ -1814,19 +1925,6 @@ private fun PodcastEpisodeCard(
                                 },
                             )
                         }
-                        DropdownMenuItem(
-                            text = { Text(if (track.isVideo) "Move to Videos" else "Remove from Podcasts") },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = if (track.isVideo) Icons.Default.Videocam else Icons.Default.MusicNote,
-                                    contentDescription = null,
-                                )
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                onRemoveFromPodcasts()
-                            },
-                        )
                         if (!track.isVideo) {
                             DropdownMenuItem(
                                 text = { Text("Don't show this audio here") },

@@ -112,6 +112,7 @@ sealed interface LocalVideoImportResult {
     data class Imported(
         val pack: SavedPack,
         val needsVideoPermission: Boolean = false,
+        val alreadyInLibrary: Boolean = false,
     ) : LocalVideoImportResult
 
     data class NeedsInAppPicker(
@@ -123,6 +124,12 @@ sealed interface LocalVideoImportResult {
         val reason: String,
     ) : LocalVideoImportResult
 }
+
+data class AudioImportBatchResult(
+    val addedTracks: List<AudioTrackItem> = emptyList(),
+    val duplicateCount: Int = 0,
+    val failedCount: Int = 0,
+)
 
 /**
  * Central orchestrator shared between MainActivity / SharePromptActivity / ViewModel
@@ -141,6 +148,13 @@ class SubcolabCoordinator(
     private val subtitleEngineRouter: SubtitleEngineRouter? = null,
     val hiddenVaultManager: HiddenVaultManager = HiddenVaultManager(appContext, VaultPinStore(appContext)),
 ) {
+    /**
+     * Optional hook registered by SubcolabApp so delete purges immediately remove deleted entries
+     * from MusicPlaybackController's active queue & currentTrack without circular dependencies.
+     */
+    @Volatile
+    var onPurgePlaybackQueue: ((targetIds: Set<String>, matchKeys: Set<String>, uriStrings: Set<String>) -> Unit)? = null
+
     companion object {
         private const val TAG = "SubcolabCoord"
 
@@ -586,10 +600,19 @@ class SubcolabCoordinator(
                 durationMs = durationMs,
                 fileSizeBytes = stagedFile.length(),
             )
-            privateStateStore.unhideAudioMatching(matchKeys)
-
             val existing = _state.value.savedPacks.firstOrNull {
                 it.effectiveId == packId || it.internalAudioPath == stagedFile.absolutePath
+            }
+            val wasPreviouslyInLibrary = existing != null
+            val targetIdsForReset = linkedSetOf(packId, "pack:$packId", "vpack:$packId")
+            if (!wasPreviouslyInLibrary) {
+                privateStateStore.clearItemStateForReimport(
+                    targetIds = targetIdsForReset,
+                    targetMatchKeys = matchKeys,
+                    targetFolderKeys = targetIdsForReset,
+                )
+            } else {
+                privateStateStore.unhideAudioMatching(matchKeys)
             }
             val finalPack = (existing ?: SavedPack(
                 id = packId,
@@ -619,7 +642,7 @@ class SubcolabCoordinator(
                 isCancelled = false,
                 isError = false,
                 errorSummary = null,
-                createdAtMs = System.currentTimeMillis(),
+                createdAtMs = existing?.createdAtMs ?: System.currentTimeMillis(),
             )
             upsertSavedPack(finalPack)
             persistSession()
@@ -798,6 +821,17 @@ class SubcolabCoordinator(
                 .joinToString("") { "%02x".format(it) }
             val packId = "loc_$digestHex"
 
+            val candidateNormKeys = com.subcolab.android.model.CanonicalMediaIdentity.buildKeysForCandidate(
+                uriString = targetUriStr,
+                filePath = null,
+                displayName = probe.displayName,
+                fileSizeBytes = probe.sizeBytes,
+            ) + com.subcolab.android.model.CanonicalMediaIdentity.buildKeysForCandidate(
+                uriString = originalUriStr,
+                filePath = null,
+                displayName = probe.displayName,
+                fileSizeBytes = probe.sizeBytes,
+            )
             val existing = _state.value.savedPacks.firstOrNull {
                 !it.isHiddenInVault && (
                     it.effectiveId == packId ||
@@ -807,13 +841,30 @@ class SubcolabCoordinator(
                                 it.sourceUrl == originalUriStr ||
                                 it.mp4UriString == originalUriStr ||
                                 it.originalPublicUri == originalUriStr ||
+                                com.subcolab.android.model.CanonicalMediaIdentity.keysOverlap(
+                                    candidateNormKeys,
+                                    com.subcolab.android.model.CanonicalMediaIdentity.buildKeysForCandidate(
+                                        uriString = it.mp4UriString ?: it.sourceUrl,
+                                        filePath = it.internalVideoPath,
+                                        displayName = it.originalDisplayName ?: it.displayName,
+                                        fileSizeBytes = 0L,
+                                    ),
+                                ) ||
                                 (!it.originalDisplayName.isNullOrBlank() &&
                                     it.originalDisplayName == probe.displayName &&
                                     !isVideoSourcePlayable(it.mp4UriString ?: it.sourceUrl))
                             ))
                     )
             }
+            val alreadyInLibrary = existing != null
             val finalPackId = existing?.effectiveId ?: packId
+            if (!alreadyInLibrary) {
+                privateStateStore.clearItemStateForReimport(
+                    targetIds = setOf(finalPackId, "pack:$finalPackId", "vpack:$finalPackId"),
+                    targetMatchKeys = AppPrivateStateStore.buildVideoPackMatchKeys(finalPackId) + candidateNormKeys,
+                    targetFolderKeys = setOf(finalPackId, "vpack:$finalPackId"),
+                )
+            }
             val probeThumbSource = if (isVideoSourcePlayable(originalUriStr)) originalUriStr else targetUriStr
 
             val thumbPath = ThumbnailHelper.resolveOrCreateThumbnail(
@@ -851,16 +902,20 @@ class SubcolabCoordinator(
                 isCancelled = false,
                 isError = false,
                 errorSummary = null,
-                createdAtMs = System.currentTimeMillis(),
+                createdAtMs = existing?.createdAtMs ?: System.currentTimeMillis(),
             )
             upsertSavedPack(pack)
             persistSession()
             AppLogger.i(
                 TAG,
                 "Registered local video IN-PLACE (zero copy): ${pack.displayName} " +
-                    "(id=${pack.effectiveId}, policy=$policy, canonical=${canonicalMediaUri != null})",
+                    "(id=${pack.effectiveId}, policy=$policy, canonical=${canonicalMediaUri != null}, duplicate=$alreadyInLibrary)",
             )
-            LocalVideoImportResult.Imported(pack = pack, needsVideoPermission = needsPermission)
+            LocalVideoImportResult.Imported(
+                pack = pack,
+                needsVideoPermission = needsPermission,
+                alreadyInLibrary = alreadyInLibrary,
+            )
         }.onFailure { err ->
             AppLogger.w(TAG, "importLocalVideoToLibraryWithResult failed: ${err.message}", err)
         }.getOrElse { err ->
@@ -1226,6 +1281,10 @@ class SubcolabCoordinator(
         val cleanedPacks = saved.savedPacks.filter {
             it.hasVideo || it.hasAudioTrack || it.hasSubtitles || it.isCancelled || it.isError
         }
+        val dedupedPacks = com.subcolab.android.model.CanonicalMediaIdentity.deduplicatePacks(cleanedPacks)
+        privateStateStore.dedupeAndPruneFoldersOnStartup(
+            knownPackIds = dedupedPacks.map { it.effectiveId }.toSet(),
+        )
         mutateState {
             it.copy(
                 phase = JobPhase.IDLE,
@@ -1245,14 +1304,14 @@ class SubcolabCoordinator(
                 liveOrigSrtPath = null,
                 playableVideoSource = null,
                 playableAudioSource = null,
-                savedPacks = cleanedPacks,
+                savedPacks = dedupedPacks,
                 playlists = saved.playlists,
                 resumeFromSec = 0.0,
             )
         }
         AppLogger.i(
             TAG,
-            "Restored downloads library: packs=${cleanedPacks.size} playlists=${saved.playlists.size} (last-played player state cleared)",
+            "Restored downloads library: packs=${dedupedPacks.size} playlists=${saved.playlists.size} (last-played player state cleared)",
         )
     }
 
@@ -1420,6 +1479,8 @@ class SubcolabCoordinator(
         playlistItemIndex: Int = 0,
         playlistItemTotal: Int = 0,
         clipSection: MediaClipSection? = null,
+        targetDestination: com.subcolab.android.model.MediaDownloadDestination? = null,
+        targetFolderId: String? = null,
     ): Int {
         val cleanUrl = UrlUnwrapper.extractAndUnwrap(rawUrl)
         if (!UrlUnwrapper.isValidVideoUrl(cleanUrl)) {
@@ -1577,6 +1638,8 @@ class SubcolabCoordinator(
                             playlistSourceUrl = cleanUrl,
                             playlistItemIndex = itemIndex,
                             playlistItemTotal = totalEntries,
+                            targetDestination = targetDestination,
+                            targetFolderId = targetFolderId,
                         )
                     }
 
@@ -1612,6 +1675,8 @@ class SubcolabCoordinator(
                             playlistSourceUrl = cleanUrl,
                             playlistItemIndex = 1,
                             playlistItemTotal = totalEntries,
+                            targetDestination = targetDestination,
+                            targetFolderId = targetFolderId,
                         )
                     }
                 } catch (ce: CancellationException) {
@@ -1662,6 +1727,8 @@ class SubcolabCoordinator(
                 playlistItemIndex = playlistItemIndex,
                 playlistItemTotal = playlistItemTotal,
                 clipSection = clipSection,
+                targetDestination = targetDestination,
+                targetFolderId = targetFolderId,
             )
             var queuePosition = 1
             synchronized(queueLock) {
@@ -1744,6 +1811,8 @@ class SubcolabCoordinator(
                 playlistItemIndex = playlistItemIndex,
                 playlistItemTotal = playlistItemTotal,
                 clipSection = clipSection,
+                targetDestination = targetDestination,
+                targetFolderId = targetFolderId,
             )
         }
         return 0
@@ -1787,6 +1856,8 @@ class SubcolabCoordinator(
                 playlistItemIndex = item.playlistItemIndex,
                 playlistItemTotal = item.playlistItemTotal,
                 clipSection = item.clipSection,
+                targetDestination = item.targetDestination,
+                targetFolderId = item.targetFolderId,
             )
         }
     }
@@ -3032,15 +3103,52 @@ class SubcolabCoordinator(
         }
 
         // Always clean app-internal copies, thumbnails, vault data & pack directory
+        val oldThumbPath = pack.thumbnailPath
         pack.internalVideoPath?.let { runCatching { File(it).delete() } }
         pack.internalAudioPath?.let { runCatching { File(it).delete() } }
         pack.internalEnSrtPath?.let { runCatching { File(it).delete() } }
         pack.internalOrigSrtPath?.let { runCatching { File(it).delete() } }
         pack.internalLyricsPath?.let { runCatching { File(it).delete() } }
         hiddenVaultManager.deleteVaultStorage(pack.vaultId, pack.vaultVideoPath)
-        ThumbnailHelper.deleteThumbnail(appContext, packId, pack.thumbnailPath)
+        com.subcolab.android.util.ImageBitmapCache.invalidateWithDisk(oldThumbPath)
+        ThumbnailHelper.deleteThumbnail(appContext, packId, oldThumbPath)
         runCatching { packDir(packId).deleteRecursively() }
         resumableDirCleanup(packId)
+
+        // Full atomic purge of ALL metadata, folder references, resume timestamps, recent history,
+        // overrides, playback queue, and cold-launch last-playing pointer.
+        val packTrackId = "pack:$packId"
+        val vpackKey = AppPrivateStateStore.videoPodcastKeyForPack(packId)
+        val purgeIds = linkedSetOf(packId, packTrackId, vpackKey)
+        val purgeUris = linkedSetOf<String>().apply {
+            pack.mp4UriString?.takeIf { it.isNotBlank() }?.let(::add)
+            pack.audioUriString?.takeIf { it.isNotBlank() }?.let(::add)
+            pack.internalVideoPath?.takeIf { it.isNotBlank() }?.let(::add)
+            pack.internalAudioPath?.takeIf { it.isNotBlank() }?.let(::add)
+            pack.originalPublicUri?.takeIf { it.isNotBlank() }?.let(::add)
+            pack.vaultVideoPath?.takeIf { it.isNotBlank() }?.let(::add)
+        }
+        val purgeMatchKeys = LinkedHashSet<String>().apply {
+            addAll(AppPrivateStateStore.buildVideoPackMatchKeys(packId))
+            addAll(
+                AppPrivateStateStore.buildTrackMatchKeys(
+                    trackId = packTrackId,
+                    uriString = pack.audioUriString ?: pack.mp4UriString.orEmpty(),
+                    filePath = pack.internalAudioPath ?: pack.internalVideoPath,
+                    title = pack.displayName,
+                    durationMs = pack.durationMs,
+                    packId = packId,
+                ),
+            )
+            purgeUris.forEach { u -> add("uri:$u") }
+        }
+        privateStateStore.purgeItemState(
+            targetIds = purgeIds,
+            targetMatchKeys = purgeMatchKeys,
+            targetFolderKeys = purgeIds,
+            clearHiddenKeys = alsoDeleteFromDeviceStorage,
+        )
+        runCatching { onPurgePlaybackQueue?.invoke(purgeIds, purgeMatchKeys, purgeUris) }
 
         mutateState { current ->
             val removedPlayable = current.playableVideoSource != null && (
@@ -3051,12 +3159,12 @@ class SubcolabCoordinator(
                     current.playableVideoSource == pack.vaultVideoPath ||
                     current.playableVideoSource == pack.originalPublicUri
                 )
-            val packTrackId = "pack:$packId"
             current.copy(
                 savedPacks = current.savedPacks.filterNot { it.effectiveId == packId },
                 playlists = current.playlists.map { pl ->
-                    if (packTrackId in pl.trackIds) pl.copy(trackIds = pl.trackIds.filterNot { it == packTrackId })
-                    else pl
+                    if (packTrackId in pl.trackIds || vpackKey in pl.trackIds) {
+                        pl.copy(trackIds = pl.trackIds.filterNot { it == packTrackId || it == vpackKey })
+                    } else pl
                 },
                 playableVideoSource = if (removedPlayable) null else current.playableVideoSource,
                 isPlayerReady = if (removedPlayable) false else current.isPlayerReady,
@@ -3166,13 +3274,14 @@ class SubcolabCoordinator(
         }
         persistSession()
 
-        // Clean app-private lyrics cache for this track
+        // Clean app-private lyrics cache & thumbnail cache for this track
         runCatching {
             val cacheKey = LyricsResolver.trackCacheKey(track)
             LyricsResolver.cacheDir(appContext).listFiles()?.forEach { f ->
                 if (f.name.startsWith(cacheKey)) runCatching { f.delete() }
             }
         }
+        com.subcolab.android.util.ImageBitmapCache.invalidateWithDisk(track.coverArtPath)
 
         // Clean app-private shared copy if track was copied into sharedMediaDir
         val sharedRoot = privateStateStore.sharedMediaDir.canonicalPath
@@ -3204,6 +3313,28 @@ class SubcolabCoordinator(
             // Keep original device storage file intact, and hide from future rescans
             privateStateStore.hideAudioTrack(track)
         }
+
+        // Full atomic purge of ALL folder memberships, podcast flags, resume timestamps,
+        // recent history, metadata overrides, queue items, and cold-launch pointer.
+        val trackMatchKeys = AppPrivateStateStore.buildTrackMatchKeys(track)
+        val trackIds = linkedSetOf(track.id).apply {
+            track.packId?.takeIf { it.isNotBlank() }?.let {
+                add(it)
+                add("pack:$it")
+                add(AppPrivateStateStore.videoPodcastKeyForPack(it))
+            }
+        }
+        val trackUris = linkedSetOf<String>().apply {
+            track.uriString.takeIf { it.isNotBlank() }?.let(::add)
+            track.filePath?.takeIf { it.isNotBlank() }?.let(::add)
+        }
+        privateStateStore.purgeItemState(
+            targetIds = trackIds,
+            targetMatchKeys = trackMatchKeys,
+            targetFolderKeys = trackIds + AppPrivateStateStore.canonicalPodcastFolderKey(track),
+            clearHiddenKeys = alsoDeleteFromDeviceStorage,
+        )
+        runCatching { onPurgePlaybackQueue?.invoke(trackIds, trackMatchKeys, trackUris) }
 
         val msg = when {
             alsoDeleteFromDeviceStorage && pendingUris.isNotEmpty() ->
@@ -5744,6 +5875,8 @@ class SubcolabCoordinator(
         playlistItemIndex: Int = 0,
         playlistItemTotal: Int = 0,
         clipSection: MediaClipSection? = null,
+        targetDestination: com.subcolab.android.model.MediaDownloadDestination? = null,
+        targetFolderId: String? = null,
     ) {
         assertJobCurrent(jobToken)
         val clampedHeight = normalizeVideoMaxHeight(videoMaxHeight)
@@ -5761,6 +5894,8 @@ class SubcolabCoordinator(
                 playlistItemIndex = playlistItemIndex,
                 playlistItemTotal = playlistItemTotal,
                 clipSection = clipSection,
+                targetDestination = targetDestination,
+                targetFolderId = targetFolderId,
             )
             return
         }
@@ -6551,6 +6686,8 @@ class SubcolabCoordinator(
         playlistItemIndex: Int = 0,
         playlistItemTotal: Int = 0,
         clipSection: MediaClipSection? = null,
+        targetDestination: com.subcolab.android.model.MediaDownloadDestination? = null,
+        targetFolderId: String? = null,
     ) {
         assertJobCurrent(jobToken)
         val isAudioOnly = workflowMode == WorkflowMode.DIRECT_AUDIO_ONLY
@@ -6707,6 +6844,8 @@ class SubcolabCoordinator(
                     playlistGroupName = playlistGroupName,
                     playlistSourceUrl = playlistSourceUrl,
                     clipSection = clipSection,
+                    targetDestination = targetDestination,
+                    targetFolderId = targetFolderId,
                 )
             } else {
                 val targetH = normalizeVideoMaxHeight(videoMaxHeight)
@@ -6849,6 +6988,19 @@ class SubcolabCoordinator(
                     createdAtMs = System.currentTimeMillis(),
                 )
                 upsertSavedPack(updatedPack)
+                val resolvedVideoDest = com.subcolab.android.model.DownloadDestinationRouter.resolveVideoDestination(targetDestination)
+                val targetVideoTab = if (resolvedVideoDest == com.subcolab.android.model.MediaDownloadDestination.PODCASTS) {
+                    com.subcolab.android.model.MoveDestinationTab.PODCASTS
+                } else {
+                    com.subcolab.android.model.MoveDestinationTab.VIDEOS
+                }
+                if (targetVideoTab == com.subcolab.android.model.MoveDestinationTab.PODCASTS || !targetFolderId.isNullOrBlank()) {
+                    privateStateStore.moveVideoPackToDestination(
+                        packId = packId,
+                        targetTab = targetVideoTab,
+                        targetFolderId = targetFolderId,
+                    )
+                }
                 resumableDirCleanup(packId)
 
                 val subBadge = if (directSub != null) " + ${directSub.cueCount} ${directSub.langCode.uppercase()} subs" else ""
@@ -7014,6 +7166,8 @@ class SubcolabCoordinator(
         preserveExistingPart: Boolean = false,
         audioQualityOverride: AudioQualityPreference? = null,
         uploadDate: String? = null,
+        targetDestination: com.subcolab.android.model.MediaDownloadDestination? = null,
+        targetFolderId: String? = null,
     ) {
         val dlSettings = settingsRepo.settings.value
         val audioPref = audioQualityOverride ?: dlSettings.audioQualityPreference
@@ -7210,6 +7364,35 @@ class SubcolabCoordinator(
             createdAtMs = System.currentTimeMillis(),
         )
         upsertSavedPack(updatedPack)
+        if (targetDestination == com.subcolab.android.model.MediaDownloadDestination.PODCASTS) {
+            val savedPath = savedAudio?.displayPath ?: fallbackDisplayPath
+            val savedTrack = AudioTrackItem(
+                id = "pack:$packId",
+                title = cleanTitle,
+                artist = artist,
+                album = album,
+                year = uploadYear,
+                uploadDate = uploadDate,
+                durationMs = durationMs,
+                uriString = finalPlayable,
+                filePath = internalAudioFallback ?: savedPath,
+                coverArtPath = cachedThumb,
+                ext = finalExt,
+                qualityLabel = finalQualityLabel,
+                sourceUrl = cleanUrl,
+                packId = packId,
+                matchKeys = buildSet {
+                    add("pack:$packId")
+                    add("uri:$finalPlayable")
+                    add("name:${savedPath.substringAfterLast('/').lowercase()}")
+                },
+            )
+            privateStateStore.moveTrackToDestination(
+                track = savedTrack,
+                targetTab = com.subcolab.android.model.MoveDestinationTab.PODCASTS,
+                targetFolderId = targetFolderId,
+            )
+        }
         resumableDirCleanup(packId)
         if (!resolvedGroupName.isNullOrBlank()) {
             ensureTrackInPlaylistGroup(

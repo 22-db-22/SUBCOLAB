@@ -219,6 +219,9 @@ class SubcolabApp : Application() {
             onLibraryRefreshNeeded = { coordinator.refreshLocalMediaPacksAfterPermissionGrant() },
         )
         musicController = MusicPlaybackController(this, privateStateStore, settingsRepository)
+        coordinator.onPurgePlaybackQueue = { targetIds, matchKeys, uriStrings ->
+            musicController.removeTracksByKeys(targetIds, matchKeys, uriStrings)
+        }
 
         // Automatic startup sweep: delete orphaned temp files in cacheDir older than 24h
         // without ever touching vaulted files, shared_media, or saved settings.

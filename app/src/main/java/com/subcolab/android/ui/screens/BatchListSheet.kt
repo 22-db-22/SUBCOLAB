@@ -138,16 +138,25 @@ fun BatchListSheetDialog(
         }
     }
 
+    var importedIsCsv by remember { mutableStateOf(false) }
     val txtPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-        }.onSuccess { text ->
+            val isCsv = uri.lastPathSegment?.endsWith(".csv", ignoreCase = true) == true ||
+                context.contentResolver.getType(uri)?.contains("csv", ignoreCase = true) == true
+            val content = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            isCsv to content
+        }.onSuccess { (isCsv, text) ->
             if (!text.isNullOrBlank()) {
+                importedIsCsv = isCsv
                 rawInput = text
-                Toast.makeText(context, "Loaded text list", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    context,
+                    if (isCsv) "Loaded CSV list" else "Loaded text list",
+                    Toast.LENGTH_SHORT,
+                ).show()
             }
         }.onFailure { err ->
             Toast.makeText(context, "Could not read file: ${err.message}", Toast.LENGTH_SHORT).show()
@@ -315,14 +324,18 @@ fun BatchListSheetDialog(
     fun parseInputAndRun() {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) {
-            Toast.makeText(context, "Paste a list or import a .txt file first.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Paste a list or import a .txt / .csv file first.", Toast.LENGTH_SHORT).show()
             return
         }
         runnerJob?.cancel()
         runnerJob = scope.launch {
             isWorking = true
             statusText = "Parsing list offline..."
-            val offline = BatchListEngine.parseLinesOffline(trimmed)
+            val offline = if (importedIsCsv || BatchListEngine.looksLikeCsv(trimmed)) {
+                BatchListEngine.parseCsvLinesOffline(trimmed)
+            } else {
+                BatchListEngine.parseLinesOffline(trimmed)
+            }
             if (offline.items.isEmpty()) {
                 isWorking = false
                 statusText = ""
@@ -492,7 +505,7 @@ fun BatchListSheetDialog(
                         onValueChange = { rawInput = it },
                         placeholder = {
                             Text(
-                                "Paste links (one per line), numbered titles, or mixed .txt...",
+                                "Paste links (one per line), numbered titles, .txt, or .csv...",
                                 fontSize = 11.5.sp,
                             )
                         },
@@ -507,13 +520,22 @@ fun BatchListSheetDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
-                            onClick = { txtPicker.launch(arrayOf("text/plain")) },
+                            onClick = {
+                                txtPicker.launch(
+                                    arrayOf(
+                                        "text/plain",
+                                        "text/csv",
+                                        "text/comma-separated-values",
+                                        "application/csv",
+                                    ),
+                                )
+                            },
                             enabled = !isWorking,
                             shape = RoundedCornerShape(10.dp),
                         ) {
                             Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Import .txt", fontSize = 12.sp)
+                            Text("Import .txt/.csv", fontSize = 12.sp)
                         }
                         Button(
                             onClick = { parseInputAndRun() },

@@ -157,12 +157,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         rawAudioTracks,
         structuralLibraryPrefs,
     ) { rawTracks, (podcastKeys, hiddenKeys, metadataOverrides) ->
-        AudioLibraryScanner.applyLibraryPrefsAndFilter(
-            tracks = rawTracks,
-            prefs = LibraryPrefsState(
-                podcastKeys = podcastKeys,
-                hiddenAudioKeys = hiddenKeys,
-                metadataOverrides = metadataOverrides,
+        com.subcolab.android.model.CanonicalMediaIdentity.deduplicateTracks(
+            AudioLibraryScanner.applyLibraryPrefsAndFilter(
+                tracks = rawTracks,
+                prefs = LibraryPrefsState(
+                    podcastKeys = podcastKeys,
+                    hiddenAudioKeys = hiddenKeys,
+                    metadataOverrides = metadataOverrides,
+                ),
             ),
         )
     }
@@ -452,7 +454,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun startDirectVideoJob(maxHeight: Int = settingsRepo.settings.value.defaultVideoMaxHeight) {
+    fun startDirectVideoJob(
+        maxHeight: Int = settingsRepo.settings.value.defaultVideoMaxHeight,
+        targetDestination: com.subcolab.android.model.MediaDownloadDestination? = null,
+        targetFolderId: String? = null,
+    ) {
+        val prefs = app.privateStateStore.libraryPrefs.value
+        val resolvedDest = com.subcolab.android.model.DownloadDestinationRouter.resolveVideoDestination(
+            targetDestination ?: prefs.lastVideoDownloadDest,
+        )
+        val resolvedFolder = com.subcolab.android.model.DownloadDestinationRouter.resolveValidFolderId(
+            destination = resolvedDest,
+            folderId = targetFolderId ?: if (targetDestination == null) prefs.lastVideoDownloadFolderId else null,
+            videoFolders = prefs.videoFolders,
+            podcastFolders = prefs.podcastFolders,
+        )
         coordinator.startUrlJob(
             rawUrl = _urlInput.value,
             sourceLang = _selectedLang.value,
@@ -461,10 +477,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             reusePreviousCache = false,
             videoMaxHeight = maxHeight,
             clipSection = validatedClipSectionOrNull(),
+            targetDestination = resolvedDest,
+            targetFolderId = resolvedFolder,
         )
     }
 
-    fun startDirectAudioJob(audioQualityOverride: AudioQualityPreference? = null) {
+    fun startDirectAudioJob(
+        audioQualityOverride: AudioQualityPreference? = null,
+        targetDestination: com.subcolab.android.model.MediaDownloadDestination? = null,
+        targetFolderId: String? = null,
+    ) {
+        val prefs = app.privateStateStore.libraryPrefs.value
+        val resolvedDest = com.subcolab.android.model.DownloadDestinationRouter.resolveAudioDestination(
+            targetDestination ?: prefs.lastAudioDownloadDest,
+        )
+        val resolvedFolder = com.subcolab.android.model.DownloadDestinationRouter.resolveValidFolderId(
+            destination = resolvedDest,
+            folderId = targetFolderId ?: if (targetDestination == null) prefs.lastAudioDownloadFolderId else null,
+            videoFolders = prefs.videoFolders,
+            podcastFolders = prefs.podcastFolders,
+        )
         coordinator.startUrlJob(
             rawUrl = _urlInput.value,
             sourceLang = _selectedLang.value,
@@ -473,6 +505,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             reusePreviousCache = false,
             clipSection = validatedClipSectionOrNull(),
             audioQualityOverride = audioQualityOverride,
+            targetDestination = resolvedDest,
+            targetFolderId = resolvedFolder,
         )
     }
 
@@ -564,6 +598,201 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun importMultipleLocalVideosToLibrary(uris: List<Uri>, onComplete: (List<SavedPack>) -> Unit = {}) {
         importMultipleLocalVideosToLibraryDetailed(uris) { packs, _, _ ->
             onComplete(packs)
+        }
+    }
+
+    /**
+     * Imports local video URI(s) via the Videos tab compact `+` button, deduplicating cleanly
+     * and assigning newly added items to [targetFolderId] when inside a nested folder.
+     */
+    fun importLocalVideosIntoFolder(
+        uris: List<Uri>,
+        targetFolderId: String?,
+        onComplete: (addedCount: Int, duplicateCount: Int, failedCount: Int) -> Unit = { _, _, _ -> },
+    ) {
+        if (uris.isEmpty()) {
+            onComplete(0, 0, 0)
+            return
+        }
+        viewModelScope.launch {
+            val (addedPacks, dupCount, failCount) = withContext(Dispatchers.IO) {
+                val added = mutableListOf<SavedPack>()
+                var dups = 0
+                var fails = 0
+                for (uri in uris) {
+                    when (val res = coordinator.importLocalVideoToLibraryWithResult(uri)) {
+                        is LocalVideoImportResult.Imported -> {
+                            if (res.alreadyInLibrary) {
+                                dups++
+                            } else {
+                                added += res.pack
+                            }
+                            if (!targetFolderId.isNullOrBlank()) {
+                                app.privateStateStore.addItemsToVideoFolder(
+                                    folderId = targetFolderId,
+                                    itemKeys = listOf(res.pack.effectiveId),
+                                )
+                            }
+                        }
+                        else -> fails++
+                    }
+                }
+                Triple(added.toList(), dups, fails)
+            }
+            addedPacks.firstOrNull()?.let { _highlightedVideoPackId.value = it.effectiveId }
+            onComplete(addedPacks.size, dupCount, failCount)
+        }
+    }
+
+    /**
+     * Imports audio or video URI(s) directly into Podcasts (and [targetFolderId] when inside a folder)
+     * with canonical deduplication and zero unnecessary disk rescans.
+     */
+    fun importPodcastUrisIntoFolder(
+        uris: List<Uri>,
+        targetFolderId: String?,
+        onComplete: (addedCount: Int, duplicateCount: Int, failedCount: Int) -> Unit = { _, _, _ -> },
+    ) {
+        if (uris.isEmpty()) {
+            onComplete(0, 0, 0)
+            return
+        }
+        viewModelScope.launch {
+            val (added, dups, fails) = withContext(Dispatchers.IO) {
+                val existingPacks = coordinator.state.value.savedPacks
+                var addedCount = 0
+                var dupCount = 0
+                var failCount = 0
+                for (uri in uris) {
+                    val probe = LocalAudioExtractor.inspectLocalMediaUri(app, uri)
+                    val isVideo = probe.hasVideo
+                    if (isVideo) {
+                        when (val res = coordinator.importLocalVideoToLibraryWithResult(uri)) {
+                            is LocalVideoImportResult.Imported -> {
+                                val packId = res.pack.effectiveId
+                                val alreadyPod = app.privateStateStore.isVideoPackPodcast(packId)
+                                if (res.alreadyInLibrary && alreadyPod) {
+                                    dupCount++
+                                } else {
+                                    addedCount++
+                                }
+                                app.privateStateStore.moveVideoPackToDestination(
+                                    packId = packId,
+                                    targetTab = com.subcolab.android.model.MoveDestinationTab.PODCASTS,
+                                    targetFolderId = targetFolderId,
+                                )
+                            }
+                            else -> failCount++
+                        }
+                    } else {
+                        val candidateKeys = com.subcolab.android.model.CanonicalMediaIdentity.buildKeysForCandidate(
+                            uriString = uri.toString(),
+                            filePath = null,
+                            displayName = probe.displayName,
+                            fileSizeBytes = probe.sizeBytes,
+                        )
+                        val matchingExistingTrack = audioTracks.value.firstOrNull { tr ->
+                            tr.uriString == uri.toString() ||
+                                com.subcolab.android.model.CanonicalMediaIdentity.keysOverlap(
+                                    candidateKeys,
+                                    com.subcolab.android.model.CanonicalMediaIdentity.buildKeysForCandidate(
+                                        uriString = tr.uriString,
+                                        filePath = tr.filePath,
+                                        displayName = tr.title,
+                                        fileSizeBytes = 0L,
+                                    ),
+                                )
+                        }
+                        if (matchingExistingTrack != null) {
+                            if (matchingExistingTrack.isPodcast) dupCount++ else addedCount++
+                            app.privateStateStore.moveTrackToDestination(
+                                track = matchingExistingTrack,
+                                targetTab = com.subcolab.android.model.MoveDestinationTab.PODCASTS,
+                                targetFolderId = targetFolderId,
+                            )
+                        } else {
+                            val imported = coordinator.importSharedOrLocalAudioTrack(uri)
+                            if (imported != null) {
+                                val wasDup = existingPacks.any { it.effectiveId == imported.packId }
+                                if (wasDup && app.privateStateStore.isTrackPodcast(imported.matchKeys)) {
+                                    dupCount++
+                                } else {
+                                    addedCount++
+                                }
+                                app.privateStateStore.moveTrackToDestination(
+                                    track = imported,
+                                    targetTab = com.subcolab.android.model.MoveDestinationTab.PODCASTS,
+                                    targetFolderId = targetFolderId,
+                                )
+                            } else {
+                                failCount++
+                            }
+                        }
+                    }
+                }
+                Triple(addedCount, dupCount, failCount)
+            }
+            onComplete(added, dups, fails)
+        }
+    }
+
+    /**
+     * Imports audio URI(s) directly into the Audio tab, deduplicating cleanly against existing items.
+     */
+    fun importMultipleAudioUris(
+        uris: List<Uri>,
+        onComplete: (addedCount: Int, duplicateCount: Int, failedCount: Int) -> Unit = { _, _, _ -> },
+    ) {
+        if (uris.isEmpty()) {
+            onComplete(0, 0, 0)
+            return
+        }
+        viewModelScope.launch {
+            val (added, dups, fails) = withContext(Dispatchers.IO) {
+                val existingIds = coordinator.state.value.savedPacks.map { it.effectiveId }.toSet()
+                val currentTracks = audioTracks.value
+                var addedCount = 0
+                var dupCount = 0
+                var failCount = 0
+                for (uri in uris) {
+                    val uriStr = uri.toString()
+                    val probe = LocalAudioExtractor.inspectLocalMediaUri(app, uri)
+                    val candidateKeys = com.subcolab.android.model.CanonicalMediaIdentity.buildKeysForCandidate(
+                        uriString = uriStr,
+                        filePath = null,
+                        displayName = probe.displayName,
+                        fileSizeBytes = probe.sizeBytes,
+                    )
+                    val alreadyInLibrary = currentTracks.any { tr ->
+                        tr.uriString == uriStr ||
+                            com.subcolab.android.model.CanonicalMediaIdentity.keysOverlap(
+                                candidateKeys,
+                                com.subcolab.android.model.CanonicalMediaIdentity.buildKeysForCandidate(
+                                    uriString = tr.uriString,
+                                    filePath = tr.filePath,
+                                    displayName = tr.title,
+                                    fileSizeBytes = 0L,
+                                ),
+                            )
+                    }
+                    if (alreadyInLibrary) {
+                        dupCount++
+                    } else {
+                        val imported = coordinator.importSharedOrLocalAudioTrack(uri)
+                        if (imported != null) {
+                            if (imported.packId != null && imported.packId in existingIds) {
+                                dupCount++
+                            } else {
+                                addedCount++
+                            }
+                        } else {
+                            failCount++
+                        }
+                    }
+                }
+                Triple(addedCount, dupCount, failCount)
+            }
+            onComplete(added, dups, fails)
         }
     }
 
@@ -712,7 +941,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             if (outcome.removedFromApp) {
                 musicController.removeTrackMatching(packId = packId)
-                rescanAudioLibrary()
             }
             onComplete(outcome)
         }
@@ -729,12 +957,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 alsoDeleteFromDeviceStorage = alsoDeleteFromDeviceStorage,
             )
             if (outcome.removedFromApp) {
-                musicController.removeTrackMatching(
-                    trackId = track.id,
-                    packId = track.packId,
-                    uriString = track.uriString,
+                musicController.removeTracksByKeys(
+                    targetIds = setOfNotNull(track.id, track.packId, track.packId?.let { "pack:$it" }),
+                    matchKeys = AppPrivateStateStore.buildTrackMatchKeys(track),
+                    uriStrings = setOfNotNull(track.uriString, track.filePath),
                 )
-                rescanAudioLibrary()
             }
             onComplete(outcome)
         }
@@ -888,6 +1115,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isVideoPackPodcast(packId: String): Boolean {
         return app.privateStateStore.isVideoPackPodcast(packId)
+    }
+
+    fun moveTrackToDestination(
+        track: AudioTrackItem,
+        targetTab: com.subcolab.android.model.MoveDestinationTab,
+        targetFolderId: String? = null,
+    ) {
+        app.privateStateStore.moveTrackToDestination(track, targetTab, targetFolderId)
+    }
+
+    fun moveVideoPackToDestination(
+        packId: String,
+        targetTab: com.subcolab.android.model.MoveDestinationTab,
+        targetFolderId: String? = null,
+    ) {
+        app.privateStateStore.moveVideoPackToDestination(packId, targetTab, targetFolderId)
+    }
+
+    fun setAudioDownloadDestination(
+        dest: com.subcolab.android.model.MediaDownloadDestination,
+        folderId: String? = null,
+    ) {
+        app.privateStateStore.setAudioDownloadDestination(dest, folderId)
+    }
+
+    fun setVideoDownloadDestination(
+        dest: com.subcolab.android.model.MediaDownloadDestination,
+        folderId: String? = null,
+    ) {
+        app.privateStateStore.setVideoDownloadDestination(dest, folderId)
+    }
+
+    fun updateColdLaunchState(
+        transform: (com.subcolab.android.model.ColdLaunchUiState) -> com.subcolab.android.model.ColdLaunchUiState,
+    ) {
+        app.privateStateStore.updateColdLaunchState(transform)
+    }
+
+    fun restoreLastPlayingMediaIfIdle() {
+        val currentMusic = app.musicController.state.value
+        if (currentMusic.currentTrack != null || currentMusic.isPlaying) return
+        val saved = app.privateStateStore.libraryPrefs.value.coldLaunchState
+        val key = saved.lastMediaItemKey?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val allAudio = audioTracks.value
+        val allVideoPods = videoPodcastTracks.value
+        val matched = (allAudio + allVideoPods).firstOrNull { track ->
+            track.id == key ||
+                AppPrivateStateStore.canonicalPodcastFolderKey(track) == key ||
+                key in track.matchKeys ||
+                (!track.packId.isNullOrBlank() && (track.packId == key || "vpod:${track.packId}" == key))
+        } ?: return
+        val savedPos = saved.lastMediaPositionMs.takeIf { it > 0L }
+            ?: podcastResumeStates.value[matched.id]?.positionMs
+            ?: 0L
+        val savedDur = maxOf(saved.lastMediaDurationMs, matched.durationMs)
+        app.musicController.restorePausedTrack(
+            track = matched,
+            positionMs = savedPos,
+            durationMs = savedDur,
+        )
     }
 
     fun createPodcastFolder(

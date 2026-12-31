@@ -45,7 +45,68 @@ object UrlUnwrapper {
             return "https://www.youtube.com/watch?v=$id"
         }
 
+        // Normalize share.echomusic.fun links cleanly (preserve path/query for extractor or unwrap wrapper params)
+        normalizeEchoMusicShareUrl(current)?.let { normalized ->
+            current = normalized
+        }
+
         return current
+    }
+
+    /**
+     * Normalizes `share.echomusic.fun` share URLs into a direct target URL when query params
+     * carry a YouTube/YT Music target (`url`/`u`/`q`/`v`/`id`/`list`), or strips tracking params.
+     */
+    fun normalizeEchoMusicShareUrl(url: String): String? {
+        val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase() ?: return null
+        if (host != "share.echomusic.fun" && !host.endsWith(".echomusic.fun")) return null
+
+        val params = parseQueryParams(uri.rawQuery)
+        val embedded = params["url"] ?: params["u"] ?: params["q"] ?: params["target"]
+        if (!embedded.isNullOrBlank() && (embedded.startsWith("http://") || embedded.startsWith("https://"))) {
+            return embedded
+        }
+        val videoId = params["v"] ?: params["video"] ?: params["videoId"]
+        if (!videoId.isNullOrBlank() && videoId.matches(Regex("[A-Za-z0-9_-]{6,}"))) {
+            return "https://www.youtube.com/watch?v=$videoId"
+        }
+        val listId = params["list"] ?: params["playlist"]
+        if (!listId.isNullOrBlank() && listId.matches(Regex("[A-Za-z0-9_-]{2,}"))) {
+            return "https://www.youtube.com/playlist?list=$listId"
+        }
+        val path = uri.path.orEmpty().trim('/')
+        // Common EchoMusic share path patterns: /track/<id>, /video/<id>, /playlist/<id>
+        val segments = path.split('/').filter { it.isNotBlank() }
+        if (segments.size >= 2) {
+            val kind = segments[0].lowercase()
+            val id = segments[1]
+            if ((kind == "track" || kind == "song" || kind == "video" || kind == "watch") &&
+                id.matches(Regex("[A-Za-z0-9_-]{11}"))
+            ) {
+                return "https://music.youtube.com/watch?v=$id"
+            }
+            if ((kind == "playlist" || kind == "album") && id.matches(Regex("[A-Za-z0-9_-]{10,}"))) {
+                return "https://music.youtube.com/playlist?list=$id"
+            }
+        }
+        return "https://$host${uri.rawPath ?: ""}".let { base ->
+            val kept = params.filterKeys { k ->
+                !k.lowercase().startsWith("utm_") && k != "si" && k != "fbclid" && k != "gclid"
+            }
+            if (kept.isEmpty()) base else "$base?${kept.entries.joinToString("&") { "${it.key}=${it.value}" }}"
+        }
+    }
+
+    private fun parseQueryParams(rawQuery: String?): Map<String, String> {
+        if (rawQuery.isNullOrBlank()) return emptyMap()
+        return rawQuery.split("&").mapNotNull { pair ->
+            val idx = pair.indexOf('=')
+            if (idx <= 0) null
+            else pair.substring(0, idx) to runCatching {
+                URLDecoder.decode(pair.substring(idx + 1), StandardCharsets.UTF_8.name())
+            }.getOrDefault(pair.substring(idx + 1))
+        }.toMap()
     }
 
     private fun unwrapSingleHop(url: String): String? {
@@ -62,15 +123,7 @@ object UrlUnwrapper {
 
         if (!isRedirectWrapper) return null
 
-        val query = uri.rawQuery ?: return null
-        val params = query.split("&").mapNotNull { pair ->
-            val idx = pair.indexOf('=')
-            if (idx <= 0) null
-            else pair.substring(0, idx) to URLDecoder.decode(
-                pair.substring(idx + 1),
-                StandardCharsets.UTF_8.name(),
-            )
-        }.toMap()
+        val params = parseQueryParams(uri.rawQuery)
 
         val target = params["url"] ?: params["q"] ?: params["u"]
         return target?.takeIf { it.startsWith("http://") || it.startsWith("https://") }

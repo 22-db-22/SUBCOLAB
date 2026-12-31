@@ -57,6 +57,7 @@ import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
@@ -181,13 +182,17 @@ import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
+import com.subcolab.android.model.MoveDestinationTab
+import com.subcolab.android.model.MoveItemKind
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.PlaybackSpeedOptions
+import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.RepeatMode
 import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.model.TranscriptFontFamily
 import com.subcolab.android.model.TranscriptHelpers
 import com.subcolab.android.model.TranscriptParagraph
+import com.subcolab.android.ui.components.MoveToDialog
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.rememberCachedImageBitmap
 import com.subcolab.android.player.MusicPlaybackController
@@ -212,6 +217,7 @@ class AudioTabUiState {
     var lyricsDialogTrack by mutableStateOf<AudioTrackItem?>(null)
     var metadataDialogTrack by mutableStateOf<AudioTrackItem?>(null)
     var deleteTargetTrack by mutableStateOf<AudioTrackItem?>(null)
+    var moveTargetTracks by mutableStateOf<List<AudioTrackItem>>(emptyList())
 
     private val listStates: Map<AudioBrowseMode, LazyListState> =
         AudioBrowseMode.entries.associateWith { LazyListState() }
@@ -255,6 +261,7 @@ fun AudioSubTabHeader(
     continuousSubTabIndex: Float,
     onSelectSubTab: (AudioBrowseMode) -> Unit,
     modifier: Modifier = Modifier,
+    onAddMusicClick: (() -> Unit)? = null,
 ) {
     val modes = AudioBrowseMode.entries
     val count = modes.size
@@ -269,44 +276,68 @@ fun AudioSubTabHeader(
             .fillMaxWidth()
             .background(SubcolabColors.Obsidian),
     ) {
-        // Bar 1: Always-Visible Clean Search Bar with Permanent Clear (X) Button
-        OutlinedTextField(
-            value = uiState.searchQuery,
-            onValueChange = { uiState.searchQuery = it },
+        // Bar 1: Always-Visible Clean Search Bar with Permanent Clear (X) Button + Compact + Add Music Button
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
-            placeholder = { Text("Search songs, artist, folder, or playlist...", fontSize = 12.sp) },
-            singleLine = true,
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = SubcolabColors.TextSecondary,
-                )
-            },
-            trailingIcon = {
-                IconButton(
-                    onClick = { uiState.searchQuery = "" },
-                    modifier = Modifier.size(32.dp),
-                ) {
+                .padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            OutlinedTextField(
+                value = uiState.searchQuery,
+                onValueChange = { uiState.searchQuery = it },
+                modifier = Modifier.weight(1f),
+                placeholder = { Text("Search songs, artist, folder, or playlist...", fontSize = 12.sp, maxLines = 1) },
+                singleLine = true,
+                leadingIcon = {
                     Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Clear search",
-                        tint = if (uiState.searchQuery.isNotEmpty()) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.55f),
-                        modifier = Modifier.size(17.dp),
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = SubcolabColors.TextSecondary,
                     )
+                },
+                trailingIcon = {
+                    IconButton(
+                        onClick = { uiState.searchQuery = "" },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear search",
+                            tint = if (uiState.searchQuery.isNotEmpty()) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.55f),
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = activeAccent,
+                    unfocusedBorderColor = SubcolabColors.BorderSubtle,
+                    focusedTextColor = SubcolabColors.TextPrimary,
+                    unfocusedTextColor = SubcolabColors.TextPrimary,
+                ),
+            )
+            if (onAddMusicClick != null) {
+                Surface(
+                    onClick = onAddMusicClick,
+                    shape = RoundedCornerShape(10.dp),
+                    color = activeAccent.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, activeAccent.copy(alpha = 0.42f)),
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Add music",
+                            tint = activeAccent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
-            },
-            shape = RoundedCornerShape(12.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = activeAccent,
-                unfocusedBorderColor = SubcolabColors.BorderSubtle,
-                focusedTextColor = SubcolabColors.TextPrimary,
-                unfocusedTextColor = SubcolabColors.TextPrimary,
-            ),
-        )
+            }
+        }
 
         // Bar 2: Non-Scrolling Single-Screen 5-Tab Row with Continuous Gliding Indicator
         BoxWithConstraints(
@@ -430,6 +461,10 @@ fun AudioPlayerTabContent(
     onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
     onMoveToPodcasts: (AudioTrackItem) -> Unit = {},
     onRemoveFromPodcasts: (AudioTrackItem) -> Unit = {},
+    podcastFolders: List<PodcastFolder> = emptyList(),
+    videoFolders: List<PodcastFolder> = emptyList(),
+    onMoveTrackToDestination: (AudioTrackItem, MoveDestinationTab, String?) -> Unit = { _, _, _ -> },
+    onCreatePodcastFolder: (String, List<String>, String?) -> PodcastFolder? = { _, _, _ -> null },
     onRemoveFromRecent: (AudioTrackItem) -> Unit = {},
     onHideTrack: (AudioTrackItem) -> Unit = {},
     onToggleShuffleAndPlayAll: (List<AudioTrackItem>) -> Unit,
@@ -999,12 +1034,10 @@ fun AudioPlayerTabContent(
                                     }
                                 },
                                 onMoveToPodcasts = {
-                                    onMoveToPodcasts(track)
-                                    Toast.makeText(context, "Moved to Podcasts", Toast.LENGTH_SHORT).show()
+                                    uiState.moveTargetTracks = listOf(track)
                                 },
                                 onRemoveFromPodcasts = {
-                                    onRemoveFromPodcasts(track)
-                                    Toast.makeText(context, "Moved back to Music library", Toast.LENGTH_SHORT).show()
+                                    uiState.moveTargetTracks = listOf(track)
                                 },
                                 onHideTrack = {
                                     onHideTrack(track)
@@ -1064,6 +1097,25 @@ fun AudioPlayerTabContent(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    OutlinedButton(
+                        onClick = {
+                            val ordered = uiState.selectedTrackIds.mapNotNull { id -> tracksById[id] }
+                            if (ordered.isNotEmpty()) {
+                                uiState.moveTargetTracks = ordered
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.65f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = "Move to…",
+                            color = SubcolabColors.GpuCyan,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                        )
+                    }
                     Button(
                         onClick = {
                             val ordered = uiState.selectedTrackIds.mapNotNull { id -> tracksById[id] }
@@ -1074,6 +1126,7 @@ fun AudioPlayerTabContent(
                             }
                         },
                         shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SubcolabColors.SagePrimary,
                             contentColor = Color.White,
@@ -1084,11 +1137,11 @@ fun AudioPlayerTabContent(
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "Edit in FFmpeg",
+                            text = "FFmpeg",
                             fontWeight = FontWeight.Bold,
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             maxLines = 1,
                         )
                     }
@@ -1357,6 +1410,40 @@ fun AudioTabDialogs(
                     Toast.makeText(context, "Title cannot be blank", Toast.LENGTH_SHORT).show()
                 }
                 if (ok) uiState.metadataDialogTrack = null
+            },
+        )
+    }
+
+    if (uiState.moveTargetTracks.isNotEmpty()) {
+        val targets = uiState.moveTargetTracks
+        MoveToDialog(
+            title = "Move to…",
+            subtitle = if (targets.size == 1) targets.first().title else "${targets.size} selected tracks",
+            itemKind = MoveItemKind.AUDIO,
+            initialTab = MoveDestinationTab.AUDIO,
+            initialFolderId = null,
+            videoFolders = videoFolders,
+            podcastFolders = podcastFolders,
+            accentColor = SubcolabColors.GpuCyan,
+            onDismiss = { uiState.moveTargetTracks = emptyList() },
+            onCreateFolder = { tab, name, parentId ->
+                if (tab == MoveDestinationTab.PODCASTS) onCreatePodcastFolder(name, emptyList(), parentId)
+                else null
+            },
+            onConfirm = { targetTab, targetFolderId ->
+                targets.forEach { t -> onMoveTrackToDestination(t, targetTab, targetFolderId) }
+                uiState.moveTargetTracks = emptyList()
+                uiState.clearSelection()
+                val label = when (targetTab) {
+                    MoveDestinationTab.AUDIO -> "Audio"
+                    MoveDestinationTab.PODCASTS -> targetFolderId?.let { id -> podcastFolders.firstOrNull { it.id == id }?.name }?.let { "Podcasts / $it" } ?: "Podcasts"
+                    MoveDestinationTab.VIDEOS -> "Videos"
+                }
+                Toast.makeText(
+                    context,
+                    if (targets.size == 1) "Moved to $label" else "Moved ${targets.size} tracks to $label",
+                    Toast.LENGTH_SHORT,
+                ).show()
             },
         )
     }
@@ -1745,25 +1832,14 @@ private fun CompactAudioTrackRow(
                                 onViewLyrics()
                             },
                         )
-                        if (track.isPodcast) {
-                            DropdownMenuItem(
-                                text = { Text("Remove from Podcasts") },
-                                leadingIcon = { Icon(Icons.Default.MusicNote, contentDescription = null) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onRemoveFromPodcasts()
-                                },
-                            )
-                        } else {
-                            DropdownMenuItem(
-                                text = { Text("Move to Podcasts") },
-                                leadingIcon = { Icon(Icons.Default.Podcasts, contentDescription = null) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onMoveToPodcasts()
-                                },
-                            )
-                        }
+                        DropdownMenuItem(
+                            text = { Text("Move to…") },
+                            leadingIcon = { Icon(Icons.Default.Podcasts, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                if (track.isPodcast) onRemoveFromPodcasts() else onMoveToPodcasts()
+                            },
+                        )
                         DropdownMenuItem(
                             text = { Text("Don't show this audio here") },
                             leadingIcon = { Icon(Icons.Default.VisibilityOff, contentDescription = null) },
