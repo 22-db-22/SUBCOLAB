@@ -114,6 +114,7 @@ data class LibraryLayoutImportSummary(
  */
 object LibraryLayoutBackupCodec {
     const val CURRENT_SCHEMA_VERSION = 2
+    const val MAX_SUPPORTED_SCHEMA_VERSION = 3
 
     private val json = Json {
         prettyPrint = true
@@ -218,9 +219,11 @@ object LibraryLayoutBackupCodec {
             ?: return Result.failure(IllegalArgumentException("Missing backup 'schemaVersion' or 'version' field."))
         val parsedVersion = runCatching { versionEl.jsonPrimitive.intOrNull }.getOrNull()
             ?: return Result.failure(IllegalArgumentException("Invalid backup schema version value."))
-        if (parsedVersion < 1) {
+        if (parsedVersion !in 1..MAX_SUPPORTED_SCHEMA_VERSION) {
             return Result.failure(
-                IllegalArgumentException("Unsupported backup schemaVersion $parsedVersion."),
+                IllegalArgumentException(
+                    "Unsupported backup schemaVersion $parsedVersion (supported: 1..$MAX_SUPPORTED_SCHEMA_VERSION).",
+                ),
             )
         }
 
@@ -479,7 +482,7 @@ object LibraryLayoutBackupCodec {
             videoFolders = remapped.videoFolders,
             podcastFolders = remapped.podcastFolders,
             podcastKeys = remapped.podcastKeys,
-            hiddenAudioKeys = remapped.hiddenAudioKeys,
+            hiddenAudioKeys = if (remapped.schemaVersion >= 2) remapped.hiddenAudioKeys else current.hiddenAudioKeys,
             metadataOverrides = remapped.metadataOverrides,
             recentTracks = remapped.recentTracks,
             podcastResume = remapped.podcastResume,
