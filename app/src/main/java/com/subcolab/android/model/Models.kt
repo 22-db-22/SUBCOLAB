@@ -2488,7 +2488,7 @@ object ItemStatePurgeHelper {
                 lastMediaItemKey = null,
                 lastMediaPositionMs = 0L,
                 lastMediaDurationMs = 0L,
-                lastMediaIsVideo = false,
+                lastMediaType = null,
             )
         } else {
             prefs.coldLaunchState

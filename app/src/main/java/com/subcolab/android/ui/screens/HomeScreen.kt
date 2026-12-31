@@ -1546,6 +1546,10 @@ fun HomeScreen(
             onSetTranscriptFontFamily = onSetTranscriptFontFamily,
             onSetTranscriptTextSizeSp = onSetTranscriptTextSizeSp,
             onExportTranscriptTxt = onExportTranscriptTxt,
+            podcastFolders = podcastFolders,
+            videoFolders = videoFolders,
+            onMoveTrackToDestination = onMoveTrackToDestination,
+            onCreatePodcastFolder = onCreatePodcastFolder,
         )
     }
 
@@ -5718,8 +5722,9 @@ private fun VideosTabContent(
 
     moveFolderTarget?.let { folder ->
         MoveToDialog(
+            title = "Move to…",
+            subtitle = folder.name,
             itemKind = MoveItemKind.VIDEO_FOLDER,
-            itemTitle = folder.name,
             videoFolders = videoFolders,
             podcastFolders = podcastFolders,
             initialTab = MoveDestinationTab.VIDEOS,
@@ -5777,8 +5782,9 @@ private fun VideosTabContent(
             "${movePacksTargets.size} videos"
         }
         MoveToDialog(
+            title = "Move to…",
+            subtitle = label,
             itemKind = MoveItemKind.VIDEO,
-            itemTitle = label,
             videoFolders = videoFolders,
             podcastFolders = podcastFolders,
             initialTab = MoveDestinationTab.VIDEOS,

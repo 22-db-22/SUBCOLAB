@@ -1201,6 +1201,10 @@ fun AudioTabDialogs(
     onSetTranscriptFontFamily: (TranscriptFontFamily) -> Unit = {},
     onSetTranscriptTextSizeSp: (Int) -> Unit = {},
     onExportTranscriptTxt: (fileName: String, content: String) -> Unit = { _, _ -> },
+    podcastFolders: List<PodcastFolder> = emptyList(),
+    videoFolders: List<PodcastFolder> = emptyList(),
+    onMoveTrackToDestination: (AudioTrackItem, MoveDestinationTab, String?) -> Unit = { _, _, _ -> },
+    onCreatePodcastFolder: (name: String, initialItemKeys: List<String>, parentFolderId: String?) -> PodcastFolder? = { _, _, _ -> null },
 ) {
     val context = LocalContext.current
     val musicTracks = remember(audioTracks) { audioTracks.filter { !it.isPodcast } }

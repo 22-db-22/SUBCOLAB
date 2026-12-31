@@ -37,13 +37,13 @@ class V201DeletePurgeAndImportTest {
                     positionMs = 123_000L,
                     durationMs = 300_000L,
                     updatedAtMs = 5_000L,
-                    isCompleted = true,
+                    completed = true,
                 ),
                 "other_pod" to PodcastResumeState(
                     positionMs = 45_000L,
                     durationMs = 120_000L,
                     updatedAtMs = 2_000L,
-                    isCompleted = false,
+                    completed = false,
                 ),
             ),
             metadataOverrides = mapOf(
@@ -68,7 +68,7 @@ class V201DeletePurgeAndImportTest {
                 lastMediaItemKey = vpackKey,
                 lastMediaPositionMs = 123_000L,
                 lastMediaDurationMs = 300_000L,
-                lastMediaIsVideo = true,
+                lastMediaType = "video",
             ),
         )
 
@@ -100,7 +100,7 @@ class V201DeletePurgeAndImportTest {
         assertNull(cleaned.coldLaunchState.lastMediaItemKey)
         assertEquals(0L, cleaned.coldLaunchState.lastMediaPositionMs)
         assertEquals(0L, cleaned.coldLaunchState.lastMediaDurationMs)
-        assertFalse(cleaned.coldLaunchState.lastMediaIsVideo)
+        assertNull(cleaned.coldLaunchState.lastMediaType)
     }
 
     @Test
@@ -109,7 +109,7 @@ class V201DeletePurgeAndImportTest {
         val key = "pack:$id"
         val initial = LibraryPrefsState(
             hiddenAudioKeys = setOf(key),
-            podcastResume = mapOf(key to PodcastResumeState(positionMs = 123_000L, durationMs = 240_000L, updatedAtMs = 500L, isCompleted = true)),
+            podcastResume = mapOf(key to PodcastResumeState(positionMs = 123_000L, durationMs = 240_000L, updatedAtMs = 500L, completed = true)),
             recentTracks = mapOf(key to 999L),
         )
 

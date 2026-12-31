@@ -578,8 +578,8 @@ object BatchListEngine {
             if (trimmedCells.all { it.isEmpty() }) continue
 
             val rawSource = sourceCol.takeIf { it in trimmedCells.indices }?.let { trimmedCells[it] }
-            val explicitUrl = urlCol.takeIf { it in trimmedCells.indices }?.let { cell ->
-                ANY_URL_REGEX.find(cell)?.value?.let { trimUrlTrailingPunctuation(it) }
+            val explicitUrl = urlCol.takeIf { it in trimmedCells.indices }?.let { idx ->
+                ANY_URL_REGEX.find(trimmedCells[idx])?.value?.let { trimUrlTrailingPunctuation(it) }
             }
             val fallbackUrl = trimmedCells.firstNotNullOfOrNull { cell ->
                 ANY_URL_REGEX.findAll(cell)

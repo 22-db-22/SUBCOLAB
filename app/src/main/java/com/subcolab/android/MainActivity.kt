@@ -1193,9 +1193,10 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         val app = application as? SubcolabApp ?: return
         val scrollSnaps = scrollSnapshotProvider?.invoke().orEmpty()
+        runCatching { app.musicController.syncPositionImmediately() }
         val musicSt = app.musicController.state.value
         val curTrack = musicSt.currentTrack
-        val livePos = app.musicController.positionMs.value.takeIf { it > 0L } ?: musicSt.positionMs
+        val livePos = musicSt.positionMs
         app.privateStateStore.updateColdLaunchState { cur ->
             val nextScrolls = if (scrollSnaps.isNotEmpty()) cur.scrollPositions + scrollSnaps else cur.scrollPositions
             if (curTrack != null) {
