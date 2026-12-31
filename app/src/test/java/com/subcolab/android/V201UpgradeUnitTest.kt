@@ -206,13 +206,13 @@ class V201UpgradeUnitTest {
 
     @Test
     fun batchListEngine_parseCsvRfc4180_handlesQuotesUnicodeShortUrlsAndDedup() {
-        val csv = """
-            title,artist,url,source
-            "Hello, ""World""",Élodie,https://youtu.be/dQw4w9WgXcQ,yt
-            "Duplicate YT",Someone,https://www.youtube.com/watch?v=dQw4w9WgXcQ,yt
-            "日本語 タイトル, Live",東京バンド,,ytm
-            "Missing URL Row",Artist X,,
-        """.trimIndent()
+        val csv = listOf(
+            "title,artist,url,source",
+            "\"Hello, \"\"World\"\"\",Élodie,https://youtu.be/dQw4w9WgXcQ,yt",
+            "\"Duplicate YT\",Someone,https://www.youtube.com/watch?v=dQw4w9WgXcQ,yt",
+            "\"日本語 タイトル, Live\",東京バンド,,ytm",
+            "\"Missing URL Row\",Artist X,,",
+        ).joinToString("\n")
 
         val result = BatchListEngine.parseCsvLinesOffline(csv)
         assertEquals(3, result.items.size)

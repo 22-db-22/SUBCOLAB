@@ -99,7 +99,7 @@ object SettingsSearchCatalog {
         SettingsSearchItem("audio_folders", SettingsCategoryId.AUDIO_AND_LIBRARY, "Audio Library Folders", "audio library folders music subcolab add folder rescan"),
         SettingsSearchItem("podcast_resume", SettingsCategoryId.AUDIO_AND_LIBRARY, "Remember Podcast Playback Position", "podcast remember resume playback position progress"),
         SettingsSearchItem("unhide_tracks", SettingsCategoryId.AUDIO_AND_LIBRARY, "Restore Hidden Audio Tracks", "restore unhide hidden audio songs tracks"),
-        SettingsSearchItem("layout_backup", SettingsCategoryId.AUDIO_AND_LIBRARY, "Export / Import Layout (.json)", "export import backup restore layout json folders podcast resume upload date"),
+        SettingsSearchItem("layout_backup", SettingsCategoryId.AUDIO_AND_LIBRARY, "Export / Import Snapshot (.json)", "export import snapshot backup restore layout json folders playlists recent podcast resume upload date preferences reinstall"),
 
         // Hidden Video Vault
         SettingsSearchItem("show_hidden_videos", SettingsCategoryId.HIDDEN_VAULT, "Show Hidden Videos", "show hidden videos vault unlock lock pin"),

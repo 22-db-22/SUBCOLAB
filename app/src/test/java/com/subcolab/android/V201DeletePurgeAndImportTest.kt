@@ -163,6 +163,7 @@ class V201DeletePurgeAndImportTest {
                 sourceLang = "en",
                 isLocalVideo = true,
                 mp4UriString = "content://media/external/video/media/9",
+                createdAtMs = 1_000L,
             ),
             SavedPack(
                 id = "loc_2",
@@ -172,6 +173,7 @@ class V201DeletePurgeAndImportTest {
                 sourceLang = "en",
                 isLocalVideo = true,
                 mp4UriString = "content://media/external/video/media/9",
+                createdAtMs = 2_000L,
             ),
         )
         assertEquals(1, CanonicalMediaIdentity.deduplicatePacks(packs).size)

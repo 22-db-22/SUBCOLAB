@@ -36,14 +36,17 @@ import com.subcolab.android.model.AudioMetadataOverride
 import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.BackupPlaylistEntry
 import com.subcolab.android.model.BatchSubtitleState
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
+import com.subcolab.android.model.LibraryLayoutBackupCodec
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
 import com.subcolab.android.model.MediaClipSection
 import com.subcolab.android.model.MediaDeleteOutcome
 import com.subcolab.android.model.PersistedJobSession
+import com.subcolab.android.model.PortableItemHint
 import com.subcolab.android.model.ProcessingEngine
 import com.subcolab.android.model.QueuePaginationHelpers
 import com.subcolab.android.model.QueuedJobItem
@@ -3878,12 +3881,117 @@ class SubcolabCoordinator(
         }.toMap(LinkedHashMap())
     }
 
-    fun applyRestoredVideoUploadDates(dates: Map<String, String>, replaceExisting: Boolean): Int {
+    fun collectBackupPlaylists(): List<BackupPlaylistEntry> {
+        return _state.value.playlists.map { pl ->
+            BackupPlaylistEntry(
+                id = pl.id,
+                name = pl.name,
+                trackIds = pl.trackIds.distinct(),
+                sourcePlaylistUrl = pl.sourcePlaylistUrl,
+                createdAtMs = pl.createdAtMs,
+            )
+        }
+    }
+
+    fun restoreBackupPlaylists(
+        entries: List<BackupPlaylistEntry>,
+        replaceExisting: Boolean,
+        keyRemap: Map<String, String> = emptyMap(),
+    ): Int {
+        if (entries.isEmpty() && !replaceExisting) return 0
+        var count = 0
+        mutateState { current ->
+            val next = LibraryLayoutBackupCodec.mergePlaylists(
+                existing = current.playlists,
+                incoming = entries,
+                replaceExisting = replaceExisting,
+                keyRemap = keyRemap,
+            )
+            count = next.size
+            current.copy(playlists = next)
+        }
+        persistSession()
+        return count
+    }
+
+    fun collectPortableItemHints(audioTracks: List<AudioTrackItem>): Map<String, PortableItemHint> {
+        val hints = LinkedHashMap<String, PortableItemHint>()
+        fun probeLocalSize(vararg paths: String?): Long {
+            for (raw in paths) {
+                val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                if (clean.startsWith("content://", ignoreCase = true) || clean.startsWith("http", ignoreCase = true)) continue
+                val normalized = clean.removePrefix("file://")
+                val size = runCatching { File(normalized).takeIf { it.isFile }?.length() ?: 0L }.getOrDefault(0L)
+                if (size > 0L) return size
+            }
+            return 0L
+        }
+
+        for (pack in _state.value.savedPacks) {
+            val id = pack.effectiveId
+            if (id.isBlank()) continue
+            val canonical = pack.mp4DisplayPath?.takeIf { it.isNotBlank() }
+                ?: pack.internalVideoPath?.takeIf { it.isNotBlank() }
+                ?: pack.audioDisplayPath?.takeIf { it.isNotBlank() }
+                ?: pack.internalAudioPath?.takeIf { it.isNotBlank() }
+                ?: pack.mp4UriString?.takeIf { it.isNotBlank() }
+                ?: pack.originalPublicUri?.takeIf { it.isNotBlank() }
+                ?: pack.audioUriString?.takeIf { it.isNotBlank() }
+                ?: pack.sourceUrl.takeIf { it.isNotBlank() }
+            val name = pack.originalDisplayName?.takeIf { it.isNotBlank() }
+                ?: canonical?.substringAfterLast('/')?.takeIf { it.isNotBlank() && !it.startsWith("content:") }
+                ?: pack.displayName
+            val size = probeLocalSize(
+                pack.internalVideoPath,
+                pack.vaultVideoPath,
+                pack.mp4DisplayPath,
+                pack.internalAudioPath,
+                pack.audioDisplayPath,
+            )
+            hints[id] = PortableItemHint(
+                itemKey = id,
+                canonicalPath = canonical,
+                displayName = name,
+                fileSizeBytes = size,
+                durationMs = pack.durationMs,
+                isVideo = pack.hasVideo,
+            )
+        }
+
+        for (track in audioTracks) {
+            if (track.id.isBlank() || track.id in hints) continue
+            val canonical = track.filePath?.takeIf { it.isNotBlank() }
+                ?: track.uriString.takeIf { it.isNotBlank() }
+            val name = track.filePath?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                ?: track.title.takeIf { it.isNotBlank() }
+            val size = probeLocalSize(track.filePath, track.uriString)
+            hints[track.id] = PortableItemHint(
+                itemKey = track.id,
+                canonicalPath = canonical,
+                displayName = name,
+                fileSizeBytes = size,
+                durationMs = track.durationMs,
+                isVideo = track.isVideo,
+            )
+        }
+        return hints
+    }
+
+    fun applyRestoredVideoUploadDates(
+        dates: Map<String, String>,
+        replaceExisting: Boolean,
+        keyRemap: Map<String, String> = emptyMap(),
+    ): Int {
         if (dates.isEmpty()) return 0
+        val mappedDates = if (keyRemap.isEmpty()) {
+            dates
+        } else {
+            dates.mapKeys { (k, _) -> LibraryLayoutBackupCodec.resolveRemappedKey(k, keyRemap) }
+        }
         var updatedCount = 0
         mutateState { current ->
             val nextPacks = current.savedPacks.map { pack ->
-                val incoming = dates[pack.effectiveId]?.trim()?.takeIf { it.isNotEmpty() }
+                val incoming = mappedDates[pack.effectiveId]?.trim()?.takeIf { it.isNotEmpty() }
                 if (incoming != null && (replaceExisting || pack.uploadDate.isNullOrBlank())) {
                     if (pack.uploadDate != incoming) {
                         updatedCount++

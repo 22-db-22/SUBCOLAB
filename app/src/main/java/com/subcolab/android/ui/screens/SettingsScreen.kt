@@ -124,6 +124,7 @@ import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.GeminiModelTier
 import com.subcolab.android.model.GeminiRegistryCache
+import com.subcolab.android.model.LibraryLayoutBackupCodec
 import com.subcolab.android.model.ModelAdapterType
 import com.subcolab.android.model.ModelRole
 import com.subcolab.android.model.ProcessingEngine
@@ -229,17 +230,20 @@ fun SettingsScreen(
     var restoreTipsMsg by remember { mutableStateOf<String?>(null) }
     var restoreHiddenMsg by remember { mutableStateOf<String?>(null) }
     var layoutBackupStatusMsg by remember { mutableStateOf<String?>(null) }
+    var pendingExportFileName by remember { mutableStateOf<String?>(null) }
     var pendingImportLayoutUri by remember { mutableStateOf<Uri?>(null) }
     var vaultStatusMsg by remember { mutableStateOf<String?>(null) }
 
     val exportLayoutLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
+        val savedName = pendingExportFileName ?: LibraryLayoutBackupCodec.buildSnapshotFileName()
+        pendingExportFileName = null
         if (uri != null) {
             val ok = onExportLayoutBackupToUri(uri)
-            val msg = if (ok) "Exported library layout (.json)" else "Could not write layout backup file."
+            val msg = if (ok) "Saved $savedName" else "Could not write snapshot backup file."
             layoutBackupStatusMsg = msg
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         }
     }
     val importLayoutLauncher = rememberLauncherForActivityResult(
@@ -786,7 +790,9 @@ fun SettingsScreen(
                                             },
                                             layoutBackupStatusMsg = layoutBackupStatusMsg,
                                             onExportLayoutClick = {
-                                                exportLayoutLauncher.launch("subcolab_layout_backup.json")
+                                                val fileName = LibraryLayoutBackupCodec.buildSnapshotFileName()
+                                                pendingExportFileName = fileName
+                                                exportLayoutLauncher.launch(fileName)
                                             },
                                             onImportLayoutClick = {
                                                 importLayoutLauncher.launch(arrayOf("application/json", "text/plain"))
@@ -900,11 +906,11 @@ fun SettingsScreen(
             containerColor = SubcolabColors.SurfaceDark,
             titleContentColor = SubcolabColors.TextPrimary,
             textContentColor = SubcolabColors.TextSecondary,
-            title = { Text("Import Library Layout", fontWeight = FontWeight.Bold) },
+            title = { Text("Import App Snapshot (.json)", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "Merge keeps your existing folders, podcast links, and resume progress while adding entries from the backup. " +
-                        "Replace overwrites only layout metadata (never deletes media files or API keys).",
+                    "Merge (default) keeps your existing folders, playlists, podcast links, and resume progress while adding entries from the snapshot. " +
+                        "Replace overwrites only snapshot metadata & non-secret UI settings (never deletes media files, API keys, or cookies).",
                     fontSize = 12.5.sp,
                 )
             },
@@ -2684,18 +2690,18 @@ private fun AudioAndLibrarySectionContent(
     if ("layout_backup" in visibleKeys) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
-                text = "Library Layout Backup (.json)",
+                text = "Full App Snapshot (.json)",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = SubcolabColors.TextPrimary,
             )
             Text(
-                text = "Exports organization metadata only: nested folders, podcast links, saved upload dates, and resume progress. No media files or API keys.",
+                text = "Exports nested folders, playlists, Recent history, resume timestamps, saved upload dates, and non-secret UI preferences with portable file hints for reinstall recovery. Excludes media files, Gemini API keys, cookies.txt, and signing secrets.",
                 color = SubcolabColors.TextSecondary,
                 fontSize = 11.sp,
             )
             layoutBackupStatusMsg?.let { msg ->
-                val isErr = msg.startsWith("Could not") || msg.startsWith("Malformed") || msg.startsWith("Invalid") || msg.startsWith("Unsupported") || msg.startsWith("Missing")
+                val isErr = msg.startsWith("Could not") || msg.startsWith("Malformed") || msg.startsWith("Invalid") || msg.startsWith("Unsupported") || msg.startsWith("Missing") || msg.startsWith("Backup file")
                 Text(
                     text = msg,
                     color = if (isErr) SubcolabColors.DangerRed else SubcolabColors.SuccessGreen,
@@ -2707,13 +2713,13 @@ private fun AudioAndLibrarySectionContent(
                     onClick = onExportLayoutClick,
                     border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.65f)),
                 ) {
-                    Text("Export Layout", color = SubcolabColors.GpuCyan, fontSize = 12.sp)
+                    Text("Export Snapshot", color = SubcolabColors.GpuCyan, fontSize = 12.sp)
                 }
                 OutlinedButton(
                     onClick = onImportLayoutClick,
                     border = BorderStroke(1.dp, SubcolabColors.SagePrimary.copy(alpha = 0.7f)),
                 ) {
-                    Text("Import Layout", color = SubcolabColors.SagePrimary, fontSize = 12.sp)
+                    Text("Import Snapshot", color = SubcolabColors.SagePrimary, fontSize = 12.sp)
                 }
             }
         }

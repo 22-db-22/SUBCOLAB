@@ -3,6 +3,8 @@ package com.subcolab.android.data
 import android.content.Context
 import com.subcolab.android.model.AudioMetadataOverride
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.BackupPlaylistEntry
+import com.subcolab.android.model.BackupUiPreferences
 import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.GeminiModelCooldown
 import com.subcolab.android.model.GeminiRegistryCache
@@ -12,6 +14,7 @@ import com.subcolab.android.model.LibraryLayoutImportSummary
 import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.PodcastResumeState
+import com.subcolab.android.model.PortableItemHint
 import com.subcolab.android.util.AppLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1100,10 +1103,31 @@ class AppPrivateStateStore(private val context: Context) {
         }
     }
 
-    fun exportLayoutBackupJson(videoUploadDates: Map<String, String>): String {
+    fun exportLayoutBackupJson(
+        videoUploadDates: Map<String, String>,
+        appVersionName: String = "2.0.1",
+        playlists: List<BackupPlaylistEntry> = emptyList(),
+        uiPreferences: BackupUiPreferences? = null,
+        itemHints: Map<String, PortableItemHint> = emptyMap(),
+    ): String {
+        val prefs = _libraryPrefs.value
+        val resolvedUiPrefs = uiPreferences ?: BackupUiPreferences(
+            transcriptFontFamily = prefs.transcriptFontFamily.name,
+            transcriptTextSizeSp = prefs.transcriptTextSizeSp,
+            podcastPlaybackSpeed = prefs.podcastPlaybackSpeed,
+            musicPlaybackSpeed = prefs.musicPlaybackSpeed,
+            lastAudioDownloadDest = prefs.lastAudioDownloadDest.name,
+            lastAudioDownloadFolderId = prefs.lastAudioDownloadFolderId,
+            lastVideoDownloadDest = prefs.lastVideoDownloadDest.name,
+            lastVideoDownloadFolderId = prefs.lastVideoDownloadFolderId,
+        )
         val backup = LibraryLayoutBackupCodec.buildBackup(
-            prefs = _libraryPrefs.value,
+            prefs = prefs,
             videoUploadDates = videoUploadDates,
+            appVersionName = appVersionName,
+            playlists = playlists,
+            uiPreferences = resolvedUiPrefs,
+            itemHints = itemHints,
         )
         return LibraryLayoutBackupCodec.encode(backup)
     }
@@ -1111,18 +1135,24 @@ class AppPrivateStateStore(private val context: Context) {
     fun importLayoutBackupJson(
         rawJson: String,
         replaceExisting: Boolean,
+        keyRemap: Map<String, String> = emptyMap(),
+        preParsedBackup: LibraryLayoutBackup? = null,
     ): Result<Pair<LibraryLayoutBackup, LibraryLayoutImportSummary>> {
-        val parsed = LibraryLayoutBackupCodec.parseValidated(rawJson).getOrElse { err ->
+        val parsed = preParsedBackup ?: LibraryLayoutBackupCodec.parseValidated(rawJson).getOrElse { err ->
             return Result.failure(err)
         }
         updateLibraryPrefs { cur ->
             if (replaceExisting) {
-                LibraryLayoutBackupCodec.replaceWith(cur, parsed)
+                LibraryLayoutBackupCodec.replaceWith(cur, parsed, keyRemap)
             } else {
-                LibraryLayoutBackupCodec.mergeInto(cur, parsed)
+                LibraryLayoutBackupCodec.mergeInto(cur, parsed, keyRemap)
             }
         }
-        val summary = LibraryLayoutBackupCodec.buildSummary(parsed, replaceExisting)
+        val summary = LibraryLayoutBackupCodec.buildSummary(
+            backup = parsed,
+            replacedExisting = replaceExisting,
+            relinkedItemCount = keyRemap.size,
+        )
         return Result.success(parsed to summary)
     }
 

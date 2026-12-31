@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.subcolab.android.BuildConfig
 import com.subcolab.android.SubcolabApp
 import com.subcolab.android.colab.AuthUiState
 import com.subcolab.android.colab.HuggingFaceModelResolver
@@ -25,6 +26,7 @@ import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.GeminiRegistryCache
 import com.subcolab.android.model.JobPhase
 import com.subcolab.android.model.JobProgressState
+import com.subcolab.android.model.LibraryLayoutBackupCodec
 import com.subcolab.android.model.LibraryPrefsState
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.LyricsVariant
@@ -1248,14 +1250,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun exportLibraryLayoutBackupToUri(uri: Uri): Boolean {
         return runCatching {
             val uploadDates = coordinator.collectVideoUploadDates()
-            val payload = app.privateStateStore.exportLayoutBackupJson(uploadDates)
+            val playlists = coordinator.collectBackupPlaylists()
+            val itemHints = coordinator.collectPortableItemHints(audioTracks.value)
+            val uiPrefs = LibraryLayoutBackupCodec.extractUiPreferences(
+                settings = settingsRepo.settings.value,
+                prefs = app.privateStateStore.libraryPrefs.value,
+            )
+            val payload = app.privateStateStore.exportLayoutBackupJson(
+                videoUploadDates = uploadDates,
+                appVersionName = BuildConfig.VERSION_NAME,
+                playlists = playlists,
+                uiPreferences = uiPrefs,
+                itemHints = itemHints,
+            )
             app.contentResolver.openOutputStream(uri, "wt")?.use { out ->
                 out.write(payload.toByteArray(Charsets.UTF_8))
                 out.flush()
             } ?: return false
             true
         }.getOrElse { err ->
-            AppLogger.w("MainViewModel", "Failed exporting layout backup: ${err.message}")
+            AppLogger.w("MainViewModel", "Failed exporting app snapshot backup: ${err.message}")
             false
         }
     }
@@ -1267,11 +1281,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }.getOrElse { err ->
             return Result.failure(IllegalArgumentException("Could not read backup file: ${err.message}"))
         }
-        val imported = app.privateStateStore.importLayoutBackupJson(raw, replaceExisting).getOrElse { err ->
+        // Validate strictly BEFORE mutating any state (zero data loss on malformed/corrupted files).
+        val parsed = LibraryLayoutBackupCodec.parseValidated(raw).getOrElse { err ->
+            return Result.failure(err)
+        }
+        val liveHints = coordinator.collectPortableItemHints(audioTracks.value).values.toList()
+        val keyRemap = LibraryLayoutBackupCodec.buildRelinkKeyMap(parsed.itemHints, liveHints)
+        val imported = app.privateStateStore.importLayoutBackupJson(
+            rawJson = raw,
+            replaceExisting = replaceExisting,
+            keyRemap = keyRemap,
+            preParsedBackup = parsed,
+        ).getOrElse { err ->
             return Result.failure(err)
         }
         val (backup, summary) = imported
-        coordinator.applyRestoredVideoUploadDates(backup.videoUploadDates, replaceExisting)
+        coordinator.applyRestoredVideoUploadDates(backup.videoUploadDates, replaceExisting, keyRemap)
+        coordinator.restoreBackupPlaylists(backup.playlists, replaceExisting, keyRemap)
+        settingsRepo.update { current ->
+            LibraryLayoutBackupCodec.applyUiPreferencesToAppSettings(current, backup.uiPreferences)
+        }
         return Result.success(summary.toUserMessage())
     }
 
