@@ -232,7 +232,7 @@ object LibraryLayoutBackupCodec {
             )
         }
 
-        val safeTab = ColdLaunchStateResolver.restoreTab(parsed.coldLaunchState.lastTabName).name
+        val safeTab = ColdLaunchStateResolver.restoreTopTab(parsed.coldLaunchState.lastTabName).name
         val safeAudioSub = ColdLaunchStateResolver.restoreAudioSubTab(parsed.coldLaunchState.lastAudioSubTabName).name
         val safeColdLaunch = parsed.coldLaunchState.copy(
             lastTabName = safeTab,
@@ -464,7 +464,7 @@ object LibraryLayoutBackupCodec {
         val remapped = applyKeyRemapToBackup(backup, keyRemap)
         val ui = remapped.uiPreferences
         val safeCold = remapped.coldLaunchState.copy(
-            lastTabName = ColdLaunchStateResolver.restoreTab(remapped.coldLaunchState.lastTabName).name,
+            lastTabName = ColdLaunchStateResolver.restoreTopTab(remapped.coldLaunchState.lastTabName).name,
             lastAudioSubTabName = ColdLaunchStateResolver.restoreAudioSubTab(remapped.coldLaunchState.lastAudioSubTabName).name,
             lastVideosFolderId = ColdLaunchStateResolver.restoreFolderId(
                 remapped.coldLaunchState.lastVideosFolderId,
