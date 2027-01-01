@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -43,6 +44,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -954,45 +956,13 @@ fun HomeScreen(
                                         }
                                     }
                                 }
-                                if (jobState.isGpuWarm) {
-                                    Surface(
-                                        onClick = onStopT4Gpu,
-                                        shape = RoundedCornerShape(99.dp),
-                                        color = SubcolabColors.GpuCyan.copy(alpha = 0.16f),
-                                        border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.55f)),
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Text(
-                                                text = "T4 GPU Warm • ${jobState.gpuRuntimeLabel ?: "Connected"}",
-                                                fontSize = 10.sp,
-                                                color = SubcolabColors.SkyTextStrong,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false),
-                                            )
-                                            Text(
-                                                text = "Close T4",
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = SubcolabColors.DangerRed,
-                                                maxLines = 1,
-                                                softWrap = false,
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    Text(
-                                        text = "Live AI Video Translator",
-                                        fontSize = 11.sp,
-                                        color = SubcolabColors.TextSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                Text(
+                                    text = "Live AI Video Translator",
+                                    fontSize = 11.sp,
+                                    color = SubcolabColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     },
@@ -1020,6 +990,70 @@ fun HomeScreen(
                         }
                     },
                 )
+
+                // v3.1.2: Slim unclipped T4 status strip directly below TopAppBar (never clipped by 64dp title slot).
+                if (jobState.isGpuWarm) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .wrapContentHeight()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Start,
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(99.dp),
+                            color = SubcolabColors.GpuCyan.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.55f)),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = 32.dp)
+                                    .padding(start = 10.dp, end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(SubcolabColors.GpuCyan),
+                                )
+                                Text(
+                                    text = "T4 Warm",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = SubcolabColors.SkyTextStrong,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                                Text(
+                                    text = "•",
+                                    fontSize = 11.sp,
+                                    color = SubcolabColors.TextSecondary,
+                                    maxLines = 1,
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .heightIn(min = 32.dp)
+                                        .clip(RoundedCornerShape(99.dp))
+                                        .clickable(onClick = onStopT4Gpu)
+                                        .padding(horizontal = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "Close T4",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SubcolabColors.DangerRed,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
 
                 val activeDestination = if (pages === lastSettledPages) {
                     pages.getOrNull(pagerState.currentPage) ?: selectedDestination
@@ -1464,6 +1498,7 @@ fun HomeScreen(
                     onUpdateAudiobookEntry = onUpdateAudiobookEntry,
                     onStartAudiobookSync = onStartAudiobookSync,
                     onCancelAudiobookSync = onCancelAudiobookSync,
+                    globalKeepScreenAwake = keepScreenAwake,
                 )
 
                 PagerDestination.Podcasts -> PodcastsTabContent(
@@ -1724,6 +1759,7 @@ fun HomeScreen(
                     onUpdateAudiobookEntry = onUpdateAudiobookEntry,
                     onStartAudiobookSync = onStartAudiobookSync,
                     onCancelAudiobookSync = onCancelAudiobookSync,
+                    globalKeepScreenAwake = keepScreenAwake,
                 )
             }
         }

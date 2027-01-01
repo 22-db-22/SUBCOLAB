@@ -121,6 +121,67 @@ class ColabClient(
                 Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
         }
 
+        private val ANSI_ESCAPE_REGEX = Regex("\\u001B\\[[;?0-9]*[ -/]*[@-~]")
+        const val DEFAULT_FAILURE_TAIL_LINES = 30
+
+        internal fun stripAnsiCodes(input: String): String =
+            if ('\u001B' in input) ANSI_ESCAPE_REGEX.replace(input, "") else input
+
+        /**
+         * Bounded rolling buffer of recent stdout/stderr lines emitted by the Colab Python kernel.
+         */
+        internal class OutputTailBuffer(private val maxLines: Int = DEFAULT_FAILURE_TAIL_LINES) {
+            private val lines = ArrayDeque<String>(maxLines.coerceAtLeast(1))
+
+            @Synchronized
+            fun addLine(rawLine: String) {
+                val cleaned = stripAnsiCodes(rawLine).trimEnd('\r')
+                if (cleaned.isBlank()) return
+                val limit = maxLines.coerceAtLeast(1)
+                if (lines.size >= limit) lines.removeFirst()
+                lines.addLast(cleaned.take(360))
+            }
+
+            @Synchronized
+            fun snapshot(): List<String> = lines.toList()
+        }
+
+        /**
+         * Formats a diagnostic failure message combining the error header (e.g. `SystemExit: 1`),
+         * ANSI-stripped Jupyter traceback lines, and the recent stdout/stderr tail.
+         */
+        internal fun formatExecutionFailureMessage(
+            errorSummary: String,
+            tracebackLines: List<String>,
+            outputTailLines: List<String>,
+            maxLines: Int = DEFAULT_FAILURE_TAIL_LINES,
+        ): String {
+            val cleanSummary = stripAnsiCodes(errorSummary).trim().ifBlank { "Colab worker failed" }
+            val limit = maxLines.coerceIn(5, 60)
+            val cleanTb = tracebackLines
+                .flatMap { stripAnsiCodes(it).lineSequence() }
+                .map { it.trimEnd() }
+                .filter { it.isNotBlank() }
+                .takeLast(limit)
+            val cleanTail = outputTailLines
+                .flatMap { stripAnsiCodes(it).lineSequence() }
+                .map { it.trimEnd() }
+                .filter { it.isNotBlank() && !it.startsWith("@@SUBCOLAB_HEARTBEAT@@") }
+                .takeLast(limit)
+
+            return buildString {
+                append(cleanSummary)
+                if (cleanTb.isNotEmpty()) {
+                    append("\n--- Python traceback ---\n")
+                    append(cleanTb.joinToString("\n"))
+                }
+                if (cleanTail.isNotEmpty()) {
+                    append("\n--- Output tail ---\n")
+                    append(cleanTail.joinToString("\n"))
+                }
+            }
+        }
+
         fun sanitizeColabErrorBody(statusCode: Int, raw: String): String {
             if (statusCode == 401) return COLAB_AUTH_REQUIRED_MESSAGE
             val trimmed = raw.trim()
@@ -1359,6 +1420,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         val done = CompletableDeferred<Unit>()
         val isCancelled = AtomicBoolean(false)
         val lineBuffer = StringBuilder()
+        val outputTail = OutputTailBuffer(DEFAULT_FAILURE_TAIL_LINES)
 
         fun flushBuffer(forceRemaining: Boolean = false) {
             if (isCancelled.get()) return
@@ -1368,10 +1430,13 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                 if (nl < 0) break
                 val line = lineBuffer.substring(0, nl)
                 lineBuffer.delete(0, nl + 1)
+                outputTail.addLine(line)
                 onOutputLine(line)
             }
             if (forceRemaining && !isCancelled.get() && lineBuffer.isNotEmpty()) {
-                onOutputLine(lineBuffer.toString())
+                val tailLine = lineBuffer.toString()
+                outputTail.addLine(tailLine)
+                onOutputLine(tailLine)
                 lineBuffer.clear()
             }
         }
@@ -1387,6 +1452,23 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
             object : WebSocketListener() {
                 private var sawIdle = false
                 private var executionError: String? = null
+                private var executionTraceback: List<String> = emptyList()
+
+                private fun parseTracebackLines(content: JsonObject): List<String> {
+                    val arr = content["traceback"]?.jsonArray ?: return emptyList()
+                    return arr.mapNotNull { el ->
+                        runCatching { el.jsonPrimitive.content }.getOrNull()
+                    }
+                }
+
+                private fun buildDetailedFailure(): String {
+                    val err = executionError ?: "Colab worker failed"
+                    return formatExecutionFailureMessage(
+                        errorSummary = err,
+                        tracebackLines = executionTraceback,
+                        outputTailLines = outputTail.snapshot(),
+                    )
+                }
 
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     if (isCancelled.get() || done.isCompleted) {
@@ -1419,10 +1501,14 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                             if (parentMsgId == msgId && state == "idle") {
                                 sawIdle = true
                                 flushBuffer(forceRemaining = true)
-                                val err = executionError
                                 if (!done.isCompleted) {
-                                    if (err != null) done.completeExceptionally(RuntimeException(err))
-                                    else done.complete(Unit)
+                                    if (executionError != null) {
+                                        val detailed = buildDetailedFailure()
+                                        AppLogger.e(TAG, "Jupyter execution failed:\n$detailed")
+                                        done.completeExceptionally(RuntimeException(detailed))
+                                    } else {
+                                        done.complete(Unit)
+                                    }
                                 }
                             }
                         }
@@ -1439,20 +1525,31 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                                 val ename = content["ename"]?.jsonPrimitive?.content ?: "Error"
                                 val evalue = content["evalue"]?.jsonPrimitive?.content ?: "Worker failed"
                                 executionError = "$ename: $evalue"
+                                val tb = parseTracebackLines(content)
+                                if (tb.isNotEmpty()) executionTraceback = tb
                                 AppLogger.e(TAG, "Jupyter execution error: $executionError")
                             }
                             "execute_reply" -> {
                                 val status = content["status"]?.jsonPrimitive?.content
-                                if (status == "error" && executionError == null) {
-                                    val evalue = content["evalue"]?.jsonPrimitive?.content ?: "Execution error"
-                                    executionError = evalue
+                                if (status == "error") {
+                                    if (executionError == null) {
+                                        val ename = content["ename"]?.jsonPrimitive?.content
+                                        val evalue = content["evalue"]?.jsonPrimitive?.content ?: "Execution error"
+                                        executionError = if (!ename.isNullOrBlank()) "$ename: $evalue" else evalue
+                                    }
+                                    val tb = parseTracebackLines(content)
+                                    if (tb.isNotEmpty() && executionTraceback.isEmpty()) executionTraceback = tb
                                     AppLogger.e(TAG, "Jupyter execute_reply error: $executionError")
                                 }
                                 if (sawIdle && !done.isCompleted) {
                                     flushBuffer(forceRemaining = true)
-                                    val err = executionError
-                                    if (err != null) done.completeExceptionally(RuntimeException(err))
-                                    else done.complete(Unit)
+                                    if (executionError != null) {
+                                        val detailed = buildDetailedFailure()
+                                        AppLogger.e(TAG, "Jupyter execute_reply failed:\n$detailed")
+                                        done.completeExceptionally(RuntimeException(detailed))
+                                    } else {
+                                        done.complete(Unit)
+                                    }
                                 }
                             }
                         }

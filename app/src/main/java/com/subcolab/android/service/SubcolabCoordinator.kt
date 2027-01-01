@@ -243,6 +243,7 @@ class SubcolabCoordinator(
     private val _audiobookSyncState = MutableStateFlow(com.subcolab.android.model.AudiobookSyncJobState())
     val audiobookSyncState: StateFlow<com.subcolab.android.model.AudiobookSyncJobState> = _audiobookSyncState.asStateFlow()
     private var audiobookSyncJob: Job? = null
+    private var podcastTurboJob: Job? = null
     private val audiobookSyncRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     private val podcastTurboRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     private val audiobookFfmpegProcessRef = java.util.concurrent.atomic.AtomicReference<Process?>(null)
@@ -405,6 +406,13 @@ class SubcolabCoordinator(
     fun scheduleIdleColabShutdownIfConnected() {
         cancelIdleColabShutdownTimer()
         if (colabClient.activeSession == null || isColabJobActive()) return
+        AppLogger.i(
+            TAG,
+            com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                com.subcolab.android.model.ColabLifecycleEvent.T4_IDLE_WATCHDOG_ARMED,
+                "10m",
+            ),
+        )
         idleColabShutdownJob = scope.launch {
             delay(colabIdleTimeoutMs)
             if (colabClient.activeSession != null && !isColabJobActive()) {
@@ -433,23 +441,50 @@ class SubcolabCoordinator(
                 com.subcolab.android.model.ColabLifecycleEvent.T4_MANUAL_CLOSE,
             ),
         )
-        if (audiobookSyncRunning.get() || audiobookSyncJob?.isActive == true) {
-            cancelAudiobookSync()
-        }
+        cancelAllSyncJobs(reason = "manual_t4_close")
+        stopT4Gpu()
+    }
+
+    fun hasActiveSync(): Boolean =
+        audiobookSyncRunning.get() ||
+            audiobookSyncJob?.isActive == true ||
+            podcastTurboRunning.get() ||
+            podcastTurboJob?.isActive == true
+
+    fun cancelPodcastTurboSync(reason: String = "user_cancel") {
+        val wasRunning = podcastTurboRunning.getAndSet(false) || podcastTurboJob?.isActive == true
         podcastTurboFfmpegProcessRef.getAndSet(null)?.let { proc ->
             if (proc.isAlive) runCatching { proc.destroyForcibly() }
         }
-        podcastTurboRunning.set(false)
-        stopT4Gpu()
+        podcastTurboJob?.cancel()
+        podcastTurboJob = null
+        if (wasRunning) {
+            AppLogger.i(
+                TAG,
+                com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                    com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_CANCELLED,
+                    "podcast_turbo:$reason",
+                ),
+            )
+            scheduleIdleColabShutdownIfConnected()
+        }
+    }
+
+    fun cancelAllSyncJobs(reason: String = "notification_cancel") {
+        if (audiobookSyncRunning.get() || audiobookSyncJob?.isActive == true) {
+            cancelAudiobookSync(reason = reason)
+        }
+        if (podcastTurboRunning.get() || podcastTurboJob?.isActive == true) {
+            cancelPodcastTurboSync(reason = reason)
+        }
+        stopSyncForegroundServiceSafe()
     }
 
     fun hasActiveJob(): Boolean {
         val phase = _state.value.phase
         return activeJob?.isActive == true ||
             batchQueueManager.isBatchRunning() ||
-            audiobookSyncRunning.get() ||
-            audiobookSyncJob?.isActive == true ||
-            podcastTurboRunning.get() ||
+            hasActiveSync() ||
             phase in setOf(
                 JobPhase.BOOTING_GPU,
                 JobPhase.LOADING_MODEL,
@@ -3939,6 +3974,18 @@ class SubcolabCoordinator(
         }.onFailure { err ->
             AppLogger.e(TAG, "Failed to start SubcolabForegroundService", err)
         }
+    }
+
+    private fun startSyncForegroundServiceSafe(title: String, body: String) {
+        SubcolabForegroundService.startSyncService(appContext, title, body)
+    }
+
+    private fun updateSyncForegroundServiceSafe(title: String, body: String) {
+        SubcolabForegroundService.updateSyncNotification(appContext, title, body)
+    }
+
+    private fun stopSyncForegroundServiceSafe() {
+        SubcolabForegroundService.stopSyncService(appContext)
     }
 
     private fun isJobCurrent(jobToken: Long): Boolean = activeJobToken.get() == jobToken
@@ -9059,6 +9106,7 @@ class SubcolabCoordinator(
             isCancelled = true,
             statusText = "",
         )
+        stopSyncForegroundServiceSafe()
         scheduleIdleColabShutdownIfConnected()
     }
 
@@ -9076,6 +9124,9 @@ class SubcolabCoordinator(
         cancelIdleColabShutdownTimer()
         audiobookSyncJob?.cancel()
         audiobookSyncRunning.set(true)
+        val notifTitle = "Syncing Audiobook: ${book.title.take(36)}"
+        // Promote on-demand FGS + bounded PARTIAL_WAKE_LOCK immediately so screen-off encoding runs at full speed.
+        startSyncForegroundServiceSafe(notifTitle, "Preparing compressed speech audio…")
         audiobookSyncJob = scope.launch(Dispatchers.IO) {
             val tempDir = File(appContext.cacheDir, "abook_sync_tmp_${System.nanoTime()}").apply { mkdirs() }
             val safeBookId = book.id.replace(Regex("[^a-zA-Z0-9_]"), "_").take(24)
@@ -9108,10 +9159,12 @@ class SubcolabCoordinator(
                     var runningOffsetMs = 0L
                     book.chapters.forEachIndexed { idx, ch ->
                         currentCoroutineContext().ensureActive()
+                        val statusMsg = "Encoding chapter ${idx + 1}/${book.chapters.size} (${encoder.encoderName})…"
                         _audiobookSyncState.value = _audiobookSyncState.value.copy(
-                            statusText = "Encoding chapter ${idx + 1}/${book.chapters.size} (${encoder.encoderName})…",
+                            statusText = statusMsg,
                             progressFraction = 0.05f + 0.25f * (idx.toFloat() / book.chapters.size.coerceAtLeast(1)),
                         )
+                        updateSyncForegroundServiceSafe(notifTitle, statusMsg)
                         val chunkFile = File(tempDir, "ch_${idx}.${encoder.extension}")
                         localChunksToClean.add(chunkFile)
                         val ok = com.subcolab.android.media.AudiobookAudioPrep.encodeSpeechChunk(
@@ -9138,38 +9191,43 @@ class SubcolabCoordinator(
                     }
                 } else {
                     val primaryCh = book.chapters.first()
-                    val ranges = com.subcolab.android.media.AudiobookAudioPrep.buildChunkRanges(
-                        totalDurationMs = totalBookMs,
+                    val encodeMsg = "Encoding audio in single pass (${encoder.encoderName} ${encoder.bitrate})…"
+                    _audiobookSyncState.value = _audiobookSyncState.value.copy(
+                        statusText = encodeMsg,
+                        progressFraction = 0.08f,
+                    )
+                    updateSyncForegroundServiceSafe(notifTitle, encodeMsg)
+                    val segments = com.subcolab.android.media.AudiobookAudioPrep.encodeSpeechSegmentsSinglePass(
+                        context = appContext,
+                        uriString = primaryCh.uriString,
+                        filePath = primaryCh.filePath,
+                        outputDir = tempDir,
+                        encoder = encoder,
+                        activeProcessRef = audiobookFfmpegProcessRef,
                         rangeStartMs = 0L,
                         rangeDurationMs = totalBookMs,
+                        segmentTimeSec = 1800,
+                        filePrefix = "part_",
+                        onSegmentProgress = { segCount, elapsedSec ->
+                            val msg = "Encoding audio ($segCount part${if (segCount == 1) "" else "s"} ready, ${elapsedSec}s)…"
+                            _audiobookSyncState.value = _audiobookSyncState.value.copy(
+                                statusText = msg,
+                                progressFraction = (_audiobookSyncState.value.progressFraction + 0.01f).coerceAtMost(0.28f),
+                            )
+                            updateSyncForegroundServiceSafe(notifTitle, msg)
+                        },
                     )
-                    ranges.forEachIndexed { idx, (startMs, durMs) ->
-                        currentCoroutineContext().ensureActive()
-                        _audiobookSyncState.value = _audiobookSyncState.value.copy(
-                            statusText = "Encoding part ${idx + 1}/${ranges.size} (${encoder.encoderName} ${encoder.bitrate})…",
-                            progressFraction = 0.05f + 0.25f * (idx.toFloat() / ranges.size.coerceAtLeast(1)),
-                        )
-                        val chunkFile = File(tempDir, "part_${idx}.${encoder.extension}")
-                        localChunksToClean.add(chunkFile)
-                        val ok = com.subcolab.android.media.AudiobookAudioPrep.encodeSpeechChunk(
-                            context = appContext,
-                            uriString = primaryCh.uriString,
-                            filePath = primaryCh.filePath,
-                            startMs = startMs,
-                            durationMs = durMs,
-                            outputFile = chunkFile,
-                            encoder = encoder,
-                            activeProcessRef = audiobookFfmpegProcessRef,
-                        )
-                        if (!ok) error("Failed to compress audiobook audio part ${idx + 1}.")
-                        totalEncodedBytes += chunkFile.length().coerceAtLeast(0L)
-                        val remoteChunk = "$remoteRoot/part_${idx}.${encoder.extension}"
-                        uploadJobs.add(Triple(chunkFile, remoteChunk, startMs))
+                    if (segments.isEmpty()) error("Failed to compress audiobook audio.")
+                    segments.forEach { seg ->
+                        localChunksToClean.add(seg.file)
+                        totalEncodedBytes += seg.file.length().coerceAtLeast(0L)
+                        val remoteChunk = "$remoteRoot/${seg.file.name}"
+                        uploadJobs.add(Triple(seg.file, remoteChunk, seg.offsetMs))
                         chunkMetaList.put(
                             org.json.JSONObject()
                                 .put("path", remoteChunk)
-                                .put("offsetMs", startMs)
-                                .put("durationMs", durMs),
+                                .put("offsetMs", seg.offsetMs)
+                                .put("durationMs", seg.durationMs),
                         )
                     }
                 }
@@ -9224,12 +9282,14 @@ class SubcolabCoordinator(
                     statusText = "Connecting to Colab T4 GPU…",
                     progressFraction = 0.35f,
                 )
+                updateSyncForegroundServiceSafe(notifTitle, "Connecting to Colab T4 GPU…")
 
                 colabClient.executeWorkerWithAutoRecover(
                     workerScript = workerScript,
                     envVars = envVars,
                     onStatus = { status ->
                         _audiobookSyncState.value = _audiobookSyncState.value.copy(statusText = status)
+                        updateSyncForegroundServiceSafe(notifTitle, status)
                     },
                     onBeforeExecute = { session ->
                         activeSession = session
@@ -9244,16 +9304,19 @@ class SubcolabCoordinator(
                         // Upload chunks and delete each local chunk file right after upload!
                         uploadJobs.forEachIndexed { idx, (localFile, remotePath, _) ->
                             currentCoroutineContext().ensureActive()
+                            val upMsg = "Uploading audio ${idx + 1}/${uploadJobs.size}…"
                             _audiobookSyncState.value = _audiobookSyncState.value.copy(
-                                statusText = "Uploading audio ${idx + 1}/${uploadJobs.size}…",
+                                statusText = upMsg,
                                 progressFraction = 0.38f + 0.22f * (idx.toFloat() / uploadJobs.size.coerceAtLeast(1)),
                             )
+                            updateSyncForegroundServiceSafe(notifTitle, upMsg)
                             colabClient.uploadFile(session, localFile, remotePath)
                             remoteFilesToClean.add(remotePath)
                             runCatching { localFile.delete() }
                         }
                         if (stagedEbookFile != null && remoteEbookPath.isNotEmpty()) {
                             _audiobookSyncState.value = _audiobookSyncState.value.copy(statusText = "Uploading eBook to Colab…")
+                            updateSyncForegroundServiceSafe(notifTitle, "Uploading eBook to Colab…")
                             colabClient.uploadFile(session, stagedEbookFile, remoteEbookPath)
                             remoteFilesToClean.add(remoteEbookPath)
                             runCatching { stagedEbookFile.delete() }
@@ -9262,6 +9325,7 @@ class SubcolabCoordinator(
                             statusText = "Running sync on Colab T4…",
                             progressFraction = 0.65f,
                         )
+                        updateSyncForegroundServiceSafe(notifTitle, "Running sync on Colab T4…")
                     },
                     onOutputLine = { line ->
                         when {
@@ -9271,6 +9335,7 @@ class SubcolabCoordinator(
                                     statusText = msg,
                                     progressFraction = maxOf(_audiobookSyncState.value.progressFraction, 0.72f),
                                 )
+                                updateSyncForegroundServiceSafe(notifTitle, msg)
                             }
                             line.startsWith("@@SUBCOLAB_SCANNED_PDF_FALLBACK@@") -> {
                                 scannedFallback = true
@@ -9302,6 +9367,7 @@ class SubcolabCoordinator(
                     statusText = "Downloading compact sync map…",
                     progressFraction = 0.92f,
                 )
+                updateSyncForegroundServiceSafe(notifTitle, "Downloading compact sync map…")
                 colabClient.downloadRemoteFile(session, targetRemote, destFile)
 
                 val parsed = com.subcolab.android.model.EbookSyncHelpers.parseSyncMapJson(destFile.readText(Charsets.UTF_8)).getOrThrow()
@@ -9370,15 +9436,17 @@ class SubcolabCoordinator(
                 audiobookFfmpegProcessRef.set(null)
                 audiobookSyncRunning.set(false)
                 audiobookSyncJob = null
+                stopSyncForegroundServiceSafe()
                 scheduleIdleColabShutdownIfConnected()
             }
         }
     }
 
     /**
-     * Generates a timestamped Podcast transcript using the v3.1.1 chunked compressed
+     * Generates a timestamped Podcast transcript using single-pass compressed
      * `libopus 20k` (`aac 24k` fallback) pipeline + Colab T4 `faster-whisper large-v3-turbo`
-     * (ZERO Gemini API usage!). Encodes ALL chunks locally BEFORE waking/allocating T4.
+     * (ZERO Gemini API usage!). Runs inside an on-demand Foreground Service with bounded
+     * `PARTIAL_WAKE_LOCK` and encodes ALL chunks locally BEFORE waking/allocating T4.
      */
     suspend fun generatePodcastTurboTranscript(
         track: AudioTrackItem,
@@ -9391,6 +9459,9 @@ class SubcolabCoordinator(
         }
         cancelIdleColabShutdownTimer()
         podcastTurboRunning.set(true)
+        podcastTurboJob = currentCoroutineContext()[Job]
+        val notifTitle = "Podcast Transcript: ${track.title.take(36)}"
+        startSyncForegroundServiceSafe(notifTitle, "Preparing compressed podcast audio…")
         val tempDir = File(appContext.cacheDir, "pod_turbo_tmp_${System.nanoTime()}").apply { mkdirs() }
         val safeId = track.id.replace(Regex("[^a-zA-Z0-9_]"), "_").take(24)
         val remoteRoot = "subcolab_pod_${safeId}_${System.currentTimeMillis()}"
@@ -9406,40 +9477,42 @@ class SubcolabCoordinator(
                 ),
             )
             val encoder = com.subcolab.android.media.AudiobookAudioPrep.selectSpeechEncoder(appContext)
-            val ranges = com.subcolab.android.media.AudiobookAudioPrep.buildChunkRanges(
-                totalDurationMs = track.durationMs.coerceAtLeast(0L),
-                rangeStartMs = 0L,
-                rangeDurationMs = track.durationMs.coerceAtLeast(0L),
-            )
             val chunkMetaList = org.json.JSONArray()
             val uploadJobs = ArrayList<Triple<File, String, Long>>()
             var totalEncodedBytes = 0L
 
-            // Phase 1: Encode ALL chunks locally on phone FIRST (do NOT wake/allocate T4 yet!).
-            ranges.forEachIndexed { idx, (startMs, durMs) ->
-                currentCoroutineContext().ensureActive()
-                onProgress("Encoding part ${idx + 1}/${ranges.size} (${encoder.encoderName} ${encoder.bitrate})…")
-                val chunkFile = File(tempDir, "part_${idx}.${encoder.extension}")
-                localChunksToClean.add(chunkFile)
-                val ok = com.subcolab.android.media.AudiobookAudioPrep.encodeSpeechChunk(
-                    context = appContext,
-                    uriString = track.uriString,
-                    filePath = track.filePath,
-                    startMs = startMs,
-                    durationMs = durMs,
-                    outputFile = chunkFile,
-                    encoder = encoder,
-                    activeProcessRef = podcastTurboFfmpegProcessRef,
-                )
-                if (!ok) error("Failed to compress podcast audio part ${idx + 1}.")
-                totalEncodedBytes += chunkFile.length().coerceAtLeast(0L)
-                val remoteChunk = "$remoteRoot/part_${idx}.${encoder.extension}"
-                uploadJobs.add(Triple(chunkFile, remoteChunk, startMs))
+            // Phase 1: Encode ALL chunks locally on phone in ONE sequential pass BEFORE waking/allocating T4!
+            val encodeMsg = "Encoding podcast in single pass (${encoder.encoderName} ${encoder.bitrate})…"
+            onProgress(encodeMsg)
+            updateSyncForegroundServiceSafe(notifTitle, encodeMsg)
+            val segments = com.subcolab.android.media.AudiobookAudioPrep.encodeSpeechSegmentsSinglePass(
+                context = appContext,
+                uriString = track.uriString,
+                filePath = track.filePath,
+                outputDir = tempDir,
+                encoder = encoder,
+                activeProcessRef = podcastTurboFfmpegProcessRef,
+                rangeStartMs = 0L,
+                rangeDurationMs = track.durationMs.coerceAtLeast(0L),
+                segmentTimeSec = 1800,
+                filePrefix = "part_",
+                onSegmentProgress = { segCount, elapsedSec ->
+                    val msg = "Encoding podcast ($segCount part${if (segCount == 1) "" else "s"} ready, ${elapsedSec}s)…"
+                    onProgress(msg)
+                    updateSyncForegroundServiceSafe(notifTitle, msg)
+                },
+            )
+            if (segments.isEmpty()) error("Failed to compress podcast audio.")
+            segments.forEach { seg ->
+                localChunksToClean.add(seg.file)
+                totalEncodedBytes += seg.file.length().coerceAtLeast(0L)
+                val remoteChunk = "$remoteRoot/${seg.file.name}"
+                uploadJobs.add(Triple(seg.file, remoteChunk, seg.offsetMs))
                 chunkMetaList.put(
                     org.json.JSONObject()
                         .put("path", remoteChunk)
-                        .put("offsetMs", startMs)
-                        .put("durationMs", durMs),
+                        .put("offsetMs", seg.offsetMs)
+                        .put("durationMs", seg.durationMs),
                 )
             }
 
@@ -9465,11 +9538,15 @@ class SubcolabCoordinator(
             var readyRemotePath: String? = null
             var workerError: String? = null
             onProgress("Connecting to Colab T4 GPU…")
+            updateSyncForegroundServiceSafe(notifTitle, "Connecting to Colab T4 GPU…")
 
             colabClient.executeWorkerWithAutoRecover(
                 workerScript = workerScript,
                 envVars = envVars,
-                onStatus = { status -> onProgress(status) },
+                onStatus = { status ->
+                    onProgress(status)
+                    updateSyncForegroundServiceSafe(notifTitle, status)
+                },
                 onBeforeExecute = { session ->
                     activeSession = session
                     onPrewarmedSession(session)
@@ -9482,17 +9559,22 @@ class SubcolabCoordinator(
                     )
                     uploadJobs.forEachIndexed { idx, (localFile, remotePath, _) ->
                         currentCoroutineContext().ensureActive()
-                        onProgress("Uploading audio ${idx + 1}/${uploadJobs.size}…")
+                        val upMsg = "Uploading audio ${idx + 1}/${uploadJobs.size}…"
+                        onProgress(upMsg)
+                        updateSyncForegroundServiceSafe(notifTitle, upMsg)
                         colabClient.uploadFile(session, localFile, remotePath)
                         remoteFilesToClean.add(remotePath)
                         runCatching { localFile.delete() }
                     }
                     onProgress("Transcribing on Colab T4 (Whisper Turbo)…")
+                    updateSyncForegroundServiceSafe(notifTitle, "Transcribing on Colab T4 (Whisper Turbo)…")
                 },
                 onOutputLine = { line ->
                     when {
                         line.startsWith("@@SUBCOLAB_STATUS@@") -> {
-                            onProgress(line.removePrefix("@@SUBCOLAB_STATUS@@").trim())
+                            val msg = line.removePrefix("@@SUBCOLAB_STATUS@@").trim()
+                            onProgress(msg)
+                            updateSyncForegroundServiceSafe(notifTitle, msg)
                         }
                         line.startsWith("@@SUBCOLAB_SYNC_RESULT_READY@@") -> {
                             readyRemotePath = line.removePrefix("@@SUBCOLAB_SYNC_RESULT_READY@@").trim().ifBlank { remoteOutputPath }
@@ -9510,6 +9592,7 @@ class SubcolabCoordinator(
             val resultFile = File(tempDir, "sync_map.json")
             val session = activeSession ?: colabClient.activeSession ?: error("Colab session lost before downloading transcript.")
             onProgress("Saving timestamped transcript locally…")
+            updateSyncForegroundServiceSafe(notifTitle, "Saving timestamped transcript locally…")
             colabClient.downloadRemoteFile(session, targetRemote, resultFile)
 
             val parsed = com.subcolab.android.model.EbookSyncHelpers.parseSyncMapJson(resultFile.readText(Charsets.UTF_8)).getOrThrow()
@@ -9566,6 +9649,8 @@ class SubcolabCoordinator(
             }
             podcastTurboFfmpegProcessRef.set(null)
             podcastTurboRunning.set(false)
+            podcastTurboJob = null
+            stopSyncForegroundServiceSafe()
             scheduleIdleColabShutdownIfConnected()
         }
     }

@@ -83,12 +83,21 @@ class SubcolabForegroundService : Service() {
         const val ACTION_SEEK_BACK_10S = "com.subcolab.android.action.SEEK_BACK_10S"
         const val ACTION_SEEK_FORWARD_10S = "com.subcolab.android.action.SEEK_FORWARD_10S"
 
+        const val ACTION_START_SYNC = "com.subcolab.android.action.START_SYNC"
+        const val ACTION_UPDATE_SYNC = "com.subcolab.android.action.UPDATE_SYNC"
+        const val ACTION_CANCEL_SYNC = "com.subcolab.android.action.CANCEL_SYNC"
+        const val ACTION_STOP_SYNC = "com.subcolab.android.action.STOP_SYNC"
+
         const val EXTRA_QUEUE_ID = "com.subcolab.android.extra.QUEUE_ID"
+        const val EXTRA_SYNC_TITLE = "com.subcolab.android.extra.SYNC_TITLE"
+        const val EXTRA_SYNC_BODY = "com.subcolab.android.extra.SYNC_BODY"
         private const val NOTIFICATION_PROGRESS_ID = 1001
         const val NOTIFICATION_READY_ID = 1002
         const val NOTIFICATION_MUSIC_ID = 1003
         private const val NOTIFICATION_IDLE_COLAB_ID = 1004
+        const val NOTIFICATION_SYNC_ID = 1005
         private const val NOTIFICATION_QUEUED_BASE_ID = 1100
+        private const val SYNC_WAKE_LOCK_TIMEOUT_MS = 2 * 60 * 60 * 1000L // 2h bounded safety cap
 
         private val activeQueuedNotificationIds = mutableSetOf<Int>()
 
@@ -103,6 +112,68 @@ class SubcolabForegroundService : Service() {
             actionCount <= 0 -> IntArray(0)
             actionCount <= 3 -> IntArray(actionCount) { it }
             else -> intArrayOf(0, 1, 2)
+        }
+
+        /**
+         * Pure-JVM helper: chooses the appropriate Foreground Service type for background sync.
+         * Uses `mediaProcessing` on API 35+, `dataSync` on API 29-34, and `0` below API 29.
+         */
+        internal fun resolveSyncFgsType(sdkInt: Int): Int = when {
+            sdkInt >= 35 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+            sdkInt >= Build.VERSION_CODES.Q -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            else -> 0
+        }
+
+        /**
+         * Pure-JVM helper: returns true only when no sync, job, queue, or active music session
+         * remains so the Foreground Service stops immediately with zero idle footprint.
+         */
+        internal fun shouldStopSyncFgs(
+            hasActiveSync: Boolean,
+            hasActiveJob: Boolean,
+            hasQueuedJobs: Boolean,
+            isMusicSessionActive: Boolean,
+        ): Boolean = !hasActiveSync && !hasActiveJob && !hasQueuedJobs && !isMusicSessionActive
+
+        fun startSyncService(context: Context, title: String, body: String) {
+            runCatching {
+                val intent = Intent(context, SubcolabForegroundService::class.java).apply {
+                    action = ACTION_START_SYNC
+                    putExtra(EXTRA_SYNC_TITLE, title)
+                    putExtra(EXTRA_SYNC_BODY, body)
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }.onFailure { err ->
+                AppLogger.w(TAG, "startSyncService failed: ${err.message}")
+            }
+        }
+
+        fun updateSyncNotification(context: Context, title: String, body: String) {
+            runCatching {
+                val intent = Intent(context, SubcolabForegroundService::class.java).apply {
+                    action = ACTION_UPDATE_SYNC
+                    putExtra(EXTRA_SYNC_TITLE, title)
+                    putExtra(EXTRA_SYNC_BODY, body)
+                }
+                context.startService(intent)
+            }.onFailure { err ->
+                AppLogger.w(TAG, "updateSyncNotification failed: ${err.message}")
+            }
+        }
+
+        fun stopSyncService(context: Context) {
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.cancel(NOTIFICATION_SYNC_ID)
+            }
+            runCatching {
+                val intent = Intent(context, SubcolabForegroundService::class.java).apply {
+                    action = ACTION_STOP_SYNC
+                }
+                context.startService(intent)
+            }.onFailure { err ->
+                AppLogger.w(TAG, "stopSyncService failed: ${err.message}")
+            }
         }
 
         fun postQuietInfoNotification(context: Context, title: String, body: String) {
@@ -175,6 +246,8 @@ class SubcolabForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var wakeLock: PowerManager.WakeLock? = null
+    private var syncWakeLock: PowerManager.WakeLock? = null
+    private var activeSyncNotificationActive = false
     private lateinit var notificationManager: NotificationManager
     private lateinit var floatingMusicOverlay: FloatingMusicOverlay
 
@@ -204,12 +277,37 @@ class SubcolabForegroundService : Service() {
         wakeLock = null
     }
 
+    private fun acquireSyncWakeLockIfNeeded() {
+        runCatching {
+            if (syncWakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            syncWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Subcolab::SyncPipelineWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(SYNC_WAKE_LOCK_TIMEOUT_MS) // strictly timeout-bounded partial wake lock (no screen-on)
+            }
+        }.onFailure { err ->
+            AppLogger.w(TAG, "acquireSyncWakeLock failed: ${err.message}")
+        }
+    }
+
+    private fun releaseSyncWakeLockSafely() {
+        runCatching {
+            if (syncWakeLock?.isHeld == true) syncWakeLock?.release()
+        }
+        syncWakeLock = null
+    }
+
     private fun stopServiceIfIdle(app: SubcolabApp) {
-        if (!app.coordinator.hasActiveJob() &&
-            !app.coordinator.hasQueuedJobs() &&
-            !app.musicController.isSessionActive()
+        if (shouldStopSyncFgs(
+                hasActiveSync = app.coordinator.hasActiveSync(),
+                hasActiveJob = app.coordinator.hasActiveJob(),
+                hasQueuedJobs = app.coordinator.hasQueuedJobs(),
+                isMusicSessionActive = app.musicController.isSessionActive(),
+            )
         ) {
+            activeSyncNotificationActive = false
             releaseWakeLockSafely()
+            releaseSyncWakeLockSafely()
             stopSelf()
         }
     }
@@ -249,7 +347,13 @@ class SubcolabForegroundService : Service() {
             updateOpacity(app.settingsRepository.settings.value.floatingBarOpacity)
         }
 
-        if (app.coordinator.hasActiveJob() || app.coordinator.hasQueuedJobs()) {
+        if (app.coordinator.hasActiveSync()) {
+            acquireSyncWakeLockIfNeeded()
+            promoteSyncToForeground(
+                title = "SUBCOLAB Sync",
+                body = "Preparing audio for sync...",
+            )
+        } else if (app.coordinator.hasActiveJob() || app.coordinator.hasQueuedJobs()) {
             acquireWakeLockIfNeeded()
             promoteToForeground(
                 title = "SUBCOLAB",
@@ -393,6 +497,52 @@ class SubcolabForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as SubcolabApp
         when (intent?.action) {
+            ACTION_START_SYNC -> {
+                val title = intent.getStringExtra(EXTRA_SYNC_TITLE)?.takeIf { it.isNotBlank() } ?: "SUBCOLAB Sync"
+                val body = intent.getStringExtra(EXTRA_SYNC_BODY)?.takeIf { it.isNotBlank() } ?: "Preparing audio..."
+                acquireSyncWakeLockIfNeeded()
+                promoteSyncToForeground(title = title, body = body)
+            }
+            ACTION_UPDATE_SYNC -> {
+                val title = intent.getStringExtra(EXTRA_SYNC_TITLE)?.takeIf { it.isNotBlank() } ?: "SUBCOLAB Sync"
+                val body = intent.getStringExtra(EXTRA_SYNC_BODY)?.takeIf { it.isNotBlank() } ?: "Syncing..."
+                if (app.coordinator.hasActiveSync() || activeSyncNotificationActive) {
+                    notificationManager.notify(
+                        NOTIFICATION_SYNC_ID,
+                        buildSyncNotification(title, body),
+                    )
+                }
+            }
+            ACTION_CANCEL_SYNC -> {
+                AppLogger.i(TAG, "ACTION_CANCEL_SYNC received from notification")
+                activeSyncNotificationActive = false
+                app.coordinator.cancelAllSyncJobs()
+                releaseSyncWakeLockSafely()
+                notificationManager.cancel(NOTIFICATION_SYNC_ID)
+                val musicState = app.musicController.state.value
+                if (!app.coordinator.hasActiveJob() && !app.coordinator.hasQueuedJobs()) {
+                    if (musicState.isPlaying) {
+                        promoteMusicToForeground(musicState, cachedArtBitmap)
+                    } else {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    }
+                }
+                stopServiceIfIdle(app)
+            }
+            ACTION_STOP_SYNC -> {
+                activeSyncNotificationActive = false
+                releaseSyncWakeLockSafely()
+                notificationManager.cancel(NOTIFICATION_SYNC_ID)
+                val musicState = app.musicController.state.value
+                if (!app.coordinator.hasActiveJob() && !app.coordinator.hasQueuedJobs()) {
+                    if (musicState.isPlaying) {
+                        promoteMusicToForeground(musicState, cachedArtBitmap)
+                    } else {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    }
+                }
+                stopServiceIfIdle(app)
+            }
             ACTION_START_JOB -> {
                 acquireWakeLockIfNeeded()
                 promoteToForeground(
@@ -697,6 +847,75 @@ class SubcolabForegroundService : Service() {
         }
     }
 
+    private fun promoteSyncToForeground(title: String, body: String) {
+        activeSyncNotificationActive = true
+        val notification = buildSyncNotification(title = title, body = body)
+        runCatching {
+            val fgsType = resolveSyncFgsType(Build.VERSION.SDK_INT)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && fgsType != 0) {
+                startForeground(NOTIFICATION_SYNC_ID, notification, fgsType)
+            } else {
+                startForeground(NOTIFICATION_SYNC_ID, notification)
+            }
+        }.onFailure { err ->
+            AppLogger.e(TAG, "promoteSyncToForeground failed", err)
+            // Fallback to dataSync type if OEM rejects mediaProcessing in a rare edge case
+            if (Build.VERSION.SDK_INT >= 35) {
+                runCatching {
+                    startForeground(
+                        NOTIFICATION_SYNC_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                    )
+                }.onFailure { fallbackErr ->
+                    AppLogger.e(TAG, "promoteSyncToForeground dataSync fallback failed", fallbackErr)
+                }
+            }
+        }
+    }
+
+    private fun buildSyncNotification(title: String, body: String): Notification {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            40,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val cancelSyncIntent = PendingIntent.getService(
+            this,
+            41,
+            Intent(this, SubcolabForegroundService::class.java).apply {
+                action = ACTION_CANCEL_SYNC
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(this, SubcolabApp.CHANNEL_PROGRESS_ID)
+            .setSmallIcon(R.drawable.ic_stat_subcolab)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(openAppIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .addAction(0, "Cancel Sync", cancelSyncIntent)
+            .build()
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        AppLogger.w(TAG, "onTimeout(startId=$startId, fgsType=$fgsType) — cancelling active sync and stopping FGS")
+        val app = application as? SubcolabApp
+        activeSyncNotificationActive = false
+        app?.coordinator?.cancelAllSyncJobs()
+        releaseSyncWakeLockSafely()
+        releaseWakeLockSafely()
+        runCatching { notificationManager.cancel(NOTIFICATION_SYNC_ID) }
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf(startId)
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         val app = application as? SubcolabApp
         app?.musicController?.flushPodcastCheckpoint(flushDisk = true)
@@ -716,10 +935,9 @@ class SubcolabForegroundService : Service() {
         }
         mediaSessionCompat = null
         serviceScope.cancel()
-        runCatching {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        }
-        wakeLock = null
+        releaseSyncWakeLockSafely()
+        releaseWakeLockSafely()
+        activeSyncNotificationActive = false
         super.onDestroy()
     }
 

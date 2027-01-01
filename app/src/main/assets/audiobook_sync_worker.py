@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import xml.etree.ElementTree as ET
 import zipfile
 from urllib.parse import unquote
@@ -41,6 +42,8 @@ TAG_HEARTBEAT = "@@SUBCOLAB_HEARTBEAT@@"
 TAG_SCANNED = "@@SUBCOLAB_SCANNED_PDF_FALLBACK@@"
 TAG_READY = "@@SUBCOLAB_SYNC_RESULT_READY@@"
 TAG_ERROR = "@@SUBCOLAB_ERROR@@"
+
+_current_stage = "INIT"
 
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style|head|noscript|svg)[^>]*>[\s\S]*?</\1>", re.I)
 _BLOCK_TAG_RE = re.compile(r"</?(p|div|br|h[1-6]|li|tr|blockquote|section|article|hr)[^>]*>", re.I)
@@ -53,8 +56,34 @@ def log_status(msg: str) -> None:
     print(f"{TAG_STATUS} {msg}", flush=True)
 
 
+def set_stage(stage: str) -> None:
+    global _current_stage
+    _current_stage = stage
+    print(f"STAGE={stage}", flush=True)
+
+
 def emit_error(msg: str) -> None:
     print(f"{TAG_ERROR} {msg}", flush=True)
+
+
+def resolve_remote_path(raw_path: str) -> tuple[str | None, list[str]]:
+    """
+    Resolve a Jupyter Contents API upload path against the kernel's actual filesystem.
+    Colab uploads can land under `/`, `/content`, or `os.getcwd()` depending on Jupyter root_dir.
+    """
+    raw = (raw_path or "").strip()
+    if not raw:
+        return None, []
+    clean = raw.lstrip("/")
+    candidates = [raw]
+    for base in (os.getcwd(), "/content", "/"):
+        cand = os.path.normpath(os.path.join(base, clean))
+        if cand not in candidates:
+            candidates.append(cand)
+    for cand in candidates:
+        if os.path.exists(cand) and os.path.isfile(cand):
+            return cand, candidates
+    return None, candidates
 
 
 def start_heartbeat(stop_event: threading.Event) -> threading.Thread:
@@ -67,9 +96,28 @@ def start_heartbeat(stop_event: threading.Event) -> threading.Thread:
     return t
 
 
-def run_pip(packages: list[str]) -> None:
-    cmd = [sys.executable, "-m", "pip", "install", "-q", "--no-input"] + packages
-    subprocess.run(cmd, check=False)
+def run_pip(packages: list[str]) -> bool:
+    """
+    Install lightweight dependencies without disturbing Colab's preinstalled CUDA/PyTorch stack.
+    Logs non-zero exit codes and stderr tail explicitly instead of failing silently.
+    """
+    cmd = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "-q",
+        "--no-input",
+        "--disable-pip-version-check",
+        "--prefer-binary",
+    ] + packages
+    print(f"[pip] running: {' '.join(cmd)}", flush=True)
+    res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if res.returncode != 0:
+        err_tail = (res.stderr or res.stdout or "").strip()[-1200:]
+        print(f"[pip] FAILED (exit={res.returncode}) for {packages}:\n{err_tail}", file=sys.stderr, flush=True)
+        return False
+    return True
 
 
 def clean_html_to_text(raw_html: str) -> str:
@@ -186,11 +234,14 @@ def extract_pdf_sentences(path: str) -> tuple[list[dict], bool, str]:
     try:
         import fitz  # PyMuPDF
     except ImportError:
+        set_stage("INSTALL")
         log_status("Installing PyMuPDF for PDF text + bbox extraction…")
-        run_pip(["pymupdf"])
+        ok = run_pip(["pymupdf"])
         try:
             import fitz
         except ImportError:
+            if not ok:
+                log_status("PyMuPDF unavailable — falling back to pypdf.")
             fitz = None
 
     if fitz is not None:
@@ -246,7 +297,9 @@ def extract_pdf_sentences(path: str) -> tuple[list[dict], bool, str]:
     try:
         from pypdf import PdfReader
     except ImportError:
-        run_pip(["pypdf"])
+        set_stage("INSTALL")
+        if not run_pip(["pypdf"]):
+            raise RuntimeError("Failed to install both pymupdf and pypdf on Colab runtime.")
         from pypdf import PdfReader
 
     reader = PdfReader(path)
@@ -269,8 +322,11 @@ def ensure_faster_whisper():
         from faster_whisper import WhisperModel
         return WhisperModel
     except ImportError:
+        set_stage("INSTALL")
         log_status("Installing faster-whisper for Whisper Turbo transcription…")
-        run_pip(["faster-whisper"])
+        ok = run_pip(["faster-whisper"])
+        if not ok:
+            raise RuntimeError("pip install faster-whisper failed on Colab runtime (see stderr above).")
         from faster_whisper import WhisperModel
         return WhisperModel
 
@@ -279,6 +335,7 @@ def run_whisper_turbo(audio_chunks: list[dict], language_hint: str = "", max_sec
     import torch
 
     WhisperModel = ensure_faster_whisper()
+    set_stage("WHISPER")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     compute_type = "float16" if device == "cuda" else "int8"
     log_status(f"Loading faster-whisper large-v3-turbo ({device}/{compute_type})…")
@@ -533,22 +590,72 @@ def main() -> int:
     stop_event = threading.Event()
     start_heartbeat(stop_event)
     try:
+        set_stage("LOCATE_FILES")
         raw_audio_list = os.environ.get("AUDIOBOOK_SYNC_AUDIO_LIST", "[]")
-        audio_chunks = json.loads(raw_audio_list)
-        if not audio_chunks:
-            emit_error("No audio chunks provided for audiobook sync.")
+        raw_audio_chunks = json.loads(raw_audio_list)
+        if not raw_audio_chunks:
+            msg = f"[{_current_stage}] No audio chunks provided in AUDIOBOOK_SYNC_AUDIO_LIST."
+            print(msg, file=sys.stderr, flush=True)
+            emit_error(msg)
             return 1
 
-        ebook_path = (os.environ.get("AUDIOBOOK_SYNC_EBOOK_PATH") or "").strip()
+        resolved_chunks = []
+        missing_samples = []
+        for idx, ch in enumerate(raw_audio_chunks):
+            raw_p = ch.get("path", "")
+            found_p, cands = resolve_remote_path(raw_p)
+            if found_p:
+                resolved = dict(ch)
+                resolved["path"] = found_p
+                resolved_chunks.append(resolved)
+            elif len(missing_samples) < 3:
+                missing_samples.append(f"{raw_p} (checked={cands})")
+
+        if not resolved_chunks:
+            cwd = os.getcwd()
+            root_ls = []
+            for d in (cwd, "/content", "/"):
+                if os.path.isdir(d):
+                    try:
+                        items = [x for x in os.listdir(d) if "subcolab" in x.lower()][:8]
+                        if items:
+                            root_ls.append(f"{d}: {items}")
+                    except OSError:
+                        pass
+            msg = (
+                f"[{_current_stage}] Found 0/{len(raw_audio_chunks)} uploaded audio chunks on disk. "
+                f"cwd={cwd}. Missing examples: {missing_samples}. Visible subcolab dirs: {root_ls}"
+            )
+            print(msg, file=sys.stderr, flush=True)
+            emit_error(msg)
+            return 1
+
+        log_status(f"Located {len(resolved_chunks)}/{len(raw_audio_chunks)} audio chunk(s) on Colab (cwd={os.getcwd()}).")
+        audio_chunks = resolved_chunks
+
+        raw_ebook_path = (os.environ.get("AUDIOBOOK_SYNC_EBOOK_PATH") or "").strip()
         ebook_format = (os.environ.get("AUDIOBOOK_SYNC_EBOOK_FORMAT") or "").strip().lower()
         output_path = (os.environ.get("AUDIOBOOK_SYNC_OUTPUT_PATH") or "/content/audiobook_sync_map.json").strip()
         lang_hint = (os.environ.get("AUDIOBOOK_SYNC_LANG") or "").strip()
 
+        resolved_ebook_path = None
+        if raw_ebook_path:
+            resolved_ebook_path, ebook_cands = resolve_remote_path(raw_ebook_path)
+            if resolved_ebook_path:
+                log_status(f"Located attached eBook at {resolved_ebook_path}.")
+            else:
+                print(
+                    f"[{_current_stage}] WARNING: attached eBook not found ({raw_ebook_path}, checked={ebook_cands}); falling back to audio-only Whisper Turbo.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
         result_payload = None
-        if ebook_path and os.path.exists(ebook_path):
+        if resolved_ebook_path:
+            set_stage("EXTRACT_TEXT")
             log_status(f"Extracting {ebook_format or 'eBook'} text on Colab…")
-            if ebook_format == "pdf" or ebook_path.lower().endswith(".pdf"):
-                sents, is_scanned, notice = extract_pdf_sentences(ebook_path)
+            if ebook_format == "pdf" or resolved_ebook_path.lower().endswith(".pdf"):
+                sents, is_scanned, notice = extract_pdf_sentences(resolved_ebook_path)
                 if is_scanned:
                     print(f"{TAG_SCANNED} {notice}", flush=True)
                     whisper_entries = run_whisper_turbo(audio_chunks, language_hint=lang_hint)
@@ -563,14 +670,17 @@ def main() -> int:
                         "entries": whisper_entries,
                     }
                 else:
+                    set_stage("ALIGN")
                     result_payload = align_sentences_ctc_or_whisper(audio_chunks, sents, language_hint=lang_hint)
                     if notice and not result_payload.get("notice"):
                         result_payload["notice"] = notice
-            elif ebook_format == "epub" or ebook_path.lower().endswith(".epub"):
-                sents = extract_epub_sentences(ebook_path)
+            elif ebook_format == "epub" or resolved_ebook_path.lower().endswith(".epub"):
+                sents = extract_epub_sentences(resolved_ebook_path)
+                set_stage("ALIGN")
                 result_payload = align_sentences_ctc_or_whisper(audio_chunks, sents, language_hint=lang_hint)
             else:
-                sents = extract_txt_sentences(ebook_path)
+                sents = extract_txt_sentences(resolved_ebook_path)
+                set_stage("ALIGN")
                 result_payload = align_sentences_ctc_or_whisper(audio_chunks, sents, language_hint=lang_hint)
         else:
             log_status("No eBook attached — running Whisper Turbo audio-only transcript…")
@@ -586,6 +696,7 @@ def main() -> int:
                 "entries": whisper_entries,
             }
 
+        set_stage("WRITE_OUTPUT")
         os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
         with open(output_path, "w", encoding="utf-8") as f:
             json.dump(result_payload, f, ensure_ascii=False, separators=(",", ":"))
@@ -593,11 +704,17 @@ def main() -> int:
         print(f"{TAG_READY} {output_path}", flush=True)
         return 0
     except Exception as exc:
-        emit_error(str(exc))
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        emit_error(f"[{_current_stage}] {type(exc).__name__}: {exc}")
         return 1
     finally:
         stop_event.set()
+        sys.stdout.flush()
+        sys.stderr.flush()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    _exit_code = main()
+    if _exit_code != 0:
+        raise SystemExit(_exit_code)

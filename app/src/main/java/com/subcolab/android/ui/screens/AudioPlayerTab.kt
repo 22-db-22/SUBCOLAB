@@ -2173,6 +2173,7 @@ fun NowPlayingSheetDialog(
     onUpdateAudiobookEntry: (bookId: String, (com.subcolab.android.model.AudiobookEntry) -> com.subcolab.android.model.AudiobookEntry) -> Unit = { _, _ -> },
     onStartAudiobookSync: (bookId: String) -> Unit = {},
     onCancelAudiobookSync: () -> Unit = {},
+    globalKeepScreenAwake: Boolean = false,
 ) {
     val track = musicState.currentTrack
     if (track == null) {
@@ -2862,6 +2863,7 @@ fun NowPlayingSheetDialog(
                                 onUpdateBook = { transform -> onUpdateAudiobookEntry(matchingAudiobook.id, transform) },
                                 onStartColabSync = { onStartAudiobookSync(matchingAudiobook.id) },
                                 onCancelColabSync = onCancelAudiobookSync,
+                                globalKeepScreenAwake = globalKeepScreenAwake,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         } else {

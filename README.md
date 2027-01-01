@@ -6,7 +6,7 @@
 
 Powered by optional **Google AI Studio (Gemini API)** + modular **Google Colab T4 GPU** AI models (**Systran Faster-Whisper Large-v3**, **Large-v3-Turbo**, plus custom Hugging Face & GitHub models you add for Colab) + embedded **`libmpv`** & **`yt-dlp` / `aria2c`**
 
-[![Download APK](https://img.shields.io/badge/Download-SUBCOLAB%20v3.1.0-E11D48?style=for-the-badge&logo=android&logoColor=white)](https://github.com/22-db-22/SUBCOLAB/releases)
+[![Download APK](https://img.shields.io/badge/Download-SUBCOLAB%20v3.1.2-E11D48?style=for-the-badge&logo=android&logoColor=white)](https://github.com/22-db-22/SUBCOLAB/releases)
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(arm64)-2563EB?style=for-the-badge)](https://github.com/22-db-22/SUBCOLAB/releases)
 [![AI Engines](https://img.shields.io/badge/AI-Gemini%20%2B%20Modular%20Colab%20T4-E11D48?style=for-the-badge)](#ai-subtitle-engines--model-management)
 [![yt-dlp + aria2c](https://img.shields.io/badge/yt--dlp%20%2B%20aria2c-1%2C500%2B%20Sites-2563EB?style=for-the-badge)](#supported-platforms--media)
@@ -20,7 +20,7 @@ Powered by optional **Google AI Studio (Gemini API)** + modular **Google Colab T
 
 International clips, social videos, podcasts, and offline media often lack usable English subtitles or force you through desktop scripts and browser tabs.
 
-**SUBCOLAB v3.1.0** combines a **dual-AI subtitle & 3-line lyrics engine**, **Turbo Multi-Stream video/audio downloader**, **cinema-black `libmpv` player with swipe-scrub frame previews**, **PIN-protected Hidden Video Vault**, and **full Videos, Audiobooks (with lightweight eBook sync), Podcasts & Music library** inside a single native Android APK (`arm64-v8a`).
+**SUBCOLAB v3.1.2** combines a **dual-AI subtitle & 3-line lyrics engine**, **Turbo Multi-Stream video/audio downloader**, **cinema-black `libmpv` player with swipe-scrub frame previews**, **PIN-protected Hidden Video Vault**, and **full Videos, Audiobooks (with lightweight eBook sync), Podcasts & Music library** inside a single native Android APK (`arm64-v8a`).
 
 - **Instant or Private AI Subtitles:** Use your own encrypted **Google AI Studio (Gemini API)** key for instant zero-GPU subtitles, your own free **Google Colab T4 GPU** for uncensored local open-source ASR/translation models, or let **Auto** route between them seamlessly.
 - **Zero-Idle-GPU Policy:** Saving videos/music, browsing your library, and playing offline or vaulted media run strictly on your phone's network and storage — never waking Colab unless you request Colab AI processing.
@@ -39,6 +39,13 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 | **Optional Caption Fallbacks** | **YouTube** (`watch`, `shorts`, `live`, playlists), **X (Twitter)** | Handy fallback when creator captions or built-in auto-translate are missing, disabled, or inaccurate |
 
 ---
+
+## What's New in `v3.1.2`
+
+- **Screen-Off Safe Background Sync & Single-Pass FFmpeg Chunking:** Audiobook and Podcast sync now run inside an on-demand Foreground Service (`mediaProcessing` on API 35+, `dataSync` on API 29–34) with a timeout-bounded `PARTIAL_WAKE_LOCK` and working **`Cancel Sync`** notification button, tearing down immediately when finished, failed, or cancelled. Large single-file audiobooks (`.m4b` etc.) now encode via a single sequential `ffmpeg -f segment -segment_time 1800` pass instead of dozens of slow `-ss` seeks.
+- **Global `Awake` Toggle Fix:** Fixed `AudiobookEbookView` unconditionally clearing `FLAG_KEEP_SCREEN_ON`, so enabling the header **`Awake`** toggle stays respected when entering or leaving the eBook reader (still cleared immediately when toggled OFF).
+- **Colab Diagnostics & Upload Path Resolution:** `ColabClient` now buffers recent Jupyter stdout/stderr lines and parses ANSI-stripped Python `traceback` arrays on `SystemExit: 1` failures. `audiobook_sync_worker.py` logs explicit `STAGE=...` markers, prints full stderr tracebacks, logs pip failures without touching Colab's CUDA/PyTorch stack, dynamically resolves uploaded files across `cwd`, `/content`, and `/`, and fails loudly if 0 chunks exist on disk. Also logs `T4_IDLE_WATCHDOG_ARMED (10m)`.
+- **Unclipped `T4 Warm • Close T4` Header Bar:** Moved the warm T4 indicator out of the 64dp `TopAppBar` title column into a slim unclipped strip directly below it with a `>= 32dp` tap target for **`Close T4`**.
 
 ## What's New in `v3.1.1`
 

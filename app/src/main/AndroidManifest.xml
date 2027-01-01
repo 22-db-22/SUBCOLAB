@@ -108,7 +108,7 @@
         <service
             android:name=".service.SubcolabForegroundService"
             android:exported="false"
-            android:foregroundServiceType="dataSync|mediaPlayback" />
+            android:foregroundServiceType="dataSync|mediaPlayback|mediaProcessing" />
 
         <service
             android:name=".service.FfmpegForegroundService"

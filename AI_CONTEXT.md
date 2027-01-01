@@ -1,8 +1,8 @@
-# SUBCOLAB — AI & Developer Context (`v3.1.1`)
+# SUBCOLAB — AI & Developer Context (`v3.1.2`)
 
 ## Versioning & In-Place Update Contract
 - **Package / `applicationId`:** `com.subcolab.android` *(never change)*
-- **Current Version:** `versionName = "3.1.1"`, `versionCode = 8` (`archivesName = "SUBCOLAB-v3.0"`)
+- **Current Version:** `versionName = "3.1.2"`, `versionCode = 9` (`archivesName = "SUBCOLAB-v3.0"`)
 - **Release Signing:** Uses GitHub Actions secrets `ALIAS`, `KEY_PASSWORD`, `KEY_STORE_PASSWORD`, `SIGNING_KEY` (names only — never read, log, or alter values).
 
 ## Navigation & Unified Pager Architecture
@@ -32,6 +32,12 @@
   - Header `T4 GPU Warm` chip exposes `Close T4` (`closeColabRuntimeManually()`); Podcasts empty state exposes **`Generate Transcript (Colab Turbo)`** (zero Gemini API) saving cues locally via `LyricsResolver.saveWhisperLyricsCues`.
   - `AudiobookEbookView`: removed floating `Controls` pill & 2s auto-hide, pinned opaque sync bar above reading area, solid opaque `Read / Style / Sync` dock (`14sp..28sp`, `Replace eBook`, `Remove eBook`, `Re-sync?` guard), `Night Cream` + warmer `Soft Dark` / `OLED Black` themes & PDF matrices, plain `Live` snap-back pill, shared Player bottom-left label `eBook` for Audiobooks.
   - `SubcolabCoordinator.importSharedOrLocalAudioTrack` keeps MediaStore / `file://` / persistable SAF URIs in-place (zero copying); `TempCacheSweeper.auditAndCleanOrphanSharedMediaCopies` never deletes sole copies; `PodcastVideoBadgeHelper` + `MediaExtractor` probe prevents false `VIDEO` badges on audio-only `.mp4` files.
+- **v3.1.2 Fixes:**
+  - `SubcolabForegroundService` adds `mediaProcessing` FGS type (`AndroidManifest.xml`), `ACTION_{START,UPDATE,CANCEL,STOP}_SYNC`, timeout-bounded `PARTIAL_WAKE_LOCK` (`2h` cap, always released in `finally`/`onTimeout`/`onDestroy`), `onTimeout()` override, and live notification with `Cancel Sync`. Pure helpers: `resolveSyncFgsType`, `shouldStopSyncFgs`.
+  - `AudiobookAudioPrep.buildSinglePassSegmentArgs` / `encodeSpeechSegmentsSinglePass` replaces repeated `-ss` seeks with one sequential `ffmpeg -f segment -segment_time 1800` pass (`-threads 2`, `libopus 20k` → `aac 24k` fallback, staged source deleted in `finally`).
+  - `AudiobookEbookView` accepts `globalKeepScreenAwake` (threaded from `HomeScreen` via `AudiobooksTabContent` & `NowPlayingSheetDialog`) and guards `clearFlags(FLAG_KEEP_SCREEN_ON)` via `EbookSyncHelpers.shouldClearKeepScreenOnFlag`.
+  - `ColabClient` buffers rolling 30-line stdout/stderr tail (`OutputTailBuffer`) + parses ANSI-stripped `traceback` arrays on `SystemExit: 1` / `execute_reply` errors. `audiobook_sync_worker.py` emits `STAGE=...`, prints full stderr tracebacks, logs pip errors safely, resolves remote paths dynamically across `cwd`/`/content`/`/`, and fails loudly on 0 chunks found. `SubcolabCoordinator` logs `T4_IDLE_WATCHDOG_ARMED`.
+  - `HomeScreen` renders the `T4 Warm • Close T4` strip cleanly below `TopAppBar` (no vertical clipping, `>= 32dp` tap target).
 - **Cover Art & Embedded Chapters:** `media/AudiobookChapterParser.kt` — `MediaMetadataRetriever.embeddedPicture` + seekable pure-Kotlin MP4 `covr` & Nero `chpl` atom scanner, downsampled `cacheDir/thumbs/abook_<hash>.jpg` cache (Vault excluded).
 - **Playback Engine (`player/MusicPlaybackController.kt`):** Native Android **`MediaPlayer`** + `androidx.media:media:1.7.0`, per-book speed memory, 6s quadratic sleep timer fade-out (volume reset on pause/cancel/stop), `LoudnessEnhancer` volume boost (always released).
 
@@ -46,5 +52,5 @@
 - **Caches & Temp Sweeper:** `TempCacheSweeper` protects `.subcolab_data`, `audiobook_sync`, `.subcolab_vault`, `thumbs`, `audio_art_cache`, `shared_prefs`, `datastore`, `youtubedl-android`, `whisper_models`, `models`, `yt_cookies.txt`.
 
 ## Verification Notes
-- Unit tests live in `app/src/test/java/com/subcolab/android/` including `V310EbookSyncUnitTest.kt`, `V301BugfixUnitTest.kt`, `V300UpgradeUnitTest.kt`, `V201SnapshotBackupTest.kt`, `V201UpgradeUnitTest.kt`, `FfmpegTabBackupAndSafetyTest.kt`, and `AudioSwipeAndNotificationControlsTest.kt`.
+- Unit tests live in `app/src/test/java/com/subcolab/android/` including `V312BackgroundSyncAndTracebackTest.kt`, `V311DeviceFixesUnitTest.kt`, `V310EbookSyncUnitTest.kt`, `V301BugfixUnitTest.kt`, `V300UpgradeUnitTest.kt`, `V201SnapshotBackupTest.kt`, `V201UpgradeUnitTest.kt`, `FfmpegTabBackupAndSafetyTest.kt`, and `AudioSwipeAndNotificationControlsTest.kt`.
 - Run `./gradlew testDebugUnitTest assembleDebug --no-daemon` in Android Studio or GitHub Actions to verify compilation and tests (JDK/Android SDK are not installed in this container).

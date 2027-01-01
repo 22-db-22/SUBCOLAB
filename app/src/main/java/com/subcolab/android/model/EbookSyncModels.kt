@@ -124,6 +124,7 @@ enum class ColabLifecycleEvent(val token: String) {
     T4_JOB_FAILED("T4_JOB_FAILED"),
     T4_JOB_CANCELLED("T4_JOB_CANCELLED"),
     T4_IDLE_DISCONNECTED("T4_IDLE_DISCONNECTED"),
+    T4_IDLE_WATCHDOG_ARMED("T4_IDLE_WATCHDOG_ARMED"),
     T4_MANUAL_CLOSE("T4_MANUAL_CLOSE"),
 }
 
@@ -404,6 +405,15 @@ object EbookSyncHelpers {
         isReaderVisible: Boolean,
         isPlaying: Boolean,
     ): Boolean = isReaderVisible && isPlaying && (isAutoScrollRunning || isAutoFlipRunning)
+
+    /**
+     * Pure-JVM helper: reader views must NEVER clear FLAG_KEEP_SCREEN_ON when the global
+     * top-bar Awake toggle is ON (matches PlayerScreen.kt behavior).
+     */
+    fun shouldClearKeepScreenOnFlag(
+        localKeepScreenOn: Boolean,
+        globalKeepScreenAwake: Boolean,
+    ): Boolean = !localKeepScreenOn && !globalKeepScreenAwake
 
     fun decodeHtmlEntities(input: String): String {
         if (!input.contains('&')) return input

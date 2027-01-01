@@ -159,6 +159,7 @@ fun AudiobooksTabContent(
     onUpdateAudiobookEntry: (bookId: String, (AudiobookEntry) -> AudiobookEntry) -> Unit = { _, _ -> },
     onStartAudiobookSync: (bookId: String) -> Unit = {},
     onCancelAudiobookSync: () -> Unit = {},
+    globalKeepScreenAwake: Boolean = false,
 ) {
     val context = LocalContext.current
     val accent = SubcolabColors.AccentAudiobooks
@@ -653,6 +654,7 @@ fun AudiobooksTabContent(
             onMarkCompleted = { onMarkCompleted(activePlayerBook.id) },
             onResetProgress = { onResetProgress(activePlayerBook.id) },
             onMoveTo = { moveTargetBook = activePlayerBook },
+            globalKeepScreenAwake = globalKeepScreenAwake,
             syncJobState = audiobookSyncJobState,
             onAttachEbook = { uri, fmt, name -> onAttachAudiobookEbook(activePlayerBook.id, uri, fmt, name) },
             onRemoveEbook = { onRemoveAudiobookEbook(activePlayerBook.id) },
@@ -1379,6 +1381,7 @@ private fun AudiobookPlayerDialog(
     onUpdateBook: ((AudiobookEntry) -> AudiobookEntry) -> Unit = {},
     onStartColabSync: () -> Unit = {},
     onCancelColabSync: () -> Unit = {},
+    globalKeepScreenAwake: Boolean = false,
 ) {
     val isActiveBook = musicState.activeAudiobookId == book.id
     val isPlaying = isActiveBook && musicState.isPlaying
@@ -1833,6 +1836,7 @@ private fun AudiobookPlayerDialog(
                         onUpdateBook = onUpdateBook,
                         onStartColabSync = onStartColabSync,
                         onCancelColabSync = onCancelColabSync,
+                        globalKeepScreenAwake = globalKeepScreenAwake,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(420.dp),

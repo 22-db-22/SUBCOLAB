@@ -182,6 +182,7 @@ fun AudiobookEbookView(
     onUpdateBook: ((AudiobookEntry) -> AudiobookEntry) -> Unit,
     onStartColabSync: () -> Unit,
     onCancelColabSync: () -> Unit,
+    globalKeepScreenAwake: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -228,22 +229,35 @@ fun AudiobookEbookView(
         }
     }
 
-    // Strict FLAG_KEEP_SCREEN_ON guard: ON only while Auto-Scroll or Auto-Flip is actively running & playing.
+    // Strict FLAG_KEEP_SCREEN_ON guard: ON while Auto-Scroll/Auto-Flip is actively running & playing
+    // OR while the global top-bar Awake toggle is ON (matches PlayerScreen.kt).
     val keepScreenOn = EbookSyncHelpers.shouldKeepScreenOn(
         isAutoScrollRunning = autoScrollActive,
         isAutoFlipRunning = autoFlipActive,
         isReaderVisible = true,
         isPlaying = isPlaying,
     )
-    DisposableEffect(keepScreenOn, context) {
+    DisposableEffect(keepScreenOn, globalKeepScreenAwake, context) {
         val window = context.findActivity()?.window
-        if (keepScreenOn) {
+        if (keepScreenOn || globalKeepScreenAwake) {
             window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
+        } else if (
+            EbookSyncHelpers.shouldClearKeepScreenOnFlag(
+                localKeepScreenOn = keepScreenOn,
+                globalKeepScreenAwake = globalKeepScreenAwake,
+            )
+        ) {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (
+                EbookSyncHelpers.shouldClearKeepScreenOnFlag(
+                    localKeepScreenOn = false,
+                    globalKeepScreenAwake = globalKeepScreenAwake,
+                )
+            ) {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
         }
     }
 
