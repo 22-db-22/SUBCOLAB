@@ -452,6 +452,7 @@ fun HomeScreen(
     onResetAudiobookProgress: (String) -> Unit = {},
     onMoveAudiobookToDestination: (com.subcolab.android.model.AudiobookEntry, MoveDestinationTab, String?) -> Unit = { _, _, _ -> },
     onDeleteAudiobook: (String) -> Unit = {},
+    onBackfillAudiobookMetadata: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -1421,6 +1422,7 @@ fun HomeScreen(
                     onMoveAudiobookToDestination = onMoveAudiobookToDestination,
                     onCreatePodcastFolder = onCreatePodcastFolder,
                     onDeleteAudiobook = onDeleteAudiobook,
+                    onBackfillAudiobookMetadata = onBackfillAudiobookMetadata,
                 )
 
                 PagerDestination.Podcasts -> PodcastsTabContent(

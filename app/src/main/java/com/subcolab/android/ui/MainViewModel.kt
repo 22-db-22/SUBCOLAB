@@ -1067,12 +1067,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val chapters = ArrayList<AudiobookChapter>(uris.size)
                     var bookTitle: String? = null
                     var bookAuthor: String? = null
+                    var bookCoverArtPath: String? = null
                     var fails = 0
                     uris.forEachIndexed { idx, uri ->
                         runCatching {
                             val parsed = AudiobookChapterParser.parseUri(app, uri)
                             if (bookTitle.isNullOrBlank()) bookTitle = parsed.title
                             if (bookAuthor.isNullOrBlank()) bookAuthor = parsed.author
+                            if (bookCoverArtPath.isNullOrBlank()) bookCoverArtPath = parsed.coverArtPath
                             val firstCh = parsed.chapters.firstOrNull()
                             chapters.add(
                                 AudiobookChapter(
@@ -1096,6 +1098,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             id = "abook_${java.util.UUID.randomUUID().toString().take(12)}",
                             title = bookTitle?.takeIf { it.isNotBlank() } ?: "Audiobook",
                             author = bookAuthor,
+                            coverArtPath = bookCoverArtPath,
                             chapters = chapters,
                             totalDurationMs = chapters.sumOf { it.durationMs.coerceAtLeast(0L) },
                             addedAtMs = now,
@@ -1114,6 +1117,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 id = "abook_${java.util.UUID.randomUUID().toString().take(12)}",
                                 title = parsed.title,
                                 author = parsed.author,
+                                coverArtPath = parsed.coverArtPath,
                                 chapters = parsed.chapters,
                                 totalDurationMs = parsed.durationMs,
                                 addedAtMs = now,
@@ -1127,6 +1131,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             onComplete(added, dups, fails)
+        }
+    }
+
+    private val audiobookBackfillAttemptedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    fun backfillMissingAudiobookMetadata(bookId: String) {
+        if (!audiobookBackfillAttemptedIds.add(bookId)) return
+        val existing = app.privateStateStore.getAudiobookById(bookId) ?: return
+        val needsCover = existing.coverArtPath.isNullOrBlank() || !java.io.File(existing.coverArtPath).isFile
+        val needsChpl = !existing.isMultiFileBook && existing.chapters.size <= 1
+        if (!needsCover && !needsChpl) return
+        val firstCh = existing.chapters.firstOrNull() ?: return
+        val uri = runCatching { Uri.parse(firstCh.uriString) }.getOrNull() ?: return
+        viewModelScope.launch {
+            val parsed = withContext(Dispatchers.IO) {
+                runCatching {
+                    AudiobookChapterParser.parseUri(
+                        context = app,
+                        uri = uri,
+                        fallbackFilePath = firstCh.filePath,
+                    )
+                }.getOrNull()
+            } ?: return@launch
+            val nextCover = if (needsCover) parsed.coverArtPath else existing.coverArtPath
+            val nextChapters = if (needsChpl && parsed.chapters.size > 1) parsed.chapters else existing.chapters
+            val nextTotal = maxOf(existing.totalDurationMs, parsed.durationMs)
+            val nextAuthor = existing.author?.takeIf { it.isNotBlank() } ?: parsed.author
+            if (nextCover != existing.coverArtPath ||
+                nextChapters.size != existing.chapters.size ||
+                nextTotal != existing.totalDurationMs ||
+                nextAuthor != existing.author
+            ) {
+                app.privateStateStore.updateAudiobook(bookId) { cur ->
+                    cur.copy(
+                        coverArtPath = nextCover,
+                        author = nextAuthor,
+                        chapters = if (needsChpl && parsed.chapters.size > 1 && cur.chapters.size <= 1) {
+                            parsed.chapters
+                        } else {
+                            cur.chapters
+                        },
+                        totalDurationMs = maxOf(cur.totalDurationMs, parsed.durationMs),
+                    )
+                }
+            }
         }
     }
 

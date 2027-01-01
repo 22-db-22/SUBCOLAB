@@ -38,6 +38,12 @@ enum class AudiobookFilterMode(val label: String) {
     COMPLETED("Completed"),
 }
 
+enum class AudioMediaOrigin {
+    MUSIC,
+    PODCAST,
+    AUDIOBOOK,
+}
+
 @Serializable
 enum class AudiobookViewMode(val label: String) {
     GRID("Grid"),
@@ -477,6 +483,15 @@ object AudiobookEngineHelpers {
         }
         return track.matchKeys.firstOrNull { it.startsWith("abook:") }?.removePrefix("abook:")?.takeIf { it.isNotBlank() }
     }
+
+    fun resolveMediaOrigin(track: AudioTrackItem?): AudioMediaOrigin {
+        if (track == null) return AudioMediaOrigin.MUSIC
+        if (extractAudiobookIdFromTrack(track) != null) return AudioMediaOrigin.AUDIOBOOK
+        if (track.isPodcast) return AudioMediaOrigin.PODCAST
+        return AudioMediaOrigin.MUSIC
+    }
+
+    fun countCompletedBooks(books: List<AudiobookEntry>): Int = books.count { it.completed }
 
     fun formatDurationCompact(ms: Long): String {
         val totalSec = (ms.coerceAtLeast(0L) / 1_000L)

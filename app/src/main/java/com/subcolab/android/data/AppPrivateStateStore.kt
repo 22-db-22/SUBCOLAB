@@ -1077,7 +1077,16 @@ class AppPrivateStateStore(private val context: Context) {
                     updated
                 } else book
             }
-            if (!changed) cur else cur.copy(audiobooks = next)
+            if (!changed) {
+                cur
+            } else {
+                cur.copy(
+                    audiobooks = next,
+                    audiobookStats = cur.audiobookStats.copy(
+                        completedBookCount = AudiobookEngineHelpers.countCompletedBooks(next),
+                    ),
+                )
+            }
         }
     }
 
@@ -1131,12 +1140,10 @@ class AppPrivateStateStore(private val context: Context) {
     ) {
         val now = System.currentTimeMillis()
         updateLibraryPrefs { cur ->
-            var newlyCompleted = false
             val nextBooks = cur.audiobooks.map { book ->
                 if (book.id != bookId) return@map book
                 val safeIdx = if (book.chapters.isEmpty()) 0 else chapterIndex.coerceIn(0, book.chapters.lastIndex)
                 val nextCompleted = completed ?: book.completed
-                if (nextCompleted && !book.completed) newlyCompleted = true
                 val nextChapters = if (durationMs > 0L && safeIdx in book.chapters.indices && book.chapters[safeIdx].durationMs <= 0L) {
                     book.chapters.mapIndexed { i, ch -> if (i == safeIdx) ch.copy(durationMs = durationMs) else ch }
                 } else {
@@ -1157,10 +1164,11 @@ class AppPrivateStateStore(private val context: Context) {
                     lastPlayedAtMs = now,
                 )
             }
-            val nextStats = if (listenedDeltaMs > 0L || newlyCompleted) {
+            val nextCompletedCount = AudiobookEngineHelpers.countCompletedBooks(nextBooks)
+            val nextStats = if (listenedDeltaMs > 0L || nextCompletedCount != cur.audiobookStats.completedBookCount) {
                 AudiobookStatsState(
                     totalListenedMs = cur.audiobookStats.totalListenedMs + listenedDeltaMs.coerceAtLeast(0L),
-                    completedBookCount = cur.audiobookStats.completedBookCount + if (newlyCompleted) 1 else 0,
+                    completedBookCount = nextCompletedCount,
                 )
             } else {
                 cur.audiobookStats
@@ -1177,11 +1185,16 @@ class AppPrivateStateStore(private val context: Context) {
             com.subcolab.android.util.ImageBitmapCache.invalidateWithDisk(cover)
         }
         updateLibraryPrefs { cur ->
-            com.subcolab.android.model.ItemStatePurgeHelper.purgeFromLibraryPrefs(
+            val purged = com.subcolab.android.model.ItemStatePurgeHelper.purgeFromLibraryPrefs(
                 prefs = cur,
                 targetIds = setOf(target.id, "abook:${target.id}"),
                 targetMatchKeys = keys,
                 targetFolderKeys = setOf(target.id, "abook:${target.id}"),
+            )
+            purged.copy(
+                audiobookStats = purged.audiobookStats.copy(
+                    completedBookCount = AudiobookEngineHelpers.countCompletedBooks(purged.audiobooks),
+                ),
             )
         }
         return target

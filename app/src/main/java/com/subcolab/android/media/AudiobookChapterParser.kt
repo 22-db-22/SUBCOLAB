@@ -1,22 +1,33 @@
 package com.subcolab.android.media
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.subcolab.android.model.AudiobookChapter
+import com.subcolab.android.util.ImageBitmapCache
 import java.io.File
-import java.io.InputStream
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+import java.security.MessageDigest
 import java.util.UUID
 
 /**
- * Lightweight, leak-safe `.m4b` / MP4 chapter parser and audio metadata prober.
+ * Lightweight, leak-safe `.m4b` / MP4 chapter parser, cover-art extractor, and audio metadata prober.
  *
- * - Parses Nero `chpl` chapter boxes directly from the MP4/M4B container (zero native libs!).
- * - Always closes `MediaMetadataRetriever`, `ParcelFileDescriptor`, and streams via `.use {}` / `finally`.
+ * - Extracts embedded cover art via `MediaMetadataRetriever.embeddedPicture` first, falling back to
+ *   a seekable streaming pure-Kotlin MP4 `moov/udta/meta/ilst/covr` atom reader (`FileChannel`) so
+ *   700 MB+ `.m4b` files never get loaded into RAM.
+ * - Parses Nero `moov/udta/chpl` chapter boxes in the same seekable `FileChannel` pass (handles `moov`
+ *   placed at either the start OR the end of large `.m4b` files!).
+ * - Always closes `MediaMetadataRetriever`, `ParcelFileDescriptor`, `FileChannel`, and streams via
+ *   `.use {}` / `finally`.
  * - Falls back cleanly to a single chapter if no embedded chapter markers exist.
  */
 object AudiobookChapterParser {
@@ -27,10 +38,22 @@ object AudiobookChapterParser {
         val durationMs: Long,
         val fileSizeBytes: Long,
         val chapters: List<AudiobookChapter>,
+        val coverArtPath: String? = null,
+    )
+
+    data class Mp4ScanResult(
+        val chplPayload: ByteArray? = null,
+        val coverBytes: ByteArray? = null,
     )
 
     private const val MAX_CHPL_BYTES = 256 * 1024
+    private const val MAX_COVR_BYTES = 4 * 1024 * 1024
     private const val MAX_ATOM_SCAN_STEPS = 512
+    private const val COVER_CACHE_SUBDIR = "thumbs"
+    private const val COVER_MAX_PX = 512
+    private const val COVER_JPEG_QUALITY = 84
+
+    private val MP4_EXTENSIONS = setOf("m4b", "m4a", "mp4", "mp4a", "m4p", "m4r")
 
     fun parseUri(
         context: Context,
@@ -42,13 +65,22 @@ object AudiobookChapterParser {
         var rawTitle: String? = null
         var rawAuthor: String? = null
         var durationMs = 0L
+        var embeddedPicture: ByteArray? = null
 
         val retriever = MediaMetadataRetriever()
         try {
             if (!fallbackFilePath.isNullOrBlank() && File(fallbackFilePath).isFile) {
                 retriever.setDataSource(fallbackFilePath)
             } else {
-                retriever.setDataSource(context, uri)
+                val fdOpened = runCatching {
+                    context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                        retriever.setDataSource(pfd.fileDescriptor)
+                        true
+                    } ?: false
+                }.getOrDefault(false)
+                if (!fdOpened) {
+                    retriever.setDataSource(context, uri)
+                }
             }
             rawTitle = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
                 ?.takeIf { it.isNotBlank() }
@@ -62,6 +94,8 @@ object AudiobookChapterParser {
                 ?.toLongOrNull()
                 ?.coerceAtLeast(0L)
                 ?: 0L
+            embeddedPicture = runCatching { retriever.embeddedPicture }.getOrNull()
+                ?.takeIf { it.isNotEmpty() && it.size <= MAX_COVR_BYTES }
         } catch (_: Throwable) {
             // Best-effort metadata probe; keep safe fallbacks.
         } finally {
@@ -72,7 +106,40 @@ object AudiobookChapterParser {
             ?: displayName.substringBeforeLast('.').replace('_', ' ').trim().ifBlank { "Audiobook" }
 
         val uriString = uri.toString()
-        val parsedEmbeddedChapters = tryParseNeroChapters(context, uri, fallbackFilePath, uriString, durationMs, fileSize)
+        val ext = resolveExtension(fallbackFilePath, displayName, uriString)
+        val mp4Scan = if (ext in MP4_EXTENSIONS) {
+            scanMp4Metadata(
+                context = context,
+                uri = uri,
+                filePath = fallbackFilePath,
+                needCover = embeddedPicture == null,
+                needChpl = true,
+            )
+        } else {
+            Mp4ScanResult()
+        }
+
+        val finalCoverBytes = embeddedPicture ?: mp4Scan.coverBytes
+        val coverArtPath = if (finalCoverBytes != null && !isVaultPath(fallbackFilePath, uriString)) {
+            saveDownsampledCoverToCache(
+                context = context,
+                imageBytes = finalCoverBytes,
+                cacheKeySource = fallbackFilePath?.takeIf { it.isNotBlank() } ?: "$uriString|$fileSize",
+            )
+        } else {
+            null
+        }
+
+        val parsedEmbeddedChapters = mp4Scan.chplPayload?.let { payload ->
+            decodeNeroChplBox(
+                chplPayload = payload,
+                uriString = uriString,
+                filePath = fallbackFilePath,
+                totalDurationMs = durationMs,
+                fileSizeBytes = fileSize,
+            )
+        }.orEmpty()
+
         val chapters = if (parsedEmbeddedChapters.isNotEmpty()) {
             parsedEmbeddedChapters
         } else {
@@ -94,38 +161,269 @@ object AudiobookChapterParser {
             durationMs = durationMs,
             fileSizeBytes = fileSize,
             chapters = chapters,
+            coverArtPath = coverArtPath,
         )
     }
 
-    private fun tryParseNeroChapters(
+    private fun isVaultPath(filePath: String?, uriString: String): Boolean {
+        val fp = filePath.orEmpty().replace('\\', '/').lowercase()
+        val u = uriString.replace('\\', '/').lowercase()
+        return fp.contains(".subcolab_vault") ||
+            fp.contains("/hidden_vault") ||
+            u.contains(".subcolab_vault") ||
+            u.contains("/hidden_vault")
+    }
+
+    private fun resolveExtension(filePath: String?, displayName: String, uriString: String): String {
+        val candidates = listOfNotNull(
+            filePath?.substringAfterLast('.', "")?.substringBefore('?'),
+            displayName.substringAfterLast('.', "").substringBefore('?'),
+            uriString.substringAfterLast('.', "").substringBefore('?'),
+        )
+        return candidates.firstOrNull { it.isNotBlank() && it.length <= 8 }?.lowercase().orEmpty()
+    }
+
+    private fun saveDownsampledCoverToCache(
+        context: Context,
+        imageBytes: ByteArray,
+        cacheKeySource: String,
+    ): String? {
+        if (imageBytes.isEmpty()) return null
+        return runCatching {
+            val thumbsDir = File(context.cacheDir, COVER_CACHE_SUBDIR)
+            if (!thumbsDir.exists()) {
+                thumbsDir.mkdirs()
+                runCatching { File(thumbsDir, ".nomedia").createNewFile() }
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(cacheKeySource.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+                .take(20)
+            val targetFile = File(thumbsDir, "abook_$digest.jpg")
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            val sampleSize = ImageBitmapCache.calculateInSampleSize(
+                outWidth = bounds.outWidth,
+                outHeight = bounds.outHeight,
+                maxSizePx = COVER_MAX_PX,
+            )
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, decodeOpts)
+                ?: return null
+            val scaled = if (decoded.width > COVER_MAX_PX || decoded.height > COVER_MAX_PX) {
+                val scale = COVER_MAX_PX.toFloat() / maxOf(decoded.width, decoded.height).toFloat()
+                val tw = (decoded.width * scale).toInt().coerceAtLeast(1)
+                val th = (decoded.height * scale).toInt().coerceAtLeast(1)
+                val out = Bitmap.createScaledBitmap(decoded, tw, th, true)
+                if (out !== decoded) decoded.recycle()
+                out
+            } else {
+                decoded
+            }
+            try {
+                val tmp = File(thumbsDir, "${targetFile.name}.tmp")
+                FileOutputStream(tmp).use { out ->
+                    scaled.compress(Bitmap.CompressFormat.JPEG, COVER_JPEG_QUALITY, out)
+                    out.flush()
+                }
+                if (!tmp.renameTo(targetFile)) {
+                    tmp.copyTo(targetFile, overwrite = true)
+                    tmp.delete()
+                }
+            } finally {
+                scaled.recycle()
+            }
+            targetFile.absolutePath
+        }.getOrNull()
+    }
+
+    private fun scanMp4Metadata(
         context: Context,
         uri: Uri,
         filePath: String?,
-        uriString: String,
-        totalDurationMs: Long,
-        fileSizeBytes: Long,
-    ): List<AudiobookChapter> {
-        val ext = (filePath ?: uriString).substringAfterLast('.', "").substringBefore('?').lowercase()
-        if (ext !in setOf("m4b", "m4a", "mp4", "mp4a")) return emptyList()
-        val chplBytes = runCatching {
+        needCover: Boolean,
+        needChpl: Boolean,
+    ): Mp4ScanResult {
+        if (!needCover && !needChpl) return Mp4ScanResult()
+        return runCatching {
             if (!filePath.isNullOrBlank() && File(filePath).isFile) {
-                RandomAccessFile(filePath, "r").use { raf -> findChplBox(raf, 0L, raf.length()) }
-            } else {
-                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                    java.io.FileInputStream(pfd.fileDescriptor).use { fis ->
-                        findChplBoxFromStream(fis, fileSizeBytes)
+                RandomAccessFile(filePath, "r").use { raf ->
+                    raf.channel.use { ch ->
+                        extractMp4MetadataFromChannel(ch, ch.size(), needCover = needCover, needChpl = needChpl)
                     }
                 }
+            } else {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    FileInputStream(pfd.fileDescriptor).use { fis ->
+                        fis.channel.use { ch ->
+                            val size = runCatching { ch.size() }.getOrDefault(0L)
+                            extractMp4MetadataFromChannel(ch, size, needCover = needCover, needChpl = needChpl)
+                        }
+                    }
+                } ?: Mp4ScanResult()
             }
-        }.getOrNull() ?: return emptyList()
+        }.getOrDefault(Mp4ScanResult())
+    }
 
-        return decodeNeroChplBox(
-            chplPayload = chplBytes,
-            uriString = uriString,
-            filePath = filePath,
-            totalDurationMs = totalDurationMs,
-            fileSizeBytes = fileSizeBytes,
-        )
+    /**
+     * Pure JVM-testable seekable MP4 atom scanner for Nero `moov/udta/chpl` chapters
+     * and iTunes `moov/udta/meta/ilst/covr/data` embedded cover art.
+     *
+     * Never reads the media payload (`mdat`) into memory — seeks directly across box headers.
+     */
+    fun extractMp4MetadataFromChannel(
+        channel: FileChannel,
+        fileSize: Long,
+        needCover: Boolean = true,
+        needChpl: Boolean = true,
+    ): Mp4ScanResult {
+        if (fileSize < 8L || (!needCover && !needChpl)) return Mp4ScanResult()
+        var chpl: ByteArray? = null
+        var cover: ByteArray? = null
+        val stepCounter = intArrayOf(0)
+
+        fun scanContainer(startOffset: Long, endOffset: Long, parentType: String) {
+            var pos = startOffset
+            while (pos + 8L <= endOffset && stepCounter[0]++ < MAX_ATOM_SCAN_STEPS) {
+                if ((!needChpl || chpl != null) && (!needCover || cover != null)) return
+                val header = readBytesAt(channel, pos, 8) ?: return
+                val sizeU32 = ByteBuffer.wrap(header, 0, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                val type = String(header, 4, 4, Charsets.ISO_8859_1)
+                var headerLen = 8L
+                val boxSize = when (sizeU32) {
+                    0L -> endOffset - pos
+                    1L -> {
+                        if (pos + 16L > endOffset) return
+                        val extBuf = readBytesAt(channel, pos + 8L, 8) ?: return
+                        headerLen = 16L
+                        ByteBuffer.wrap(extBuf).order(ByteOrder.BIG_ENDIAN).long
+                    }
+                    else -> sizeU32
+                }
+                if (boxSize < headerLen || boxSize > endOffset - pos) return
+                val payloadStart = pos + headerLen
+                val payloadEnd = pos + boxSize
+
+                when {
+                    type == "moov" || type == "udta" || type == "ilst" || type == "covr" -> {
+                        scanContainer(payloadStart, payloadEnd, type)
+                    }
+                    type == "meta" -> {
+                        // ISO BMFF `meta` is a FullBox (4-byte version/flags header before child boxes),
+                        // though a few non-compliant muxers omit the 4 bytes. Probe safely.
+                        val childStart = resolveMetaChildOffset(channel, payloadStart, payloadEnd)
+                        if (childStart < payloadEnd) {
+                            scanContainer(childStart, payloadEnd, "meta")
+                        }
+                    }
+                    type == "chpl" && needChpl && chpl == null -> {
+                        val len = payloadEnd - payloadStart
+                        if (len in 10L..MAX_CHPL_BYTES.toLong()) {
+                            chpl = readBytesAt(channel, payloadStart, len.toInt())
+                        }
+                    }
+                    type == "data" && parentType == "covr" && needCover && cover == null -> {
+                        val len = payloadEnd - payloadStart
+                        // `data` box payload: typeIndicator(4) + locale(4) + raw image bytes.
+                        if (len > 8L && len <= (MAX_COVR_BYTES + 8).toLong()) {
+                            val header8 = readBytesAt(channel, payloadStart, 8) ?: return
+                            val dataType = ByteBuffer.wrap(header8, 0, 4).order(ByteOrder.BIG_ENDIAN).int
+                            val imgLen = (len - 8L).toInt()
+                            val imgBytes = readBytesAt(channel, payloadStart + 8L, imgLen)
+                            if (imgBytes != null && isValidCoverImage(dataType, imgBytes)) {
+                                cover = imgBytes
+                            }
+                        }
+                    }
+                }
+                pos = payloadEnd
+            }
+        }
+
+        scanContainer(0L, fileSize, "root")
+        return Mp4ScanResult(chplPayload = chpl, coverBytes = cover)
+    }
+
+    /**
+     * Convenience pure JVM-testable helper returning only embedded MP4 `covr` cover bytes.
+     */
+    fun extractMp4CovrFromChannel(channel: FileChannel, fileSize: Long): ByteArray? =
+        extractMp4MetadataFromChannel(channel, fileSize, needCover = true, needChpl = false).coverBytes
+
+    /**
+     * Convenience pure JVM-testable helper returning only embedded Nero `chpl` payload bytes.
+     */
+    fun findChplFromChannel(channel: FileChannel, fileSize: Long): ByteArray? =
+        extractMp4MetadataFromChannel(channel, fileSize, needCover = false, needChpl = true).chplPayload
+
+    private fun resolveMetaChildOffset(channel: FileChannel, payloadStart: Long, payloadEnd: Long): Long {
+        if (payloadStart + 12L <= payloadEnd) {
+            val probeAt4 = readBytesAt(channel, payloadStart + 4L, 8)
+            if (probeAt4 != null && looksLikeAtomHeader(probeAt4, payloadEnd - (payloadStart + 4L))) {
+                return payloadStart + 4L
+            }
+        }
+        if (payloadStart + 8L <= payloadEnd) {
+            val probeAt0 = readBytesAt(channel, payloadStart, 8)
+            if (probeAt0 != null && looksLikeAtomHeader(probeAt0, payloadEnd - payloadStart)) {
+                return payloadStart
+            }
+        }
+        return payloadStart + 4L
+    }
+
+    private fun looksLikeAtomHeader(header8: ByteArray, available: Long): Boolean {
+        val size = ByteBuffer.wrap(header8, 0, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
+        if (size < 8L || size > available) return false
+        for (i in 4 until 8) {
+            val b = header8[i].toInt() and 0xFF
+            if (b !in 0x20..0x7E) return false
+        }
+        return true
+    }
+
+    private fun isValidCoverImage(dataType: Int, bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val isJpeg = (bytes[0].toInt() and 0xFF) == 0xFF && (bytes[1].toInt() and 0xFF) == 0xD8
+        val isPng = (bytes[0].toInt() and 0xFF) == 0x89 &&
+            (bytes[1].toInt() and 0xFF) == 0x50 &&
+            (bytes[2].toInt() and 0xFF) == 0x4E &&
+            (bytes[3].toInt() and 0xFF) == 0x47
+        val isWebp = bytes.size >= 12 &&
+            bytes[0].toInt().toChar() == 'R' &&
+            bytes[1].toInt().toChar() == 'I' &&
+            bytes[2].toInt().toChar() == 'F' &&
+            bytes[3].toInt().toChar() == 'F' &&
+            bytes[8].toInt().toChar() == 'W' &&
+            bytes[9].toInt().toChar() == 'E' &&
+            bytes[10].toInt().toChar() == 'B' &&
+            bytes[11].toInt().toChar() == 'P'
+        // iTunes `covr` data types: 13 = JPEG, 14 = PNG, 0 = implicit binary (accept if magic matches).
+        return when {
+            isJpeg || isPng || isWebp -> true
+            dataType == 13 || dataType == 14 -> bytes.size > 16
+            else -> false
+        }
+    }
+
+    private fun readBytesAt(channel: FileChannel, offset: Long, length: Int): ByteArray? {
+        if (offset < 0L || length <= 0 || length > MAX_COVR_BYTES + 16) return null
+        return runCatching {
+            val buf = ByteBuffer.allocate(length)
+            var pos = offset
+            while (buf.hasRemaining()) {
+                val read = channel.read(buf, pos)
+                if (read <= 0) break
+                pos += read
+            }
+            if (buf.hasRemaining()) null else buf.array()
+        }.getOrNull()
     }
 
     /**
@@ -182,123 +480,6 @@ object AudiobookChapterParser {
                 durationMs = durMs,
                 fileSizeBytes = fileSizeBytes,
             )
-        }
-    }
-
-    private fun findChplBox(raf: RandomAccessFile, startOffset: Long, endOffset: Long): ByteArray? {
-        var pos = startOffset
-        var steps = 0
-        val header = ByteArray(8)
-        while (pos + 8 <= endOffset && steps++ < MAX_ATOM_SCAN_STEPS) {
-            raf.seek(pos)
-            if (raf.read(header) != 8) return null
-            val sizeU32 = ByteBuffer.wrap(header, 0, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
-            val type = String(header, 4, 4, Charsets.US_ASCII)
-            var headerLen = 8L
-            val boxSize = when (sizeU32) {
-                0L -> endOffset - pos
-                1L -> {
-                    if (pos + 16 > endOffset) return null
-                    headerLen = 16L
-                    raf.readLong()
-                }
-                else -> sizeU32
-            }
-            if (boxSize < headerLen || pos + boxSize > endOffset) return null
-            val payloadStart = pos + headerLen
-            val payloadEnd = pos + boxSize
-            when (type) {
-                "moov", "udta" -> {
-                    val found = findChplBox(raf, payloadStart, payloadEnd)
-                    if (found != null) return found
-                }
-                "chpl" -> {
-                    val len = (payloadEnd - payloadStart).toInt()
-                    if (len in 10..MAX_CHPL_BYTES) {
-                        val data = ByteArray(len)
-                        raf.seek(payloadStart)
-                        raf.readFully(data)
-                        return data
-                    }
-                    return null
-                }
-            }
-            pos = payloadEnd
-        }
-        return null
-    }
-
-    private fun findChplBoxFromStream(stream: InputStream, totalBytes: Long): ByteArray? {
-        // Lightweight bounded scan only for files whose metadata is near the start (< 16 MB read cap).
-        val maxRead = 16L * 1024L * 1024L
-        val limit = if (totalBytes in 1L..maxRead) totalBytes else maxRead
-        val buf = ByteArray(8)
-        var offset = 0L
-        var steps = 0
-        while (offset + 8 <= limit && steps++ < MAX_ATOM_SCAN_STEPS) {
-            if (readExact(stream, buf) < 8) return null
-            val sizeU32 = ByteBuffer.wrap(buf, 0, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
-            val type = String(buf, 4, 4, Charsets.US_ASCII)
-            val headerLen = 8L
-            if (sizeU32 < headerLen || sizeU32 > maxRead) {
-                return null
-            }
-            val payloadLen = (sizeU32 - headerLen).toInt()
-            if (type == "moov" && payloadLen in 8..MAX_CHPL_BYTES * 8) {
-                val moovBytes = ByteArray(payloadLen)
-                if (readExact(stream, moovBytes) < payloadLen) return null
-                return findChplInByteArray(moovBytes, 0, moovBytes.size)
-            }
-            skipExact(stream, payloadLen.toLong())
-            offset += sizeU32
-        }
-        return null
-    }
-
-    private fun findChplInByteArray(data: ByteArray, start: Int, end: Int): ByteArray? {
-        var pos = start
-        var steps = 0
-        while (pos + 8 <= end && steps++ < MAX_ATOM_SCAN_STEPS) {
-            val size = ByteBuffer.wrap(data, pos, 4).order(ByteOrder.BIG_ENDIAN).int
-            val type = String(data, pos + 4, 4, Charsets.US_ASCII)
-            if (size < 8 || pos + size > end) return null
-            val payloadStart = pos + 8
-            val payloadEnd = pos + size
-            when (type) {
-                "moov", "udta" -> findChplInByteArray(data, payloadStart, payloadEnd)?.let { return it }
-                "chpl" -> {
-                    val len = payloadEnd - payloadStart
-                    if (len in 10..MAX_CHPL_BYTES) {
-                        return data.copyOfRange(payloadStart, payloadEnd)
-                    }
-                    return null
-                }
-            }
-            pos = payloadEnd
-        }
-        return null
-    }
-
-    private fun readExact(stream: InputStream, target: ByteArray): Int {
-        var readTotal = 0
-        while (readTotal < target.size) {
-            val n = stream.read(target, readTotal, target.size - readTotal)
-            if (n <= 0) break
-            readTotal += n
-        }
-        return readTotal
-    }
-
-    private fun skipExact(stream: InputStream, bytes: Long) {
-        var remaining = bytes
-        while (remaining > 0L) {
-            val skipped = stream.skip(remaining)
-            if (skipped <= 0L) {
-                if (stream.read() < 0) break
-                remaining -= 1L
-            } else {
-                remaining -= skipped
-            }
         }
     }
 

@@ -1014,6 +1014,7 @@ class MainActivity : ComponentActivity() {
                                     onResetAudiobookProgress = viewModel::resetAudiobookProgress,
                                     onMoveAudiobookToDestination = viewModel::moveAudiobookToDestination,
                                     onDeleteAudiobook = viewModel::deleteAudiobook,
+                                    onBackfillAudiobookMetadata = viewModel::backfillMissingAudiobookMetadata,
                                 )
                             }
 

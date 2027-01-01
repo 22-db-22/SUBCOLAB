@@ -28,12 +28,12 @@ import com.subcolab.android.model.RepeatMode
 import com.subcolab.android.player.MusicPlaybackController
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.ImageBitmapCache
+import com.subcolab.android.util.MediaDateFormatter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 /**
  * Full-width, short-height horizontal rectangular floating music bar displayed over other apps
@@ -66,7 +66,7 @@ class FloatingMusicOverlay(
     private val overlayScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var artLoadJob: Job? = null
 
-    private var currentOpacityFraction: Float = 0.92f
+    private var currentOpacityFraction: Float = 0.94f
     private var isUserSeeking = false
     private var lastArtPath: String? = null
     private var lastWindowY: Int? = null
@@ -75,8 +75,8 @@ class FloatingMusicOverlay(
         get() = rootView != null
 
     fun updateOpacity(opacity: Float) {
-        currentOpacityFraction = opacity.coerceIn(0.25f, 1.0f)
-        val alpha = (currentOpacityFraction * 255f).toInt().coerceIn(64, 255)
+        currentOpacityFraction = opacity.coerceIn(0.90f, 1.0f)
+        val alpha = (currentOpacityFraction * 255f).toInt().coerceIn(230, 255)
         containerBgDrawable?.setColor((alpha shl 24) or 0x000F172A)
     }
 
@@ -126,7 +126,7 @@ class FloatingMusicOverlay(
         val screenWidth = context.resources.displayMetrics.widthPixels
         val barWidth = (screenWidth - dp(16)).coerceAtLeast(dp(280))
 
-        val bgAlpha = (currentOpacityFraction.coerceIn(0.25f, 1.0f) * 255f).toInt().coerceIn(64, 255)
+        val bgAlpha = (currentOpacityFraction.coerceIn(0.90f, 1.0f) * 255f).toInt().coerceIn(230, 255)
         val containerBg = GradientDrawable().apply {
             setColor((bgAlpha shl 24) or 0x000F172A)
             cornerRadius = dp(16).toFloat()
@@ -521,9 +521,6 @@ class FloatingMusicOverlay(
     }
 
     private fun formatMs(ms: Long): String {
-        val totalSec = (ms / 1000L).coerceAtLeast(0L)
-        val mins = totalSec / 60L
-        val secs = totalSec % 60L
-        return String.format(Locale.US, "%d:%02d", mins, secs)
+        return MediaDateFormatter.formatDurationMs(ms) ?: "0:00"
     }
 }

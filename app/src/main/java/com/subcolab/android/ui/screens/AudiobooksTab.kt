@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -48,7 +49,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DriveFileMove
-import androidx.compose.material.icons.rounded.Forward30
+import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MoreVert
@@ -150,9 +151,21 @@ fun AudiobooksTabContent(
     onMoveAudiobookToDestination: (book: AudiobookEntry, targetTab: MoveDestinationTab, targetFolderId: String?) -> Unit,
     onCreatePodcastFolder: (name: String, initialKeys: List<String>, parentFolderId: String?) -> PodcastFolder?,
     onDeleteAudiobook: (bookId: String) -> Unit,
+    onBackfillAudiobookMetadata: (bookId: String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val accent = SubcolabColors.AccentAudiobooks
+
+    val bookIdsKey = remember(audiobooks) { audiobooks.map { it.id } }
+    LaunchedEffect(bookIdsKey) {
+        audiobooks.forEach { book ->
+            val missingCover = book.coverArtPath.isNullOrBlank() || !java.io.File(book.coverArtPath).isFile
+            val singleChapter = !book.isMultiFileBook && book.chapters.size <= 1
+            if (missingCover || singleChapter) {
+                onBackfillAudiobookMetadata(book.id)
+            }
+        }
+    }
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var filterMode by rememberSaveable { mutableStateOf(AudiobookFilterMode.ALL) }
@@ -340,11 +353,17 @@ fun AudiobooksTabContent(
                 modifier = Modifier
                     .weight(1f)
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 AudiobookFilterMode.entries.forEach { mode ->
                     val selected = filterMode == mode
+                    val chipLabel = when (mode) {
+                        AudiobookFilterMode.ALL -> "All"
+                        AudiobookFilterMode.IN_PROGRESS -> "In Progress"
+                        AudiobookFilterMode.NOT_STARTED -> "Not Started"
+                        AudiobookFilterMode.COMPLETED -> "Done"
+                    }
                     Surface(
                         onClick = { filterMode = mode },
                         shape = RoundedCornerShape(9.dp),
@@ -355,13 +374,13 @@ fun AudiobooksTabContent(
                         ),
                     ) {
                         Text(
-                            text = mode.label,
+                            text = chipLabel,
                             color = if (selected) accent else SubcolabColors.TextSecondary,
-                            fontSize = 11.5.sp,
+                            fontSize = 10.5.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             maxLines = 1,
                             softWrap = false,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
                         )
                     }
                 }
@@ -457,8 +476,8 @@ fun AudiobooksTabContent(
             }
         } else {
             val showHeaderCards = searchQuery.isBlank() && filterMode == AudiobookFilterMode.ALL
-            val completedCount = remember(audiobooks, stats.completedBookCount) {
-                maxOf(stats.completedBookCount, audiobooks.count { it.completed })
+            val completedCount = remember(audiobooks) {
+                AudiobookEngineHelpers.countCompletedBooks(audiobooks)
             }
 
             if (settings.viewMode == AudiobookViewMode.GRID) {
@@ -1374,6 +1393,7 @@ private fun AudiobookPlayerDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(backgroundBrush)
+                .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
             // Header
@@ -1525,10 +1545,10 @@ private fun AudiobookPlayerDialog(
                             )
                         }
                     }
-                    IconButton(onClick = { onSeekBy(30_000L) }) {
+                    IconButton(onClick = { onSeekBy(10_000L) }) {
                         Icon(
-                            imageVector = Icons.Rounded.Forward30,
-                            contentDescription = "Forward 30 seconds",
+                            imageVector = Icons.Rounded.Forward10,
+                            contentDescription = "Forward 10 seconds",
                             tint = SubcolabColors.TextPrimary,
                             modifier = Modifier.size(30.dp),
                         )
@@ -1827,15 +1847,6 @@ private fun AudiobookPlayerDialog(
                             onCheckedChange = onSetVolumeBoost,
                         )
 
-                        // Skip Silence preference (honest note: native MediaPlayer)
-                        PlayerOptionToggleRow(
-                            title = "Skip Silence (Preference)",
-                            subtitle = "Saved for future playback engine — live silence stripping requires Media3 (app uses native MediaPlayer).",
-                            checked = settings.skipSilenceEnabled,
-                            accentColor = accentColor,
-                            onCheckedChange = { enabled -> onUpdateSettings { it.copy(skipSilenceEnabled = enabled) } },
-                        )
-
                         // Pure OLED Black toggle
                         PlayerOptionToggleRow(
                             title = "Pure OLED Black Player",
@@ -1846,7 +1857,9 @@ private fun AudiobookPlayerDialog(
                         )
 
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             OutlinedButton(
@@ -1866,7 +1879,7 @@ private fun AudiobookPlayerDialog(
                         }
                     }
                 }
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(28.dp))
             }
         }
     }
@@ -1925,6 +1938,7 @@ private fun AudiobookPlayerDialog(
     }
 }
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun AudiobookDualProgressLeaf(
     book: AudiobookEntry,
@@ -1946,10 +1960,13 @@ private fun AudiobookDualProgressLeaf(
     val sliderValue = if (isDragging) dragFraction else snap.chapterProgressFraction
     val isEmbedded = !book.isMultiFileBook && book.chapters.any { it.startOffsetMs > 0L }
 
+    val showTotalBookBar = book.chapters.size > 1
+    val clampedFrac = sliderValue.coerceIn(0f, 1f)
+
     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        // Chapter seekbar
+        // Chapter / playback seekbar (circular thumb centered cleanly at 0%..100%)
         Slider(
-            value = sliderValue.coerceIn(0f, 1f),
+            value = clampedFrac,
             onValueChange = {
                 isDragging = true
                 dragFraction = it
@@ -1962,49 +1979,95 @@ private fun AudiobookDualProgressLeaf(
                 isDragging = false
                 onSeekChapterPosition(targetMs)
             },
+            thumb = {
+                Box(
+                    modifier = Modifier
+                        .size(14.dp)
+                        .clip(CircleShape)
+                        .background(accentColor),
+                )
+            },
+            track = { _ ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(SubcolabColors.SurfaceElevated),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(clampedFrac)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(accentColor),
+                    )
+                }
+            },
             colors = SliderDefaults.colors(
                 thumbColor = accentColor,
                 activeTrackColor = accentColor,
                 inactiveTrackColor = SubcolabColors.SurfaceElevated,
             ),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
         )
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
             Text(
-                text = "Ch: ${AudiobookEngineHelpers.formatDurationCompact(snap.chapterPositionMs)}",
+                text = if (showTotalBookBar) {
+                    "Ch: ${AudiobookEngineHelpers.formatDurationCompact(snap.chapterPositionMs)}"
+                } else {
+                    AudiobookEngineHelpers.formatDurationCompact(snap.chapterPositionMs)
+                },
                 color = SubcolabColors.TextSecondary,
                 fontSize = 11.sp,
             )
             Text(
-                text = AudiobookEngineHelpers.formatDurationCompact(snap.chapterDurationMs),
+                text = AudiobookEngineHelpers.formatDurationCompact(
+                    if (snap.chapterDurationMs > 0L) snap.chapterDurationMs else snap.totalBookMs,
+                ),
                 color = SubcolabColors.TextSecondary,
                 fontSize = 11.sp,
             )
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        if (showTotalBookBar) {
+            Spacer(modifier = Modifier.height(6.dp))
 
-        // Total Book progress bar
-        LinearProgressIndicator(
-            progress = { snap.bookProgressFraction },
-            color = SubcolabColors.SagePrimary,
-            trackColor = SubcolabColors.SurfaceElevated,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(4.dp)
-                .clip(RoundedCornerShape(2.dp)),
-        )
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(
-                text = String.format(Locale.US, "Book: %.0f%%", snap.bookProgressFraction * 100f),
-                color = SubcolabColors.TextSecondary,
-                fontSize = 10.5.sp,
+            // Total Book progress bar (uses Audiobooks orange/amber accent)
+            LinearProgressIndicator(
+                progress = { snap.bookProgressFraction },
+                color = accentColor,
+                trackColor = SubcolabColors.SurfaceElevated,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp)),
             )
-            Text(
-                text = AudiobookEngineHelpers.formatRemainingLabel(snap.remainingBookMs),
-                color = SubcolabColors.TextSecondary,
-                fontSize = 10.5.sp,
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = String.format(Locale.US, "Book: %.0f%%", snap.bookProgressFraction * 100f),
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 10.5.sp,
+                )
+                Text(
+                    text = AudiobookEngineHelpers.formatRemainingLabel(snap.remainingBookMs),
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 10.5.sp,
+                )
+            }
         }
     }
 }
