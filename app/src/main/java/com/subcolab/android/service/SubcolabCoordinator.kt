@@ -243,7 +243,10 @@ class SubcolabCoordinator(
     private val _audiobookSyncState = MutableStateFlow(com.subcolab.android.model.AudiobookSyncJobState())
     val audiobookSyncState: StateFlow<com.subcolab.android.model.AudiobookSyncJobState> = _audiobookSyncState.asStateFlow()
     private var audiobookSyncJob: Job? = null
+    private val audiobookSyncRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val podcastTurboRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     private val audiobookFfmpegProcessRef = java.util.concurrent.atomic.AtomicReference<Process?>(null)
+    private val podcastTurboFfmpegProcessRef = java.util.concurrent.atomic.AtomicReference<Process?>(null)
 
     private val batchQueueManager: BatchSubtitleQueueManager by lazy {
         BatchSubtitleQueueManager(
@@ -369,7 +372,8 @@ class SubcolabCoordinator(
 
     fun isColabJobActive(): Boolean {
         if (batchQueueManager.isBatchRunning()) return true
-        if (audiobookSyncJob?.isActive == true) return true
+        if (audiobookSyncRunning.get() || audiobookSyncJob?.isActive == true) return true
+        if (podcastTurboRunning.get()) return true
         val st = _state.value
         val activePhase = st.phase in setOf(
             JobPhase.BOOTING_GPU,
@@ -404,7 +408,13 @@ class SubcolabCoordinator(
         idleColabShutdownJob = scope.launch {
             delay(colabIdleTimeoutMs)
             if (colabClient.activeSession != null && !isColabJobActive()) {
-                AppLogger.i(TAG, "Idle Colab T4 session closed after 10 min inactivity.")
+                AppLogger.i(
+                    TAG,
+                    com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                        com.subcolab.android.model.ColabLifecycleEvent.T4_IDLE_DISCONNECTED,
+                        "after 10m idle",
+                    ),
+                )
                 runCatching { colabClient.unassignActiveRuntime() }
                 resetGpuWarmState()
                 SubcolabForegroundService.postQuietInfoNotification(
@@ -416,11 +426,30 @@ class SubcolabCoordinator(
         }
     }
 
+    fun closeColabRuntimeManually() {
+        AppLogger.i(
+            TAG,
+            com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                com.subcolab.android.model.ColabLifecycleEvent.T4_MANUAL_CLOSE,
+            ),
+        )
+        if (audiobookSyncRunning.get() || audiobookSyncJob?.isActive == true) {
+            cancelAudiobookSync()
+        }
+        podcastTurboFfmpegProcessRef.getAndSet(null)?.let { proc ->
+            if (proc.isAlive) runCatching { proc.destroyForcibly() }
+        }
+        podcastTurboRunning.set(false)
+        stopT4Gpu()
+    }
+
     fun hasActiveJob(): Boolean {
         val phase = _state.value.phase
         return activeJob?.isActive == true ||
             batchQueueManager.isBatchRunning() ||
+            audiobookSyncRunning.get() ||
             audiobookSyncJob?.isActive == true ||
+            podcastTurboRunning.get() ||
             phase in setOf(
                 JobPhase.BOOTING_GPU,
                 JobPhase.LOADING_MODEL,
@@ -537,23 +566,56 @@ class SubcolabCoordinator(
     }
 
     /**
-     * Imports a local or external-app shared audio file into app-private `.subcolab_data/shared_media`,
-     * unhides any previously hidden keys matching it, and registers it in SavedPacks (hasVideo = false).
+     * Imports a local or external-app shared audio file into SavedPacks (hasVideo = false).
+     * Keeps MediaStore (`content://media/...`), `file://`, and persistable SAF URIs **in-place with ZERO copying**.
+     * Only stages into `.subcolab_data/shared_media` if persistent read access fails (transient share-sheet URI).
      */
     fun importSharedOrLocalAudioTrack(uri: Uri): AudioTrackItem? {
         return runCatching {
-            val stagedFile = LocalAudioExtractor.stageUriToPrivateMediaFile(
-                context = appContext,
-                uri = uri,
-                destDir = privateStateStore.sharedMediaDir,
-            )
+            val scheme = uri.scheme?.lowercase().orEmpty()
+            val auth = uri.authority?.lowercase().orEmpty()
+            val isMediaStore = scheme == "content" && auth == "media"
+            val isDirectFile = scheme == "file" && uri.path?.let { File(it).let { f -> f.exists() && f.canRead() } } == true
+            val canPersistSaf = if (scheme == "content" && !isMediaStore) {
+                runCatching {
+                    appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    true
+                }.getOrDefault(false) || appContext.contentResolver.persistedUriPermissions.any {
+                    it.uri == uri && it.isReadPermission
+                }
+            } else {
+                false
+            }
+            val keepInPlace = isMediaStore || isDirectFile || canPersistSaf
+
+            val stagedFile: File? = if (keepInPlace) {
+                null
+            } else {
+                LocalAudioExtractor.stageUriToPrivateMediaFile(
+                    context = appContext,
+                    uri = uri,
+                    destDir = privateStateStore.sharedMediaDir,
+                )
+            }
+            val resolvedFilePath: String? = stagedFile?.absolutePath ?: if (isDirectFile) uri.path else null
+            val resolvedUriStr: String = stagedFile?.let { Uri.fromFile(it).toString() } ?: uri.toString()
+            val resolvedDisplayName = stagedFile?.name
+                ?: LocalAudioExtractor.resolveDisplayName(appContext, uri).ifBlank { "Shared Audio" }
+            val resolvedExt = (stagedFile?.extension ?: resolvedDisplayName.substringAfterLast('.', ""))
+                .lowercase()
+                .ifBlank { "m4a" }
+            val resolvedSizeBytes = stagedFile?.length() ?: runCatching {
+                appContext.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length.coerceAtLeast(0L) } ?: 0L
+            }.getOrDefault(0L)
+
+            val identitySeed = resolvedFilePath ?: resolvedUriStr
             val digestHex = MessageDigest.getInstance("SHA-256")
-                .digest(stagedFile.absolutePath.toByteArray(Charsets.UTF_8))
+                .digest(identitySeed.toByteArray(Charsets.UTF_8))
                 .take(5)
                 .joinToString("") { "%02x".format(it) }
             val packId = "sh_$digestHex"
 
-            var metaTitle = stagedFile.nameWithoutExtension.replace('_', ' ').trim()
+            var metaTitle = resolvedDisplayName.substringBeforeLast('.').replace('_', ' ').trim()
             var metaArtist: String? = null
             var metaAlbum = "Shared Audio"
             var durationMs = 0L
@@ -561,7 +623,11 @@ class SubcolabCoordinator(
 
             val mmr = MediaMetadataRetriever()
             try {
-                mmr.setDataSource(stagedFile.absolutePath)
+                if (resolvedFilePath != null) {
+                    mmr.setDataSource(resolvedFilePath)
+                } else {
+                    mmr.setDataSource(appContext, uri)
+                }
                 mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim()
                     ?.takeIf { it.isNotBlank() }?.let { metaTitle = it }
                 metaArtist = listOf(
@@ -592,27 +658,28 @@ class SubcolabCoordinator(
             }
 
             val slug = LocalAudioExtractor.buildTitleSlug(metaTitle)
-            val displayTitle = slug.replace('_', ' ').trim().ifBlank { metaTitle.ifBlank { stagedFile.nameWithoutExtension } }
-            val stagedUriStr = Uri.fromFile(stagedFile).toString()
+            val displayTitle = slug.replace('_', ' ').trim().ifBlank { metaTitle.ifBlank { resolvedDisplayName.substringBeforeLast('.') } }
 
             val matchKeys = AppPrivateStateStore.buildTrackMatchKeys(
                 trackId = "pack:$packId",
-                uriString = stagedUriStr,
-                filePath = stagedFile.absolutePath,
+                uriString = resolvedUriStr,
+                filePath = resolvedFilePath,
                 title = displayTitle,
                 durationMs = durationMs,
                 packId = packId,
-                fileSizeBytes = stagedFile.length(),
+                fileSizeBytes = resolvedSizeBytes,
             ) + AppPrivateStateStore.buildTrackMatchKeys(
                 trackId = "uri:$uri",
                 uriString = uri.toString(),
                 filePath = null,
                 title = displayTitle,
                 durationMs = durationMs,
-                fileSizeBytes = stagedFile.length(),
+                fileSizeBytes = resolvedSizeBytes,
             )
             val existing = _state.value.savedPacks.firstOrNull {
-                it.effectiveId == packId || it.internalAudioPath == stagedFile.absolutePath
+                it.effectiveId == packId ||
+                    (resolvedFilePath != null && it.internalAudioPath == resolvedFilePath) ||
+                    it.audioUriString == resolvedUriStr
             }
             val wasPreviouslyInLibrary = existing != null
             val targetIdsForReset = linkedSetOf(packId, "pack:$packId", "vpack:$packId")
@@ -629,23 +696,23 @@ class SubcolabCoordinator(
                 id = packId,
                 titleSlug = slug,
                 folderName = "",
-                sourceUrl = stagedFile.absolutePath,
+                sourceUrl = resolvedFilePath ?: resolvedUriStr,
                 sourceLang = "auto",
                 isLocalVideo = false,
                 createdAtMs = System.currentTimeMillis(),
             )).copy(
                 titleSlug = slug,
                 folderName = "",
-                sourceUrl = stagedFile.absolutePath,
+                sourceUrl = resolvedFilePath ?: resolvedUriStr,
                 isLocalVideo = false,
                 mp4DisplayPath = null,
                 mp4UriString = null,
                 internalVideoPath = null,
-                audioDisplayPath = stagedFile.name,
-                audioUriString = stagedUriStr,
-                internalAudioPath = stagedFile.absolutePath,
-                audioExt = stagedFile.extension.lowercase().ifBlank { "m4a" },
-                audioQualityLabel = "Shared Audio",
+                audioDisplayPath = resolvedDisplayName,
+                audioUriString = resolvedUriStr,
+                internalAudioPath = resolvedFilePath,
+                audioExt = resolvedExt,
+                audioQualityLabel = if (keepInPlace) "Device Audio" else "Shared Audio",
                 artist = metaArtist ?: existing?.artist,
                 album = metaAlbum,
                 durationMs = if (durationMs > 0L) durationMs else (existing?.durationMs ?: 0L),
@@ -671,16 +738,16 @@ class SubcolabCoordinator(
                 artist = finalPack.artist,
                 album = finalPack.album,
                 durationMs = finalPack.durationMs,
-                uriString = stagedUriStr,
-                filePath = stagedFile.absolutePath,
+                uriString = resolvedUriStr,
+                filePath = resolvedFilePath,
                 coverArtPath = finalPack.thumbnailPath,
-                ext = finalPack.audioExt ?: "m4a",
-                qualityLabel = "Shared Audio",
+                ext = finalPack.audioExt ?: resolvedExt,
+                qualityLabel = finalPack.audioQualityLabel ?: "Shared Audio",
                 sourceUrl = finalPack.sourceUrl,
                 packId = packId,
                 lyricsPath = finalPack.effectiveLyricsPath,
                 isFromSubcolab = true,
-                folderLabel = "SUBCOLAB Music",
+                folderLabel = if (keepInPlace) "Device Audio" else "SUBCOLAB Music",
                 createdAtMs = finalPack.createdAtMs,
                 isPodcast = isPod,
                 resumePositionMs = resumeMs,
@@ -8970,14 +9037,22 @@ class SubcolabCoordinator(
         return appContext.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText() }
     }
 
-    fun cancelAudiobookSync(onlyBookId: String? = null) {
+    fun cancelAudiobookSync(onlyBookId: String? = null, reason: String = "user_cancel") {
         val activeId = _audiobookSyncState.value.activeBookId
         if (onlyBookId != null && activeId != null && activeId != onlyBookId) return
+        AppLogger.i(
+            TAG,
+            com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_CANCELLED,
+                reason,
+            ),
+        )
         audiobookFfmpegProcessRef.getAndSet(null)?.let { proc ->
             if (proc.isAlive) runCatching { proc.destroyForcibly() }
         }
         audiobookSyncJob?.cancel()
         audiobookSyncJob = null
+        audiobookSyncRunning.set(false)
         _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
             activeBookId = null,
             isRunning = false,
@@ -9000,6 +9075,7 @@ class SubcolabCoordinator(
         }
         cancelIdleColabShutdownTimer()
         audiobookSyncJob?.cancel()
+        audiobookSyncRunning.set(true)
         audiobookSyncJob = scope.launch(Dispatchers.IO) {
             val tempDir = File(appContext.cacheDir, "abook_sync_tmp_${System.nanoTime()}").apply { mkdirs() }
             val safeBookId = book.id.replace(Regex("[^a-zA-Z0-9_]"), "_").take(24)
@@ -9008,6 +9084,14 @@ class SubcolabCoordinator(
             var activeSession: ColabRuntimeSession? = null
             val localChunksToClean = ArrayList<File>()
             try {
+                // Phase 1: Encode ALL speech chunks locally on phone FIRST (do NOT wake/allocate T4 yet!).
+                AppLogger.i(
+                    TAG,
+                    com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                        com.subcolab.android.model.ColabLifecycleEvent.SYNC_ENCODE_START,
+                        "book=$safeBookId",
+                    ),
+                )
                 _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
                     activeBookId = book.id,
                     isRunning = true,
@@ -9018,6 +9102,7 @@ class SubcolabCoordinator(
                 val chunkMetaList = org.json.JSONArray()
                 val uploadJobs = ArrayList<Triple<File, String, Long>>()
                 val totalBookMs = book.resolvedTotalDurationMs
+                var totalEncodedBytes = 0L
 
                 if (book.isMultiFileBook) {
                     var runningOffsetMs = 0L
@@ -9040,6 +9125,7 @@ class SubcolabCoordinator(
                             activeProcessRef = audiobookFfmpegProcessRef,
                         )
                         if (!ok) error("Failed to compress chapter ${idx + 1} audio.")
+                        totalEncodedBytes += chunkFile.length().coerceAtLeast(0L)
                         val remoteChunk = "$remoteRoot/ch_${idx}.${encoder.extension}"
                         uploadJobs.add(Triple(chunkFile, remoteChunk, runningOffsetMs))
                         chunkMetaList.put(
@@ -9076,6 +9162,7 @@ class SubcolabCoordinator(
                             activeProcessRef = audiobookFfmpegProcessRef,
                         )
                         if (!ok) error("Failed to compress audiobook audio part ${idx + 1}.")
+                        totalEncodedBytes += chunkFile.length().coerceAtLeast(0L)
                         val remoteChunk = "$remoteRoot/part_${idx}.${encoder.extension}"
                         uploadJobs.add(Triple(chunkFile, remoteChunk, startMs))
                         chunkMetaList.put(
@@ -9108,6 +9195,16 @@ class SubcolabCoordinator(
                     }
                 }
 
+                AppLogger.i(
+                    TAG,
+                    com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                        com.subcolab.android.model.ColabLifecycleEvent.SYNC_ENCODE_DONE,
+                        com.subcolab.android.model.EbookSyncHelpers.formatEncodeDoneDetail(uploadJobs.size, totalEncodedBytes),
+                    ),
+                )
+
+                // Phase 2: All chunks are ready locally — NOW allocate/wake Colab T4 and upload.
+                check(!com.subcolab.android.model.EbookSyncHelpers.shouldAllocateT4BeforeEncoding())
                 val remoteOutputPath = "$remoteRoot/sync_map.json"
                 val workerScript = loadAssetText("audiobook_sync_worker.py")
                 val envVars = linkedMapOf(
@@ -9137,6 +9234,13 @@ class SubcolabCoordinator(
                     onBeforeExecute = { session ->
                         activeSession = session
                         onPrewarmedSession(session)
+                        AppLogger.i(
+                            TAG,
+                            com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                                com.subcolab.android.model.ColabLifecycleEvent.T4_UPLOAD_START,
+                                "files=${uploadJobs.size + if (stagedEbookFile != null) 1 else 0}",
+                            ),
+                        )
                         // Upload chunks and delete each local chunk file right after upload!
                         uploadJobs.forEachIndexed { idx, (localFile, remotePath, _) ->
                             currentCoroutineContext().ensureActive()
@@ -9212,6 +9316,13 @@ class SubcolabCoordinator(
                         syncModeLabel = modeLabel,
                     )
                 }
+                AppLogger.i(
+                    TAG,
+                    com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                        com.subcolab.android.model.ColabLifecycleEvent.T4_ALIGN_DONE,
+                        "mode=$modeLabel entries=${parsed.entries.size}",
+                    ),
+                )
                 _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
                     activeBookId = null,
                     isRunning = false,
@@ -9221,6 +9332,13 @@ class SubcolabCoordinator(
                     notice = fallbackNotice ?: parsed.notice,
                 )
             } catch (ce: CancellationException) {
+                AppLogger.i(
+                    TAG,
+                    com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                        com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_CANCELLED,
+                        "coroutine_cancel",
+                    ),
+                )
                 _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
                     activeBookId = null,
                     isRunning = false,
@@ -9228,7 +9346,14 @@ class SubcolabCoordinator(
                 )
                 throw ce
             } catch (t: Throwable) {
-                AppLogger.e(TAG, "Audiobook Colab sync failed: ${t.message}", t)
+                AppLogger.e(
+                    TAG,
+                    com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                        com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_FAILED,
+                        t.message ?: "Audiobook sync failed",
+                    ),
+                    t,
+                )
                 _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
                     activeBookId = bookId,
                     isRunning = false,
@@ -9243,9 +9368,205 @@ class SubcolabCoordinator(
                     remoteFilesToClean.forEach { rf -> runCatching { colabClient.deleteRemoteFile(sess, rf) } }
                 }
                 audiobookFfmpegProcessRef.set(null)
+                audiobookSyncRunning.set(false)
                 audiobookSyncJob = null
                 scheduleIdleColabShutdownIfConnected()
             }
+        }
+    }
+
+    /**
+     * Generates a timestamped Podcast transcript using the v3.1.1 chunked compressed
+     * `libopus 20k` (`aac 24k` fallback) pipeline + Colab T4 `faster-whisper large-v3-turbo`
+     * (ZERO Gemini API usage!). Encodes ALL chunks locally BEFORE waking/allocating T4.
+     */
+    suspend fun generatePodcastTurboTranscript(
+        track: AudioTrackItem,
+        onProgress: (String) -> Unit = {},
+    ): Result<TrackLyricsState> = withContext(Dispatchers.IO) {
+        if (isColabJobActive()) {
+            return@withContext Result.failure(
+                IllegalStateException("Another Colab GPU job is currently running. Please wait or cancel it first."),
+            )
+        }
+        cancelIdleColabShutdownTimer()
+        podcastTurboRunning.set(true)
+        val tempDir = File(appContext.cacheDir, "pod_turbo_tmp_${System.nanoTime()}").apply { mkdirs() }
+        val safeId = track.id.replace(Regex("[^a-zA-Z0-9_]"), "_").take(24)
+        val remoteRoot = "subcolab_pod_${safeId}_${System.currentTimeMillis()}"
+        val remoteFilesToClean = ArrayList<String>()
+        val localChunksToClean = ArrayList<File>()
+        var activeSession: ColabRuntimeSession? = null
+        try {
+            AppLogger.i(
+                TAG,
+                com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                    com.subcolab.android.model.ColabLifecycleEvent.SYNC_ENCODE_START,
+                    "podcast=$safeId",
+                ),
+            )
+            val encoder = com.subcolab.android.media.AudiobookAudioPrep.selectSpeechEncoder(appContext)
+            val ranges = com.subcolab.android.media.AudiobookAudioPrep.buildChunkRanges(
+                totalDurationMs = track.durationMs.coerceAtLeast(0L),
+                rangeStartMs = 0L,
+                rangeDurationMs = track.durationMs.coerceAtLeast(0L),
+            )
+            val chunkMetaList = org.json.JSONArray()
+            val uploadJobs = ArrayList<Triple<File, String, Long>>()
+            var totalEncodedBytes = 0L
+
+            // Phase 1: Encode ALL chunks locally on phone FIRST (do NOT wake/allocate T4 yet!).
+            ranges.forEachIndexed { idx, (startMs, durMs) ->
+                currentCoroutineContext().ensureActive()
+                onProgress("Encoding part ${idx + 1}/${ranges.size} (${encoder.encoderName} ${encoder.bitrate})…")
+                val chunkFile = File(tempDir, "part_${idx}.${encoder.extension}")
+                localChunksToClean.add(chunkFile)
+                val ok = com.subcolab.android.media.AudiobookAudioPrep.encodeSpeechChunk(
+                    context = appContext,
+                    uriString = track.uriString,
+                    filePath = track.filePath,
+                    startMs = startMs,
+                    durationMs = durMs,
+                    outputFile = chunkFile,
+                    encoder = encoder,
+                    activeProcessRef = podcastTurboFfmpegProcessRef,
+                )
+                if (!ok) error("Failed to compress podcast audio part ${idx + 1}.")
+                totalEncodedBytes += chunkFile.length().coerceAtLeast(0L)
+                val remoteChunk = "$remoteRoot/part_${idx}.${encoder.extension}"
+                uploadJobs.add(Triple(chunkFile, remoteChunk, startMs))
+                chunkMetaList.put(
+                    org.json.JSONObject()
+                        .put("path", remoteChunk)
+                        .put("offsetMs", startMs)
+                        .put("durationMs", durMs),
+                )
+            }
+
+            AppLogger.i(
+                TAG,
+                com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                    com.subcolab.android.model.ColabLifecycleEvent.SYNC_ENCODE_DONE,
+                    com.subcolab.android.model.EbookSyncHelpers.formatEncodeDoneDetail(uploadJobs.size, totalEncodedBytes),
+                ),
+            )
+
+            // Phase 2: Now allocate/wake Colab T4 and upload.
+            val remoteOutputPath = "$remoteRoot/sync_map.json"
+            val workerScript = loadAssetText("audiobook_sync_worker.py")
+            val envVars = linkedMapOf(
+                "AUDIOBOOK_SYNC_AUDIO_LIST" to chunkMetaList.toString(),
+                "AUDIOBOOK_SYNC_EBOOK_PATH" to "",
+                "AUDIOBOOK_SYNC_EBOOK_FORMAT" to "",
+                "AUDIOBOOK_SYNC_OUTPUT_PATH" to remoteOutputPath,
+                "AUDIOBOOK_SYNC_LANG" to "",
+            )
+
+            var readyRemotePath: String? = null
+            var workerError: String? = null
+            onProgress("Connecting to Colab T4 GPU…")
+
+            colabClient.executeWorkerWithAutoRecover(
+                workerScript = workerScript,
+                envVars = envVars,
+                onStatus = { status -> onProgress(status) },
+                onBeforeExecute = { session ->
+                    activeSession = session
+                    onPrewarmedSession(session)
+                    AppLogger.i(
+                        TAG,
+                        com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                            com.subcolab.android.model.ColabLifecycleEvent.T4_UPLOAD_START,
+                            "podcast_files=${uploadJobs.size}",
+                        ),
+                    )
+                    uploadJobs.forEachIndexed { idx, (localFile, remotePath, _) ->
+                        currentCoroutineContext().ensureActive()
+                        onProgress("Uploading audio ${idx + 1}/${uploadJobs.size}…")
+                        colabClient.uploadFile(session, localFile, remotePath)
+                        remoteFilesToClean.add(remotePath)
+                        runCatching { localFile.delete() }
+                    }
+                    onProgress("Transcribing on Colab T4 (Whisper Turbo)…")
+                },
+                onOutputLine = { line ->
+                    when {
+                        line.startsWith("@@SUBCOLAB_STATUS@@") -> {
+                            onProgress(line.removePrefix("@@SUBCOLAB_STATUS@@").trim())
+                        }
+                        line.startsWith("@@SUBCOLAB_SYNC_RESULT_READY@@") -> {
+                            readyRemotePath = line.removePrefix("@@SUBCOLAB_SYNC_RESULT_READY@@").trim().ifBlank { remoteOutputPath }
+                        }
+                        line.startsWith("@@SUBCOLAB_ERROR@@") -> {
+                            workerError = line.removePrefix("@@SUBCOLAB_ERROR@@").trim()
+                        }
+                    }
+                },
+            )
+
+            if (workerError != null) error(workerError!!)
+            val targetRemote = readyRemotePath ?: remoteOutputPath
+            remoteFilesToClean.add(targetRemote)
+            val resultFile = File(tempDir, "sync_map.json")
+            val session = activeSession ?: colabClient.activeSession ?: error("Colab session lost before downloading transcript.")
+            onProgress("Saving timestamped transcript locally…")
+            colabClient.downloadRemoteFile(session, targetRemote, resultFile)
+
+            val parsed = com.subcolab.android.model.EbookSyncHelpers.parseSyncMapJson(resultFile.readText(Charsets.UTF_8)).getOrThrow()
+            val cues = com.subcolab.android.model.EbookSyncHelpers.syncMapToSubtitleCues(parsed)
+            if (cues.isEmpty()) error("Whisper Turbo returned an empty transcript.")
+
+            val variantLines = LyricsResolver.saveWhisperLyricsCues(
+                context = appContext,
+                track = track,
+                origCues = cues,
+                enCues = emptyList(),
+                translitCues = emptyList(),
+            )
+            AppLogger.i(
+                TAG,
+                com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                    com.subcolab.android.model.ColabLifecycleEvent.T4_ALIGN_DONE,
+                    "podcast_cues=${cues.size}",
+                ),
+            )
+            Result.success(
+                TrackLyricsState(
+                    trackId = track.id,
+                    sourceLabel = "Whisper Turbo (Colab T4)",
+                    activeVariant = LyricsVariant.ORIGINAL,
+                    variantLines = variantLines,
+                ),
+            )
+        } catch (ce: CancellationException) {
+            AppLogger.i(
+                TAG,
+                com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                    com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_CANCELLED,
+                    "podcast_turbo_cancel",
+                ),
+            )
+            throw ce
+        } catch (t: Throwable) {
+            AppLogger.e(
+                TAG,
+                com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                    com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_FAILED,
+                    "podcast_turbo ${t.message}",
+                ),
+                t,
+            )
+            Result.failure(t)
+        } finally {
+            localChunksToClean.forEach { f -> runCatching { if (f.exists()) f.delete() } }
+            runCatching { tempDir.deleteRecursively() }
+            val sess = activeSession ?: colabClient.activeSession
+            if (sess != null) {
+                remoteFilesToClean.forEach { rf -> runCatching { colabClient.deleteRemoteFile(sess, rf) } }
+            }
+            podcastTurboFfmpegProcessRef.set(null)
+            podcastTurboRunning.set(false)
+            scheduleIdleColabShutdownIfConnected()
         }
     }
 }

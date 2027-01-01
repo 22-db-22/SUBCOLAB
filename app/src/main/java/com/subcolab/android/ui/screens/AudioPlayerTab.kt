@@ -2157,6 +2157,7 @@ fun NowPlayingSheetDialog(
     onSearchLyricsOnline: (AudioTrackItem, String?, String?) -> Unit,
     onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit,
     onGenerateWhisperLyrics: (AudioTrackItem) -> Unit,
+    onGeneratePodcastTurboTranscript: (AudioTrackItem) -> Unit = onGenerateWhisperLyrics,
     onStopWhisperLyrics: (String) -> Unit = {},
     onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
     onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
@@ -2727,7 +2728,11 @@ fun NowPlayingSheetDialog(
                                         Icon(Icons.Default.Subtitles, contentDescription = null, modifier = Modifier.size(16.dp), tint = transcriptAccent)
                                         Spacer(modifier = Modifier.width(4.dp))
                                         Text(
-                                            text = if (isPodcastTrack) "Transcript" else "Lyrics",
+                                            text = when {
+                                                isAudiobookTrack -> "eBook"
+                                                isPodcastTrack -> "Transcript"
+                                                else -> "Lyrics"
+                                            },
                                             fontSize = 11.5.sp,
                                             color = transcriptAccent,
                                             maxLines = 1,
@@ -2881,6 +2886,7 @@ fun NowPlayingSheetDialog(
                                 onSearchLyricsOnline = onSearchLyricsOnline,
                                 onSetActiveLyricsVariant = onSetActiveLyricsVariant,
                                 onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+                                onGeneratePodcastTurboTranscript = onGeneratePodcastTurboTranscript,
                                 onStopWhisperLyrics = onStopWhisperLyrics,
                                 onDeleteTrackLyrics = onDeleteTrackLyrics,
                                 onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
@@ -3708,6 +3714,7 @@ private fun LyricsPanelContent(
     onSearchLyricsOnline: (AudioTrackItem, String?, String?) -> Unit,
     onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit,
     onGenerateWhisperLyrics: (AudioTrackItem) -> Unit,
+    onGeneratePodcastTurboTranscript: (AudioTrackItem) -> Unit = onGenerateWhisperLyrics,
     onStopWhisperLyrics: (String) -> Unit,
     onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
     onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
@@ -4070,6 +4077,7 @@ private fun LyricsPanelContent(
                     mediaOrigin = mediaOrigin,
                     onSearchOnline = { onSearchLyricsOnline(track, titleQuery, artistQuery) },
                     onGenerateWhisper = { onGenerateWhisperLyrics(track) },
+                    onGeneratePodcastTurbo = { onGeneratePodcastTurboTranscript(track) },
                 )
             }
         }
@@ -4599,6 +4607,7 @@ private fun LyricsPanelContent(
                             mediaOrigin = mediaOrigin,
                             onSearchOnline = { onSearchLyricsOnline(track, titleQuery, artistQuery) },
                             onGenerateWhisper = { onGenerateWhisperLyrics(track) },
+                            onGeneratePodcastTurbo = { onGeneratePodcastTurboTranscript(track) },
                         )
                     }
                 }
@@ -4691,6 +4700,7 @@ private fun LyricsSearchAndWhisperCard(
     mediaOrigin: AudioMediaOrigin = AudioMediaOrigin.MUSIC,
     onSearchOnline: () -> Unit,
     onGenerateWhisper: () -> Unit,
+    onGeneratePodcastTurbo: () -> Unit = onGenerateWhisper,
 ) {
     val isAudiobook = mediaOrigin == AudioMediaOrigin.AUDIOBOOK
     val isPodcast = mediaOrigin == AudioMediaOrigin.PODCAST
@@ -4790,8 +4800,41 @@ private fun LyricsSearchAndWhisperCard(
                 }
             }
 
+            if (isPodcast) {
+                Button(
+                    onClick = onGeneratePodcastTurbo,
+                    enabled = !isSearchingOnline,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(11.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SubcolabColors.AccentPodcasts,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Generate Transcript (Colab Turbo)",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = "Compresses speech on phone first (libopus 20k / aac 24k), then runs faster-whisper large-v3-turbo on Colab T4 — zero Gemini API. Saved locally for offline reuse.",
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
+                )
+            }
+
             if (showWhisperOption) {
-                if (showOnlineSearch) {
+                if (showOnlineSearch || isPodcast) {
                     HorizontalDivider(color = SubcolabColors.BorderSubtle.copy(alpha = 0.45f))
                 }
                 OutlinedButton(
@@ -5141,6 +5184,7 @@ internal fun TrackLyricsDialog(
     onSearchLyricsOnline: (AudioTrackItem, String?, String?) -> Unit,
     onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit,
     onGenerateWhisperLyrics: (AudioTrackItem) -> Unit,
+    onGeneratePodcastTurboTranscript: (AudioTrackItem) -> Unit = onGenerateWhisperLyrics,
     onStopWhisperLyrics: (String) -> Unit = {},
     onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
     onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
@@ -5207,6 +5251,7 @@ internal fun TrackLyricsDialog(
                     onSearchLyricsOnline = onSearchLyricsOnline,
                     onSetActiveLyricsVariant = onSetActiveLyricsVariant,
                     onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+                    onGeneratePodcastTurboTranscript = onGeneratePodcastTurboTranscript,
                     onStopWhisperLyrics = onStopWhisperLyrics,
                     onDeleteTrackLyrics = onDeleteTrackLyrics,
                     onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,

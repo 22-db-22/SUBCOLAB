@@ -113,25 +113,37 @@ object EbookReaderEngine {
                 )
                 ColorMatrixColorFilter(cm)
             }
-            EbookTheme.SOFT_DARK -> {
-                // Inverted dark slate matching #1E2229 background with soft off-white ink
+            EbookTheme.NIGHT_CREAM -> {
+                // Deep warm cocoa/espresso #241F1A background with soft warm cream #E8D8BE ink
                 val cm = ColorMatrix(
                     floatArrayOf(
-                        -0.78f, 0f, 0f, 0f, 229f,
-                        0f, -0.77f, 0f, 0f, 230f,
-                        0f, 0f, -0.74f, 0f, 229f,
+                        -0.77f, 0f, 0f, 0f, 232f,
+                        0f, -0.73f, 0f, 0f, 216f,
+                        0f, 0f, -0.64f, 0f, 190f,
+                        0f, 0f, 0f, 1f, 0f,
+                    ),
+                )
+                ColorMatrixColorFilter(cm)
+            }
+            EbookTheme.SOFT_DARK -> {
+                // Warm dark #1B1E23 background with readable #E6E2D8 text
+                val cm = ColorMatrix(
+                    floatArrayOf(
+                        -0.79f, 0f, 0f, 0f, 230f,
+                        0f, -0.77f, 0f, 0f, 226f,
+                        0f, 0f, -0.71f, 0f, 216f,
                         0f, 0f, 0f, 1f, 0f,
                     ),
                 )
                 ColorMatrixColorFilter(cm)
             }
             EbookTheme.OLED_BLACK -> {
-                // True OLED black invert (#000000 background, calm ~#E0E2E6 ink)
+                // True OLED black #000000 background with calm warm cream #D8CFC0 ink
                 val cm = ColorMatrix(
                     floatArrayOf(
-                        -0.88f, 0f, 0f, 0f, 224f,
-                        0f, -0.88f, 0f, 0f, 226f,
-                        0f, 0f, -0.89f, 0f, 230f,
+                        -0.85f, 0f, 0f, 0f, 216f,
+                        0f, -0.81f, 0f, 0f, 207f,
+                        0f, 0f, -0.75f, 0f, 192f,
                         0f, 0f, 0f, 1f, 0f,
                     ),
                 )

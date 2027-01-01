@@ -373,4 +373,64 @@ object TempCacheSweeper {
             freedBytes = freedBytes,
         )
     }
+
+    data class OrphanMediaAuditResult(
+        val scannedFiles: Int = 0,
+        val protectedFiles: Int = 0,
+        val soleCopiesKept: Int = 0,
+        val deletedOrphans: Int = 0,
+        val freedBytes: Long = 0L,
+    )
+
+    /**
+     * One-shot safe audit/cleanup for stray internal media copies in `shared_media`.
+     * Strictly NEVER deletes:
+     * - Anything inside Hidden Vault
+     * - Anything referenced by active downloads, FFmpeg jobs, sync tasks, or saved library packs
+     * - Any sole copy (only deletes when [hasExternalOriginal] explicitly confirms an external copy exists!)
+     */
+    fun auditAndCleanOrphanSharedMediaCopies(
+        sharedMediaDir: File,
+        protectedAbsolutePaths: Set<String>,
+        hasExternalOriginal: (File) -> Boolean = { false },
+    ): OrphanMediaAuditResult {
+        if (!sharedMediaDir.exists() || !sharedMediaDir.isDirectory) return OrphanMediaAuditResult()
+        val normalizedProtected = protectedAbsolutePaths.mapNotNull { path ->
+            runCatching { File(path).canonicalPath }.getOrNull() ?: path.trim().takeIf { it.isNotEmpty() }
+        }.toSet()
+        var scanned = 0
+        var protectedCount = 0
+        var soleKept = 0
+        var deleted = 0
+        var freed = 0L
+
+        val files = sharedMediaDir.listFiles()?.filter { it.isFile && it.name != ".nomedia" }.orEmpty()
+        for (file in files) {
+            scanned++
+            val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+            val isVault = canonical.contains(".subcolab_vault")
+            val isProtected = isVault || canonical in normalizedProtected || file.absolutePath in protectedAbsolutePaths
+            if (isProtected) {
+                protectedCount++
+                continue
+            }
+            val verifiedExternalExists = runCatching { hasExternalOriginal(file) }.getOrDefault(false)
+            if (!verifiedExternalExists) {
+                soleKept++
+                continue
+            }
+            val size = file.length().coerceAtLeast(0L)
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                deleted++
+                freed += size
+            }
+        }
+        return OrphanMediaAuditResult(
+            scannedFiles = scanned,
+            protectedFiles = protectedCount,
+            soleCopiesKept = soleKept,
+            deletedOrphans = deleted,
+            freedBytes = freed,
+        )
+    }
 }

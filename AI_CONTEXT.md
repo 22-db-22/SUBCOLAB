@@ -1,8 +1,8 @@
-# SUBCOLAB — AI & Developer Context (`v3.1.0`)
+# SUBCOLAB — AI & Developer Context (`v3.1.1`)
 
 ## Versioning & In-Place Update Contract
 - **Package / `applicationId`:** `com.subcolab.android` *(never change)*
-- **Current Version:** `versionName = "3.1.0"`, `versionCode = 7` (`archivesName = "SUBCOLAB-v3.0"`)
+- **Current Version:** `versionName = "3.1.1"`, `versionCode = 8` (`archivesName = "SUBCOLAB-v3.0"`)
 - **Release Signing:** Uses GitHub Actions secrets `ALIAS`, `KEY_PASSWORD`, `KEY_STORE_PASSWORD`, `SIGNING_KEY` (names only — never read, log, or alter values).
 
 ## Navigation & Unified Pager Architecture
@@ -26,6 +26,12 @@
   - Path 2 (no eBook or scanned PDF): `faster-whisper large-v3-turbo` (`float16`, VAD filter ON) returning compact timestamped `sync_map.json` saved permanently in `filesDir/audiobook_sync/` (protected in `TempCacheSweeper`, deleted in `AppPrivateStateStore.deleteAudiobookAndPurge`).
   - Unmatched intro banner + `Jump to Sync Start`, instant 0-GPU `Re-anchor Here` (long-press sentence / tap PDF page badge), and persisted `-1s / +1s` Sync Nudge.
 - **Models & Helpers:** `model/AudiobookModels.kt` (optional defaulted v3.1.0 eBook/sync fields for 100% v3.0.x compatibility) and `model/EbookSyncModels.kt` (pure JVM-testable helpers).
+- **v3.1.1 Fixes:**
+  - `ColabClient.extractParentDirForUpload` fixes single-level `Errno 2` directory uploads before `putContentChunk`.
+  - Phone encodes ALL chunks (`libopus 20k` / `aac 24k`) BEFORE allocating Colab T4; `audiobookSyncRunning` & `podcastTurboRunning` `AtomicBoolean`s ensure 10-min idle watchdog always arms after success/fail/cancel.
+  - Header `T4 GPU Warm` chip exposes `Close T4` (`closeColabRuntimeManually()`); Podcasts empty state exposes **`Generate Transcript (Colab Turbo)`** (zero Gemini API) saving cues locally via `LyricsResolver.saveWhisperLyricsCues`.
+  - `AudiobookEbookView`: removed floating `Controls` pill & 2s auto-hide, pinned opaque sync bar above reading area, solid opaque `Read / Style / Sync` dock (`14sp..28sp`, `Replace eBook`, `Remove eBook`, `Re-sync?` guard), `Night Cream` + warmer `Soft Dark` / `OLED Black` themes & PDF matrices, plain `Live` snap-back pill, shared Player bottom-left label `eBook` for Audiobooks.
+  - `SubcolabCoordinator.importSharedOrLocalAudioTrack` keeps MediaStore / `file://` / persistable SAF URIs in-place (zero copying); `TempCacheSweeper.auditAndCleanOrphanSharedMediaCopies` never deletes sole copies; `PodcastVideoBadgeHelper` + `MediaExtractor` probe prevents false `VIDEO` badges on audio-only `.mp4` files.
 - **Cover Art & Embedded Chapters:** `media/AudiobookChapterParser.kt` — `MediaMetadataRetriever.embeddedPicture` + seekable pure-Kotlin MP4 `covr` & Nero `chpl` atom scanner, downsampled `cacheDir/thumbs/abook_<hash>.jpg` cache (Vault excluded).
 - **Playback Engine (`player/MusicPlaybackController.kt`):** Native Android **`MediaPlayer`** + `androidx.media:media:1.7.0`, per-book speed memory, 6s quadratic sleep timer fade-out (volume reset on pause/cancel/stop), `LoudnessEnhancer` volume boost (always released).
 

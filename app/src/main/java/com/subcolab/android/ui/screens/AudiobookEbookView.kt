@@ -17,7 +17,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -50,19 +49,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
-import androidx.compose.material.icons.rounded.SwapHoriz
-import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -81,7 +74,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -96,13 +88,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -125,6 +114,7 @@ import com.subcolab.android.model.AudiobookEntry
 import com.subcolab.android.model.AudiobookSyncJobState
 import com.subcolab.android.model.AudiobookSyncMap
 import com.subcolab.android.model.EbookChapterContent
+import com.subcolab.android.model.EbookDockTab
 import com.subcolab.android.model.EbookFormat
 import com.subcolab.android.model.EbookPdfViewMode
 import com.subcolab.android.model.EbookSentenceItem
@@ -141,6 +131,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private fun Context.findActivity(): Activity? {
@@ -204,30 +195,29 @@ fun AudiobookEbookView(
     val secondaryColor = Color(theme.secondaryTextArgb)
     val highlightColor = Color(theme.highlightArgb)
     val surfaceColor = Color(theme.surfaceArgb)
+    val dockSurfaceColor = remember(theme) { surfaceColor.copy(alpha = 0.99f) }
     val fontFamily = rememberReaderFontFamily(book.ebookFontFamily)
 
-    // Auto-hide bottom dock state (starts hidden per spec).
+    // v3.1.1: Persistent toggleable dock (NO floating "Controls" pill, NO 2-second auto-hide!).
     var controlsVisible by remember { mutableStateOf(false) }
-    var isDraggingSlider by remember { mutableStateOf(false) }
-    var showFontDialog by remember { mutableStateOf(false) }
+    var activeDockTab by remember { mutableStateOf(EbookDockTab.READ) }
     var showRemoveConfirm by remember { mutableStateOf(false) }
-    var userTouchCounter by remember { mutableIntStateOf(0) }
+    var showResyncConfirm by remember { mutableStateOf(false) }
     var autoScrollActive by remember { mutableStateOf(false) }
     var autoFlipActive by remember { mutableStateOf(false) }
 
-    val isDialogOpen = showFontDialog || showRemoveConfirm
-    val shouldStartHideTimer = EbookSyncHelpers.shouldStartAutoHideTimer(
-        controlsVisible = controlsVisible,
-        isDraggingSlider = isDraggingSlider,
-        isDialogOpen = isDialogOpen,
-    )
+    // Track whether the user manually scrolled away from the synced live line (shows clean "Live" pill).
+    var followLive by remember { mutableStateOf(true) }
+    var liveSnapNonce by remember { mutableIntStateOf(0) }
+    var lastObservedPosMs by remember { mutableLongStateOf(livePosMs) }
 
-    // 2-second auto-hide timer: resets on every touch/interaction, pauses while dragging slider or dialog open.
-    LaunchedEffect(shouldStartHideTimer, userTouchCounter) {
-        if (shouldStartHideTimer) {
-            delay(EbookSyncHelpers.AUTO_HIDE_DELAY_MS)
-            controlsVisible = false
+    // Automatically re-follow live when user jumps/scrubs audio (e.g. ±10s, ±1m, ±5m, or scrubber).
+    LaunchedEffect(livePosMs) {
+        if (abs(livePosMs - lastObservedPosMs) > 2_500L) {
+            followLive = true
+            liveSnapNonce++
         }
+        lastObservedPosMs = livePosMs
     }
 
     // Pause auto-scroll/flip whenever playback pauses.
@@ -271,13 +261,11 @@ fun AudiobookEbookView(
         } else null
     }
 
-    // Resolve active sync entry / unmatched intro banner.
     val activeSyncResolution = remember(syncMap, livePosMs, book.syncOffsetMs) {
         EbookSyncHelpers.resolveActiveSyncEntry(syncMap, livePosMs, book.syncOffsetMs)
     }
     val activeSyncEntry: SyncMapEntry? = (activeSyncResolution as? ActiveSyncResolution.Matched)?.entry
 
-    // SAF OpenDocument launcher for .epub / .pdf / .txt (zero duplication).
     val ebookPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
@@ -293,533 +281,51 @@ fun AudiobookEbookView(
         }
         onAttachEbook(uri.toString(), format, displayName)
         controlsVisible = true
-        userTouchCounter++
     }
 
     val isBookSyncing = syncJobState.isRunning && syncJobState.activeBookId == book.id
     val hasSyncMapEntries = syncMap?.entries?.isNotEmpty() == true
 
-    // Nested scroll interceptor: pauses Auto-Scroll immediately on manual touch/drag & resets auto-hide timer.
+    fun requestSyncWithResyncGuard() {
+        if (isBookSyncing) return
+        if (EbookSyncHelpers.shouldPromptResync(book.syncMapPath) || hasSyncMapEntries) {
+            showResyncConfirm = true
+        } else {
+            onStartColabSync()
+        }
+    }
+
+    // Pause Auto-Scroll and mark user scrolled away from Live immediately on manual touch/drag.
     val touchGuardConnection = remember {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput) {
                     autoScrollActive = false
-                    userTouchCounter++
+                    followLive = false
                 }
                 return Offset.Zero
             }
         }
     }
 
-    Box(
+    var isLiveOffscreen by remember { mutableStateOf(false) }
+
+    Column(
         modifier = modifier
             .fillMaxSize()
             .clip(RoundedCornerShape(16.dp))
             .background(bgColor)
             .border(1.dp, if (theme.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.08f), RoundedCornerShape(16.dp)),
     ) {
-        if (!book.hasAttachedEbook && !hasSyncMapEntries) {
-            // Empty state: Add eBook from Device OR Sync Audio Only (Whisper Turbo)
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(24.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.MenuBook,
-                    contentDescription = null,
-                    tint = accentColor.copy(alpha = 0.9f),
-                    modifier = Modifier.size(44.dp),
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    text = "Follow Along with eBook",
-                    color = textColor,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "Attach a local .epub, .pdf, or .txt file from your device, or generate an audio-only Whisper Turbo transcript on Colab T4.",
-                    color = secondaryColor,
-                    fontSize = 12.5.sp,
-                    lineHeight = 17.sp,
-                )
-                Spacer(modifier = Modifier.height(18.dp))
-                Button(
-                    onClick = {
-                        ebookPicker.launch(arrayOf("application/epub+zip", "application/pdf", "text/plain", "application/octet-stream"))
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = SubcolabColors.Obsidian),
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Add eBook from Device", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = onStartColabSync,
-                    enabled = !isBookSyncing,
-                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.6f)),
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = accentColor, modifier = Modifier.size(17.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Sync Audio Only (Whisper Turbo)", color = accentColor, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                }
-            }
-        } else if (book.ebookFormat == EbookFormat.PDF && book.hasAttachedEbook) {
-            // Lightweight PDF Dual Viewer (Scroll + Page Flip, max 3 downsampled bitmaps in RAM, GPU ColorMatrix themes)
-            val pdfUri = remember(book.ebookUriString) { runCatching { Uri.parse(book.ebookUriString) }.getOrNull() }
-            var pdfSession by remember(pdfUri) { mutableStateOf<BoundedPdfRendererSession?>(null) }
-            var pdfError by remember(pdfUri) { mutableStateOf<String?>(null) }
-            var pdfLoading by remember(pdfUri) { mutableStateOf(true) }
-
-            DisposableEffect(pdfUri, lifecycleOwner) {
-                var activeSession: BoundedPdfRendererSession? = null
-                val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_STOP) {
-                        activeSession?.clearCache()
-                    }
-                }
-                lifecycleOwner.lifecycle.addObserver(observer)
-                if (pdfUri != null) {
-                    val res = BoundedPdfRendererSession.open(context, pdfUri)
-                    activeSession = res.getOrNull()
-                    pdfSession = activeSession
-                    pdfError = res.exceptionOrNull()?.message
-                    pdfLoading = false
-                } else {
-                    pdfError = "Invalid PDF URI."
-                    pdfLoading = false
-                }
-                onDispose {
-                    lifecycleOwner.lifecycle.removeObserver(observer)
-                    activeSession?.close()
-                    pdfSession = null
-                }
-            }
-
-            val session = pdfSession
-            if (pdfLoading) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = accentColor, modifier = Modifier.size(28.dp))
-                }
-            } else if (session == null || pdfError != null) {
-                Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
-                    Text(
-                        text = pdfError ?: "Could not open PDF. Check file permission.",
-                        color = SubcolabColors.DangerRed,
-                        fontSize = 13.sp,
-                    )
-                }
-            } else {
-                val screenWidthPx = with(LocalDensity.current) {
-                    LocalConfiguration.current.screenWidthDp.dp.toPx().roundToInt().coerceIn(480, 1280)
-                }
-                val nativeColorFilter = remember(theme) { EbookReaderEngine.createPdfThemeColorFilter(theme) }
-
-                if (book.ebookPdfViewMode == EbookPdfViewMode.PAGE_FLIP) {
-                    val pagerState = rememberPagerState(
-                        initialPage = book.ebookPageIndex.coerceIn(0, (session.pageCount - 1).coerceAtLeast(0)),
-                        pageCount = { session.pageCount },
-                    )
-                    LaunchedEffect(pagerState.currentPage) {
-                        onUpdateBook { it.copy(ebookPageIndex = pagerState.currentPage) }
-                    }
-                    // Smoothly flip to active synced PDF page when sync advances.
-                    LaunchedEffect(activeSyncEntry?.pageIndex) {
-                        val p = activeSyncEntry?.pageIndex ?: return@LaunchedEffect
-                        if (p in 0 until session.pageCount && p != pagerState.currentPage) {
-                            pagerState.animateScrollToPage(p)
-                        }
-                    }
-                    // Timed Auto-Flip (ONLY while playing & autoFlipActive == true; 0 Hz idle).
-                    LaunchedEffect(autoFlipActive, isPlaying, book.ebookAutoFlipSeconds, pagerState.currentPage) {
-                        if (!autoFlipActive || !isPlaying) return@LaunchedEffect
-                        delay(book.ebookAutoFlipSeconds.coerceIn(EbookSyncHelpers.MIN_AUTO_FLIP_SECONDS, EbookSyncHelpers.MAX_AUTO_FLIP_SECONDS) * 1000L)
-                        if (pagerState.currentPage < session.pageCount - 1) {
-                            pagerState.animateScrollToPage(pagerState.currentPage + 1)
-                        } else {
-                            autoFlipActive = false // stop at EOF
-                        }
-                    }
-                    HorizontalPager(
-                        state = pagerState,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(Unit) {
-                                detectTapGestures(onTap = {
-                                    controlsVisible = !controlsVisible
-                                    userTouchCounter++
-                                })
-                            },
-                    ) { pageIdx ->
-                        PdfPageItem(
-                            session = session,
-                            pageIndex = pageIdx,
-                            targetWidthPx = screenWidthPx,
-                            theme = theme,
-                            activeBox = activeSyncEntry?.normalizedPdfBox()?.takeIf { it.pageIndex == pageIdx },
-                            highlightColor = highlightColor,
-                            nativeColorFilter = nativeColorFilter,
-                            onReanchorPage = {
-                                val firstOnPage = syncMap?.entries?.firstOrNull { it.pageIndex == pageIdx }
-                                if (firstOnPage != null) {
-                                    val nextOffset = EbookSyncHelpers.computeReanchorOffsetMs(firstOnPage.startMs, livePosMs)
-                                    onUpdateBook { it.copy(syncOffsetMs = nextOffset) }
-                                    Toast.makeText(context, "Re-anchored sync to page ${pageIdx + 1}", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                        )
-                    }
-                } else {
-                    val listState = rememberLazyListState(
-                        initialFirstVisibleItemIndex = book.ebookPageIndex.coerceIn(0, (session.pageCount - 1).coerceAtLeast(0)),
-                        initialFirstVisibleItemScrollOffset = book.ebookScrollOffsetPx.coerceAtLeast(0),
-                    )
-                    LaunchedEffect(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) {
-                        onUpdateBook {
-                            it.copy(
-                                ebookPageIndex = listState.firstVisibleItemIndex,
-                                ebookScrollOffsetPx = listState.firstVisibleItemScrollOffset,
-                            )
-                        }
-                    }
-                    LaunchedEffect(activeSyncEntry?.pageIndex) {
-                        val p = activeSyncEntry?.pageIndex ?: return@LaunchedEffect
-                        if (p in 0 until session.pageCount && p != listState.firstVisibleItemIndex) {
-                            listState.animateScrollToItem(p)
-                        }
-                    }
-                    // Smooth 60fps auto-scroll ticker (withFrameNanos ONLY when active & playing; 0 Hz idle).
-                    val latestSpeed by rememberUpdatedState(book.ebookAutoScrollSpeedPxPerSec)
-                    LaunchedEffect(autoScrollActive, isPlaying) {
-                        if (!autoScrollActive || !isPlaying) return@LaunchedEffect
-                        var lastNanos = 0L
-                        while (isActive && autoScrollActive && isPlaying) {
-                            val frameNanos = withFrameNanos { it }
-                            if (lastNanos > 0L) {
-                                val dtSec = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.1f)
-                                val consumed = listState.scrollBy(latestSpeed * dtSec)
-                                if (consumed == 0f && !listState.canScrollForward) {
-                                    autoScrollActive = false // stop at EOF
-                                }
-                            }
-                            lastNanos = frameNanos
-                        }
-                    }
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .nestedScroll(touchGuardConnection)
-                            .pointerInput(Unit) {
-                                detectTapGestures(onTap = {
-                                    controlsVisible = !controlsVisible
-                                    userTouchCounter++
-                                })
-                            },
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(vertical = 8.dp),
-                    ) {
-                        items(session.pageCount) { pageIdx ->
-                            PdfPageItem(
-                                session = session,
-                                pageIndex = pageIdx,
-                                targetWidthPx = screenWidthPx,
-                                theme = theme,
-                                activeBox = activeSyncEntry?.normalizedPdfBox()?.takeIf { it.pageIndex == pageIdx },
-                                highlightColor = highlightColor,
-                                nativeColorFilter = nativeColorFilter,
-                                onReanchorPage = {
-                                    val firstOnPage = syncMap?.entries?.firstOrNull { it.pageIndex == pageIdx }
-                                    if (firstOnPage != null) {
-                                        val nextOffset = EbookSyncHelpers.computeReanchorOffsetMs(firstOnPage.startMs, livePosMs)
-                                        onUpdateBook { it.copy(syncOffsetMs = nextOffset) }
-                                        Toast.makeText(context, "Re-anchored sync to page ${pageIdx + 1}", Toast.LENGTH_SHORT).show()
-                                    }
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-        } else {
-            // Native Compose LazyColumn Reader for EPUB (1 chapter in RAM), TXT, or Audio-Only Whisper Turbo transcript
-            val ebookUri = remember(book.ebookUriString) { book.ebookUriString?.let { runCatching { Uri.parse(it) }.getOrNull() } }
-            var epubMeta by remember(ebookUri, book.ebookFormat) { mutableStateOf<EpubMetadata?>(null) }
-            var activeChapter by remember(ebookUri, book.ebookChapterIndex, book.ebookFormat, syncMap) {
-                mutableStateOf<EbookChapterContent?>(null)
-            }
-            var textError by remember(ebookUri) { mutableStateOf<String?>(null) }
-            var textLoading by remember(ebookUri, book.ebookChapterIndex) { mutableStateOf(true) }
-
-            LaunchedEffect(ebookUri, book.ebookFormat, book.ebookChapterIndex, syncMap) {
-                textLoading = true
-                textError = null
-                if (!book.hasAttachedEbook && hasSyncMapEntries) {
-                    val items = syncMap!!.entries.mapIndexed { idx, entry ->
-                        EbookSentenceItem(
-                            sentenceIndex = idx,
-                            chapterIndex = entry.chapterIndex,
-                            text = entry.text,
-                        )
-                    }
-                    activeChapter = EbookChapterContent(
-                        index = 0,
-                        title = "Whisper Turbo Transcript",
-                        sentences = items,
-                    )
-                    textLoading = false
-                    return@LaunchedEffect
-                }
-                if (ebookUri == null) {
-                    textError = "Invalid eBook URI."
-                    textLoading = false
-                    return@LaunchedEffect
-                }
-                when (book.ebookFormat) {
-                    EbookFormat.EPUB -> {
-                        val meta = epubMeta ?: EbookReaderEngine.loadEpubMetadata(context, ebookUri).getOrElse { err ->
-                            textError = err.message ?: "Failed to parse EPUB."
-                            textLoading = false
-                            return@LaunchedEffect
-                        }.also { epubMeta = it }
-                        val safeIdx = book.ebookChapterIndex.coerceIn(0, meta.spine.lastIndex)
-                        val chapterRes = EbookReaderEngine.loadEpubChapter(context, ebookUri, meta.spine[safeIdx])
-                        activeChapter = chapterRes.getOrNull()
-                        textError = chapterRes.exceptionOrNull()?.message
-                    }
-                    EbookFormat.TXT -> {
-                        val res = EbookReaderEngine.loadTxtChapter(context, ebookUri, book.ebookDisplayName)
-                        activeChapter = res.getOrNull()
-                        textError = res.exceptionOrNull()?.message
-                    }
-                    else -> {
-                        textError = "Unsupported format."
-                    }
-                }
-                textLoading = false
-            }
-
-            if (textLoading) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = accentColor, modifier = Modifier.size(28.dp))
-                }
-            } else if (textError != null || activeChapter == null) {
-                Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
-                    Text(textError ?: "No text available.", color = SubcolabColors.DangerRed, fontSize = 13.sp)
-                }
-            } else {
-                val chapter = activeChapter!!
-                val listState = rememberLazyListState(
-                    initialFirstVisibleItemIndex = 0,
-                    initialFirstVisibleItemScrollOffset = book.ebookScrollOffsetPx.coerceAtLeast(0),
-                )
-                val latestSpeed by rememberUpdatedState(book.ebookAutoScrollSpeedPxPerSec)
-                // Continuous smooth scroll ONLY while Auto-Scroll ON & playing (0 Hz idle!).
-                LaunchedEffect(autoScrollActive, isPlaying) {
-                    if (!autoScrollActive || !isPlaying) return@LaunchedEffect
-                    var lastNanos = 0L
-                    while (isActive && autoScrollActive && isPlaying) {
-                        val frameNanos = withFrameNanos { it }
-                        if (lastNanos > 0L) {
-                            val dtSec = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.1f)
-                            val consumed = listState.scrollBy(latestSpeed * dtSec)
-                            if (consumed == 0f && !listState.canScrollForward) {
-                                autoScrollActive = false
-                            }
-                        }
-                        lastNanos = frameNanos
-                    }
-                }
-                // Scroll smoothly to active synced sentence when sync advances.
-                LaunchedEffect(activeSyncEntry?.id) {
-                    val active = activeSyncEntry ?: return@LaunchedEffect
-                    val matchIdx = chapter.sentences.indexOfFirst {
-                        (!book.hasAttachedEbook && it.sentenceIndex == active.sentenceIndex) ||
-                            (it.chapterIndex == active.chapterIndex && it.sentenceIndex == active.sentenceIndex)
-                    }
-                    if (matchIdx >= 0 && !autoScrollActive) {
-                        listState.animateScrollToItem((matchIdx + 1).coerceAtLeast(0))
-                    }
-                }
-
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .nestedScroll(touchGuardConnection)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) {
-                            controlsVisible = !controlsVisible
-                            userTouchCounter++
-                        },
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    item(key = "chapter_header") {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = chapter.title,
-                                color = accentColor,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            val spineSize = epubMeta?.spine?.size ?: 0
-                            if (spineSize > 1) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    IconButton(
-                                        onClick = {
-                                            val prev = (book.ebookChapterIndex - 1).coerceAtLeast(0)
-                                            onUpdateBook { it.copy(ebookChapterIndex = prev, ebookScrollOffsetPx = 0) }
-                                        },
-                                        enabled = book.ebookChapterIndex > 0,
-                                        modifier = Modifier.size(30.dp),
-                                    ) {
-                                        Icon(Icons.Rounded.ChevronLeft, contentDescription = "Previous eBook chapter", tint = textColor)
-                                    }
-                                    Text(
-                                        text = "${book.ebookChapterIndex + 1}/$spineSize",
-                                        color = secondaryColor,
-                                        fontSize = 11.sp,
-                                    )
-                                    IconButton(
-                                        onClick = {
-                                            val next = (book.ebookChapterIndex + 1).coerceAtMost(spineSize - 1)
-                                            onUpdateBook { it.copy(ebookChapterIndex = next, ebookScrollOffsetPx = 0) }
-                                        },
-                                        enabled = book.ebookChapterIndex < spineSize - 1,
-                                        modifier = Modifier.size(30.dp),
-                                    ) {
-                                        Icon(Icons.Rounded.ChevronRight, contentDescription = "Next eBook chapter", tint = textColor)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    itemsIndexed(chapter.sentences, key = { idx, _ -> "${chapter.index}_$idx" }) { idx, sentence ->
-                        val matchingSync = remember(activeSyncEntry, sentence, syncMap, book.hasAttachedEbook) {
-                            if (!book.hasAttachedEbook) {
-                                syncMap?.entries?.getOrNull(idx)
-                            } else {
-                                syncMap?.entries?.firstOrNull {
-                                    it.chapterIndex == sentence.chapterIndex && it.sentenceIndex == sentence.sentenceIndex
-                                }
-                            }
-                        }
-                        val isHighlighted = activeSyncEntry != null && matchingSync?.id == activeSyncEntry.id
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (isHighlighted) highlightColor else Color.Transparent)
-                                .combinedClickable(
-                                    onClick = {
-                                        if (matchingSync != null) {
-                                            onSeekTo((matchingSync.startMs - book.syncOffsetMs).coerceAtLeast(0L))
-                                        } else {
-                                            controlsVisible = !controlsVisible
-                                            userTouchCounter++
-                                        }
-                                    },
-                                    onLongClick = {
-                                        if (matchingSync != null) {
-                                            val nextOffset = EbookSyncHelpers.computeReanchorOffsetMs(matchingSync.startMs, livePosMs)
-                                            onUpdateBook { it.copy(syncOffsetMs = nextOffset) }
-                                            Toast.makeText(
-                                                context,
-                                                "Re-anchored sync (${EbookSyncHelpers.formatSyncOffsetBadge(nextOffset)})",
-                                                Toast.LENGTH_SHORT,
-                                            ).show()
-                                        }
-                                    },
-                                )
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
-                        ) {
-                            Text(
-                                text = sentence.text,
-                                color = textColor,
-                                fontFamily = fontFamily,
-                                fontStyle = FontStyle.Normal,
-                                fontSize = (if (sentence.isHeading) book.ebookFontSizeSp + 2 else book.ebookFontSizeSp).sp,
-                                fontWeight = if (sentence.isHeading || isHighlighted) FontWeight.SemiBold else FontWeight.Normal,
-                                lineHeight = ((book.ebookFontSizeSp * 1.48f).roundToInt()).sp,
-                            )
-                        }
-                    }
-
-                    item(key = "eof_spacer") {
-                        Spacer(modifier = Modifier.height(72.dp))
-                    }
-                }
-            }
-        }
-
-        // Unmatched intro banner (0 GPU): shown while audio is before first matched sync sentence.
-        if (activeSyncResolution is ActiveSyncResolution.UnmatchedIntro && !isBookSyncing) {
-            Surface(
-                color = surfaceColor.copy(alpha = 0.94f),
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
-                    .fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "Intro / unmatched audio — sync starts shortly",
-                        color = textColor,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(
-                        onClick = {
-                            onSeekTo((activeSyncResolution.firstMatchedAudioMs - book.syncOffsetMs).coerceAtLeast(0L))
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                    ) {
-                        Text("Jump to Sync Start", color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-
-        // Live Colab T4 Sync Status Overlay (with working Cancel button)
+        // Opaque sync progress bar pinned ABOVE the reading column (NEVER floating over book text!).
         if (isBookSyncing) {
             Surface(
-                color = SubcolabColors.SurfaceDark.copy(alpha = 0.96f),
-                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFF14171D),
                 border = BorderStroke(1.dp, accentColor.copy(alpha = 0.7f)),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(10.dp)
-                    .fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
-                    modifier = Modifier.padding(12.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -829,9 +335,14 @@ fun AudiobookEbookView(
                             color = SubcolabColors.TextPrimary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = onCancelColabSync, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                        TextButton(
+                            onClick = onCancelColabSync,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        ) {
                             Text("Cancel", color = SubcolabColors.DangerRed, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
@@ -852,274 +363,920 @@ fun AudiobookEbookView(
             }
         }
 
-        // Tiny subtle tap target when controls are hidden (starts hidden!).
-        if (!controlsVisible && (book.hasAttachedEbook || hasSyncMapEntries)) {
+        // Unmatched intro banner pinned cleanly above the reading column (0 GPU).
+        if (activeSyncResolution is ActiveSyncResolution.UnmatchedIntro && !isBookSyncing) {
             Surface(
-                onClick = {
-                    controlsVisible = true
-                    userTouchCounter++
-                },
-                shape = RoundedCornerShape(99.dp),
-                color = surfaceColor.copy(alpha = 0.65f),
-                border = BorderStroke(1.dp, secondaryColor.copy(alpha = 0.35f)),
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(10.dp),
+                color = dockSurfaceColor,
+                border = BorderStroke(0.5.dp, accentColor.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Rounded.TouchApp, contentDescription = "Show reader controls", tint = textColor, modifier = Modifier.size(14.dp))
-                    Text("Controls", color = textColor, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "Intro / unmatched audio — sync starts shortly",
+                        color = textColor,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = {
+                            followLive = true
+                            liveSnapNonce++
+                            onSeekTo((activeSyncResolution.firstMatchedAudioMs - book.syncOffsetMs).coerceAtLeast(0L))
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text("Jump to Sync Start", color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
 
-        // 2-second Auto-Hiding Bottom Controls Dock
+        // Main reading viewport
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (!book.hasAttachedEbook && !hasSyncMapEntries) {
+                isLiveOffscreen = false
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.MenuBook,
+                        contentDescription = null,
+                        tint = accentColor.copy(alpha = 0.9f),
+                        modifier = Modifier.size(44.dp),
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Follow Along with eBook",
+                        color = textColor,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Attach a local .epub, .pdf, or .txt file from your device, or generate an audio-only Whisper Turbo transcript on Colab T4.",
+                        color = secondaryColor,
+                        fontSize = 12.5.sp,
+                        lineHeight = 17.sp,
+                    )
+                    Spacer(modifier = Modifier.height(18.dp))
+                    Button(
+                        onClick = {
+                            ebookPicker.launch(arrayOf("application/epub+zip", "application/pdf", "text/plain", "application/octet-stream"))
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = SubcolabColors.Obsidian),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Add eBook from Device", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = { requestSyncWithResyncGuard() },
+                        enabled = !isBookSyncing,
+                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = accentColor, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Sync Audio Only (Whisper Turbo)", color = accentColor, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            } else if (book.ebookFormat == EbookFormat.PDF && book.hasAttachedEbook) {
+                val pdfUri = remember(book.ebookUriString) { runCatching { Uri.parse(book.ebookUriString) }.getOrNull() }
+                var pdfSession by remember(pdfUri) { mutableStateOf<BoundedPdfRendererSession?>(null) }
+                var pdfError by remember(pdfUri) { mutableStateOf<String?>(null) }
+                var pdfLoading by remember(pdfUri) { mutableStateOf(true) }
+
+                DisposableEffect(pdfUri, lifecycleOwner) {
+                    var activeSession: BoundedPdfRendererSession? = null
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_STOP) {
+                            activeSession?.clearCache()
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    if (pdfUri != null) {
+                        val res = BoundedPdfRendererSession.open(context, pdfUri)
+                        activeSession = res.getOrNull()
+                        pdfSession = activeSession
+                        pdfError = res.exceptionOrNull()?.message
+                        pdfLoading = false
+                    } else {
+                        pdfError = "Invalid PDF URI."
+                        pdfLoading = false
+                    }
+                    onDispose {
+                        lifecycleOwner.lifecycle.removeObserver(observer)
+                        activeSession?.close()
+                        pdfSession = null
+                    }
+                }
+
+                val session = pdfSession
+                if (pdfLoading) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = accentColor, modifier = Modifier.size(28.dp))
+                    }
+                } else if (session == null || pdfError != null) {
+                    Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = pdfError ?: "Could not open PDF. Check file permission.",
+                            color = SubcolabColors.DangerRed,
+                            fontSize = 13.sp,
+                        )
+                    }
+                } else {
+                    val screenWidthPx = with(LocalDensity.current) {
+                        LocalConfiguration.current.screenWidthDp.dp.toPx().roundToInt().coerceIn(480, 1280)
+                    }
+                    val nativeColorFilter = remember(theme) { EbookReaderEngine.createPdfThemeColorFilter(theme) }
+
+                    if (book.ebookPdfViewMode == EbookPdfViewMode.PAGE_FLIP) {
+                        val pagerState = rememberPagerState(
+                            initialPage = book.ebookPageIndex.coerceIn(0, (session.pageCount - 1).coerceAtLeast(0)),
+                            pageCount = { session.pageCount },
+                        )
+                        LaunchedEffect(pagerState.currentPage) {
+                            onUpdateBook { it.copy(ebookPageIndex = pagerState.currentPage) }
+                            val activeP = activeSyncEntry?.pageIndex
+                            isLiveOffscreen = EbookSyncHelpers.shouldShowLivePill(
+                                hasSyncEntries = hasSyncMapEntries,
+                                activeItemIndex = activeP,
+                                firstVisibleIndex = pagerState.currentPage,
+                                lastVisibleIndex = pagerState.currentPage,
+                            )
+                        }
+                        LaunchedEffect(activeSyncEntry?.pageIndex, followLive, liveSnapNonce) {
+                            val p = activeSyncEntry?.pageIndex ?: return@LaunchedEffect
+                            if (followLive && p in 0 until session.pageCount && p != pagerState.currentPage) {
+                                pagerState.animateScrollToPage(p)
+                            }
+                            isLiveOffscreen = EbookSyncHelpers.shouldShowLivePill(
+                                hasSyncEntries = hasSyncMapEntries,
+                                activeItemIndex = p,
+                                firstVisibleIndex = pagerState.currentPage,
+                                lastVisibleIndex = pagerState.currentPage,
+                            )
+                        }
+                        LaunchedEffect(autoFlipActive, isPlaying, book.ebookAutoFlipSeconds, pagerState.currentPage) {
+                            if (!autoFlipActive || !isPlaying) return@LaunchedEffect
+                            delay(book.ebookAutoFlipSeconds.coerceIn(EbookSyncHelpers.MIN_AUTO_FLIP_SECONDS, EbookSyncHelpers.MAX_AUTO_FLIP_SECONDS) * 1000L)
+                            if (pagerState.currentPage < session.pageCount - 1) {
+                                pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                            } else {
+                                autoFlipActive = false
+                            }
+                        }
+                        HorizontalPager(
+                            state = pagerState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(Unit) {
+                                    detectTapGestures(onTap = { controlsVisible = !controlsVisible })
+                                },
+                        ) { pageIdx ->
+                            PdfPageItem(
+                                session = session,
+                                pageIndex = pageIdx,
+                                targetWidthPx = screenWidthPx,
+                                theme = theme,
+                                activeBox = activeSyncEntry?.normalizedPdfBox()?.takeIf { it.pageIndex == pageIdx },
+                                highlightColor = highlightColor,
+                                nativeColorFilter = nativeColorFilter,
+                                onReanchorPage = {
+                                    val firstOnPage = syncMap?.entries?.firstOrNull { it.pageIndex == pageIdx }
+                                    if (firstOnPage != null) {
+                                        val nextOffset = EbookSyncHelpers.computeReanchorOffsetMs(firstOnPage.startMs, livePosMs)
+                                        onUpdateBook { it.copy(syncOffsetMs = nextOffset) }
+                                        followLive = true
+                                        Toast.makeText(context, "Re-anchored sync to page ${pageIdx + 1}", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                            )
+                        }
+                    } else {
+                        val listState = rememberLazyListState(
+                            initialFirstVisibleItemIndex = book.ebookPageIndex.coerceIn(0, (session.pageCount - 1).coerceAtLeast(0)),
+                            initialFirstVisibleItemScrollOffset = book.ebookScrollOffsetPx.coerceAtLeast(0),
+                        )
+                        LaunchedEffect(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) {
+                            onUpdateBook {
+                                it.copy(
+                                    ebookPageIndex = listState.firstVisibleItemIndex,
+                                    ebookScrollOffsetPx = listState.firstVisibleItemScrollOffset,
+                                )
+                            }
+                            val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: listState.firstVisibleItemIndex
+                            isLiveOffscreen = EbookSyncHelpers.shouldShowLivePill(
+                                hasSyncEntries = hasSyncMapEntries,
+                                activeItemIndex = activeSyncEntry?.pageIndex,
+                                firstVisibleIndex = listState.firstVisibleItemIndex,
+                                lastVisibleIndex = lastVis,
+                            )
+                        }
+                        LaunchedEffect(activeSyncEntry?.pageIndex, followLive, liveSnapNonce) {
+                            val p = activeSyncEntry?.pageIndex ?: return@LaunchedEffect
+                            if (followLive && p in 0 until session.pageCount && p != listState.firstVisibleItemIndex) {
+                                listState.animateScrollToItem(p)
+                            }
+                            val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: listState.firstVisibleItemIndex
+                            isLiveOffscreen = EbookSyncHelpers.shouldShowLivePill(
+                                hasSyncEntries = hasSyncMapEntries,
+                                activeItemIndex = p,
+                                firstVisibleIndex = listState.firstVisibleItemIndex,
+                                lastVisibleIndex = lastVis,
+                            )
+                        }
+                        val latestSpeed by rememberUpdatedState(book.ebookAutoScrollSpeedPxPerSec)
+                        LaunchedEffect(autoScrollActive, isPlaying) {
+                            if (!autoScrollActive || !isPlaying) return@LaunchedEffect
+                            var lastNanos = 0L
+                            while (isActive && autoScrollActive && isPlaying) {
+                                val frameNanos = withFrameNanos { it }
+                                if (lastNanos > 0L) {
+                                    val dtSec = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.1f)
+                                    val consumed = listState.scrollBy(latestSpeed * dtSec)
+                                    if (consumed == 0f && !listState.canScrollForward) {
+                                        autoScrollActive = false
+                                    }
+                                }
+                                lastNanos = frameNanos
+                            }
+                        }
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .nestedScroll(touchGuardConnection)
+                                .pointerInput(Unit) {
+                                    detectTapGestures(onTap = { controlsVisible = !controlsVisible })
+                                },
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(vertical = 8.dp),
+                        ) {
+                            items(session.pageCount) { pageIdx ->
+                                PdfPageItem(
+                                    session = session,
+                                    pageIndex = pageIdx,
+                                    targetWidthPx = screenWidthPx,
+                                    theme = theme,
+                                    activeBox = activeSyncEntry?.normalizedPdfBox()?.takeIf { it.pageIndex == pageIdx },
+                                    highlightColor = highlightColor,
+                                    nativeColorFilter = nativeColorFilter,
+                                    onReanchorPage = {
+                                        val firstOnPage = syncMap?.entries?.firstOrNull { it.pageIndex == pageIdx }
+                                        if (firstOnPage != null) {
+                                            val nextOffset = EbookSyncHelpers.computeReanchorOffsetMs(firstOnPage.startMs, livePosMs)
+                                            onUpdateBook { it.copy(syncOffsetMs = nextOffset) }
+                                            followLive = true
+                                            Toast.makeText(context, "Re-anchored sync to page ${pageIdx + 1}", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Native Compose LazyColumn Reader for EPUB (1 chapter in RAM), TXT, or Audio-Only Whisper Turbo transcript
+                val ebookUri = remember(book.ebookUriString) { book.ebookUriString?.let { runCatching { Uri.parse(it) }.getOrNull() } }
+                var epubMeta by remember(ebookUri, book.ebookFormat) { mutableStateOf<EpubMetadata?>(null) }
+                var activeChapter by remember(ebookUri, book.ebookChapterIndex, book.ebookFormat, syncMap) {
+                    mutableStateOf<EbookChapterContent?>(null)
+                }
+                var textError by remember(ebookUri) { mutableStateOf<String?>(null) }
+                var textLoading by remember(ebookUri, book.ebookChapterIndex) { mutableStateOf(true) }
+
+                LaunchedEffect(ebookUri, book.ebookFormat, book.ebookChapterIndex, syncMap) {
+                    textLoading = true
+                    textError = null
+                    if (!book.hasAttachedEbook && hasSyncMapEntries) {
+                        val items = syncMap!!.entries.mapIndexed { idx, entry ->
+                            EbookSentenceItem(
+                                sentenceIndex = idx,
+                                chapterIndex = entry.chapterIndex,
+                                text = entry.text,
+                            )
+                        }
+                        activeChapter = EbookChapterContent(
+                            index = 0,
+                            title = "Whisper Turbo Transcript",
+                            sentences = items,
+                        )
+                        textLoading = false
+                        return@LaunchedEffect
+                    }
+                    if (ebookUri == null) {
+                        textError = "Invalid eBook URI."
+                        textLoading = false
+                        return@LaunchedEffect
+                    }
+                    when (book.ebookFormat) {
+                        EbookFormat.EPUB -> {
+                            val meta = epubMeta ?: EbookReaderEngine.loadEpubMetadata(context, ebookUri).getOrElse { err ->
+                                textError = err.message ?: "Failed to parse EPUB."
+                                textLoading = false
+                                return@LaunchedEffect
+                            }.also { epubMeta = it }
+                            val safeIdx = book.ebookChapterIndex.coerceIn(0, meta.spine.lastIndex)
+                            val chapterRes = EbookReaderEngine.loadEpubChapter(context, ebookUri, meta.spine[safeIdx])
+                            activeChapter = chapterRes.getOrNull()
+                            textError = chapterRes.exceptionOrNull()?.message
+                        }
+                        EbookFormat.TXT -> {
+                            val res = EbookReaderEngine.loadTxtChapter(context, ebookUri, book.ebookDisplayName)
+                            activeChapter = res.getOrNull()
+                            textError = res.exceptionOrNull()?.message
+                        }
+                        else -> {
+                            textError = "Unsupported format."
+                        }
+                    }
+                    textLoading = false
+                }
+
+                if (textLoading) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = accentColor, modifier = Modifier.size(28.dp))
+                    }
+                } else if (textError != null || activeChapter == null) {
+                    Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
+                        Text(textError ?: "No text available.", color = SubcolabColors.DangerRed, fontSize = 13.sp)
+                    }
+                } else {
+                    val chapter = activeChapter!!
+                    val listState = rememberLazyListState(
+                        initialFirstVisibleItemIndex = 0,
+                        initialFirstVisibleItemScrollOffset = book.ebookScrollOffsetPx.coerceAtLeast(0),
+                    )
+                    val activeSentenceListIndex = remember(chapter, activeSyncEntry, book.hasAttachedEbook) {
+                        val active = activeSyncEntry ?: return@remember null
+                        val matchIdx = chapter.sentences.indexOfFirst {
+                            (!book.hasAttachedEbook && it.sentenceIndex == active.sentenceIndex) ||
+                                (it.chapterIndex == active.chapterIndex && it.sentenceIndex == active.sentenceIndex)
+                        }
+                        if (matchIdx >= 0) matchIdx + 1 else null // +1 for chapter_header
+                    }
+                    val latestSpeed by rememberUpdatedState(book.ebookAutoScrollSpeedPxPerSec)
+                    LaunchedEffect(autoScrollActive, isPlaying) {
+                        if (!autoScrollActive || !isPlaying) return@LaunchedEffect
+                        var lastNanos = 0L
+                        while (isActive && autoScrollActive && isPlaying) {
+                            val frameNanos = withFrameNanos { it }
+                            if (lastNanos > 0L) {
+                                val dtSec = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.1f)
+                                val consumed = listState.scrollBy(latestSpeed * dtSec)
+                                if (consumed == 0f && !listState.canScrollForward) {
+                                    autoScrollActive = false
+                                }
+                            }
+                            lastNanos = frameNanos
+                        }
+                    }
+                    LaunchedEffect(activeSentenceListIndex, followLive, liveSnapNonce) {
+                        val target = activeSentenceListIndex
+                        if (target != null && followLive && !autoScrollActive) {
+                            listState.animateScrollToItem(target.coerceAtLeast(0))
+                        }
+                    }
+                    LaunchedEffect(
+                        listState.firstVisibleItemIndex,
+                        listState.layoutInfo.visibleItemsInfo.size,
+                        activeSentenceListIndex,
+                        hasSyncMapEntries,
+                    ) {
+                        val firstVis = listState.firstVisibleItemIndex
+                        val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: firstVis
+                        isLiveOffscreen = EbookSyncHelpers.shouldShowLivePill(
+                            hasSyncEntries = hasSyncMapEntries,
+                            activeItemIndex = activeSentenceListIndex,
+                            firstVisibleIndex = firstVis,
+                            lastVisibleIndex = lastVis,
+                        )
+                    }
+
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .nestedScroll(touchGuardConnection)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) {
+                                controlsVisible = !controlsVisible
+                            },
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        item(key = "chapter_header") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = chapter.title,
+                                    color = accentColor,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                val spineSize = epubMeta?.spine?.size ?: 0
+                                if (spineSize > 1) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            onClick = {
+                                                val prev = (book.ebookChapterIndex - 1).coerceAtLeast(0)
+                                                onUpdateBook { it.copy(ebookChapterIndex = prev, ebookScrollOffsetPx = 0) }
+                                            },
+                                            enabled = book.ebookChapterIndex > 0,
+                                            modifier = Modifier.size(30.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.ChevronLeft, contentDescription = "Previous eBook chapter", tint = textColor)
+                                        }
+                                        Text(
+                                            text = "${book.ebookChapterIndex + 1}/$spineSize",
+                                            color = secondaryColor,
+                                            fontSize = 11.sp,
+                                        )
+                                        IconButton(
+                                            onClick = {
+                                                val next = (book.ebookChapterIndex + 1).coerceAtMost(spineSize - 1)
+                                                onUpdateBook { it.copy(ebookChapterIndex = next, ebookScrollOffsetPx = 0) }
+                                            },
+                                            enabled = book.ebookChapterIndex < spineSize - 1,
+                                            modifier = Modifier.size(30.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.ChevronRight, contentDescription = "Next eBook chapter", tint = textColor)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        itemsIndexed(chapter.sentences, key = { idx, _ -> "${chapter.index}_$idx" }) { idx, sentence ->
+                            val matchingSync = remember(activeSyncEntry, sentence, syncMap, book.hasAttachedEbook) {
+                                if (!book.hasAttachedEbook) {
+                                    syncMap?.entries?.getOrNull(idx)
+                                } else {
+                                    syncMap?.entries?.firstOrNull {
+                                        it.chapterIndex == sentence.chapterIndex && it.sentenceIndex == sentence.sentenceIndex
+                                    }
+                                }
+                            }
+                            val isHighlighted = activeSyncEntry != null && matchingSync?.id == activeSyncEntry.id
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isHighlighted) highlightColor else Color.Transparent)
+                                    .combinedClickable(
+                                        onClick = {
+                                            if (matchingSync != null) {
+                                                followLive = true
+                                                onSeekTo((matchingSync.startMs - book.syncOffsetMs).coerceAtLeast(0L))
+                                            } else {
+                                                controlsVisible = !controlsVisible
+                                            }
+                                        },
+                                        onLongClick = {
+                                            if (matchingSync != null) {
+                                                val nextOffset = EbookSyncHelpers.computeReanchorOffsetMs(matchingSync.startMs, livePosMs)
+                                                onUpdateBook { it.copy(syncOffsetMs = nextOffset) }
+                                                followLive = true
+                                                Toast.makeText(
+                                                    context,
+                                                    "Re-anchored sync (${EbookSyncHelpers.formatSyncOffsetBadge(nextOffset)})",
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }
+                                        },
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = sentence.text,
+                                    color = textColor,
+                                    fontFamily = fontFamily,
+                                    fontStyle = FontStyle.Normal,
+                                    fontSize = (if (sentence.isHeading) book.ebookFontSizeSp + 2 else book.ebookFontSizeSp).sp,
+                                    fontWeight = if (sentence.isHeading || isHighlighted) FontWeight.SemiBold else FontWeight.Normal,
+                                    lineHeight = ((book.ebookFontSizeSp * 1.52f).roundToInt()).sp,
+                                )
+                            }
+                        }
+
+                        item(key = "eof_spacer") {
+                            Spacer(modifier = Modifier.height(64.dp))
+                        }
+                    }
+                }
+            }
+
+            // Clean "Live" snap-back pill (plain text "Live", NO arrow icon!)
+            if (hasSyncMapEntries && (!followLive || isLiveOffscreen) && (book.hasAttachedEbook || hasSyncMapEntries)) {
+                Surface(
+                    onClick = {
+                        followLive = true
+                        liveSnapNonce++
+                    },
+                    shape = RoundedCornerShape(99.dp),
+                    color = accentColor,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text = "Live",
+                        color = SubcolabColors.Obsidian,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    )
+                }
+            }
+        }
+
+        // Solid Opaque Bottom Dock with 3 clean sub-tabs (Read / Style / Sync) — NO 2s auto-hide!
         AnimatedVisibility(
             visible = controlsVisible && (book.hasAttachedEbook || hasSyncMapEntries),
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth(),
         ) {
             val isPdfPageFlip = book.ebookFormat == EbookFormat.PDF && book.ebookPdfViewMode == EbookPdfViewMode.PAGE_FLIP
             Surface(
-                color = surfaceColor.copy(alpha = 0.96f),
-                border = BorderStroke(1.dp, secondaryColor.copy(alpha = 0.25f)),
-                shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp),
+                color = dockSurfaceColor,
+                border = BorderStroke(1.dp, secondaryColor.copy(alpha = 0.28f)),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    // Row 1: Auto-Scroll / Auto-Flip toggle + speed slider
+                    // Compact Sub-Tab Selector: Read | Style | Sync
                     Row(
                         modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        val running = if (isPdfPageFlip) autoFlipActive else autoScrollActive
-                        Surface(
-                            onClick = {
-                                if (isPdfPageFlip) {
-                                    autoFlipActive = !autoFlipActive
-                                    if (autoFlipActive && !isPlaying) onTogglePlayPause()
-                                } else {
-                                    autoScrollActive = !autoScrollActive
-                                    if (autoScrollActive && !isPlaying) onTogglePlayPause()
-                                }
-                                userTouchCounter++
-                            },
-                            shape = RoundedCornerShape(9.dp),
-                            color = if (running) accentColor else accentColor.copy(alpha = 0.16f),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        EbookDockTab.entries.forEach { tab ->
+                            val selected = activeDockTab == tab
+                            Surface(
+                                onClick = { activeDockTab = tab },
+                                shape = RoundedCornerShape(9.dp),
+                                color = if (selected) accentColor.copy(alpha = 0.2f) else Color.Transparent,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) accentColor else secondaryColor.copy(alpha = 0.28f),
+                                ),
+                                modifier = Modifier.weight(1f),
                             ) {
-                                Icon(
-                                    imageVector = if (running) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (isPdfPageFlip) "Toggle auto flip" else "Toggle auto scroll",
-                                    tint = if (running) SubcolabColors.Obsidian else accentColor,
-                                    modifier = Modifier.size(15.dp),
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = tab.label,
+                                        color = if (selected) accentColor else textColor,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    when (activeDockTab) {
+                        EbookDockTab.READ -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                val running = if (isPdfPageFlip) autoFlipActive else autoScrollActive
+                                Surface(
+                                    onClick = {
+                                        if (isPdfPageFlip) {
+                                            autoFlipActive = !autoFlipActive
+                                            if (autoFlipActive && !isPlaying) onTogglePlayPause()
+                                        } else {
+                                            autoScrollActive = !autoScrollActive
+                                            if (autoScrollActive && !isPlaying) onTogglePlayPause()
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(9.dp),
+                                    color = if (running) accentColor else accentColor.copy(alpha = 0.16f),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (running) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                            contentDescription = if (isPdfPageFlip) "Toggle auto flip" else "Toggle auto scroll",
+                                            tint = if (running) SubcolabColors.Obsidian else accentColor,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Text(
+                                            text = if (isPdfPageFlip) "Auto-Flip" else "Auto-Scroll",
+                                            color = if (running) SubcolabColors.Obsidian else accentColor,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                }
+                                Slider(
+                                    value = if (isPdfPageFlip) book.ebookAutoFlipSeconds.toFloat() else book.ebookAutoScrollSpeedPxPerSec,
+                                    onValueChange = { v ->
+                                        if (isPdfPageFlip) {
+                                            onUpdateBook { it.copy(ebookAutoFlipSeconds = v.roundToInt().coerceIn(EbookSyncHelpers.MIN_AUTO_FLIP_SECONDS, EbookSyncHelpers.MAX_AUTO_FLIP_SECONDS)) }
+                                        } else {
+                                            onUpdateBook { it.copy(ebookAutoScrollSpeedPxPerSec = v.coerceIn(EbookSyncHelpers.MIN_AUTO_SCROLL_PX_PER_SEC, EbookSyncHelpers.MAX_AUTO_SCROLL_PX_PER_SEC)) }
+                                        }
+                                    },
+                                    valueRange = if (isPdfPageFlip) {
+                                        EbookSyncHelpers.MIN_AUTO_FLIP_SECONDS.toFloat()..EbookSyncHelpers.MAX_AUTO_FLIP_SECONDS.toFloat()
+                                    } else {
+                                        EbookSyncHelpers.MIN_AUTO_SCROLL_PX_PER_SEC..EbookSyncHelpers.MAX_AUTO_SCROLL_PX_PER_SEC
+                                    },
+                                    colors = SliderDefaults.colors(thumbColor = accentColor, activeTrackColor = accentColor),
+                                    modifier = Modifier.weight(1f).height(24.dp),
                                 )
                                 Text(
-                                    text = if (isPdfPageFlip) "Auto-Flip" else "Auto-Scroll",
-                                    color = if (running) SubcolabColors.Obsidian else accentColor,
+                                    text = if (isPdfPageFlip) {
+                                        EbookSyncHelpers.formatAutoFlipSeconds(book.ebookAutoFlipSeconds)
+                                    } else {
+                                        "${book.ebookAutoScrollSpeedPxPerSec.roundToInt()} px/s"
+                                    },
+                                    color = secondaryColor,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        followLive = true
+                                        liveSnapNonce++
+                                        onSeekBy(-10_000L)
+                                    },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Replay10, contentDescription = "Back 10 seconds", tint = textColor, modifier = Modifier.size(22.dp))
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Surface(
+                                    onClick = onTogglePlayPause,
+                                    shape = CircleShape,
+                                    color = accentColor,
+                                    modifier = Modifier.size(40.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                            contentDescription = if (isPlaying) "Pause" else "Play",
+                                            tint = SubcolabColors.Obsidian,
+                                            modifier = Modifier.size(24.dp),
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                IconButton(
+                                    onClick = {
+                                        followLive = true
+                                        liveSnapNonce++
+                                        onSeekBy(10_000L)
+                                    },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Forward10, contentDescription = "Forward 10 seconds", tint = textColor, modifier = Modifier.size(22.dp))
+                                }
+                            }
+                        }
+
+                        EbookDockTab.STYLE -> {
+                            // 6 Theme Swatches (includes Night Cream, brighter Soft Dark, warmer OLED Black)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                EbookTheme.entries.forEach { t ->
+                                    val selected = book.ebookTheme == t
+                                    Surface(
+                                        onClick = { onUpdateBook { it.copy(ebookTheme = t) } },
+                                        shape = RoundedCornerShape(99.dp),
+                                        color = Color(t.backgroundArgb),
+                                        border = BorderStroke(
+                                            width = if (selected) 2.dp else 1.dp,
+                                            color = if (selected) accentColor else secondaryColor.copy(alpha = 0.45f),
+                                        ),
+                                    ) {
+                                        Text(
+                                            text = t.label,
+                                            color = Color(t.textArgb),
+                                            fontSize = 10.5.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (book.ebookFormat == EbookFormat.PDF) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("PDF Mode:", color = secondaryColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    EbookPdfViewMode.entries.forEach { mode ->
+                                        val selected = book.ebookPdfViewMode == mode
+                                        DockChip(
+                                            label = mode.label,
+                                            textColor = if (selected) accentColor else textColor,
+                                            accentColor = if (selected) accentColor else secondaryColor.copy(alpha = 0.5f),
+                                            onClick = { onUpdateBook { it.copy(ebookPdfViewMode = mode) } },
+                                        )
+                                    }
+                                }
+                            } else {
+                                // Font family + comfortable text size stepper (14sp..28sp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        TranscriptFontFamily.entries.forEach { fam ->
+                                            val selected = book.ebookFontFamily == fam
+                                            DockChip(
+                                                label = fam.label,
+                                                textColor = if (selected) accentColor else textColor,
+                                                accentColor = if (selected) accentColor else secondaryColor.copy(alpha = 0.45f),
+                                                onClick = { onUpdateBook { it.copy(ebookFontFamily = fam) } },
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        DockChip(
+                                            label = "A-",
+                                            textColor = textColor,
+                                            accentColor = accentColor,
+                                            onClick = {
+                                                onUpdateBook {
+                                                    it.copy(
+                                                        ebookFontSizeSp = (it.ebookFontSizeSp - 2).coerceIn(
+                                                            EbookSyncHelpers.MIN_READER_FONT_SIZE_SP,
+                                                            EbookSyncHelpers.MAX_READER_FONT_SIZE_SP,
+                                                        ),
+                                                    )
+                                                }
+                                            },
+                                        )
+                                        Text(
+                                            text = "${book.ebookFontSizeSp}sp",
+                                            color = textColor,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        DockChip(
+                                            label = "A+",
+                                            textColor = textColor,
+                                            accentColor = accentColor,
+                                            onClick = {
+                                                onUpdateBook {
+                                                    it.copy(
+                                                        ebookFontSizeSp = (it.ebookFontSizeSp + 2).coerceIn(
+                                                            EbookSyncHelpers.MIN_READER_FONT_SIZE_SP,
+                                                            EbookSyncHelpers.MAX_READER_FONT_SIZE_SP,
+                                                        ),
+                                                    )
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        EbookDockTab.SYNC -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                DockChip(
+                                    label = if (isBookSyncing) "Cancel Sync" else "Sync via Colab",
+                                    textColor = if (isBookSyncing) SubcolabColors.DangerRed else accentColor,
+                                    accentColor = if (isBookSyncing) SubcolabColors.DangerRed else accentColor,
+                                    onClick = {
+                                        if (isBookSyncing) onCancelColabSync() else requestSyncWithResyncGuard()
+                                    },
+                                )
+                                DockChip(
+                                    label = "-1s",
+                                    textColor = textColor,
+                                    accentColor = accentColor,
+                                    onClick = {
+                                        onUpdateBook {
+                                            it.copy(syncOffsetMs = EbookSyncHelpers.nudgeSyncOffsetMs(it.syncOffsetMs, -EbookSyncHelpers.SYNC_NUDGE_STEP_MS))
+                                        }
+                                    },
+                                )
+                                Text(
+                                    text = EbookSyncHelpers.formatSyncOffsetBadge(book.syncOffsetMs),
+                                    color = secondaryColor,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                 )
-                            }
-                        }
-                        Slider(
-                            value = if (isPdfPageFlip) book.ebookAutoFlipSeconds.toFloat() else book.ebookAutoScrollSpeedPxPerSec,
-                            onValueChange = { v ->
-                                isDraggingSlider = true
-                                userTouchCounter++
-                                if (isPdfPageFlip) {
-                                    onUpdateBook { it.copy(ebookAutoFlipSeconds = v.roundToInt().coerceIn(EbookSyncHelpers.MIN_AUTO_FLIP_SECONDS, EbookSyncHelpers.MAX_AUTO_FLIP_SECONDS)) }
-                                } else {
-                                    onUpdateBook { it.copy(ebookAutoScrollSpeedPxPerSec = v.coerceIn(EbookSyncHelpers.MIN_AUTO_SCROLL_PX_PER_SEC, EbookSyncHelpers.MAX_AUTO_SCROLL_PX_PER_SEC)) }
-                                }
-                            },
-                            onValueChangeFinished = {
-                                isDraggingSlider = false
-                                userTouchCounter++
-                            },
-                            valueRange = if (isPdfPageFlip) {
-                                EbookSyncHelpers.MIN_AUTO_FLIP_SECONDS.toFloat()..EbookSyncHelpers.MAX_AUTO_FLIP_SECONDS.toFloat()
-                            } else {
-                                EbookSyncHelpers.MIN_AUTO_SCROLL_PX_PER_SEC..EbookSyncHelpers.MAX_AUTO_SCROLL_PX_PER_SEC
-                            },
-                            colors = SliderDefaults.colors(thumbColor = accentColor, activeTrackColor = accentColor),
-                            modifier = Modifier.weight(1f).height(24.dp),
-                        )
-                        Text(
-                            text = if (isPdfPageFlip) {
-                                EbookSyncHelpers.formatAutoFlipSeconds(book.ebookAutoFlipSeconds)
-                            } else {
-                                "${book.ebookAutoScrollSpeedPxPerSec.roundToInt()} px/s"
-                            },
-                            color = secondaryColor,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-
-                    // Row 2: 5 theme swatches + PDF Scroll/PageFlip + Font/Size + Sync via Colab + Nudge ±1s + Replace/Remove
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        EbookTheme.entries.forEach { t ->
-                            val selected = book.ebookTheme == t
-                            Box(
-                                modifier = Modifier
-                                    .size(22.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(t.backgroundArgb))
-                                    .border(
-                                        width = if (selected) 2.dp else 1.dp,
-                                        color = if (selected) accentColor else secondaryColor.copy(alpha = 0.5f),
-                                        shape = CircleShape,
-                                    )
-                                    .clickable {
-                                        userTouchCounter++
-                                        onUpdateBook { it.copy(ebookTheme = t) }
+                                DockChip(
+                                    label = "+1s",
+                                    textColor = textColor,
+                                    accentColor = accentColor,
+                                    onClick = {
+                                        onUpdateBook {
+                                            it.copy(syncOffsetMs = EbookSyncHelpers.nudgeSyncOffsetMs(it.syncOffsetMs, EbookSyncHelpers.SYNC_NUDGE_STEP_MS))
+                                        }
                                     },
-                            )
-                        }
-                        if (book.ebookFormat == EbookFormat.PDF) {
-                            val nextMode = if (book.ebookPdfViewMode == EbookPdfViewMode.SCROLL) EbookPdfViewMode.PAGE_FLIP else EbookPdfViewMode.SCROLL
-                            DockChip(
-                                label = book.ebookPdfViewMode.label,
-                                textColor = textColor,
-                                accentColor = accentColor,
-                                onClick = {
-                                    userTouchCounter++
-                                    onUpdateBook { it.copy(ebookPdfViewMode = nextMode) }
-                                },
-                            )
-                        } else {
-                            DockChip(
-                                label = "${book.ebookFontFamily.label} ${book.ebookFontSizeSp}sp",
-                                textColor = textColor,
-                                accentColor = accentColor,
-                                onClick = {
-                                    userTouchCounter++
-                                    showFontDialog = true
-                                },
-                            )
-                        }
-                        DockChip(
-                            label = if (isBookSyncing) "Syncing…" else "Sync Colab",
-                            textColor = accentColor,
-                            accentColor = accentColor,
-                            onClick = {
-                                userTouchCounter++
-                                if (!isBookSyncing) onStartColabSync()
-                            },
-                        )
-                        DockChip(
-                            label = "-1s",
-                            textColor = textColor,
-                            accentColor = accentColor,
-                            onClick = {
-                                userTouchCounter++
-                                onUpdateBook {
-                                    it.copy(syncOffsetMs = EbookSyncHelpers.nudgeSyncOffsetMs(it.syncOffsetMs, -EbookSyncHelpers.SYNC_NUDGE_STEP_MS))
-                                }
-                            },
-                        )
-                        Text(
-                            text = EbookSyncHelpers.formatSyncOffsetBadge(book.syncOffsetMs),
-                            color = secondaryColor,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        DockChip(
-                            label = "+1s",
-                            textColor = textColor,
-                            accentColor = accentColor,
-                            onClick = {
-                                userTouchCounter++
-                                onUpdateBook {
-                                    it.copy(syncOffsetMs = EbookSyncHelpers.nudgeSyncOffsetMs(it.syncOffsetMs, EbookSyncHelpers.SYNC_NUDGE_STEP_MS))
-                                }
-                            },
-                        )
-                        DockChip(
-                            label = "Replace",
-                            textColor = textColor,
-                            accentColor = accentColor,
-                            onClick = {
-                                userTouchCounter++
-                                ebookPicker.launch(arrayOf("application/epub+zip", "application/pdf", "text/plain", "application/octet-stream"))
-                            },
-                        )
-                        DockChip(
-                            label = "Remove",
-                            textColor = SubcolabColors.DangerRed,
-                            accentColor = SubcolabColors.DangerRed,
-                            onClick = {
-                                userTouchCounter++
-                                showRemoveConfirm = true
-                            },
-                        )
-                    }
-
-                    // Row 3: Compact playback controls inside reader dock (↺10 / Play-Pause / ↻10)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconButton(
-                            onClick = {
-                                userTouchCounter++
-                                onSeekBy(-10_000L)
-                            },
-                            modifier = Modifier.size(36.dp),
-                        ) {
-                            Icon(Icons.Rounded.Replay10, contentDescription = "Back 10 seconds", tint = textColor, modifier = Modifier.size(22.dp))
-                        }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Surface(
-                            onClick = {
-                                userTouchCounter++
-                                onTogglePlayPause()
-                            },
-                            shape = CircleShape,
-                            color = accentColor,
-                            modifier = Modifier.size(40.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (isPlaying) "Pause" else "Play",
-                                    tint = SubcolabColors.Obsidian,
-                                    modifier = Modifier.size(24.dp),
                                 )
+                                if (activeSyncEntry != null) {
+                                    DockChip(
+                                        label = "Re-anchor Here",
+                                        textColor = textColor,
+                                        accentColor = accentColor,
+                                        onClick = {
+                                            val nextOffset = EbookSyncHelpers.computeReanchorOffsetMs(activeSyncEntry.startMs, livePosMs)
+                                            onUpdateBook { it.copy(syncOffsetMs = nextOffset) }
+                                            followLive = true
+                                            Toast.makeText(context, "Re-anchored sync (${EbookSyncHelpers.formatSyncOffsetBadge(nextOffset)})", Toast.LENGTH_SHORT).show()
+                                        },
+                                    )
+                                }
                             }
-                        }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        IconButton(
-                            onClick = {
-                                userTouchCounter++
-                                onSeekBy(10_000L)
-                            },
-                            modifier = Modifier.size(36.dp),
-                        ) {
-                            Icon(Icons.Rounded.Forward10, contentDescription = "Forward 10 seconds", tint = textColor, modifier = Modifier.size(22.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                DockChip(
+                                    label = "Replace eBook",
+                                    textColor = textColor,
+                                    accentColor = accentColor,
+                                    onClick = {
+                                        ebookPicker.launch(arrayOf("application/epub+zip", "application/pdf", "text/plain", "application/octet-stream"))
+                                    },
+                                )
+                                DockChip(
+                                    label = "Remove eBook",
+                                    textColor = SubcolabColors.DangerRed,
+                                    accentColor = SubcolabColors.DangerRed,
+                                    onClick = { showRemoveConfirm = true },
+                                )
+                                book.syncModeLabel?.takeIf { it.isNotBlank() }?.let { mode ->
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    Text(
+                                        text = mode,
+                                        color = secondaryColor,
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1127,50 +1284,29 @@ fun AudiobookEbookView(
         }
     }
 
-    if (showFontDialog) {
+    if (showResyncConfirm) {
         AlertDialog(
-            onDismissRequest = {
-                showFontDialog = false
-                userTouchCounter++
-            },
+            onDismissRequest = { showResyncConfirm = false },
             containerColor = SubcolabColors.SurfaceDark,
-            title = { Text("Reader Font & Size", fontWeight = FontWeight.Bold, color = SubcolabColors.TextPrimary) },
+            title = { Text("Re-sync?", color = SubcolabColors.TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TranscriptFontFamily.entries.forEach { fam ->
-                            val selected = book.ebookFontFamily == fam
-                            Surface(
-                                onClick = { onUpdateBook { it.copy(ebookFontFamily = fam) } },
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (selected) accentColor.copy(alpha = 0.2f) else SubcolabColors.SurfaceElevated,
-                                border = BorderStroke(1.dp, if (selected) accentColor else SubcolabColors.BorderSubtle),
-                            ) {
-                                Text(
-                                    text = fam.label,
-                                    color = if (selected) accentColor else SubcolabColors.TextPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                )
-                            }
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Size: ${book.ebookFontSizeSp}sp", color = SubcolabColors.TextPrimary, fontSize = 13.sp)
-                        Slider(
-                            value = book.ebookFontSizeSp.toFloat(),
-                            onValueChange = { v -> onUpdateBook { it.copy(ebookFontSizeSp = v.roundToInt().coerceIn(12, 26)) } },
-                            valueRange = 12f..26f,
-                            colors = SliderDefaults.colors(thumbColor = accentColor, activeTrackColor = accentColor),
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
+                Text(
+                    "This audiobook already has a saved sync map. Re-running will re-encode audio chunks on your phone and rebuild the sync map on Colab T4.",
+                    color = SubcolabColors.TextSecondary,
+                    fontSize = 13.sp,
+                )
             },
             confirmButton = {
-                TextButton(onClick = { showFontDialog = false; userTouchCounter++ }) {
-                    Text("Done", color = accentColor, fontWeight = FontWeight.Bold)
+                TextButton(onClick = {
+                    showResyncConfirm = false
+                    onStartColabSync()
+                }) {
+                    Text("Re-sync", color = accentColor, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResyncConfirm = false }) {
+                    Text("Cancel", color = SubcolabColors.TextSecondary)
                 }
             },
         )
@@ -1178,10 +1314,7 @@ fun AudiobookEbookView(
 
     if (showRemoveConfirm) {
         AlertDialog(
-            onDismissRequest = {
-                showRemoveConfirm = false
-                userTouchCounter++
-            },
+            onDismissRequest = { showRemoveConfirm = false },
             containerColor = SubcolabColors.SurfaceDark,
             title = { Text("Remove Attached eBook?", color = SubcolabColors.TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
@@ -1200,7 +1333,7 @@ fun AudiobookEbookView(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showRemoveConfirm = false; userTouchCounter++ }) {
+                TextButton(onClick = { showRemoveConfirm = false }) {
                     Text("Cancel", color = SubcolabColors.TextSecondary)
                 }
             },
@@ -1228,7 +1361,7 @@ private fun DockChip(
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             softWrap = false,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
         )
     }
 }
@@ -1292,7 +1425,7 @@ private fun PdfPageItem(
                 Surface(
                     onClick = onReanchorPage,
                     shape = RoundedCornerShape(6.dp),
-                    color = Color(theme.surfaceArgb).copy(alpha = 0.72f),
+                    color = Color(theme.surfaceArgb).copy(alpha = 0.85f),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(6.dp),

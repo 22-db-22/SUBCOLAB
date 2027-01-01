@@ -156,6 +156,7 @@ fun PodcastsTabContent(
     onSearchLyricsOnline: (AudioTrackItem, String?, String?) -> Unit,
     onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit,
     onGenerateWhisperLyrics: (AudioTrackItem) -> Unit,
+    onGeneratePodcastTurboTranscript: (AudioTrackItem) -> Unit = onGenerateWhisperLyrics,
     onStopWhisperLyrics: (String) -> Unit = {},
     onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
     onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
@@ -1105,6 +1106,7 @@ fun PodcastsTabContent(
             onSearchLyricsOnline = onSearchLyricsOnline,
             onSetActiveLyricsVariant = onSetActiveLyricsVariant,
             onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+            onGeneratePodcastTurboTranscript = onGeneratePodcastTurboTranscript,
             onStopWhisperLyrics = onStopWhisperLyrics,
             onDeleteTrackLyrics = onDeleteTrackLyrics,
             onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
@@ -1704,7 +1706,12 @@ private fun PodcastEpisodeCard(
                             modifier = Modifier.size(34.dp),
                         )
                     }
-                    if (track.isVideo) {
+                    val showVideoBadge = com.subcolab.android.model.PodcastVideoBadgeHelper.isActualVideoTrack(
+                        hasVideoTrack = track.isVideo,
+                        isVideoFlag = track.isVideo,
+                        ext = track.ext,
+                    )
+                    if (showVideoBadge) {
                         Surface(
                             color = Color(0xCC0B1117),
                             shape = RoundedCornerShape(5.dp),
@@ -1809,7 +1816,10 @@ private fun PodcastEpisodeCard(
                         color = SubcolabColors.TextSecondary.copy(alpha = 0.85f),
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                         softWrap = true,
+                        modifier = Modifier.fillMaxWidth().padding(end = 4.dp),
                     )
                 }
 
@@ -1817,13 +1827,13 @@ private fun PodcastEpisodeCard(
                 Box {
                     IconButton(
                         onClick = { menuExpanded = true },
-                        modifier = Modifier.size(34.dp),
+                        modifier = Modifier.size(30.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Default.MoreVert,
                             contentDescription = "Episode options",
                             tint = SubcolabColors.TextSecondary,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(19.dp),
                         )
                     }
                     DropdownMenu(

@@ -73,32 +73,58 @@ enum class EbookTheme(
         highlightArgb = 0x55D4882AL,
         surfaceArgb = 0xFFE6D4B0L,
     ),
+    NIGHT_CREAM(
+        label = "Night Cream",
+        backgroundArgb = 0xFF241F1AL,
+        textArgb = 0xFFE8D8BEL,
+        secondaryTextArgb = 0xFFB3A084L,
+        highlightArgb = 0x55D49A48L,
+        surfaceArgb = 0xFF2F2821L,
+    ),
     SOFT_DARK(
         label = "Soft Dark",
-        backgroundArgb = 0xFF1E2229L,
-        textArgb = 0xFFDCE1E9L,
-        secondaryTextArgb = 0xFF8F9AA8L,
-        highlightArgb = 0x44E5A94CL,
-        surfaceArgb = 0xFF282D36L,
+        backgroundArgb = 0xFF1B1E23L,
+        textArgb = 0xFFE6E2D8L,
+        secondaryTextArgb = 0xFF9EA6B0L,
+        highlightArgb = 0x4DE5A94CL,
+        surfaceArgb = 0xFF262A32L,
     ),
     OLED_BLACK(
         label = "OLED Black",
         backgroundArgb = 0xFF000000L,
-        textArgb = 0xFFE4E6EBL,
-        secondaryTextArgb = 0xFF8C939EL,
-        highlightArgb = 0x4DE5A94CL,
-        surfaceArgb = 0xFF14161AL,
+        textArgb = 0xFFD8CFC0L,
+        secondaryTextArgb = 0xFF999081L,
+        highlightArgb = 0x55D8A149L,
+        surfaceArgb = 0xFF141311L,
     ),
     ;
 
     val isDark: Boolean
-        get() = this == SOFT_DARK || this == OLED_BLACK
+        get() = this == NIGHT_CREAM || this == SOFT_DARK || this == OLED_BLACK
 }
 
 @Serializable
 enum class EbookPdfViewMode(val label: String) {
     SCROLL("Scroll"),
     PAGE_FLIP("Page Flip"),
+}
+
+@Serializable
+enum class EbookDockTab(val label: String) {
+    READ("Read"),
+    STYLE("Style"),
+    SYNC("Sync"),
+}
+
+enum class ColabLifecycleEvent(val token: String) {
+    SYNC_ENCODE_START("SYNC_ENCODE_START"),
+    SYNC_ENCODE_DONE("SYNC_ENCODE_DONE"),
+    T4_UPLOAD_START("T4_UPLOAD_START"),
+    T4_ALIGN_DONE("T4_ALIGN_DONE"),
+    T4_JOB_FAILED("T4_JOB_FAILED"),
+    T4_JOB_CANCELLED("T4_JOB_CANCELLED"),
+    T4_IDLE_DISCONNECTED("T4_IDLE_DISCONNECTED"),
+    T4_MANUAL_CLOSE("T4_MANUAL_CLOSE"),
 }
 
 @Serializable
@@ -524,4 +550,85 @@ object EbookSyncHelpers {
     }
 
     fun clampProgress(value: Float): Float = min(1f, max(0f, value))
+
+    // --- v3.1.1 Pure JVM Helpers ---
+
+    /**
+     * Always encode ALL compressed audio chunks locally on the phone BEFORE waking/allocating
+     * the Colab T4 GPU runtime, avoiding idle GPU quota burn during phone encoding.
+     */
+    fun shouldAllocateT4BeforeEncoding(): Boolean = false
+
+    fun shouldPromptResync(syncMapPath: String?): Boolean = !syncMapPath.isNullOrBlank()
+
+    fun shouldShowLivePill(
+        hasSyncEntries: Boolean,
+        activeItemIndex: Int?,
+        firstVisibleIndex: Int,
+        lastVisibleIndex: Int,
+    ): Boolean {
+        if (!hasSyncEntries || activeItemIndex == null || activeItemIndex < 0) return false
+        if (lastVisibleIndex < firstVisibleIndex) return true
+        return activeItemIndex < firstVisibleIndex || activeItemIndex > lastVisibleIndex
+    }
+
+    fun formatColabLifecycleLog(event: ColabLifecycleEvent, detail: String = ""): String {
+        val clean = detail.trim()
+        return when {
+            event == ColabLifecycleEvent.T4_JOB_CANCELLED && clean.isNotEmpty() -> "${event.token}($clean)"
+            clean.isNotEmpty() -> "${event.token} $clean"
+            else -> event.token
+        }
+    }
+
+    fun formatEncodeDoneDetail(partCount: Int, totalBytes: Long): String {
+        val mb = (totalBytes.coerceAtLeast(0L) / (1024.0 * 1024.0))
+        return String.format(java.util.Locale.US, "(parts=%d, %.2fMB)", partCount.coerceAtLeast(0), mb)
+    }
+
+    /**
+     * Builds SubtitleCue entries from a Whisper Turbo AudiobookSyncMap for offline Podcast reuse.
+     */
+    fun syncMapToSubtitleCues(syncMap: AudiobookSyncMap): List<SubtitleCue> {
+        return syncMap.entries.mapIndexedNotNull { idx, entry ->
+            val txt = entry.text.trim()
+            if (txt.isEmpty()) return@mapIndexedNotNull null
+            val start = entry.startMs.coerceAtLeast(0L)
+            val end = max(start + 300L, entry.endMs)
+            SubtitleCue(
+                index = idx + 1,
+                startMs = start,
+                endMs = end,
+                text = txt,
+            )
+        }
+    }
+
+    const val MIN_READER_FONT_SIZE_SP = 14
+    const val MAX_READER_FONT_SIZE_SP = 28
+}
+
+/**
+ * Pure JVM helper for deciding whether a Podcast episode card should display the `VIDEO` badge.
+ * Never trusts an `.mp4` container extension blindly when metadata indicates audio-only!
+ */
+object PodcastVideoBadgeHelper {
+    private val AUDIO_ONLY_EXTENSIONS = setOf("mp3", "m4a", "m4b", "opus", "ogg", "flac", "wav", "aac", "wma")
+
+    fun isActualVideoTrack(
+        hasVideoTrack: Boolean?,
+        isVideoFlag: Boolean,
+        videoResolution: Int = 0,
+        mimeType: String? = null,
+        ext: String? = null,
+    ): Boolean {
+        if (hasVideoTrack != null) return hasVideoTrack
+        if (videoResolution > 0) return true
+        val mime = mimeType?.trim()?.lowercase().orEmpty()
+        if (mime.startsWith("audio/")) return false
+        if (mime.startsWith("video/")) return true
+        val normalizedExt = ext?.trim()?.lowercase()?.removePrefix(".").orEmpty()
+        if (normalizedExt in AUDIO_ONLY_EXTENSIONS) return false
+        return isVideoFlag
+    }
 }

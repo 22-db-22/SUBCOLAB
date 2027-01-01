@@ -183,6 +183,21 @@ class ColabClient(
                 )
             }
         }
+
+        /**
+         * Extracts the parent directory path for a remote Jupyter Contents API upload path.
+         * Returns "" for root-level files (e.g. "part_0.opus"), and returns the directory
+         * for BOTH single-level ("subcolab_abook_1/part_0.opus" -> "subcolab_abook_1")
+         * and nested ("a/b/part_0.opus" -> "a/b") paths, preventing Jupyter Errno 2 errors.
+         */
+        fun extractParentDirForUpload(remotePath: String): String {
+            val clean = remotePath.trim().trim('/')
+            val slashIdx = clean.lastIndexOf('/')
+            return if (slashIdx > 0) clean.substring(0, slashIdx) else ""
+        }
+
+        fun shouldEnsureDirectory(remotePath: String): Boolean =
+            extractParentDirForUpload(remotePath).isNotBlank()
     }
 
     private val warmMutex = Mutex()
@@ -982,8 +997,8 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         val encodedPath = encodeJupyterPathSegments(cleanPath)
         val url = "${session.proxyUrl}/api/contents/$encodedPath?authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
         val filename = cleanPath.substringAfterLast('/')
-        val parentDir = cleanPath.substringBeforeLast('/', "")
-        if (parentDir.contains('/')) {
+        val parentDir = extractParentDirForUpload(cleanPath)
+        if (parentDir.isNotBlank()) {
             ensureDirectory(session, parentDir)
         }
 

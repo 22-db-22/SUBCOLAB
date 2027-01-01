@@ -222,7 +222,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 createdAtMs = pack.createdAtMs,
                 isPodcast = true,
                 matchKeys = keys,
-                isVideo = true,
+                isVideo = hasActualVideoTrackForPack(pack),
             )
             out.add(com.subcolab.android.model.AudioLibraryHelpers.applyMetadataOverride(base, metaOverride))
         }
@@ -1817,6 +1817,123 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         whisperJobs[track.id] = job
+    }
+
+    private val videoTrackProbeCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    private fun hasActualVideoTrackForPack(pack: SavedPack): Boolean {
+        val candidateKey = pack.internalVideoPath?.takeIf { it.isNotBlank() }
+            ?: pack.mp4UriString?.takeIf { it.isNotBlank() }
+            ?: pack.sourceUrl.takeIf { it.isNotBlank() }
+            ?: return false
+        videoTrackProbeCache[candidateKey]?.let { return it }
+
+        // Remote/non-local downloaded packs with positive resolution are genuine video tracks.
+        if (!pack.isLocalVideo && pack.videoResolution > 0 && pack.hasVideo) {
+            videoTrackProbeCache[candidateKey] = true
+            return true
+        }
+        val probed: Boolean? = runCatching {
+            val extractor = android.media.MediaExtractor()
+            try {
+                val localPath = pack.internalVideoPath?.takeIf { it.isNotBlank() && java.io.File(it).exists() }
+                if (localPath != null) {
+                    extractor.setDataSource(localPath)
+                } else {
+                    val uriStr = pack.mp4UriString?.takeIf { it.isNotBlank() } ?: pack.sourceUrl
+                    extractor.setDataSource(app, android.net.Uri.parse(uriStr), null)
+                }
+                var foundVideo = false
+                for (i in 0 until extractor.trackCount) {
+                    val mime = extractor.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME).orEmpty()
+                    if (mime.startsWith("video/", ignoreCase = true)) {
+                        foundVideo = true
+                        break
+                    }
+                }
+                foundVideo
+            } finally {
+                runCatching { extractor.release() }
+            }
+        }.getOrNull()
+
+        val result = com.subcolab.android.model.PodcastVideoBadgeHelper.isActualVideoTrack(
+            hasVideoTrack = probed,
+            isVideoFlag = pack.hasVideo,
+            videoResolution = pack.videoResolution,
+            ext = pack.internalVideoPath?.substringAfterLast('.', ""),
+        )
+        videoTrackProbeCache[candidateKey] = result
+        return result
+    }
+
+    fun generatePodcastTurboTranscript(track: AudioTrackItem) {
+        if (_trackLyricsStates.value[track.id]?.isGeneratingWhisper == true) return
+        whisperJobs.remove(track.id)?.cancel()
+        val token = whisperSeq.incrementAndGet()
+        activeWhisperTokens[track.id] = token
+        val job = viewModelScope.launch {
+            try {
+                _trackLyricsStates.update { map ->
+                    if (activeWhisperTokens[track.id] != token) return@update map
+                    val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                    map + (
+                        track.id to cur.copy(
+                            isGeneratingWhisper = true,
+                            errorMessage = null,
+                            whisperStatusText = "Preparing compressed speech audio…",
+                        )
+                    )
+                }
+                val result = coordinator.generatePodcastTurboTranscript(track) { statusMsg ->
+                    if (activeWhisperTokens[track.id] != token) return@generatePodcastTurboTranscript
+                    _trackLyricsStates.update { map ->
+                        if (activeWhisperTokens[track.id] != token) return@update map
+                        val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                        map + (track.id to cur.copy(isGeneratingWhisper = true, whisperStatusText = statusMsg))
+                    }
+                }
+                if (activeWhisperTokens[track.id] != token) return@launch
+                result.onSuccess { generated ->
+                    _trackLyricsStates.update { map ->
+                        if (activeWhisperTokens[track.id] != token) return@update map
+                        map + (track.id to generated.copy(isGeneratingWhisper = false, notFoundOnline = false, whisperStatusText = null))
+                    }
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    _trackLyricsStates.update { map ->
+                        if (activeWhisperTokens[track.id] != token) return@update map
+                        val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                        map + (
+                            track.id to cur.copy(
+                                isGeneratingWhisper = false,
+                                whisperStatusText = null,
+                                errorMessage = err.message ?: "Colab Turbo transcript failed.",
+                            )
+                        )
+                    }
+                }
+            } catch (_: CancellationException) {
+                _trackLyricsStates.update { map ->
+                    val cur = map[track.id] ?: TrackLyricsState(trackId = track.id)
+                    map + (
+                        track.id to cur.copy(
+                            isGeneratingWhisper = false,
+                            whisperStatusText = null,
+                            errorMessage = null,
+                        )
+                    )
+                }
+            } finally {
+                activeWhisperTokens.remove(track.id, token)
+                whisperJobs.remove(track.id)
+            }
+        }
+        whisperJobs[track.id] = job
+    }
+
+    fun closeColabRuntimeManually() {
+        coordinator.closeColabRuntimeManually()
     }
 
     fun stopWhisperLyrics(trackId: String) {

@@ -342,6 +342,7 @@ fun HomeScreen(
     onSearchLyricsOnline: (AudioTrackItem, String?, String?) -> Unit = { _, _, _ -> },
     onSetActiveLyricsVariant: (String, LyricsVariant) -> Unit = { _, _ -> },
     onGenerateWhisperLyrics: (AudioTrackItem) -> Unit = {},
+    onGeneratePodcastTurboTranscript: (AudioTrackItem) -> Unit = onGenerateWhisperLyrics,
     onStopWhisperLyrics: (String) -> Unit = {},
     onDeleteTrackLyrics: (AudioTrackItem) -> Unit = {},
     onAddTranslationAndTranslitToLyrics: (AudioTrackItem) -> Unit = {},
@@ -953,17 +954,45 @@ fun HomeScreen(
                                         }
                                     }
                                 }
-                                Text(
-                                    text = if (jobState.isGpuWarm) {
-                                        "T4 GPU Warm • ${jobState.gpuRuntimeLabel ?: "Connected"}"
-                                    } else {
-                                        "Live AI Video Translator"
-                                    },
-                                    fontSize = 11.sp,
-                                    color = if (jobState.isGpuWarm) SubcolabColors.SkyTextStrong else SubcolabColors.TextSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                if (jobState.isGpuWarm) {
+                                    Surface(
+                                        onClick = onStopT4Gpu,
+                                        shape = RoundedCornerShape(99.dp),
+                                        color = SubcolabColors.GpuCyan.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, SubcolabColors.GpuCyan.copy(alpha = 0.55f)),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = "T4 GPU Warm • ${jobState.gpuRuntimeLabel ?: "Connected"}",
+                                                fontSize = 10.sp,
+                                                color = SubcolabColors.SkyTextStrong,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            Text(
+                                                text = "Close T4",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = SubcolabColors.DangerRed,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Text(
+                                        text = "Live AI Video Translator",
+                                        fontSize = 11.sp,
+                                        color = SubcolabColors.TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     },
@@ -1470,6 +1499,7 @@ fun HomeScreen(
                     onSearchLyricsOnline = onSearchLyricsOnline,
                     onSetActiveLyricsVariant = onSetActiveLyricsVariant,
                     onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+                    onGeneratePodcastTurboTranscript = onGeneratePodcastTurboTranscript,
                     onStopWhisperLyrics = onStopWhisperLyrics,
                     onDeleteTrackLyrics = onDeleteTrackLyrics,
                     onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
@@ -1678,6 +1708,7 @@ fun HomeScreen(
                     onSearchLyricsOnline = onSearchLyricsOnline,
                     onSetActiveLyricsVariant = onSetActiveLyricsVariant,
                     onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+                    onGeneratePodcastTurboTranscript = onGeneratePodcastTurboTranscript,
                     onStopWhisperLyrics = onStopWhisperLyrics,
                     onDeleteTrackLyrics = onDeleteTrackLyrics,
                     onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,

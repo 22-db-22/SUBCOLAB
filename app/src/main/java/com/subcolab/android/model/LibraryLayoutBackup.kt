@@ -548,14 +548,25 @@ object LibraryLayoutBackupCodec {
                 byId[inc.id] = inc
             } else {
                 val preferIncoming = inc.lastPlayedAtMs >= cur.lastPlayedAtMs
+                val primary = if (preferIncoming) inc else cur
+                val secondary = if (preferIncoming) cur else inc
                 val mergedHistory = (cur.listeningHistory + inc.listeningHistory)
                     .sortedBy { it.recordedAtMs }
                     .takeLast(AudiobookEngineHelpers.MAX_HISTORY_PER_BOOK)
-                byId[inc.id] = if (preferIncoming) {
-                    inc.copy(listeningHistory = mergedHistory)
-                } else {
-                    cur.copy(listeningHistory = mergedHistory)
-                }
+                val keepSecondaryEbook = !primary.hasAttachedEbook && secondary.hasAttachedEbook
+                val keepSecondarySync = primary.syncMapPath.isNullOrBlank() && !secondary.syncMapPath.isNullOrBlank()
+                byId[inc.id] = primary.copy(
+                    listeningHistory = mergedHistory,
+                    ebookUriString = if (keepSecondaryEbook) secondary.ebookUriString else primary.ebookUriString,
+                    ebookFormat = if (keepSecondaryEbook) secondary.ebookFormat else primary.ebookFormat,
+                    ebookDisplayName = if (keepSecondaryEbook) secondary.ebookDisplayName else primary.ebookDisplayName,
+                    ebookChapterIndex = if (keepSecondaryEbook) secondary.ebookChapterIndex else primary.ebookChapterIndex,
+                    ebookPageIndex = if (keepSecondaryEbook) secondary.ebookPageIndex else primary.ebookPageIndex,
+                    ebookScrollOffsetPx = if (keepSecondaryEbook) secondary.ebookScrollOffsetPx else primary.ebookScrollOffsetPx,
+                    syncMapPath = if (keepSecondarySync) secondary.syncMapPath else primary.syncMapPath,
+                    syncOffsetMs = if (keepSecondarySync) secondary.syncOffsetMs else primary.syncOffsetMs,
+                    syncModeLabel = if (keepSecondarySync) secondary.syncModeLabel else primary.syncModeLabel,
+                )
             }
         }
         return AudiobookEngineHelpers.deduplicateAudiobooks(byId.values.toList())

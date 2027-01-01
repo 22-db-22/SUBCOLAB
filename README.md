@@ -40,6 +40,13 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 
 ---
 
+## What's New in `v3.1.1`
+
+- **Colab Audiobook Sync Upload Fix & T4 Quota Guard:** Fixed `Errno 2` single-level directory uploads via idempotent parent directory creation, enforced **phone-first audio encoding before waking Colab T4**, added a clickable **`Close T4`** chip in the header, **`Re-sync?`** confirmation when already synced, concise single-line lifecycle logs, and reliable 10-min idle shutdown after failed or cancelled jobs.
+- **Podcast `Generate Transcript (Colab Turbo)`:** Reuses chunked compressed `libopus 20k` (`aac 24k` fallback) prep + `faster-whisper large-v3-turbo` on Colab T4 (zero Gemini API) saved locally for offline reuse.
+- **Comfortable `eBook` Reader UX:** Removed the floating `Controls` pill and 2s auto-hide, pinned an opaque sync progress bar above the reading column, introduced a solid opaque **`Read / Style / Sync`** bottom dock (`14sp..28sp` stepper, **`Replace eBook`**, **`Remove eBook`**), added **`Night Cream`** plus warmer **`Soft Dark`** and **`OLED Black`** themes, added a plain **`Live`** snap-back pill, and fixed the shared Player bottom-left label to **`eBook`** for Audiobooks.
+- **Zero-Copy Shared Audio Import & Accurate `VIDEO` Badges:** MediaStore / `file://` / persistable SAF audio files now stay in-place without internal copying, added a safe orphan-copy audit helper (never deletes a sole copy), and verified actual video tracks before showing `VIDEO` on Podcast cards.
+
 ## What's New in `v3.1.0`
 
 - **Dedicated Long-Form Skip Row (`±5m`, `±1m`, `±10s`):** Main **Audiobook** and **Podcast** players now place **`[ -5m ] [ -1m ] [ -10s ] [ +10s ] [ +1m ] [ +5m ]`** cleanly directly beneath `[ |◄ ] ( ► / ❚❚ ) [ ►| ]` (360dp-safe, no duplicate `±10s`, notification bar & floating mini-player kept compact).
@@ -57,7 +64,7 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 - **Chapters & Playback Features:** Supports **multi-file audiobooks** (chapter reorder & remove) and embedded **`.m4b` / MP4 Nero `chpl` chapters**, **dual progress bars** (chapter + total book / remaining time read in leaf composables), **per-book speed memory**, **direct 7-speed picker** (`0.5x · 0.75x · 1.0x · 1.25x · 1.5x · 1.75x · 2.0x`) on **Podcasts**, **Audiobooks**, and **Now Playing**, **Sleep Timer** (`Off · 15m · 30m · 45m · 60m · End of Chapter`) with gentle ~6s fade-out and immediate volume reset, **Undo Jump & Listening History** (hard-capped at 15 entries per book), **Auto-Rewind on Resume** (`Off / 3s / 5s / 10s / 30s`), **Volume Boost** via built-in `LoudnessEnhancer` (released on pause/stop/off), **subtle cover-art tinted player**, and **Pure OLED Black** toggle. *(Note: `Skip Silence` is persisted as a preference; live PCM silence-stripping requires Media3 while SUBCOLAB uses Android's lightweight native `MediaPlayer`.)*
 - **Unified Routing & Backup (`v2 ↔ v3`):** Wired into **`Move to…`** (`Music · Podcasts · Audiobooks`), **Share → Save Media** and **General** audio destination chips (`[ Music ] [ Podcasts ] [ Audiobooks ]`), full delete purge (`purgeItemState` + `CoverTintCache` / `ImageBitmapCache` eviction), and **`.json` Snapshot Backup v3** (`subcolab_backup_v3_YYYYMMDD_HHmmss.json`, fully backward-compatible with v1/v2 backups while preserving existing audiobooks and never exporting media files, API keys, cookies, or signing secrets).
 
-## Highlights from `v2.0.1`
+## 2.0 Highlights from `v2.0.1`
 
 ### Library Organization, Cold-Launch Restore & Download Routing
 - **Unified `"Move to…"` Dialog:** Virtual-metadata `"Move to…"` sheet across **Videos**, **Audiobooks**, **Podcasts**, and **Music** with nested folder targets, cycle prevention, and inline `+ New Folder`.

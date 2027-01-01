@@ -564,7 +564,7 @@ class MainActivity : ComponentActivity() {
                                     onCancelAllJobs = viewModel::cancelAllJobs,
                                     onClearCancelledPacks = viewModel::clearCancelledAndErrorPacks,
                                     onResumeFailedPack = viewModel::resumeFailedPackDownload,
-                                    onStopT4Gpu = viewModel::stopT4Gpu,
+                                    onStopT4Gpu = viewModel::closeColabRuntimeManually,
                                     onOpenPlayer = {
                                         viewModel.onPlayerOpened(this@MainActivity)
                                         navigateToPlayer()
@@ -692,6 +692,7 @@ class MainActivity : ComponentActivity() {
                                     onSearchLyricsOnline = viewModel::searchLyricsOnline,
                                     onSetActiveLyricsVariant = viewModel::setActiveLyricsVariant,
                                     onGenerateWhisperLyrics = viewModel::generateWhisperLyrics,
+                                    onGeneratePodcastTurboTranscript = viewModel::generatePodcastTurboTranscript,
                                     onStopWhisperLyrics = viewModel::stopWhisperLyrics,
                                     onDeleteTrackLyrics = viewModel::deleteTrackLyrics,
                                     onAddTranslationAndTranslitToLyrics = viewModel::addTranslationAndTransliterationToLyrics,
