@@ -1167,8 +1167,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.privateStateStore.saveAudiobookProgress(
             bookId = bookId,
             chapterIndex = book.chapters.lastIndex.coerceAtLeast(0),
-            positionMs = book.currentChapter?.durationMs ?: book.resolvedTotalDurationMs,
-            completedOverride = true,
+            positionMs = book.chapters.lastOrNull()?.durationMs ?: book.resolvedTotalDurationMs,
+            completed = true,
         )
     }
 
