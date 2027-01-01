@@ -25,7 +25,12 @@ class AudioSwipeAndNotificationControlsTest {
             showFfmpegTab = false,
         )
         assertEquals(
-            listOf(PagerDestination.General, PagerDestination.Videos, PagerDestination.Podcasts) + expectedAudio,
+            listOf(
+                PagerDestination.General,
+                PagerDestination.Videos,
+                PagerDestination.Audiobooks,
+                PagerDestination.Podcasts,
+            ) + expectedAudio,
             base,
         )
 
@@ -38,6 +43,7 @@ class AudioSwipeAndNotificationControlsTest {
                 PagerDestination.Ffmpeg,
                 PagerDestination.General,
                 PagerDestination.Videos,
+                PagerDestination.Audiobooks,
                 PagerDestination.Podcasts,
             ) + expectedAudio,
             withFfmpeg,
@@ -53,6 +59,7 @@ class AudioSwipeAndNotificationControlsTest {
                 PagerDestination.Ffmpeg,
                 PagerDestination.General,
                 PagerDestination.Videos,
+                PagerDestination.Audiobooks,
                 PagerDestination.Podcasts,
             ) + expectedAudio,
             withBoth,
@@ -97,8 +104,8 @@ class AudioSwipeAndNotificationControlsTest {
         // Staying on Audio(FOLDERS) when BOTH dynamic left-side tabs appear/disappear
         val folders = PagerDestination.Audio(AudioBrowseMode.FOLDERS)
         assertEquals(folders, UnifiedPagerLayout.resolveSafeDestination(folders, pagesWithBoth))
-        assertEquals(5, UnifiedPagerLayout.pageIndexOf(folders, pagesWithoutDynamic))
-        assertEquals(7, UnifiedPagerLayout.pageIndexOf(folders, pagesWithBoth))
+        assertEquals(6, UnifiedPagerLayout.pageIndexOf(folders, pagesWithoutDynamic))
+        assertEquals(8, UnifiedPagerLayout.pageIndexOf(folders, pagesWithBoth))
         assertEquals(folders, UnifiedPagerLayout.resolveSafeDestination(folders, pagesWithoutDynamic))
 
         // If dynamic FFmpeg tab disappears while selected, fall back safely to GENERAL

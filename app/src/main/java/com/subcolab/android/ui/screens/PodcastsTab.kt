@@ -115,6 +115,7 @@ import com.subcolab.android.model.TrackLyricsState
 import com.subcolab.android.model.TranscriptFontFamily
 import com.subcolab.android.model.TranscriptHelpers
 import com.subcolab.android.player.MusicPlaybackController
+import com.subcolab.android.ui.components.DirectSpeedPickerPill
 import com.subcolab.android.ui.components.MoveToDialog
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.MediaDateFormatter
@@ -555,38 +556,13 @@ fun PodcastsTabContent(
                     }
                 }
 
-                // Independent Podcast Speed Toggle Pill (1.0x / 1.25x / 1.5x / 2.0x)
-                val currentIdx = PODCAST_SPEED_OPTIONS.indexOfFirst { abs(it - podcastPlaybackSpeed) < 0.05f }
-                val nextSpeed = PODCAST_SPEED_OPTIONS[((if (currentIdx >= 0) currentIdx else 0) + 1) % PODCAST_SPEED_OPTIONS.size]
-                val speedLabel = formatPodcastSpeedLabel(podcastPlaybackSpeed)
-                Surface(
-                    onClick = { onSetPodcastSpeed(nextSpeed) },
-                    color = if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent.copy(alpha = 0.18f) else SubcolabColors.SurfaceElevated,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(
-                        1.dp,
-                        if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent.copy(alpha = 0.6f) else SubcolabColors.BorderSubtle,
-                    ),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Speed,
-                            contentDescription = "Podcast playback speed",
-                            tint = if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent else SubcolabColors.TextPrimary,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Text(
-                            text = speedLabel,
-                            color = if (abs(podcastPlaybackSpeed - 1.0f) > 0.05f) accent else SubcolabColors.TextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
+                // Direct 7-speed Podcast Speed Picker (0.5x..2.0x)
+                DirectSpeedPickerPill(
+                    playbackSpeed = podcastPlaybackSpeed,
+                    accentColor = accent,
+                    onSelectSpeed = onSetPodcastSpeed,
+                    contentDescription = "Podcast playback speed",
+                )
             }
         }
 
@@ -926,7 +902,7 @@ fun PodcastsTabContent(
                 when (tab) {
                     MoveDestinationTab.PODCASTS -> onCreatePodcastFolder(folderName, emptyList(), parentId)
                     MoveDestinationTab.VIDEOS -> onCreateVideoFolder(folderName, emptyList(), parentId)
-                    MoveDestinationTab.AUDIO -> null
+                    MoveDestinationTab.AUDIO, MoveDestinationTab.AUDIOBOOKS -> null
                 }
             },
             onConfirm = { targetTab, targetFolderId ->
@@ -1051,14 +1027,15 @@ fun PodcastsTabContent(
                 when (tab) {
                     MoveDestinationTab.PODCASTS -> onCreatePodcastFolder(folderName, emptyList(), parentId)
                     MoveDestinationTab.VIDEOS -> onCreateVideoFolder(folderName, emptyList(), parentId)
-                    MoveDestinationTab.AUDIO -> null
+                    MoveDestinationTab.AUDIO, MoveDestinationTab.AUDIOBOOKS -> null
                 }
             },
             onConfirm = { targetTab, targetFolderId ->
                 onMoveTrackToDestination(track, targetTab, targetFolderId)
                 addToFolderTarget = null
                 val destLabel = when (targetTab) {
-                    MoveDestinationTab.AUDIO -> "Audio"
+                    MoveDestinationTab.AUDIO -> "Music"
+                    MoveDestinationTab.AUDIOBOOKS -> "Audiobooks"
                     MoveDestinationTab.VIDEOS -> targetFolderId?.let { id -> videoFolders.firstOrNull { it.id == id }?.name }?.let { "Videos / $it" } ?: "Videos"
                     MoveDestinationTab.PODCASTS -> targetFolderId?.let { id -> podcastFolders.firstOrNull { it.id == id }?.name }?.let { "Podcasts / $it" } ?: "Podcasts"
                 }

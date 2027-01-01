@@ -11,6 +11,7 @@ enum class MainTab {
     FFMPEG,
     GENERAL,
     VIDEOS,
+    AUDIOBOOKS,
     PODCASTS,
     AUDIO,
 }
@@ -19,17 +20,18 @@ object MainTabLayout {
 
     /**
      * Builds the ordered visible tab list:
-     * `[(CANCELLED_ERROR?), (FFMPEG?), GENERAL, VIDEOS, PODCASTS, AUDIO]`.
+     * `[(CANCELLED_ERROR?), (FFMPEG?), GENERAL, VIDEOS, AUDIOBOOKS, PODCASTS, AUDIO(Music)]`.
      */
     fun computeVisibleTabs(
         hasCancelledOrError: Boolean,
         showFfmpegTab: Boolean,
     ): List<MainTab> {
-        return buildList(capacity = 6) {
+        return buildList(capacity = 7) {
             if (hasCancelledOrError) add(MainTab.CANCELLED_ERROR)
             if (showFfmpegTab) add(MainTab.FFMPEG)
             add(MainTab.GENERAL)
             add(MainTab.VIDEOS)
+            add(MainTab.AUDIOBOOKS)
             add(MainTab.PODCASTS)
             add(MainTab.AUDIO)
         }
@@ -91,6 +93,11 @@ sealed interface PagerDestination {
         override val topTab: MainTab = MainTab.VIDEOS
     }
 
+    data object Audiobooks : PagerDestination {
+        override val stableKey: String = "AUDIOBOOKS"
+        override val topTab: MainTab = MainTab.AUDIOBOOKS
+    }
+
     data object Podcasts : PagerDestination {
         override val stableKey: String = "PODCASTS"
         override val topTab: MainTab = MainTab.PODCASTS
@@ -106,18 +113,19 @@ object UnifiedPagerLayout {
 
     /**
      * Builds the ordered flattened pager list:
-     * `[(CANCELLED_ERROR?), (FFMPEG?), GENERAL, VIDEOS, PODCASTS, Audio(RECENT)..Audio(ARTISTS)]`.
+     * `[(CANCELLED_ERROR?), (FFMPEG?), GENERAL, VIDEOS, AUDIOBOOKS, PODCASTS, Audio(RECENT)..Audio(ARTISTS)]`.
      */
     fun computePages(
         hasCancelledOrError: Boolean,
         showFfmpegTab: Boolean,
     ): List<PagerDestination> {
         val audioModes = AudioBrowseMode.entries
-        return buildList(capacity = 5 + audioModes.size) {
+        return buildList(capacity = 6 + audioModes.size) {
             if (hasCancelledOrError) add(PagerDestination.CancelledError)
             if (showFfmpegTab) add(PagerDestination.Ffmpeg)
             add(PagerDestination.General)
             add(PagerDestination.Videos)
+            add(PagerDestination.Audiobooks)
             add(PagerDestination.Podcasts)
             audioModes.forEach { mode ->
                 add(PagerDestination.Audio(mode))
@@ -126,7 +134,7 @@ object UnifiedPagerLayout {
     }
 
     /**
-     * Tapping a top-level tab resolves to its default destination; tapping `AUDIO`
+     * Tapping a top-level tab resolves to its default destination; tapping `AUDIO` (Music)
      * always lands on `Audio(RECENT)`.
      */
     fun defaultDestinationFor(tab: MainTab): PagerDestination = when (tab) {
@@ -134,6 +142,7 @@ object UnifiedPagerLayout {
         MainTab.FFMPEG -> PagerDestination.Ffmpeg
         MainTab.GENERAL -> PagerDestination.General
         MainTab.VIDEOS -> PagerDestination.Videos
+        MainTab.AUDIOBOOKS -> PagerDestination.Audiobooks
         MainTab.PODCASTS -> PagerDestination.Podcasts
         MainTab.AUDIO -> PagerDestination.Audio(AudioBrowseMode.RECENT)
     }

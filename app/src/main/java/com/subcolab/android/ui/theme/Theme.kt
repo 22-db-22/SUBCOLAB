@@ -33,6 +33,7 @@ data class SubcolabPalette(
     val dangerRed: Color,
     val accentGeneral: Color,
     val accentVideos: Color,
+    val accentAudiobooks: Color,
     val accentPodcasts: Color,
     val accentAudio: Color,
     val accentRecent: Color,
@@ -58,6 +59,7 @@ private val LightPalette = SubcolabPalette(
     dangerRed = Color(0xFFDC2626),
     accentGeneral = Color(0xFFB45309),
     accentVideos = Color(0xFF0284C7),
+    accentAudiobooks = Color(0xFFC2410C),
     accentPodcasts = Color(0xFF7C3AED),
     accentAudio = Color(0xFF2E7D5B),
     accentRecent = Color(0xFF0D9488),
@@ -83,6 +85,7 @@ private val DarkPalette = SubcolabPalette(
     dangerRed = Color(0xFFF87171),
     accentGeneral = Color(0xFFFBBF24),
     accentVideos = Color(0xFF38BDF8),
+    accentAudiobooks = Color(0xFFFB923C),
     accentPodcasts = Color(0xFFA78BFA),
     accentAudio = Color(0xFF34D399),
     accentRecent = Color(0xFF2DD4BF),
@@ -108,6 +111,7 @@ private val SoftDarkPalette = SubcolabPalette(
     dangerRed = Color(0xFFE14D67),
     accentGeneral = Color(0xFFF5C451),
     accentVideos = Color(0xFF64B5F6),
+    accentAudiobooks = Color(0xFFF09D65),
     accentPodcasts = Color(0xFFB39DDB),
     accentAudio = Color(0xFF5ED49D),
     accentRecent = Color(0xFF4DD0E1),
@@ -138,6 +142,7 @@ object SubcolabColors {
 
     val AccentGeneral: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentGeneral
     val AccentVideos: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentVideos
+    val AccentAudiobooks: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentAudiobooks
     val AccentPodcasts: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentPodcasts
     val AccentAudio: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentAudio
     val AccentRecent: Color @Composable @ReadOnlyComposable get() = LocalSubcolabPalette.current.accentRecent

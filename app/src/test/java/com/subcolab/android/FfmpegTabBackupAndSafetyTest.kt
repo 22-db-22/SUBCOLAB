@@ -32,11 +32,11 @@ class FfmpegTabBackupAndSafetyTest {
     @Test
     fun mainTabLayout_orderAndCoexistenceWithErrorTab() {
         assertEquals(
-            listOf(MainTab.GENERAL, MainTab.VIDEOS, MainTab.PODCASTS, MainTab.AUDIO),
+            listOf(MainTab.GENERAL, MainTab.VIDEOS, MainTab.AUDIOBOOKS, MainTab.PODCASTS, MainTab.AUDIO),
             MainTabLayout.computeVisibleTabs(hasCancelledOrError = false, showFfmpegTab = false),
         )
         assertEquals(
-            listOf(MainTab.FFMPEG, MainTab.GENERAL, MainTab.VIDEOS, MainTab.PODCASTS, MainTab.AUDIO),
+            listOf(MainTab.FFMPEG, MainTab.GENERAL, MainTab.VIDEOS, MainTab.AUDIOBOOKS, MainTab.PODCASTS, MainTab.AUDIO),
             MainTabLayout.computeVisibleTabs(hasCancelledOrError = false, showFfmpegTab = true),
         )
         assertEquals(
@@ -45,6 +45,7 @@ class FfmpegTabBackupAndSafetyTest {
                 MainTab.FFMPEG,
                 MainTab.GENERAL,
                 MainTab.VIDEOS,
+                MainTab.AUDIOBOOKS,
                 MainTab.PODCASTS,
                 MainTab.AUDIO,
             ),

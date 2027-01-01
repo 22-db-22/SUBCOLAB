@@ -88,6 +88,9 @@ data class LibraryLayoutBackup(
     val coldLaunchState: ColdLaunchUiState = ColdLaunchUiState(),
     val uiPreferences: BackupUiPreferences = BackupUiPreferences(),
     val itemHints: Map<String, PortableItemHint> = emptyMap(),
+    val audiobooks: List<AudiobookEntry> = emptyList(),
+    val audiobookSettings: AudiobookSettingsState = AudiobookSettingsState(),
+    val audiobookStats: AudiobookStatsState = AudiobookStatsState(),
 )
 
 data class LibraryLayoutImportSummary(
@@ -113,7 +116,7 @@ data class LibraryLayoutImportSummary(
  * Backward-compatible with v1 backups and forward-compatible with future v3+ backups.
  */
 object LibraryLayoutBackupCodec {
-    const val CURRENT_SCHEMA_VERSION = 2
+    const val CURRENT_SCHEMA_VERSION = 3
     const val MAX_SUPPORTED_SCHEMA_VERSION = 3
 
     private val json = Json {
@@ -143,7 +146,7 @@ object LibraryLayoutBackupCodec {
 
     fun buildSnapshotFileName(nowMs: Long = System.currentTimeMillis()): String {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(nowMs))
-        return "subcolab_backup_v2_$stamp.json"
+        return "subcolab_backup_v3_$stamp.json"
     }
 
     fun buildBackup(
@@ -192,6 +195,9 @@ object LibraryLayoutBackupCodec {
             coldLaunchState = safeColdLaunch,
             uiPreferences = uiPreferences,
             itemHints = itemHints.filterKeys { it.isNotBlank() && it !in forbiddenKeys },
+            audiobooks = AudiobookEngineHelpers.deduplicateAudiobooks(prefs.audiobooks),
+            audiobookSettings = prefs.audiobookSettings,
+            audiobookStats = prefs.audiobookStats,
         )
     }
 
@@ -452,6 +458,12 @@ object LibraryLayoutBackupCodec {
             } else {
                 current.coldLaunchState
             },
+            audiobooks = mergeAudiobooks(current.audiobooks, remapped.audiobooks),
+            audiobookSettings = if (remapped.schemaVersion >= 3) remapped.audiobookSettings else current.audiobookSettings,
+            audiobookStats = AudiobookStatsState(
+                totalListenedMs = maxOf(current.audiobookStats.totalListenedMs, remapped.audiobookStats.totalListenedMs),
+                completedBookCount = maxOf(current.audiobookStats.completedBookCount, remapped.audiobookStats.completedBookCount),
+            ),
         )
     }
 
@@ -512,7 +524,41 @@ object LibraryLayoutBackupCodec {
                 ui.lastVideoDownloadFolderId,
                 remapped.videoFolders,
             ),
+            audiobooks = if (remapped.schemaVersion >= 3) {
+                AudiobookEngineHelpers.deduplicateAudiobooks(remapped.audiobooks)
+            } else {
+                current.audiobooks
+            },
+            audiobookSettings = if (remapped.schemaVersion >= 3) remapped.audiobookSettings else current.audiobookSettings,
+            audiobookStats = if (remapped.schemaVersion >= 3) remapped.audiobookStats else current.audiobookStats,
         )
+    }
+
+    private fun mergeAudiobooks(
+        existing: List<AudiobookEntry>,
+        incoming: List<AudiobookEntry>,
+    ): List<AudiobookEntry> {
+        if (incoming.isEmpty()) return existing
+        if (existing.isEmpty()) return AudiobookEngineHelpers.deduplicateAudiobooks(incoming)
+        val byId = LinkedHashMap<String, AudiobookEntry>()
+        existing.forEach { byId[it.id] = it }
+        incoming.forEach { inc ->
+            val cur = byId[inc.id]
+            if (cur == null) {
+                byId[inc.id] = inc
+            } else {
+                val preferIncoming = inc.lastPlayedAtMs >= cur.lastPlayedAtMs
+                val mergedHistory = (cur.listeningHistory + inc.listeningHistory)
+                    .sortedBy { it.recordedAtMs }
+                    .takeLast(AudiobookEngineHelpers.MAX_HISTORY_PER_BOOK)
+                byId[inc.id] = if (preferIncoming) {
+                    inc.copy(listeningHistory = mergedHistory)
+                } else {
+                    cur.copy(listeningHistory = mergedHistory)
+                }
+            }
+        }
+        return AudiobookEngineHelpers.deduplicateAudiobooks(byId.values.toList())
     }
 
     fun mergePlaylists(

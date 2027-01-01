@@ -41,7 +41,7 @@ class V201UpgradeUnitTest {
     @Test
     fun moveDestinationResolver_validTabsByKind() {
         assertEquals(
-            listOf(MoveDestinationTab.AUDIO, MoveDestinationTab.PODCASTS),
+            listOf(MoveDestinationTab.AUDIO, MoveDestinationTab.PODCASTS, MoveDestinationTab.AUDIOBOOKS),
             MoveDestinationResolver.validTabsFor(MoveItemKind.AUDIO),
         )
         assertEquals(

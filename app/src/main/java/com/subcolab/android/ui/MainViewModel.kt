@@ -11,6 +11,7 @@ import com.subcolab.android.colab.AuthUiState
 import com.subcolab.android.colab.HuggingFaceModelResolver
 import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.media.AudioLibraryScanner
+import com.subcolab.android.media.AudiobookChapterParser
 import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.media.InspectedMediaFormats
 import com.subcolab.android.media.LocalAudioExtractor
@@ -21,6 +22,11 @@ import com.subcolab.android.model.AudioPlaylist
 import com.subcolab.android.model.AudioQualityPreference
 import com.subcolab.android.model.AudioScanStatus
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.AudiobookChapter
+import com.subcolab.android.model.AudiobookEntry
+import com.subcolab.android.model.AudiobookSettingsState
+import com.subcolab.android.model.MoveDestinationTab
+import com.subcolab.android.model.SleepTimerPreset
 import com.subcolab.android.model.BatchSubtitleState
 import com.subcolab.android.model.ColabModelRecipe
 import com.subcolab.android.model.GeminiRegistryCache
@@ -1041,6 +1047,163 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setPodcastPlaybackSpeed(speed: Float) {
         musicController.setPodcastPlaybackSpeed(speed)
+    }
+
+    // ---- Audiobooks (v3.0.0) ----
+
+    fun importAudiobooks(
+        uris: List<Uri>,
+        asSingleMultiFileBook: Boolean,
+        onComplete: (addedCount: Int, duplicateCount: Int, failedCount: Int) -> Unit = { _, _, _ -> },
+    ) {
+        if (uris.isEmpty()) {
+            onComplete(0, 0, 0)
+            return
+        }
+        viewModelScope.launch {
+            val (added, dups, fails) = withContext(Dispatchers.IO) {
+                val now = System.currentTimeMillis()
+                if (asSingleMultiFileBook) {
+                    val chapters = ArrayList<AudiobookChapter>(uris.size)
+                    var bookTitle: String? = null
+                    var bookAuthor: String? = null
+                    var fails = 0
+                    uris.forEachIndexed { idx, uri ->
+                        runCatching {
+                            val parsed = AudiobookChapterParser.parseUri(app, uri)
+                            if (bookTitle.isNullOrBlank()) bookTitle = parsed.title
+                            if (bookAuthor.isNullOrBlank()) bookAuthor = parsed.author
+                            val firstCh = parsed.chapters.firstOrNull()
+                            chapters.add(
+                                AudiobookChapter(
+                                    id = "ch_${now}_$idx",
+                                    title = if (uris.size == 1 && firstCh != null) firstCh.title else parsed.title,
+                                    uriString = uri.toString(),
+                                    filePath = firstCh?.filePath,
+                                    startOffsetMs = 0L,
+                                    durationMs = parsed.durationMs,
+                                    fileSizeBytes = parsed.fileSizeBytes,
+                                ),
+                            )
+                        }.onFailure {
+                            fails++
+                        }
+                    }
+                    if (chapters.isEmpty()) {
+                        Triple(0, 0, fails.coerceAtLeast(1))
+                    } else {
+                        val book = AudiobookEntry(
+                            id = "abook_${java.util.UUID.randomUUID().toString().take(12)}",
+                            title = bookTitle?.takeIf { it.isNotBlank() } ?: "Audiobook",
+                            author = bookAuthor,
+                            chapters = chapters,
+                            totalDurationMs = chapters.sumOf { it.durationMs.coerceAtLeast(0L) },
+                            addedAtMs = now,
+                        )
+                        val addedCount = app.privateStateStore.addAudiobooks(listOf(book))
+                        val dupCount = if (addedCount == 0) 1 else 0
+                        Triple(addedCount, dupCount, fails)
+                    }
+                } else {
+                    val newBooks = ArrayList<AudiobookEntry>(uris.size)
+                    var fails = 0
+                    uris.forEach { uri ->
+                        runCatching {
+                            val parsed = AudiobookChapterParser.parseUri(app, uri)
+                            AudiobookEntry(
+                                id = "abook_${java.util.UUID.randomUUID().toString().take(12)}",
+                                title = parsed.title,
+                                author = parsed.author,
+                                chapters = parsed.chapters,
+                                totalDurationMs = parsed.durationMs,
+                                addedAtMs = now,
+                            )
+                        }.onSuccess { newBooks.add(it) }
+                            .onFailure { fails++ }
+                    }
+                    val addedCount = app.privateStateStore.addAudiobooks(newBooks)
+                    val dupCount = (newBooks.size - addedCount).coerceAtLeast(0)
+                    Triple(addedCount, dupCount, fails)
+                }
+            }
+            onComplete(added, dups, fails)
+        }
+    }
+
+    fun playAudiobook(book: AudiobookEntry, chapterIndex: Int = book.resolvedChapterIndex, seekPositionMs: Long? = null) {
+        musicController.playAudiobook(book, chapterIndex, seekPositionMs)
+    }
+
+    fun setAudiobookPlaybackSpeed(bookId: String, speed: Float) {
+        musicController.setAudiobookPlaybackSpeed(bookId, speed)
+    }
+
+    fun undoAudiobookJump(bookId: String): Boolean {
+        return musicController.undoAudiobookJump(bookId)
+    }
+
+    fun setAudiobookSleepTimer(preset: SleepTimerPreset) {
+        musicController.setSleepTimerPreset(preset)
+    }
+
+    fun setAudiobookVolumeBoost(enabled: Boolean) {
+        musicController.setVolumeBoostEnabled(enabled)
+    }
+
+    fun updateAudiobookSettings(transform: (AudiobookSettingsState) -> AudiobookSettingsState) {
+        app.privateStateStore.updateAudiobookSettings(transform)
+    }
+
+    fun reorderAudiobookChapters(bookId: String, fromIndex: Int, toIndex: Int) {
+        app.privateStateStore.reorderAudiobookChapters(bookId, fromIndex, toIndex)
+    }
+
+    fun removeAudiobookChapter(bookId: String, chapterIndex: Int) {
+        app.privateStateStore.removeAudiobookChapter(bookId, chapterIndex)
+    }
+
+    fun markAudiobookCompleted(bookId: String) {
+        val book = app.privateStateStore.getAudiobookById(bookId) ?: return
+        app.privateStateStore.saveAudiobookProgress(
+            bookId = bookId,
+            chapterIndex = book.chapters.lastIndex.coerceAtLeast(0),
+            positionMs = book.currentChapter?.durationMs ?: book.resolvedTotalDurationMs,
+            completedOverride = true,
+        )
+    }
+
+    fun resetAudiobookProgress(bookId: String) {
+        app.privateStateStore.updateAudiobook(bookId) { cur ->
+            cur.copy(
+                currentChapterIndex = 0,
+                currentPositionMs = 0L,
+                completed = false,
+                lastPlayedAtMs = 0L,
+            )
+        }
+    }
+
+    fun moveAudiobookToDestination(
+        book: AudiobookEntry,
+        targetTab: MoveDestinationTab,
+        targetFolderId: String? = null,
+    ) {
+        if (targetTab == MoveDestinationTab.AUDIOBOOKS) return
+        val firstTrack = com.subcolab.android.model.AudiobookEngineHelpers.toAudioTrackItem(book, 0)
+        app.privateStateStore.moveTrackToDestination(firstTrack, targetTab, targetFolderId)
+        deleteAudiobook(book.id)
+    }
+
+    fun deleteAudiobook(bookId: String) {
+        val removed = app.privateStateStore.deleteAudiobookAndPurge(bookId)
+        if (removed != null) {
+            musicController.removeTracksByKeys(
+                targetIds = setOf(removed.id, "abook:${removed.id}") +
+                    removed.chapters.map { "abook:${removed.id}:${it.id}" },
+                matchKeys = removed.matchKeys,
+                uriStrings = removed.chapters.flatMap { listOfNotNull(it.uriString, it.filePath) }.toSet(),
+            )
+        }
     }
 
     fun setTranscriptFontFamily(fontFamily: TranscriptFontFamily) {

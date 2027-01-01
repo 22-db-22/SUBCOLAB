@@ -1,6 +1,11 @@
 package com.subcolab.android.data
 
 import android.content.Context
+import com.subcolab.android.model.AudiobookChapter
+import com.subcolab.android.model.AudiobookEngineHelpers
+import com.subcolab.android.model.AudiobookEntry
+import com.subcolab.android.model.AudiobookSettingsState
+import com.subcolab.android.model.AudiobookStatsState
 import com.subcolab.android.model.AudioMetadataOverride
 import com.subcolab.android.model.AudioTrackItem
 import com.subcolab.android.model.BackupPlaylistEntry
@@ -12,9 +17,12 @@ import com.subcolab.android.model.LibraryLayoutBackup
 import com.subcolab.android.model.LibraryLayoutBackupCodec
 import com.subcolab.android.model.LibraryLayoutImportSummary
 import com.subcolab.android.model.LibraryPrefsState
+import com.subcolab.android.model.ListeningHistoryEntry
+import com.subcolab.android.model.ListeningHistoryReason
 import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.PodcastResumeState
 import com.subcolab.android.model.PortableItemHint
+import com.subcolab.android.util.CoverTintCache
 import com.subcolab.android.util.AppLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1004,9 +1012,190 @@ class AppPrivateStateStore(private val context: Context) {
                         } else folder
                     }
                 }
+                com.subcolab.android.model.MoveDestinationTab.AUDIOBOOKS -> {
+                    nextPods.removeAll(keys)
+                    nextPodcastFolders = cur.podcastFolders.map { folder ->
+                        if (canonicalKey in folder.itemKeys) {
+                            folder.copy(itemKeys = folder.itemKeys.filterNot { it == canonicalKey }.distinct(), updatedAtMs = now)
+                        } else folder
+                    }
+                    val newBook = AudiobookEntry(
+                        id = "ab_${java.util.UUID.randomUUID().toString().take(10)}",
+                        title = track.title.ifBlank { "Audiobook" },
+                        author = track.artist?.takeIf { it.isNotBlank() },
+                        coverArtPath = track.coverArtPath,
+                        chapters = listOf(
+                            AudiobookChapter(
+                                id = "ch_1",
+                                title = track.title.ifBlank { "Chapter 1" },
+                                uriString = track.uriString,
+                                filePath = track.filePath,
+                                startOffsetMs = 0L,
+                                durationMs = track.durationMs.coerceAtLeast(0L),
+                            ),
+                        ),
+                        currentPositionMs = track.resumePositionMs.coerceAtLeast(0L),
+                        totalDurationMs = track.durationMs.coerceAtLeast(0L),
+                        addedAtMs = now,
+                    )
+                    val mergedBooks = AudiobookEngineHelpers.deduplicateAudiobooks(listOf(newBook) + cur.audiobooks)
+                    return@updateLibraryPrefs cur.copy(
+                        podcastKeys = nextPods,
+                        podcastFolders = nextPodcastFolders,
+                        audiobooks = mergedBooks,
+                    )
+                }
                 com.subcolab.android.model.MoveDestinationTab.VIDEOS -> return@updateLibraryPrefs cur
             }
             cur.copy(podcastKeys = nextPods, podcastFolders = nextPodcastFolders)
+        }
+    }
+
+    // ---- Audiobooks (v3.0.0) ----
+
+    fun addAudiobooks(newBooks: List<AudiobookEntry>): Int {
+        if (newBooks.isEmpty()) return 0
+        var added = 0
+        updateLibraryPrefs { cur ->
+            val before = cur.audiobooks.size
+            val merged = AudiobookEngineHelpers.deduplicateAudiobooks(newBooks + cur.audiobooks)
+            added = (merged.size - before).coerceAtLeast(0)
+            if (added == 0) cur else cur.copy(audiobooks = merged)
+        }
+        return added
+    }
+
+    fun updateAudiobook(bookId: String, transform: (AudiobookEntry) -> AudiobookEntry) {
+        val clean = bookId.trim()
+        if (clean.isEmpty()) return
+        updateLibraryPrefs { cur ->
+            var changed = false
+            val next = cur.audiobooks.map { book ->
+                if (book.id == clean) {
+                    val updated = transform(book)
+                    if (updated != book) changed = true
+                    updated
+                } else book
+            }
+            if (!changed) cur else cur.copy(audiobooks = next)
+        }
+    }
+
+    fun updateAudiobookSettings(transform: (AudiobookSettingsState) -> AudiobookSettingsState) {
+        updateLibraryPrefs { cur ->
+            val next = transform(cur.audiobookSettings)
+            if (next == cur.audiobookSettings) cur else cur.copy(audiobookSettings = next)
+        }
+    }
+
+    fun setAudiobookPlaybackSpeed(bookId: String, speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.5f)
+        updateAudiobook(bookId) { it.copy(playbackSpeed = clamped) }
+    }
+
+    fun getAudiobookById(bookId: String?): AudiobookEntry? {
+        val clean = bookId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return _libraryPrefs.value.audiobooks.firstOrNull { it.id == clean }
+    }
+
+    fun recordAudiobookHistory(
+        bookId: String,
+        chapterIndex: Int,
+        timestampMs: Long,
+        reason: ListeningHistoryReason,
+    ) {
+        val now = System.currentTimeMillis()
+        updateAudiobook(bookId) { book ->
+            val entry = ListeningHistoryEntry(
+                timestampMs = timestampMs.coerceAtLeast(0L),
+                chapterIndex = chapterIndex.coerceAtLeast(0),
+                recordedAtMs = now,
+                reason = reason,
+            )
+            book.copy(
+                listeningHistory = AudiobookEngineHelpers.appendHistoryCapped(
+                    existing = book.listeningHistory,
+                    incoming = entry,
+                ),
+            )
+        }
+    }
+
+    fun saveAudiobookProgress(
+        bookId: String,
+        chapterIndex: Int,
+        positionMs: Long,
+        durationMs: Long = 0L,
+        listenedDeltaMs: Long = 0L,
+        completed: Boolean? = null,
+    ) {
+        val now = System.currentTimeMillis()
+        updateLibraryPrefs { cur ->
+            var newlyCompleted = false
+            val nextBooks = cur.audiobooks.map { book ->
+                if (book.id != bookId) return@map book
+                val safeIdx = if (book.chapters.isEmpty()) 0 else chapterIndex.coerceIn(0, book.chapters.lastIndex)
+                val nextCompleted = completed ?: book.completed
+                if (nextCompleted && !book.completed) newlyCompleted = true
+                val nextChapters = if (durationMs > 0L && safeIdx in book.chapters.indices && book.chapters[safeIdx].durationMs <= 0L) {
+                    book.chapters.mapIndexed { i, ch -> if (i == safeIdx) ch.copy(durationMs = durationMs) else ch }
+                } else {
+                    book.chapters
+                }
+                val isEmbedded = !book.isMultiFileBook && nextChapters.any { it.startOffsetMs > 0L }
+                val nextTotal = when {
+                    isEmbedded && durationMs > book.totalDurationMs -> durationMs
+                    !isEmbedded -> maxOf(book.totalDurationMs, nextChapters.sumOf { it.durationMs.coerceAtLeast(0L) })
+                    else -> book.totalDurationMs
+                }
+                book.copy(
+                    chapters = nextChapters,
+                    currentChapterIndex = safeIdx,
+                    currentPositionMs = positionMs.coerceAtLeast(0L),
+                    totalDurationMs = nextTotal,
+                    completed = nextCompleted,
+                    lastPlayedAtMs = now,
+                )
+            }
+            val nextStats = if (listenedDeltaMs > 0L || newlyCompleted) {
+                AudiobookStatsState(
+                    totalListenedMs = cur.audiobookStats.totalListenedMs + listenedDeltaMs.coerceAtLeast(0L),
+                    completedBookCount = cur.audiobookStats.completedBookCount + if (newlyCompleted) 1 else 0,
+                )
+            } else {
+                cur.audiobookStats
+            }
+            cur.copy(audiobooks = nextBooks, audiobookStats = nextStats)
+        }
+    }
+
+    fun deleteAudiobookAndPurge(bookId: String): AudiobookEntry? {
+        val target = getAudiobookById(bookId) ?: return null
+        val keys = target.matchKeys
+        target.coverArtPath?.let { cover ->
+            CoverTintCache.evict(cover)
+            com.subcolab.android.util.ImageBitmapCache.invalidateWithDisk(cover)
+        }
+        updateLibraryPrefs { cur ->
+            com.subcolab.android.model.ItemStatePurgeHelper.purgeFromLibraryPrefs(
+                prefs = cur,
+                targetIds = setOf(target.id, "abook:${target.id}"),
+                targetMatchKeys = keys,
+                targetFolderKeys = setOf(target.id, "abook:${target.id}"),
+            )
+        }
+        return target
+    }
+
+    fun reorderAudiobookChapters(bookId: String, fromIndex: Int, toIndex: Int) {
+        updateAudiobook(bookId) { book ->
+            AudiobookEngineHelpers.reorderChapters(book, fromIndex, toIndex)
+        }
+    }
+
+    fun removeAudiobookChapter(bookId: String, chapterIndex: Int) {
+        updateAudiobook(bookId) { book ->
+            AudiobookEngineHelpers.removeChapter(book, chapterIndex)
         }
     }
 
@@ -1070,7 +1259,9 @@ class AppPrivateStateStore(private val context: Context) {
                         podcastFolders = nextPodcastFolders,
                     )
                 }
-                com.subcolab.android.model.MoveDestinationTab.AUDIO -> cur
+                com.subcolab.android.model.MoveDestinationTab.AUDIO,
+                com.subcolab.android.model.MoveDestinationTab.AUDIOBOOKS,
+                -> cur
             }
         }
     }

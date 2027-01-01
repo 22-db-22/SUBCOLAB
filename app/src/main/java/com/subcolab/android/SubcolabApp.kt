@@ -20,6 +20,7 @@ import com.subcolab.android.service.FfmpegJobManager
 import com.subcolab.android.service.SubcolabCoordinator
 import com.subcolab.android.service.SubcolabForegroundService
 import com.subcolab.android.util.AppLogger
+import com.subcolab.android.util.CoverTintCache
 import com.subcolab.android.util.ImageBitmapCache
 import com.subcolab.android.util.SubtitleManager
 import com.subcolab.android.util.TempCacheSweeper
@@ -274,9 +275,11 @@ class SubcolabApp : Application() {
                 level >= TRIM_MEMORY_BACKGROUND ||
                 level == TRIM_MEMORY_RUNNING_CRITICAL -> {
                 ImageBitmapCache.clear()
+                CoverTintCache.clear()
             }
             level == TRIM_MEMORY_RUNNING_LOW -> {
                 ImageBitmapCache.trimToFraction(0.25f)
+                CoverTintCache.clear()
             }
         }
         if (level >= TRIM_MEMORY_BACKGROUND &&

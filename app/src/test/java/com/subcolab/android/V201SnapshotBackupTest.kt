@@ -28,8 +28,8 @@ class V201SnapshotBackupTest {
     fun snapshotFileNameFollowsTimestampedConvention() {
         val name = LibraryLayoutBackupCodec.buildSnapshotFileName(1_735_642_800_000L)
         assertTrue(
-            "Expected subcolab_backup_v2_YYYYMMDD_HHmmss.json but got $name",
-            Regex("^subcolab_backup_v2_\\d{8}_\\d{6}\\.json$").matches(name),
+            "Expected subcolab_backup_v3_YYYYMMDD_HHmmss.json but got $name",
+            Regex("^subcolab_backup_v3_\\d{8}_\\d{6}\\.json$").matches(name),
         )
     }
 
@@ -150,7 +150,7 @@ class V201SnapshotBackupTest {
         assertFalse(encoded.contains("geminiApiKey"))
 
         val parsed = LibraryLayoutBackupCodec.parseValidated(encoded).getOrThrow()
-        assertEquals(2, parsed.schemaVersion)
+        assertEquals(3, parsed.schemaVersion)
         assertEquals("2.0.1", parsed.appVersionName)
         assertEquals(listOf("vpack:vid_1", "vpack:vid_2"), parsed.videoFolders.first().itemKeys)
 
@@ -282,7 +282,7 @@ class V201SnapshotBackupTest {
 
         val parsed = LibraryLayoutBackupCodec.parseValidated(futureV3Json).getOrThrow()
         assertEquals(3, parsed.schemaVersion)
-        assertEquals(MainTab.GENERAL.name, parsed.coldLaunchState.lastTabName)
+        assertEquals(MainTab.AUDIOBOOKS.name, parsed.coldLaunchState.lastTabName)
         assertEquals(AudioBrowseMode.RECENT.name, parsed.coldLaunchState.lastAudioSubTabName)
         assertEquals(null, parsed.coldLaunchState.lastVideosFolderId)
         assertEquals(1, parsed.videoFolders.size)

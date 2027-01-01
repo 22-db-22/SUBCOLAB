@@ -7472,7 +7472,9 @@ class SubcolabCoordinator(
             createdAtMs = System.currentTimeMillis(),
         )
         upsertSavedPack(updatedPack)
-        if (targetDestination == com.subcolab.android.model.MediaDownloadDestination.PODCASTS) {
+        if (targetDestination == com.subcolab.android.model.MediaDownloadDestination.PODCASTS ||
+            targetDestination == com.subcolab.android.model.MediaDownloadDestination.AUDIOBOOKS
+        ) {
             val savedPath = savedAudio?.displayPath ?: fallbackDisplayPath
             val savedTrack = AudioTrackItem(
                 id = "pack:$packId",
@@ -7495,10 +7497,15 @@ class SubcolabCoordinator(
                     add("name:${savedPath.substringAfterLast('/').lowercase()}")
                 },
             )
+            val destTab = if (targetDestination == com.subcolab.android.model.MediaDownloadDestination.AUDIOBOOKS) {
+                com.subcolab.android.model.MoveDestinationTab.AUDIOBOOKS
+            } else {
+                com.subcolab.android.model.MoveDestinationTab.PODCASTS
+            }
             privateStateStore.moveTrackToDestination(
                 track = savedTrack,
-                targetTab = com.subcolab.android.model.MoveDestinationTab.PODCASTS,
-                targetFolderId = targetFolderId,
+                targetTab = destTab,
+                targetFolderId = if (destTab == com.subcolab.android.model.MoveDestinationTab.PODCASTS) targetFolderId else null,
             )
         }
         resumableDirCleanup(packId)

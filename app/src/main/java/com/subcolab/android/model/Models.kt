@@ -783,9 +783,10 @@ data class ColdLaunchUiState(
 
 @Serializable
 enum class MediaDownloadDestination(val label: String) {
-    AUDIO("Audio"),
+    AUDIO("Music"),
     VIDEO("Videos"),
     PODCASTS("Podcasts"),
+    AUDIOBOOKS("Audiobooks"),
 }
 
 enum class MoveItemKind {
@@ -793,12 +794,14 @@ enum class MoveItemKind {
     VIDEO,
     VIDEO_FOLDER,
     PODCAST_FOLDER,
+    AUDIOBOOK,
 }
 
 enum class MoveDestinationTab(val label: String) {
-    AUDIO("Audio"),
+    AUDIO("Music"),
     VIDEOS("Videos"),
     PODCASTS("Podcasts"),
+    AUDIOBOOKS("Audiobooks"),
 }
 
 data class MoveDestinationSelection(
@@ -808,7 +811,8 @@ data class MoveDestinationSelection(
 
 object MoveDestinationResolver {
     fun validTabsFor(kind: MoveItemKind): List<MoveDestinationTab> = when (kind) {
-        MoveItemKind.AUDIO -> listOf(MoveDestinationTab.AUDIO, MoveDestinationTab.PODCASTS)
+        MoveItemKind.AUDIO -> listOf(MoveDestinationTab.AUDIO, MoveDestinationTab.PODCASTS, MoveDestinationTab.AUDIOBOOKS)
+        MoveItemKind.AUDIOBOOK -> listOf(MoveDestinationTab.AUDIO, MoveDestinationTab.PODCASTS, MoveDestinationTab.AUDIOBOOKS)
         MoveItemKind.VIDEO -> listOf(MoveDestinationTab.VIDEOS, MoveDestinationTab.PODCASTS)
         MoveItemKind.VIDEO_FOLDER -> listOf(MoveDestinationTab.VIDEOS)
         MoveItemKind.PODCAST_FOLDER -> listOf(MoveDestinationTab.PODCASTS)
@@ -824,7 +828,7 @@ object MoveDestinationResolver {
         val pool = when (tab) {
             MoveDestinationTab.VIDEOS -> videoFolders
             MoveDestinationTab.PODCASTS -> podcastFolders
-            MoveDestinationTab.AUDIO -> return emptyList()
+            MoveDestinationTab.AUDIO, MoveDestinationTab.AUDIOBOOKS -> return emptyList()
         }
         val filtered = if ((kind == MoveItemKind.VIDEO_FOLDER || kind == MoveItemKind.PODCAST_FOLDER) &&
             !movingFolderId.isNullOrBlank()
@@ -850,7 +854,7 @@ object MoveDestinationResolver {
         val pool = when (target.tab) {
             MoveDestinationTab.VIDEOS -> videoFolders
             MoveDestinationTab.PODCASTS -> podcastFolders
-            MoveDestinationTab.AUDIO -> return false
+            MoveDestinationTab.AUDIO, MoveDestinationTab.AUDIOBOOKS -> return false
         }
         if ((kind == MoveItemKind.VIDEO_FOLDER || kind == MoveItemKind.PODCAST_FOLDER) &&
             !movingFolderId.isNullOrBlank()
@@ -863,13 +867,16 @@ object MoveDestinationResolver {
 
 object DownloadDestinationRouter {
     fun validDestinationsForAudio(): List<MediaDownloadDestination> =
-        listOf(MediaDownloadDestination.AUDIO, MediaDownloadDestination.PODCASTS)
+        listOf(MediaDownloadDestination.AUDIO, MediaDownloadDestination.PODCASTS, MediaDownloadDestination.AUDIOBOOKS)
 
     fun validDestinationsForVideo(): List<MediaDownloadDestination> =
         listOf(MediaDownloadDestination.VIDEO, MediaDownloadDestination.PODCASTS)
 
-    fun resolveAudioDestination(raw: MediaDownloadDestination?): MediaDownloadDestination =
-        if (raw == MediaDownloadDestination.PODCASTS) MediaDownloadDestination.PODCASTS else MediaDownloadDestination.AUDIO
+    fun resolveAudioDestination(raw: MediaDownloadDestination?): MediaDownloadDestination = when (raw) {
+        MediaDownloadDestination.PODCASTS -> MediaDownloadDestination.PODCASTS
+        MediaDownloadDestination.AUDIOBOOKS -> MediaDownloadDestination.AUDIOBOOKS
+        else -> MediaDownloadDestination.AUDIO
+    }
 
     fun resolveVideoDestination(raw: MediaDownloadDestination?): MediaDownloadDestination =
         if (raw == MediaDownloadDestination.PODCASTS) MediaDownloadDestination.PODCASTS else MediaDownloadDestination.VIDEO
@@ -884,7 +891,7 @@ object DownloadDestinationRouter {
         val pool = when (destination) {
             MediaDownloadDestination.VIDEO -> videoFolders
             MediaDownloadDestination.PODCASTS -> podcastFolders
-            MediaDownloadDestination.AUDIO -> return null
+            MediaDownloadDestination.AUDIO, MediaDownloadDestination.AUDIOBOOKS -> return null
         }
         return clean.takeIf { id -> pool.any { it.id == id } }
     }
@@ -894,6 +901,7 @@ object ColdLaunchStateResolver {
     private val PERSISTABLE_TABS = setOf(
         MainTab.GENERAL,
         MainTab.VIDEOS,
+        MainTab.AUDIOBOOKS,
         MainTab.PODCASTS,
         MainTab.AUDIO,
     )
@@ -924,6 +932,7 @@ object ColdLaunchStateResolver {
         return when (tab) {
             MainTab.GENERAL -> PagerDestination.General
             MainTab.VIDEOS -> PagerDestination.Videos
+            MainTab.AUDIOBOOKS -> PagerDestination.Audiobooks
             MainTab.PODCASTS -> PagerDestination.Podcasts
             MainTab.AUDIO -> PagerDestination.Audio(restoreAudioSubTab(state.lastAudioSubTabName))
             MainTab.CANCELLED_ERROR, MainTab.FFMPEG -> PagerDestination.General
@@ -976,6 +985,9 @@ data class LibraryPrefsState(
     val lastAudioDownloadFolderId: String? = null,
     val lastVideoDownloadDest: MediaDownloadDestination = MediaDownloadDestination.VIDEO,
     val lastVideoDownloadFolderId: String? = null,
+    val audiobooks: List<AudiobookEntry> = emptyList(),
+    val audiobookSettings: AudiobookSettingsState = AudiobookSettingsState(),
+    val audiobookStats: AudiobookStatsState = AudiobookStatsState(),
 )
 
 /**
@@ -2072,6 +2084,11 @@ data class MusicPlaybackState(
     val repeatMode: RepeatMode = RepeatMode.OFF,
     val lyrics: List<LyricsLine> = emptyList(),
     val statusNotice: String? = null,
+    val activeAudiobookId: String? = null,
+    val activeAudiobookChapterIndex: Int = 0,
+    val sleepTimerPreset: SleepTimerPreset = SleepTimerPreset.OFF,
+    val sleepTimerRemainingMs: Long = 0L,
+    val volumeBoostActive: Boolean = false,
 ) {
     val isActiveSession: Boolean
         get() = currentTrack != null && (isPlaying || isPaused || isPrepared || isPreparing)
@@ -2494,6 +2511,12 @@ object ItemStatePurgeHelper {
             prefs.coldLaunchState
         }
 
+        val nextAudiobooks = prefs.audiobooks.filterNot { book ->
+            book.id in cleanIds ||
+                "abook:${book.id}" in allTokens ||
+                CanonicalMediaIdentity.keysOverlap(book.matchKeys, allTokens)
+        }
+
         return prefs.copy(
             podcastKeys = nextPodcastKeys,
             hiddenAudioKeys = nextHiddenKeys,
@@ -2504,6 +2527,7 @@ object ItemStatePurgeHelper {
             podcastFolders = nextPodcastFolders,
             videoFolders = nextVideoFolders,
             coldLaunchState = nextColdLaunch,
+            audiobooks = nextAudiobooks,
         )
     }
 
@@ -2554,12 +2578,15 @@ enum class InTabAddMenuAction(val label: String) {
     ADD_VIDEO("Add Video"),
     ADD_PODCAST("Add Podcast"),
     ADD_MUSIC("Add Music"),
+    ADD_AUDIOBOOK("Add Audiobook File"),
+    ADD_MULTI_CHAPTER_BOOK("Add Multi-File Book"),
     NEW_FOLDER("New Folder"),
 }
 
 object InTabAddMenuSpec {
     fun menuActionsForTab(tab: MainTab): List<InTabAddMenuAction> = when (tab) {
         MainTab.VIDEOS -> listOf(InTabAddMenuAction.ADD_VIDEO, InTabAddMenuAction.NEW_FOLDER)
+        MainTab.AUDIOBOOKS -> listOf(InTabAddMenuAction.ADD_AUDIOBOOK, InTabAddMenuAction.ADD_MULTI_CHAPTER_BOOK)
         MainTab.PODCASTS -> listOf(InTabAddMenuAction.ADD_PODCAST, InTabAddMenuAction.NEW_FOLDER)
         MainTab.AUDIO -> listOf(InTabAddMenuAction.ADD_MUSIC)
         else -> emptyList()
@@ -2569,6 +2596,8 @@ object InTabAddMenuSpec {
         InTabAddMenuAction.ADD_VIDEO -> arrayOf("video/*")
         InTabAddMenuAction.ADD_PODCAST -> arrayOf("audio/*", "video/*")
         InTabAddMenuAction.ADD_MUSIC -> arrayOf("audio/*")
+        InTabAddMenuAction.ADD_AUDIOBOOK -> arrayOf("audio/*")
+        InTabAddMenuAction.ADD_MULTI_CHAPTER_BOOK -> arrayOf("audio/*")
         InTabAddMenuAction.NEW_FOLDER -> emptyArray()
     }
 

@@ -173,6 +173,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import com.subcolab.android.R
 import com.subcolab.android.SubcolabApp
+import com.subcolab.android.ui.components.DirectSpeedPickerPill
 import com.subcolab.android.media.ExtractedTrackQuery
 import com.subcolab.android.media.LyricsResolver
 import com.subcolab.android.model.AudioBrowseMode
@@ -1439,7 +1440,8 @@ fun AudioTabDialogs(
                 uiState.moveTargetTracks = emptyList()
                 uiState.clearSelection()
                 val label = when (targetTab) {
-                    MoveDestinationTab.AUDIO -> "Audio"
+                    MoveDestinationTab.AUDIO -> "Music"
+                    MoveDestinationTab.AUDIOBOOKS -> "Audiobooks"
                     MoveDestinationTab.PODCASTS -> targetFolderId?.let { id -> podcastFolders.firstOrNull { it.id == id }?.name }?.let { "Podcasts / $it" } ?: "Podcasts"
                     MoveDestinationTab.VIDEOS -> "Videos"
                 }
@@ -2633,21 +2635,13 @@ fun NowPlayingSheetDialog(
                                         )
                                     }
 
-                                    val speedOptions = PlaybackSpeedOptions.ALL
-                                    OutlinedButton(
-                                        onClick = {
-                                            val curIdx = speedOptions.indexOfFirst { kotlin.math.abs(it - musicState.playbackSpeed) < 0.05f }
-                                            val nextSpeedIdx = ((if (curIdx >= 0) curIdx else speedOptions.indexOf(1.0f)) + 1) % speedOptions.size
-                                            onSetSpeed(speedOptions[nextSpeedIdx])
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                        shape = RoundedCornerShape(12.dp),
-                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
-                                    ) {
-                                        Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(PlaybackSpeedOptions.format(musicState.playbackSpeed), fontSize = 12.sp, maxLines = 1, softWrap = false)
-                                    }
+                                    DirectSpeedPickerPill(
+                                        playbackSpeed = musicState.playbackSpeed,
+                                        accentColor = SubcolabColors.GpuCyan,
+                                        onSelectSpeed = onSetSpeed,
+                                        horizontalPadding = 10.dp,
+                                        verticalPadding = 9.dp,
+                                    )
 
                                     OutlinedButton(
                                         onClick = { activeTab = 2 },

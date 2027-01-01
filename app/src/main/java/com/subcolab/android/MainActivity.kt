@@ -1001,6 +1001,19 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     },
+                                    onImportAudiobooks = viewModel::importAudiobooks,
+                                    onPlayAudiobook = viewModel::playAudiobook,
+                                    onSetAudiobookSpeed = viewModel::setAudiobookPlaybackSpeed,
+                                    onSetAudiobookSleepTimer = viewModel::setAudiobookSleepTimer,
+                                    onSetAudiobookVolumeBoost = viewModel::setAudiobookVolumeBoost,
+                                    onUndoAudiobookJump = viewModel::undoAudiobookJump,
+                                    onUpdateAudiobookSettings = viewModel::updateAudiobookSettings,
+                                    onReorderAudiobookChapters = viewModel::reorderAudiobookChapters,
+                                    onRemoveAudiobookChapter = viewModel::removeAudiobookChapter,
+                                    onMarkAudiobookCompleted = viewModel::markAudiobookCompleted,
+                                    onResetAudiobookProgress = viewModel::resetAudiobookProgress,
+                                    onMoveAudiobookToDestination = viewModel::moveAudiobookToDestination,
+                                    onDeleteAudiobook = viewModel::deleteAudiobook,
                                 )
                             }
 

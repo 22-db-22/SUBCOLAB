@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.MusicNote
@@ -92,7 +93,7 @@ fun MoveToDialog(
     val activePool = when (selectedTab) {
         MoveDestinationTab.VIDEOS -> videoFolders
         MoveDestinationTab.PODCASTS -> podcastFolders
-        MoveDestinationTab.AUDIO -> emptyList()
+        MoveDestinationTab.AUDIO, MoveDestinationTab.AUDIOBOOKS -> emptyList()
     }
     val showFoldersSection = selectedTab == MoveDestinationTab.VIDEOS || selectedTab == MoveDestinationTab.PODCASTS
 
@@ -133,11 +134,13 @@ fun MoveToDialog(
                             val selected = selectedTab == tab
                             val chipAccent = when (tab) {
                                 MoveDestinationTab.AUDIO -> SubcolabColors.SagePrimary
+                                MoveDestinationTab.AUDIOBOOKS -> SubcolabColors.AccentAudiobooks
                                 MoveDestinationTab.VIDEOS -> SubcolabColors.GpuCyan
                                 MoveDestinationTab.PODCASTS -> accentColor
                             }
                             val icon = when (tab) {
                                 MoveDestinationTab.AUDIO -> Icons.Default.MusicNote
+                                MoveDestinationTab.AUDIOBOOKS -> Icons.AutoMirrored.Rounded.MenuBook
                                 MoveDestinationTab.VIDEOS -> Icons.Default.Videocam
                                 MoveDestinationTab.PODCASTS -> Icons.Rounded.Podcasts
                             }
@@ -330,7 +333,7 @@ fun MoveToDialog(
                 } else {
                     Box(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
                         Text(
-                            text = "Moves this track to Audio library (virtual move — no file changes).",
+                            text = "Moves this item to ${selectedTab.label} library (virtual move — no file changes).",
                             color = SubcolabColors.TextSecondary,
                             fontSize = 12.sp,
                             lineHeight = 16.sp,

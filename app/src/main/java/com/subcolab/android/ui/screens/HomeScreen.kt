@@ -99,6 +99,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Podcasts
 import androidx.compose.material.icons.rounded.VideoLibrary
@@ -438,6 +439,19 @@ fun HomeScreen(
     onImportLocalVideosIntoFolder: (uris: List<Uri>, targetFolderId: String?) -> Unit = { _, _ -> },
     onImportPodcastUrisIntoFolder: (uris: List<Uri>, targetFolderId: String?) -> Unit = { _, _ -> },
     onImportMultipleAudioUris: (uris: List<Uri>) -> Unit = {},
+    onImportAudiobooks: (uris: List<Uri>, asSingleMultiFileBook: Boolean, onDone: (Int, Int, Int) -> Unit) -> Unit = { _, _, cb -> cb(0, 0, 0) },
+    onPlayAudiobook: (com.subcolab.android.model.AudiobookEntry, Int, Long?) -> Unit = { _, _, _ -> },
+    onSetAudiobookSpeed: (String, Float) -> Unit = { _, _ -> },
+    onSetAudiobookSleepTimer: (com.subcolab.android.model.SleepTimerPreset) -> Unit = {},
+    onSetAudiobookVolumeBoost: (Boolean) -> Unit = {},
+    onUndoAudiobookJump: (String) -> Boolean = { false },
+    onUpdateAudiobookSettings: ((com.subcolab.android.model.AudiobookSettingsState) -> com.subcolab.android.model.AudiobookSettingsState) -> Unit = {},
+    onReorderAudiobookChapters: (String, Int, Int) -> Unit = { _, _, _ -> },
+    onRemoveAudiobookChapter: (String, Int) -> Unit = { _, _ -> },
+    onMarkAudiobookCompleted: (String) -> Unit = {},
+    onResetAudiobookProgress: (String) -> Unit = {},
+    onMoveAudiobookToDestination: (com.subcolab.android.model.AudiobookEntry, MoveDestinationTab, String?) -> Unit = { _, _, _ -> },
+    onDeleteAudiobook: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -626,7 +640,9 @@ fun HomeScreen(
 
     var prewarmRequestedForTranslate by remember { mutableStateOf(false) }
     LaunchedEffect(selectedTab) {
-        onAudioTabSelectedChange(selectedTab == MainTab.AUDIO || selectedTab == MainTab.PODCASTS)
+        onAudioTabSelectedChange(
+            selectedTab == MainTab.AUDIO || selectedTab == MainTab.PODCASTS || selectedTab == MainTab.AUDIOBOOKS,
+        )
         if (selectedTab == MainTab.GENERAL && !prewarmRequestedForTranslate) {
             prewarmRequestedForTranslate = true
             onTranslateTabVisible()
@@ -983,6 +999,7 @@ fun HomeScreen(
                         SubcolabColors.AccentFfmpeg
                     }
                     MainTab.VIDEOS -> SubcolabColors.AccentVideos
+                    MainTab.AUDIOBOOKS -> SubcolabColors.AccentAudiobooks
                     MainTab.PODCASTS -> SubcolabColors.AccentPodcasts
                     MainTab.AUDIO -> SubcolabColors.AccentAudio
                     MainTab.GENERAL -> SubcolabColors.AccentGeneral
@@ -1033,6 +1050,18 @@ fun HomeScreen(
                                 compactVertical = !useScrollableTabs,
                                 onClick = { navigateToTab(MainTab.VIDEOS) },
                             )
+                            MainTab.AUDIOBOOKS -> HomeTopTabItem(
+                                selected = activeTabEnum == MainTab.AUDIOBOOKS,
+                                label = if (libraryPrefs.audiobooks.isNotEmpty()) {
+                                    "Audiobooks (${libraryPrefs.audiobooks.size})"
+                                } else {
+                                    "Audiobooks"
+                                },
+                                icon = Icons.AutoMirrored.Rounded.MenuBook,
+                                accentColor = SubcolabColors.AccentAudiobooks,
+                                compactVertical = !useScrollableTabs,
+                                onClick = { navigateToTab(MainTab.AUDIOBOOKS) },
+                            )
                             MainTab.PODCASTS -> HomeTopTabItem(
                                 selected = activeTabEnum == MainTab.PODCASTS,
                                 label = if (podcastTrackCount > 0) "Podcasts ($podcastTrackCount)" else "Podcasts",
@@ -1043,7 +1072,7 @@ fun HomeScreen(
                             )
                             MainTab.AUDIO -> HomeTopTabItem(
                                 selected = activeTabEnum == MainTab.AUDIO,
-                                label = if (musicTrackCount > 0) "Audio ($musicTrackCount)" else "Audio",
+                                label = if (musicTrackCount > 0) "Music ($musicTrackCount)" else "Music",
                                 icon = Icons.Rounded.MusicNote,
                                 accentColor = SubcolabColors.AccentAudio,
                                 compactVertical = !useScrollableTabs,
@@ -1365,6 +1394,33 @@ fun HomeScreen(
                     onMoveVideoPackToDestination = onMoveVideoPackToDestination,
                     onCreatePodcastFolder = onCreatePodcastFolder,
                     onImportVideoUris = onImportLocalVideosIntoFolder,
+                )
+
+                PagerDestination.Audiobooks -> AudiobooksTabContent(
+                    audiobooks = libraryPrefs.audiobooks,
+                    settings = libraryPrefs.audiobookSettings,
+                    stats = libraryPrefs.audiobookStats,
+                    musicState = musicState,
+                    livePositionMsFlow = liveMusicPositionMsFlow,
+                    videoFolders = videoFolders,
+                    podcastFolders = podcastFolders,
+                    onImportAudiobooks = onImportAudiobooks,
+                    onPlayAudiobook = onPlayAudiobook,
+                    onTogglePlayPause = onToggleMusicPlayPause,
+                    onSeekTo = onSeekMusic,
+                    onSeekBy = onSeekMusicBy,
+                    onSetBookSpeed = onSetAudiobookSpeed,
+                    onSetSleepTimer = onSetAudiobookSleepTimer,
+                    onSetVolumeBoostEnabled = onSetAudiobookVolumeBoost,
+                    onUndoJump = onUndoAudiobookJump,
+                    onUpdateSettings = onUpdateAudiobookSettings,
+                    onReorderChapters = onReorderAudiobookChapters,
+                    onRemoveChapter = onRemoveAudiobookChapter,
+                    onMarkCompleted = onMarkAudiobookCompleted,
+                    onResetProgress = onResetAudiobookProgress,
+                    onMoveAudiobookToDestination = onMoveAudiobookToDestination,
+                    onCreatePodcastFolder = onCreatePodcastFolder,
+                    onDeleteAudiobook = onDeleteAudiobook,
                 )
 
                 PagerDestination.Podcasts -> PodcastsTabContent(
@@ -5795,7 +5851,7 @@ private fun VideosTabContent(
                 when (tab) {
                     MoveDestinationTab.VIDEOS -> onCreateVideoFolder(name, emptyList(), parentId)
                     MoveDestinationTab.PODCASTS -> onCreatePodcastFolder(name, emptyList(), parentId)
-                    MoveDestinationTab.AUDIO -> null
+                    MoveDestinationTab.AUDIO, MoveDestinationTab.AUDIOBOOKS -> null
                 }
             },
             onConfirm = { targetTab, targetFolderId ->

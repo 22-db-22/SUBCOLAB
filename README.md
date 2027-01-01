@@ -6,7 +6,7 @@
 
 Powered by optional **Google AI Studio (Gemini API)** + modular **Google Colab T4 GPU** AI models (**Systran Faster-Whisper Large-v3**, **Large-v3-Turbo**, plus custom Hugging Face & GitHub models you add for Colab) + embedded **`libmpv`** & **`yt-dlp` / `aria2c`**
 
-[![Download APK](https://img.shields.io/badge/Download-SUBCOLAB%20v2.0.1-E11D48?style=for-the-badge&logo=android&logoColor=white)](https://github.com/22-db-22/SUBCOLAB/releases)
+[![Download APK](https://img.shields.io/badge/Download-SUBCOLAB%20v3.0.0-E11D48?style=for-the-badge&logo=android&logoColor=white)](https://github.com/22-db-22/SUBCOLAB/releases)
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(arm64)-2563EB?style=for-the-badge)](https://github.com/22-db-22/SUBCOLAB/releases)
 [![AI Engines](https://img.shields.io/badge/AI-Gemini%20%2B%20Modular%20Colab%20T4-E11D48?style=for-the-badge)](#ai-subtitle-engines--model-management)
 [![yt-dlp + aria2c](https://img.shields.io/badge/yt--dlp%20%2B%20aria2c-1%2C500%2B%20Sites-2563EB?style=for-the-badge)](#supported-platforms--media)
@@ -20,7 +20,7 @@ Powered by optional **Google AI Studio (Gemini API)** + modular **Google Colab T
 
 International clips, social videos, podcasts, and offline media often lack usable English subtitles or force you through desktop scripts and browser tabs.
 
-**SUBCOLAB v2.0.1** combines a **dual-AI subtitle & 3-line lyrics engine**, **Turbo Multi-Stream video/audio downloader**, **cinema-black `libmpv` player with swipe-scrub frame previews**, **PIN-protected Hidden Video Vault**, and **full Music & Podcast library** inside a single native Android APK (`arm64-v8a`).
+**SUBCOLAB v3.0.0** combines a **dual-AI subtitle & 3-line lyrics engine**, **Turbo Multi-Stream video/audio downloader**, **cinema-black `libmpv` player with swipe-scrub frame previews**, **PIN-protected Hidden Video Vault**, and **full Videos, Audiobooks, Podcasts & Music library** inside a single native Android APK (`arm64-v8a`).
 
 - **Instant or Private AI Subtitles:** Use your own encrypted **Google AI Studio (Gemini API)** key for instant zero-GPU subtitles, your own free **Google Colab T4 GPU** for uncensored local open-source ASR/translation models, or let **Auto** route between them seamlessly.
 - **Zero-Idle-GPU Policy:** Saving videos/music, browsing your library, and playing offline or vaulted media run strictly on your phone's network and storage — never waking Colab unless you request Colab AI processing.
@@ -40,16 +40,24 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 
 ---
 
-## What's New in `v2.0.1`
+## What's New in `v3.0.0`
+
+### Audiobooks Tab, `Music` Rename & Direct 7-Speed Picker
+- **New `Audiobooks` Tab (right before `Podcasts`):** Top tab order is now `[(Errors?), (FFmpeg?), General, Videos, Audiobooks, Podcasts, Music]`. The `Audio` tab UI label is renamed to **`Music`** while preserving internal `MainTab.AUDIO` and storage keys for seamless in-place updates.
+- **Full Audiobook Bookshelf:** Includes a **Continue Listening** spotlight hero card, persisted **Grid / List** toggle, status badges (`In Progress`, `Not Started`, `Completed`), full wrapped titles, compact offline **Listening Stats** mini-card (`Hours Listened` & `Books Completed`), **8 sort modes** (`Last Listened`, `Title (A–Z)`, `Author (A–Z)`, `Duration (Longest)`, `Duration (Shortest)`, `Time Remaining`, `Date Added`, `Progress %`), single-row filter chips (`All`, `In Progress`, `Not Started`, `Completed`), and compact `+` import (`Add Audiobook File` / `Add Multi-File Book`).
+- **Chapters & Playback Features:** Supports **multi-file audiobooks** (chapter reorder & remove) and embedded **`.m4b` / MP4 Nero `chpl` chapters**, **dual progress bars** (chapter + total book / remaining time read in leaf composables), **per-book speed memory**, **direct 7-speed picker** (`0.5x · 0.75x · 1.0x · 1.25x · 1.5x · 1.75x · 2.0x`) on **Podcasts**, **Audiobooks**, and **Now Playing**, **Sleep Timer** (`Off · 15m · 30m · 45m · 60m · End of Chapter`) with gentle ~6s fade-out and immediate volume reset, **Undo Jump & Listening History** (hard-capped at 15 entries per book), **Auto-Rewind on Resume** (`Off / 3s / 5s / 10s / 30s`), **Volume Boost** via built-in `LoudnessEnhancer` (released on pause/stop/off), **subtle cover-art tinted player**, and **Pure OLED Black** toggle. *(Note: `Skip Silence` is persisted as a preference; live PCM silence-stripping requires Media3 while SUBCOLAB uses Android's lightweight native `MediaPlayer`.)*
+- **Unified Routing & Backup (`v2 ↔ v3`):** Wired into **`Move to…`** (`Music · Podcasts · Audiobooks`), **Share → Save Media** and **General** audio destination chips (`[ Music ] [ Podcasts ] [ Audiobooks ]`), full delete purge (`purgeItemState` + `CoverTintCache` / `ImageBitmapCache` eviction), and **`.json` Snapshot Backup v3** (`subcolab_backup_v3_YYYYMMDD_HHmmss.json`, fully backward-compatible with v1/v2 backups while preserving existing audiobooks and never exporting media files, API keys, cookies, or signing secrets).
+
+## Highlights from `v2.0.1`
 
 ### Library Organization, Cold-Launch Restore & Download Routing
-- **Unified `"Move to…"` Dialog:** Across **Videos**, **Podcasts**, and **Audio** overflow menus and multi-select bars, a single virtual-metadata `"Move to…"` sheet handles valid tabs, nested folder targets (with cycle prevention), and inline `+ New Folder` without moving or duplicating files.
-- **Cold-Launch State Restore:** Remembers the last top-level tab (never transient `Error` or `FFmpeg` tabs), last `Audio` sub-tab (`Recent` default on fresh install), open nested folder, scroll positions, and last playing item visibly restored in a **paused, ready-to-resume** state (never auto-plays).
-- **1-Tap Destination Chips:** Both the **Share → Save Media** overlay and the **General** tab download card include compact **`[ Videos ]` / `[ Podcasts ]`** and **`[ Audio ]` / `[ Podcasts ]`** chips (plus optional folder picker) remembered per media type.
+- **Unified `"Move to…"` Dialog:** Virtual-metadata `"Move to…"` sheet across **Videos**, **Audiobooks**, **Podcasts**, and **Music** with nested folder targets, cycle prevention, and inline `+ New Folder`.
+- **Cold-Launch State Restore:** Remembers the last top-level tab (never transient `Error` or `FFmpeg` tabs), last `Music` sub-tab (`Recent` default on fresh install), open nested folder, scroll positions, and last playing item visibly restored in a **paused, ready-to-resume** state (never auto-plays).
+- **1-Tap Destination Chips:** Both the **Share → Save Media** overlay and the **General** tab download card include compact **`[ Videos ]` / `[ Podcasts ]`** and **`[ Music ]` / `[ Podcasts ]` / `[ Audiobooks ]`** chips (plus optional folder picker) remembered per media type.
 - **Batch `.csv` Import & Download Hardening:** Supports RFC-4180 `.csv` alongside `.txt` in batch downloads, `share.echomusic.fun` URL normalization, fail-fast playlist/bot-check/403/429 handling, `aria2c` `-x 4 -s 4` cap, and `no_backup/yt_cookies.txt` storage (never logged or backed up).
-- **Compact In-Tab `+` Import Buttons:** A single compact `+` icon button beside the search bar on **Videos** (`Add Video` / `New Folder`), **Podcasts** (`Add Podcast` / `New Folder`), and **Audio** (`Add music`) adds local files directly into the active nested folder without full-width bars or floating buttons, with duplicate prevention.
-- **Full Delete Purge & Zero-Duplicate Protection:** Deleting any item or pack atomically clears all folder references, podcast/override flags, resume timestamps, recent history, playback queue entries, cold-launch last-playing pointer, and matching memory/disk thumbnail cache entries, while enforcing canonical deduplication across scans, imports, moves, and startup folder cleanup.
-- **Full App Snapshot Backup (`.json`):** Upgraded Settings backup exports/imports `subcolab_backup_v2_YYYYMMDD_HHmmss.json` (nested folders, playlists, `Recent` history, resume timestamps, upload dates, cold-launch state, and non-secret UI prefs) with `Merge (default)` vs `Replace`, portable `(displayName, fileSizeBytes)` reinstall re-linking, forward-compatible unknown-field handling, and strict exclusion of media files, Gemini API keys, `cookies.txt`, and signing secrets.
+- **Compact In-Tab `+` Import Buttons:** A single compact `+` icon button beside the search bar on **Videos**, **Audiobooks**, **Podcasts**, and **Music** adds local files directly without bulky bars or floating buttons, with duplicate prevention.
+- **Full Delete Purge & Zero-Duplicate Protection:** Deleting any item or pack atomically clears all folder references, podcast/override flags, audiobook entries, resume timestamps, recent history, playback queue entries, cold-launch last-playing pointer, and matching memory/disk thumbnail & cover-tint cache entries.
+- **Full App Snapshot Backup (`.json`):** Exports/imports `subcolab_backup_v3_YYYYMMDD_HHmmss.json` with `Merge (default)` vs `Replace`, portable `(displayName, fileSizeBytes)` reinstall re-linking, and strict exclusion of media files, Gemini API keys, `cookies.txt`, and signing secrets.
 
 ### Modular AI Subtitle Pipeline & Custom Colab Models
 - **Built-in & Extensible Subtitle Engines:** Combine fast **Google AI Studio (Gemini)** and local **Google Colab T4 GPU** engines, or add custom models for Colab:
@@ -126,7 +134,7 @@ Inside **Settings → API Key & AI Engine → Custom Models, Cache & Updates**:
 
 ## Download & Quick Start
 
-1. Download **`SUBCOLAB-v2.0.1-arm64-v8a.apk`** from **[GitHub Releases](https://github.com/22-db-22/SUBCOLAB/releases)** or **[GitHub Actions](https://github.com/22-db-22/SUBCOLAB/actions)** *(Android 8.0+, 64-bit `arm64-v8a`)*.
+1. Download **`SUBCOLAB-v3.0.0-arm64-v8a.apk`** from **[GitHub Releases](https://github.com/22-db-22/SUBCOLAB/releases)** or **[GitHub Actions](https://github.com/22-db-22/SUBCOLAB/actions)** *(Android 8.0+, 64-bit `arm64-v8a`)*.
 2. Install the APK *(enable **Install unknown apps** if prompted)*.
 3. Grant **Notifications** and **Photos/Videos Storage** access *(so local and Gallery videos play and extract subtitles in-place without copying; optionally allow **Display over other apps** if you want the floating music bar or Watch Now auto-open over other apps)*.
 4. Configure your preferred AI engine in **Settings → API Key & AI Engine** *(optional — not required for **Save Media**, **Videos**, **Audio**, or **Online Lyrics**)*:

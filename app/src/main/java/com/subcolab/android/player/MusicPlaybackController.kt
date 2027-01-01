@@ -8,6 +8,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Build
 import android.os.Looper
@@ -18,10 +19,14 @@ import com.subcolab.android.data.AppPrivateStateStore
 import com.subcolab.android.data.SettingsRepository
 import com.subcolab.android.model.AudioLibraryHelpers
 import com.subcolab.android.model.AudioTrackItem
+import com.subcolab.android.model.AudiobookEngineHelpers
+import com.subcolab.android.model.AudiobookEntry
 import com.subcolab.android.model.LibraryPrefsState
+import com.subcolab.android.model.ListeningHistoryReason
 import com.subcolab.android.model.LyricsLine
 import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.RepeatMode
+import com.subcolab.android.model.SleepTimerPreset
 import com.subcolab.android.util.AppLogger
 import com.subcolab.android.util.SubtitleManager
 import kotlinx.coroutines.CoroutineScope
@@ -264,7 +269,12 @@ class MusicPlaybackController(
     val state: StateFlow<MusicPlaybackState> = _state.asStateFlow()
 
     private var mediaPlayer: MediaPlayer? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
     private var positionTickerJob: Job? = null
+    private var sleepTimerJob: Job? = null
+    private var sleepTimerDeadlineMs: Long = 0L
+    private var sleepTimerPreset: SleepTimerPreset = SleepTimerPreset.OFF
+    private var lastListenedTickMs: Long = 0L
     private var lyricsLoadJob: Job? = null
     private var focusRequest: AudioFocusRequest? = null
     private var resumeAfterTransientLoss = false
@@ -532,10 +542,23 @@ class MusicPlaybackController(
 
     fun pause() {
         val mp = mediaPlayer ?: return
+        val wasPlaying = runCatching { mp.isPlaying }.getOrDefault(false)
         runCatching {
-            if (mp.isPlaying) mp.pause()
+            if (wasPlaying) mp.pause()
         }
         val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(_state.value.positionMs).coerceAtLeast(0L)
+        cancelSleepTimer(resetPreset = false)
+        restorePlayerVolumeSafely(mp)
+        val curTrack = _state.value.currentTrack
+        val abookId = AudiobookEngineHelpers.extractAudiobookIdFromTrack(curTrack)
+        if (abookId != null) {
+            privateStateStore?.recordAudiobookHistory(
+                bookId = abookId,
+                chapterIndex = _state.value.activeAudiobookChapterIndex,
+                timestampMs = pos,
+                reason = ListeningHistoryReason.PAUSE,
+            )
+        }
         _state.update {
             it.copy(
                 isPlaying = false,
@@ -543,7 +566,7 @@ class MusicPlaybackController(
                 positionMs = pos,
             )
         }
-        savePodcastResumeForTrack(_state.value.currentTrack, pos, _state.value.durationMs)
+        savePodcastResumeForTrack(curTrack, pos, _state.value.durationMs)
         unregisterBecomingNoisyReceiver()
         stopTicker()
         notifyService()
@@ -561,18 +584,37 @@ class MusicPlaybackController(
         registerBecomingNoisyReceiver()
         runCatching {
             val track = cur.currentTrack
+            val abookId = AudiobookEngineHelpers.extractAudiobookIdFromTrack(track)
             val isPod = track != null && isTrackPodcast(track)
             val currentPos = runCatching { mp.currentPosition.toLong() }.getOrDefault(cur.positionMs).coerceAtLeast(0L)
-            val targetPos = if (isPod && cur.isPaused && currentPos > 0L) {
-                val rewound = (currentPos - PODCAST_AUTO_REWIND_MS).coerceAtLeast(0L)
-                runCatching { mp.seekTo(rewound.toInt()) }
-                rewound
-            } else {
-                currentPos
+            val targetPos = when {
+                abookId != null && cur.isPaused && currentPos > 0L -> {
+                    val rewindSec = privateStateStore?.libraryPrefs?.value?.audiobookSettings?.autoRewindSec ?: 5
+                    val rewound = AudiobookEngineHelpers.applyAutoRewind(currentPos, rewindSec)
+                    runCatching { mp.seekTo(rewound.toInt()) }
+                    rewound
+                }
+                isPod && cur.isPaused && currentPos > 0L -> {
+                    val rewound = (currentPos - PODCAST_AUTO_REWIND_MS).coerceAtLeast(0L)
+                    runCatching { mp.seekTo(rewound.toInt()) }
+                    rewound
+                }
+                else -> currentPos
             }
             val speed = resolveSpeedForTrack(track)
+            restorePlayerVolumeSafely(mp)
             mp.start()
             applySpeedInternal(mp, speed)
+            syncVolumeBoostForCurrentPlayer(mp, isAudiobook = abookId != null)
+            lastListenedTickMs = System.currentTimeMillis()
+            if (abookId != null) {
+                privateStateStore?.recordAudiobookHistory(
+                    bookId = abookId,
+                    chapterIndex = cur.activeAudiobookChapterIndex,
+                    timestampMs = targetPos,
+                    reason = ListeningHistoryReason.PLAY,
+                )
+            }
             _state.update {
                 it.copy(
                     isPlaying = true,
@@ -583,6 +625,9 @@ class MusicPlaybackController(
                 )
             }
             startTicker()
+            if (sleepTimerPreset != SleepTimerPreset.OFF) {
+                startSleepTimerJob()
+            }
             notifyService()
         }.onFailure { err ->
             AppLogger.w(TAG, "Resume failed (${err.message}); reloading track")
@@ -600,7 +645,17 @@ class MusicPlaybackController(
         if (!st.isPrepared) return
         val liveDur = runCatching { mp.duration.toLong() }.getOrNull()?.takeIf { it > 0L } ?: st.durationMs
         val target = if (liveDur > 0L) positionMs.coerceIn(0L, liveDur) else 0L
+        val priorPos = runCatching { mp.currentPosition.toLong() }.getOrDefault(st.positionMs).coerceAtLeast(0L)
         lastManualSeekAtMs = System.currentTimeMillis()
+        val abookId = AudiobookEngineHelpers.extractAudiobookIdFromTrack(st.currentTrack)
+        if (abookId != null && kotlin.math.abs(target - priorPos) >= 2_000L) {
+            privateStateStore?.recordAudiobookHistory(
+                bookId = abookId,
+                chapterIndex = st.activeAudiobookChapterIndex,
+                timestampMs = priorPos,
+                reason = ListeningHistoryReason.SEEK,
+            )
+        }
         runCatching {
             mp.seekTo(target.toInt())
             _state.update { it.copy(positionMs = target, durationMs = liveDur) }
@@ -725,13 +780,20 @@ class MusicPlaybackController(
     fun setPlaybackSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.5f, 2.5f)
         val curTrack = _state.value.currentTrack
+        val abookId = AudiobookEngineHelpers.extractAudiobookIdFromTrack(curTrack)
         val isPod = curTrack != null && isTrackPodcast(curTrack)
-        if (isPod) {
-            podcastPlaybackSpeed = clamped
-            privateStateStore?.setPodcastPlaybackSpeed(clamped)
-        } else {
-            musicPlaybackSpeed = clamped
-            privateStateStore?.setMusicPlaybackSpeed(clamped)
+        when {
+            abookId != null -> {
+                privateStateStore?.setAudiobookPlaybackSpeed(abookId, clamped)
+            }
+            isPod -> {
+                podcastPlaybackSpeed = clamped
+                privateStateStore?.setPodcastPlaybackSpeed(clamped)
+            }
+            else -> {
+                musicPlaybackSpeed = clamped
+                privateStateStore?.setMusicPlaybackSpeed(clamped)
+            }
         }
         _state.update { it.copy(playbackSpeed = clamped) }
         mediaPlayer?.let { mp ->
@@ -742,12 +804,10 @@ class MusicPlaybackController(
         if (_state.value.isActiveSession) notifyService()
     }
 
-    fun setPodcastPlaybackSpeed(speed: Float) {
+    fun setAudiobookPlaybackSpeed(bookId: String, speed: Float) {
         val clamped = speed.coerceIn(0.5f, 2.5f)
-        podcastPlaybackSpeed = clamped
-        privateStateStore?.setPodcastPlaybackSpeed(clamped)
-        val curTrack = _state.value.currentTrack
-        if (curTrack != null && isTrackPodcast(curTrack)) {
+        privateStateStore?.setAudiobookPlaybackSpeed(bookId, clamped)
+        if (_state.value.activeAudiobookId == bookId) {
             _state.update { it.copy(playbackSpeed = clamped) }
             mediaPlayer?.let { mp ->
                 if (_state.value.isPrepared && _state.value.isPlaying) {
@@ -755,6 +815,200 @@ class MusicPlaybackController(
                 }
             }
             if (_state.value.isActiveSession) notifyService()
+        }
+    }
+
+    fun setPodcastPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.5f)
+        podcastPlaybackSpeed = clamped
+        privateStateStore?.setPodcastPlaybackSpeed(clamped)
+        val curTrack = _state.value.currentTrack
+        if (curTrack != null && AudiobookEngineHelpers.extractAudiobookIdFromTrack(curTrack) == null && isTrackPodcast(curTrack)) {
+            _state.update { it.copy(playbackSpeed = clamped) }
+            mediaPlayer?.let { mp ->
+                if (_state.value.isPrepared && _state.value.isPlaying) {
+                    applySpeedInternal(mp, clamped)
+                }
+            }
+            if (_state.value.isActiveSession) notifyService()
+        }
+    }
+
+    // ---- Audiobook Playback Controls (Multi-chapter, Sleep Timer, Volume Boost, Undo Jump) ----
+
+    fun playAudiobook(book: AudiobookEntry, chapterIndex: Int = book.resolvedChapterIndex, seekPositionMs: Long? = null) {
+        if (book.chapters.isEmpty()) return
+        val safeIdx = chapterIndex.coerceIn(0, book.chapters.lastIndex)
+        val isEmbedded = !book.isMultiFileBook && book.chapters.any { it.startOffsetMs > 0L }
+        val queueTracks = if (isEmbedded) {
+            listOf(AudiobookEngineHelpers.toAudioTrackItem(book, safeIdx))
+        } else {
+            book.chapters.indices.map { i -> AudiobookEngineHelpers.toAudioTrackItem(book, i) }
+        }
+        val targetQueueIdx = if (isEmbedded) 0 else safeIdx
+        val targetTrack = queueTracks[targetQueueIdx]
+        val startPos = seekPositionMs ?: if (isEmbedded) {
+            book.chapters[safeIdx].startOffsetMs.takeIf { it > 0L && chapterIndex != book.resolvedChapterIndex }
+                ?: book.currentPositionMs
+        } else if (chapterIndex == book.resolvedChapterIndex) {
+            book.currentPositionMs
+        } else {
+            0L
+        }
+        val speed = book.playbackSpeed.coerceIn(0.5f, 2.5f)
+        _state.update {
+            it.copy(
+                queue = queueTracks,
+                currentIndex = targetQueueIdx,
+                currentTrack = targetTrack,
+                activeAudiobookId = book.id,
+                activeAudiobookChapterIndex = safeIdx,
+                playbackSpeed = speed,
+                statusNotice = null,
+            )
+        }
+        loadAndStartTrack(targetTrack, explicitStartPosMs = startPos.coerceAtLeast(0L))
+    }
+
+    fun undoAudiobookJump(bookId: String): Boolean {
+        val store = privateStateStore ?: return false
+        val book = store.getAudiobookById(bookId) ?: return false
+        val (target, remaining) = AudiobookEngineHelpers.popLastUndoTarget(book.listeningHistory)
+        target ?: return false
+        store.updateAudiobook(bookId) { it.copy(listeningHistory = remaining) }
+        val isCurrent = _state.value.activeAudiobookId == bookId
+        if (isCurrent && target.chapterIndex == _state.value.activeAudiobookChapterIndex && _state.value.isPrepared) {
+            val mp = mediaPlayer
+            if (mp != null) {
+                runCatching { mp.seekTo(target.timestampMs.toInt()) }
+                _state.update { it.copy(positionMs = target.timestampMs, statusNotice = "Restored previous spot") }
+                store.saveAudiobookProgress(bookId, target.chapterIndex, target.timestampMs)
+                return true
+            }
+        }
+        playAudiobook(book.copy(listeningHistory = remaining), chapterIndex = target.chapterIndex, seekPositionMs = target.timestampMs)
+        return true
+    }
+
+    fun setVolumeBoostEnabled(enabled: Boolean) {
+        privateStateStore?.updateAudiobookSettings { it.copy(volumeBoostEnabled = enabled) }
+        val mp = mediaPlayer
+        val isAbook = _state.value.activeAudiobookId != null
+        if (enabled && mp != null && isAbook && _state.value.isPrepared) {
+            syncVolumeBoostForCurrentPlayer(mp, isAudiobook = true)
+        } else {
+            releaseLoudnessEnhancer()
+            _state.update { it.copy(volumeBoostActive = false) }
+        }
+    }
+
+    fun setSleepTimerPreset(preset: SleepTimerPreset) {
+        sleepTimerPreset = preset
+        cancelSleepTimer(resetPreset = false)
+        if (preset == SleepTimerPreset.OFF) {
+            sleepTimerDeadlineMs = 0L
+            _state.update { it.copy(sleepTimerPreset = SleepTimerPreset.OFF, sleepTimerRemainingMs = 0L) }
+            restorePlayerVolumeSafely(mediaPlayer)
+            return
+        }
+        if (preset == SleepTimerPreset.END_OF_CHAPTER) {
+            sleepTimerDeadlineMs = 0L
+            _state.update { it.copy(sleepTimerPreset = SleepTimerPreset.END_OF_CHAPTER, sleepTimerRemainingMs = 0L) }
+            return
+        }
+        sleepTimerDeadlineMs = System.currentTimeMillis() + preset.durationMs
+        _state.update { it.copy(sleepTimerPreset = preset, sleepTimerRemainingMs = preset.durationMs) }
+        if (_state.value.isPlaying) {
+            startSleepTimerJob()
+        }
+    }
+
+    private fun startSleepTimerJob() {
+        sleepTimerJob?.cancel()
+        if (sleepTimerPreset == SleepTimerPreset.OFF || sleepTimerPreset == SleepTimerPreset.END_OF_CHAPTER) return
+        if (sleepTimerDeadlineMs <= 0L) {
+            sleepTimerDeadlineMs = System.currentTimeMillis() + sleepTimerPreset.durationMs
+        }
+        sleepTimerJob = scope.launch {
+            while (true) {
+                val mp = mediaPlayer
+                val st = _state.value
+                if (mp == null || !st.isPlaying) {
+                    restorePlayerVolumeSafely(mp)
+                    break
+                }
+                val remaining = (sleepTimerDeadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+                _state.update { it.copy(sleepTimerRemainingMs = remaining) }
+                if (remaining <= 0L) {
+                    // Pause, flush checkpoint, and IMMEDIATELY restore volume = 1f so next Play is never muted.
+                    sleepTimerPreset = SleepTimerPreset.OFF
+                    sleepTimerDeadlineMs = 0L
+                    pause()
+                    restorePlayerVolumeSafely(mediaPlayer)
+                    _state.update {
+                        it.copy(
+                            sleepTimerPreset = SleepTimerPreset.OFF,
+                            sleepTimerRemainingMs = 0L,
+                            statusNotice = "Sleep timer paused playback",
+                        )
+                    }
+                    break
+                }
+                val fadeVol = AudiobookEngineHelpers.computeSleepFadeVolume(remaining)
+                runCatching { mp.setVolume(fadeVol, fadeVol) }
+                val stepMs = if (remaining <= AudiobookEngineHelpers.SLEEP_FADE_DURATION_MS) 250L else 1_000L
+                kotlinx.coroutines.delay(stepMs)
+            }
+        }
+    }
+
+    private fun cancelSleepTimer(resetPreset: Boolean) {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        restorePlayerVolumeSafely(mediaPlayer)
+        if (resetPreset) {
+            sleepTimerPreset = SleepTimerPreset.OFF
+            sleepTimerDeadlineMs = 0L
+            _state.update { it.copy(sleepTimerPreset = SleepTimerPreset.OFF, sleepTimerRemainingMs = 0L) }
+        }
+    }
+
+    private fun restorePlayerVolumeSafely(mp: MediaPlayer?) {
+        if (mp != null) {
+            runCatching { mp.setVolume(1.0f, 1.0f) }
+        }
+    }
+
+    private fun syncVolumeBoostForCurrentPlayer(mp: MediaPlayer, isAudiobook: Boolean) {
+        val wantBoost = isAudiobook && (privateStateStore?.libraryPrefs?.value?.audiobookSettings?.volumeBoostEnabled == true)
+        if (!wantBoost) {
+            releaseLoudnessEnhancer()
+            _state.update { it.copy(volumeBoostActive = false) }
+            return
+        }
+        runCatching {
+            val sessionId = mp.audioSessionId
+            if (sessionId <= 0) {
+                releaseLoudnessEnhancer()
+                return@runCatching
+            }
+            val enhancer = loudnessEnhancer ?: LoudnessEnhancer(sessionId).also { loudnessEnhancer = it }
+            enhancer.setTargetGain(600) // +6 dB gentle speech clarity boost
+            enhancer.enabled = true
+            _state.update { it.copy(volumeBoostActive = true) }
+        }.onFailure { err ->
+            AppLogger.w(TAG, "LoudnessEnhancer unavailable: ${err.message}")
+            releaseLoudnessEnhancer()
+            _state.update { it.copy(volumeBoostActive = false) }
+        }
+    }
+
+    private fun releaseLoudnessEnhancer() {
+        val old = loudnessEnhancer
+        loudnessEnhancer = null
+        if (old != null) {
+            runCatching { old.enabled = false }
+            runCatching { old.release() }
         }
     }
 
@@ -972,6 +1226,7 @@ class MusicPlaybackController(
 
     fun stopAndClear() {
         persistCurrentPodcastPositionSnapshot()
+        cancelSleepTimer(resetPreset = true)
         unregisterBecomingNoisyReceiver()
         stopTicker()
         lyricsLoadJob?.cancel()
@@ -981,17 +1236,21 @@ class MusicPlaybackController(
         onMusicSessionStopped?.invoke()
     }
 
-    private fun loadAndStartTrack(track: AudioTrackItem) {
+    private fun loadAndStartTrack(track: AudioTrackItem, explicitStartPosMs: Long? = null) {
+        cancelSleepTimer(resetPreset = false)
         stopTicker()
         releasePlayer()
         loadLyricsAsync(track.lyricsPath)
 
+        val abookId = AudiobookEngineHelpers.extractAudiobookIdFromTrack(track)
         val keys = AppPrivateStateStore.buildTrackMatchKeys(track)
-        val isPod = track.isPodcast || (privateStateStore?.isTrackPodcast(keys) == true)
-        if (isPod) {
-            privateStateStore?.touchPodcastPlayed(keys, track.durationMs)
-        } else {
-            privateStateStore?.recordTrackPlayed(track)
+        val isPod = abookId == null && (track.isPodcast || (privateStateStore?.isTrackPodcast(keys) == true))
+        if (abookId == null) {
+            if (isPod) {
+                privateStateStore?.touchPodcastPlayed(keys, track.durationMs)
+            } else {
+                privateStateStore?.recordTrackPlayed(track)
+            }
         }
         val effectiveSpeed = resolveSpeedForTrack(track)
 
@@ -1048,13 +1307,27 @@ class MusicPlaybackController(
         mp.setOnPreparedListener { player ->
             if (mediaPlayer !== player) return@setOnPreparedListener
             val durMs = runCatching { player.duration.toLong() }.getOrDefault(track.durationMs).coerceAtLeast(0L)
-            val resumePosMs = resolveInitialPodcastResumeMs(track, durMs)
+            val resumePosMs = explicitStartPosMs ?: resolveInitialPodcastResumeMs(track, durMs)
+            val safeStartPos = if (durMs > 0L) resumePosMs.coerceIn(0L, durMs) else resumePosMs.coerceAtLeast(0L)
             runCatching {
-                if (resumePosMs > 0L) {
-                    player.seekTo(resumePosMs.toInt())
+                restorePlayerVolumeSafely(player)
+                if (safeStartPos > 0L) {
+                    player.seekTo(safeStartPos.toInt())
                 }
                 player.start()
                 applySpeedInternal(player, effectiveSpeed)
+                syncVolumeBoostForCurrentPlayer(player, isAudiobook = abookId != null)
+            }
+            lastListenedTickMs = System.currentTimeMillis()
+            val curAbookChIdx = if (abookId != null) _state.value.currentIndex else 0
+            if (abookId != null) {
+                privateStateStore?.saveAudiobookProgress(
+                    bookId = abookId,
+                    chapterIndex = if (_state.value.queue.size > 1) curAbookChIdx else _state.value.activeAudiobookChapterIndex,
+                    positionMs = safeStartPos,
+                    durationMs = durMs,
+                    completed = false,
+                )
             }
             _state.update {
                 it.copy(
@@ -1063,17 +1336,61 @@ class MusicPlaybackController(
                     isPlaying = true,
                     isPaused = false,
                     durationMs = durMs,
-                    positionMs = resumePosMs,
+                    positionMs = safeStartPos,
                     playbackSpeed = effectiveSpeed,
+                    activeAudiobookId = abookId,
+                    activeAudiobookChapterIndex = if (abookId != null && it.queue.size > 1) curAbookChIdx else it.activeAudiobookChapterIndex,
                 )
             }
             startTicker()
+            if (sleepTimerPreset != SleepTimerPreset.OFF && sleepTimerPreset != SleepTimerPreset.END_OF_CHAPTER) {
+                startSleepTimerJob()
+            }
             notifyService()
         }
 
         mp.setOnCompletionListener { player ->
             if (mediaPlayer !== player) return@setOnCompletionListener
             val resolvedDur = maxOf(_state.value.durationMs, track.durationMs)
+            if (sleepTimerPreset == SleepTimerPreset.END_OF_CHAPTER) {
+                cancelSleepTimer(resetPreset = true)
+                if (abookId != null) {
+                    privateStateStore?.saveAudiobookProgress(
+                        bookId = abookId,
+                        chapterIndex = _state.value.activeAudiobookChapterIndex,
+                        positionMs = resolvedDur,
+                        durationMs = resolvedDur,
+                    )
+                } else {
+                    markPodcastCompletedForTrack(track, resolvedDur)
+                }
+                _state.update { it.copy(isPlaying = false, isPaused = true, positionMs = resolvedDur, statusNotice = "Paused at end of chapter") }
+                unregisterBecomingNoisyReceiver()
+                stopTicker()
+                notifyService()
+                return@setOnCompletionListener
+            }
+            if (abookId != null) {
+                val stSnap = _state.value
+                val isLastChapter = stSnap.currentIndex >= stSnap.queue.lastIndex
+                if (isLastChapter) {
+                    privateStateStore?.saveAudiobookProgress(
+                        bookId = abookId,
+                        chapterIndex = stSnap.activeAudiobookChapterIndex,
+                        positionMs = resolvedDur,
+                        durationMs = resolvedDur,
+                        completed = true,
+                    )
+                    _state.update { it.copy(isPlaying = false, isPaused = true, positionMs = resolvedDur, statusNotice = "Audiobook completed") }
+                    unregisterBecomingNoisyReceiver()
+                    stopTicker()
+                    notifyService()
+                    return@setOnCompletionListener
+                } else {
+                    next(autoAdvance = true)
+                    return@setOnCompletionListener
+                }
+            }
             markPodcastCompletedForTrack(track, resolvedDur)
             next(autoAdvance = true)
         }
@@ -1211,6 +1528,10 @@ class MusicPlaybackController(
     }
 
     private fun resolveSpeedForTrack(track: AudioTrackItem?): Float {
+        val abookId = AudiobookEngineHelpers.extractAudiobookIdFromTrack(track)
+        if (abookId != null) {
+            return privateStateStore?.getAudiobookById(abookId)?.playbackSpeed?.coerceIn(0.5f, 2.5f) ?: 1.0f
+        }
         return if (track != null && isTrackPodcast(track)) {
             podcastPlaybackSpeed
         } else {
@@ -1240,9 +1561,27 @@ class MusicPlaybackController(
     }
 
     private fun savePodcastResumeForTrack(track: AudioTrackItem?, positionMs: Long, durationMs: Long) {
-        if (settingsRepo?.settings?.value?.podcastAutoResumeEnabled == false) return
         val store = privateStateStore ?: return
         if (track == null) return
+        val abookId = AudiobookEngineHelpers.extractAudiobookIdFromTrack(track)
+        if (abookId != null) {
+            val now = System.currentTimeMillis()
+            val delta = if (lastListenedTickMs > 0L && _state.value.isPlaying) {
+                (now - lastListenedTickMs).coerceIn(0L, 60_000L)
+            } else {
+                0L
+            }
+            lastListenedTickMs = now
+            store.saveAudiobookProgress(
+                bookId = abookId,
+                chapterIndex = _state.value.activeAudiobookChapterIndex,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                listenedDeltaMs = delta,
+            )
+            return
+        }
+        if (settingsRepo?.settings?.value?.podcastAutoResumeEnabled == false) return
         val keys = AppPrivateStateStore.buildTrackMatchKeys(track)
         if (track.isPodcast || store.isTrackPodcast(keys)) {
             store.savePodcastResume(keys, positionMs, durationMs)
@@ -1286,9 +1625,11 @@ class MusicPlaybackController(
     }
 
     private fun releasePlayer() {
+        releaseLoudnessEnhancer()
         val old = mediaPlayer
         mediaPlayer = null
         if (old != null) {
+            runCatching { old.setVolume(1.0f, 1.0f) }
             runCatching { old.reset() }
             runCatching { old.release() }
         }
