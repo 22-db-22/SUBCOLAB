@@ -17,7 +17,7 @@ class V312BackgroundSyncAndTracebackTest {
 
     @Test
     fun colabFailureMessagePreservesAnsiStrippedTracebackAndTailOnSystemExit() {
-        val tailBuffer = ColabClient.OutputTailBuffer(maxLines = 5)
+        val tailBuffer = ColabClient.Companion.OutputTailBuffer(maxLines = 5)
         tailBuffer.addLine("STAGE=LOCATE_FILES")
         tailBuffer.addLine("@@SUBCOLAB_HEARTBEAT@@")
         tailBuffer.addLine("line-1")
