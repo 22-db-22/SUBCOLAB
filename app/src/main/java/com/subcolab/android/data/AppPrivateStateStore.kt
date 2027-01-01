@@ -1184,6 +1184,16 @@ class AppPrivateStateStore(private val context: Context) {
             CoverTintCache.evict(cover)
             com.subcolab.android.util.ImageBitmapCache.invalidateWithDisk(cover)
         }
+        target.syncMapPath?.let { sp ->
+            runCatching { File(sp).takeIf { it.exists() }?.delete() }
+        }
+        runCatching {
+            val syncFile = File(
+                File(context.filesDir, com.subcolab.android.model.EbookSyncHelpers.AUDIOBOOK_SYNC_DIR_NAME),
+                com.subcolab.android.model.EbookSyncHelpers.syncMapFileNameForBook(target.id),
+            )
+            if (syncFile.exists()) syncFile.delete()
+        }
         updateLibraryPrefs { cur ->
             val purged = com.subcolab.android.model.ItemStatePurgeHelper.purgeFromLibraryPrefs(
                 prefs = cur,

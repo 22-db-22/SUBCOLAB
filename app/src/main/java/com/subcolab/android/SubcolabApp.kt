@@ -276,10 +276,12 @@ class SubcolabApp : Application() {
                 level == TRIM_MEMORY_RUNNING_CRITICAL -> {
                 ImageBitmapCache.clear()
                 CoverTintCache.clear()
+                com.subcolab.android.media.PdfPageCacheRegistry.clearAll()
             }
             level == TRIM_MEMORY_RUNNING_LOW -> {
                 ImageBitmapCache.trimToFraction(0.25f)
                 CoverTintCache.clear()
+                com.subcolab.android.media.PdfPageCacheRegistry.clearAll()
             }
         }
         if (level >= TRIM_MEMORY_BACKGROUND &&

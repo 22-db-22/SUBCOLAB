@@ -453,6 +453,12 @@ fun HomeScreen(
     onMoveAudiobookToDestination: (com.subcolab.android.model.AudiobookEntry, MoveDestinationTab, String?) -> Unit = { _, _, _ -> },
     onDeleteAudiobook: (String) -> Unit = {},
     onBackfillAudiobookMetadata: (String) -> Unit = {},
+    audiobookSyncJobState: com.subcolab.android.model.AudiobookSyncJobState = com.subcolab.android.model.AudiobookSyncJobState(),
+    onAttachAudiobookEbook: (bookId: String, uriString: String, format: com.subcolab.android.model.EbookFormat, displayName: String) -> Unit = { _, _, _, _ -> },
+    onRemoveAudiobookEbook: (bookId: String) -> Unit = {},
+    onUpdateAudiobookEntry: (bookId: String, (com.subcolab.android.model.AudiobookEntry) -> com.subcolab.android.model.AudiobookEntry) -> Unit = { _, _ -> },
+    onStartAudiobookSync: (bookId: String) -> Unit = {},
+    onCancelAudiobookSync: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -1423,6 +1429,12 @@ fun HomeScreen(
                     onCreatePodcastFolder = onCreatePodcastFolder,
                     onDeleteAudiobook = onDeleteAudiobook,
                     onBackfillAudiobookMetadata = onBackfillAudiobookMetadata,
+                    audiobookSyncJobState = audiobookSyncJobState,
+                    onAttachAudiobookEbook = onAttachAudiobookEbook,
+                    onRemoveAudiobookEbook = onRemoveAudiobookEbook,
+                    onUpdateAudiobookEntry = onUpdateAudiobookEntry,
+                    onStartAudiobookSync = onStartAudiobookSync,
+                    onCancelAudiobookSync = onCancelAudiobookSync,
                 )
 
                 PagerDestination.Podcasts -> PodcastsTabContent(
@@ -1674,6 +1686,13 @@ fun HomeScreen(
                     onSetTranscriptFontFamily = onSetTranscriptFontFamily,
                     onSetTranscriptTextSizeSp = onSetTranscriptTextSizeSp,
                     onExportTranscriptTxt = onExportTranscriptTxt,
+                    audiobooks = libraryPrefs.audiobooks,
+                    audiobookSyncJobState = audiobookSyncJobState,
+                    onAttachAudiobookEbook = onAttachAudiobookEbook,
+                    onRemoveAudiobookEbook = onRemoveAudiobookEbook,
+                    onUpdateAudiobookEntry = onUpdateAudiobookEntry,
+                    onStartAudiobookSync = onStartAudiobookSync,
+                    onCancelAudiobookSync = onCancelAudiobookSync,
                 )
             }
         }

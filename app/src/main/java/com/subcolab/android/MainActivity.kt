@@ -396,6 +396,7 @@ class MainActivity : ComponentActivity() {
                         val audioScanStatus by viewModel.audioScanStatus.collectAsState()
                         val trackLyricsStates by viewModel.trackLyricsStates.collectAsState()
                         val libraryPrefs by viewModel.libraryPrefs.collectAsState()
+                        val audiobookSyncState by viewModel.audiobookSyncState.collectAsState()
                         val customModels by viewModel.customModels.collectAsState()
                         val isVaultUnlocked by viewModel.isVaultUnlocked.collectAsState()
                         val highlightedVideoPackId by viewModel.highlightedVideoPackId.collectAsState()
@@ -1015,6 +1016,12 @@ class MainActivity : ComponentActivity() {
                                     onMoveAudiobookToDestination = viewModel::moveAudiobookToDestination,
                                     onDeleteAudiobook = viewModel::deleteAudiobook,
                                     onBackfillAudiobookMetadata = viewModel::backfillMissingAudiobookMetadata,
+                                    audiobookSyncJobState = audiobookSyncState,
+                                    onAttachAudiobookEbook = viewModel::attachAudiobookEbook,
+                                    onRemoveAudiobookEbook = viewModel::removeAudiobookEbook,
+                                    onUpdateAudiobookEntry = viewModel::updateAudiobookEntry,
+                                    onStartAudiobookSync = viewModel::startAudiobookSync,
+                                    onCancelAudiobookSync = viewModel::cancelAudiobookSync,
                                 )
                             }
 

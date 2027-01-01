@@ -1244,6 +1244,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteAudiobook(bookId: String) {
+        app.coordinator.cancelAudiobookSync(onlyBookId = bookId)
         val removed = app.privateStateStore.deleteAudiobookAndPurge(bookId)
         if (removed != null) {
             musicController.removeTracksByKeys(
@@ -1253,6 +1254,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 uriStrings = removed.chapters.flatMap { listOfNotNull(it.uriString, it.filePath) }.toSet(),
             )
         }
+    }
+
+    val audiobookSyncState = app.coordinator.audiobookSyncState
+
+    fun updateAudiobookEntry(bookId: String, transform: (AudiobookEntry) -> AudiobookEntry) {
+        app.privateStateStore.updateAudiobook(bookId, transform)
+    }
+
+    fun attachAudiobookEbook(
+        bookId: String,
+        uriString: String,
+        format: com.subcolab.android.model.EbookFormat,
+        displayName: String,
+    ) {
+        app.privateStateStore.updateAudiobook(bookId) { cur ->
+            // Clear old sync map file when attaching a different eBook.
+            cur.syncMapPath?.let { path -> runCatching { java.io.File(path).takeIf { it.exists() }?.delete() } }
+            cur.copy(
+                ebookUriString = uriString,
+                ebookFormat = format,
+                ebookDisplayName = displayName,
+                ebookChapterIndex = 0,
+                ebookPageIndex = 0,
+                ebookScrollOffsetPx = 0,
+                syncMapPath = null,
+                syncOffsetMs = 0L,
+                syncModeLabel = null,
+            )
+        }
+    }
+
+    fun removeAudiobookEbook(bookId: String) {
+        app.coordinator.cancelAudiobookSync(onlyBookId = bookId)
+        app.privateStateStore.updateAudiobook(bookId) { cur ->
+            cur.syncMapPath?.let { path -> runCatching { java.io.File(path).takeIf { it.exists() }?.delete() } }
+            cur.clearEbookAndSyncState()
+        }
+    }
+
+    fun startAudiobookSync(bookId: String) {
+        app.coordinator.startAudiobookSync(bookId)
+    }
+
+    fun cancelAudiobookSync() {
+        app.coordinator.cancelAudiobookSync()
     }
 
     fun setTranscriptFontFamily(fontFamily: TranscriptFontFamily) {

@@ -118,6 +118,7 @@ import com.subcolab.android.model.MusicPlaybackState
 import com.subcolab.android.model.PodcastFolder
 import com.subcolab.android.model.SleepTimerPreset
 import com.subcolab.android.ui.components.DirectSpeedPickerPill
+import com.subcolab.android.ui.components.LongFormSkipRow
 import com.subcolab.android.ui.components.MoveToDialog
 import com.subcolab.android.ui.theme.SubcolabColors
 import com.subcolab.android.util.CoverTintCache
@@ -152,6 +153,12 @@ fun AudiobooksTabContent(
     onCreatePodcastFolder: (name: String, initialKeys: List<String>, parentFolderId: String?) -> PodcastFolder?,
     onDeleteAudiobook: (bookId: String) -> Unit,
     onBackfillAudiobookMetadata: (bookId: String) -> Unit = {},
+    audiobookSyncJobState: com.subcolab.android.model.AudiobookSyncJobState = com.subcolab.android.model.AudiobookSyncJobState(),
+    onAttachAudiobookEbook: (bookId: String, uriString: String, format: com.subcolab.android.model.EbookFormat, displayName: String) -> Unit = { _, _, _, _ -> },
+    onRemoveAudiobookEbook: (bookId: String) -> Unit = {},
+    onUpdateAudiobookEntry: (bookId: String, (AudiobookEntry) -> AudiobookEntry) -> Unit = { _, _ -> },
+    onStartAudiobookSync: (bookId: String) -> Unit = {},
+    onCancelAudiobookSync: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val accent = SubcolabColors.AccentAudiobooks
@@ -646,6 +653,12 @@ fun AudiobooksTabContent(
             onMarkCompleted = { onMarkCompleted(activePlayerBook.id) },
             onResetProgress = { onResetProgress(activePlayerBook.id) },
             onMoveTo = { moveTargetBook = activePlayerBook },
+            syncJobState = audiobookSyncJobState,
+            onAttachEbook = { uri, fmt, name -> onAttachAudiobookEbook(activePlayerBook.id, uri, fmt, name) },
+            onRemoveEbook = { onRemoveAudiobookEbook(activePlayerBook.id) },
+            onUpdateBook = { transform -> onUpdateAudiobookEntry(activePlayerBook.id, transform) },
+            onStartColabSync = { onStartAudiobookSync(activePlayerBook.id) },
+            onCancelColabSync = onCancelAudiobookSync,
         )
     }
 
@@ -1360,6 +1373,12 @@ private fun AudiobookPlayerDialog(
     onMarkCompleted: () -> Unit,
     onResetProgress: () -> Unit,
     onMoveTo: () -> Unit,
+    syncJobState: com.subcolab.android.model.AudiobookSyncJobState = com.subcolab.android.model.AudiobookSyncJobState(),
+    onAttachEbook: (uriString: String, format: com.subcolab.android.model.EbookFormat, displayName: String) -> Unit = { _, _, _ -> },
+    onRemoveEbook: () -> Unit = {},
+    onUpdateBook: ((AudiobookEntry) -> AudiobookEntry) -> Unit = {},
+    onStartColabSync: () -> Unit = {},
+    onCancelColabSync: () -> Unit = {},
 ) {
     val isActiveBook = musicState.activeAudiobookId == book.id
     val isPlaying = isActiveBook && musicState.isPlaying
@@ -1503,7 +1522,7 @@ private fun AudiobookPlayerDialog(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // Primary transport row
+                // Primary transport row: [ |◄ ]   ( ► / ❚❚ )   [ ►| ]
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
@@ -1519,22 +1538,14 @@ private fun AudiobookPlayerDialog(
                             imageVector = Icons.Rounded.SkipPrevious,
                             contentDescription = "Previous chapter",
                             tint = if (currentChapterIdx > 0) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.4f),
-                            modifier = Modifier.size(30.dp),
-                        )
-                    }
-                    IconButton(onClick = { onSeekBy(-10_000L) }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Replay10,
-                            contentDescription = "Rewind 10 seconds",
-                            tint = SubcolabColors.TextPrimary,
-                            modifier = Modifier.size(30.dp),
+                            modifier = Modifier.size(32.dp),
                         )
                     }
                     Surface(
                         onClick = onTogglePlayPause,
                         shape = CircleShape,
                         color = accentColor,
-                        modifier = Modifier.size(62.dp),
+                        modifier = Modifier.size(64.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
@@ -1544,14 +1555,6 @@ private fun AudiobookPlayerDialog(
                                 modifier = Modifier.size(34.dp),
                             )
                         }
-                    }
-                    IconButton(onClick = { onSeekBy(10_000L) }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Forward10,
-                            contentDescription = "Forward 10 seconds",
-                            tint = SubcolabColors.TextPrimary,
-                            modifier = Modifier.size(30.dp),
-                        )
                     }
                     IconButton(
                         onClick = {
@@ -1563,10 +1566,18 @@ private fun AudiobookPlayerDialog(
                             imageVector = Icons.Rounded.SkipNext,
                             contentDescription = "Next chapter",
                             tint = if (currentChapterIdx < book.chapters.lastIndex) SubcolabColors.TextPrimary else SubcolabColors.TextSecondary.copy(alpha = 0.4f),
-                            modifier = Modifier.size(30.dp),
+                            modifier = Modifier.size(32.dp),
                         )
                     }
                 }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Dedicated long-form skip row: [ -5m ] [ -1m ] [ -10s ] [ +10s ] [ +1m ] [ +5m ]
+                LongFormSkipRow(
+                    accentColor = accentColor,
+                    onSeekBy = onSeekBy,
+                )
 
                 Spacer(modifier = Modifier.height(14.dp))
 
@@ -1701,12 +1712,12 @@ private fun AudiobookPlayerDialog(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                // Section selector: Chapters | Options
+                // Section selector: Chapters | eBook | Options
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    listOf("Chapters (${book.chapters.size})", "Options").forEachIndexed { idx, label ->
+                    listOf("Chapters (${book.chapters.size})", "eBook", "Options").forEachIndexed { idx, label ->
                         val selected = activeSection == idx
                         Surface(
                             onClick = { activeSection = idx },
@@ -1804,6 +1815,28 @@ private fun AudiobookPlayerDialog(
                             }
                         }
                     }
+                } else if (activeSection == 1) {
+                    AudiobookEbookView(
+                        book = book,
+                        isPlaying = isPlaying,
+                        livePositionMsFlow = if (isActiveBook) livePositionMsFlow else null,
+                        fallbackPositionMs = if (isActiveBook) musicState.positionMs else book.currentPositionMs,
+                        accentColor = accentColor,
+                        syncJobState = syncJobState,
+                        onTogglePlayPause = onTogglePlayPause,
+                        onSeekTo = { targetMs ->
+                            if (isActiveBook) onSeekTo(targetMs) else onPlayChapter(currentChapterIdx, targetMs)
+                        },
+                        onSeekBy = onSeekBy,
+                        onAttachEbook = onAttachEbook,
+                        onRemoveEbook = onRemoveEbook,
+                        onUpdateBook = onUpdateBook,
+                        onStartColabSync = onStartColabSync,
+                        onCancelColabSync = onCancelColabSync,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(420.dp),
+                    )
                 } else {
                     Column(
                         modifier = Modifier.fillMaxWidth(),

@@ -2165,6 +2165,13 @@ fun NowPlayingSheetDialog(
     onSetTranscriptFontFamily: (TranscriptFontFamily) -> Unit = {},
     onSetTranscriptTextSizeSp: (Int) -> Unit = {},
     onExportTranscriptTxt: (fileName: String, content: String) -> Unit = { _, _ -> },
+    audiobooks: List<com.subcolab.android.model.AudiobookEntry> = emptyList(),
+    audiobookSyncJobState: com.subcolab.android.model.AudiobookSyncJobState = com.subcolab.android.model.AudiobookSyncJobState(),
+    onAttachAudiobookEbook: (bookId: String, uriString: String, format: com.subcolab.android.model.EbookFormat, displayName: String) -> Unit = { _, _, _, _ -> },
+    onRemoveAudiobookEbook: (bookId: String) -> Unit = {},
+    onUpdateAudiobookEntry: (bookId: String, (com.subcolab.android.model.AudiobookEntry) -> com.subcolab.android.model.AudiobookEntry) -> Unit = { _, _ -> },
+    onStartAudiobookSync: (bookId: String) -> Unit = {},
+    onCancelAudiobookSync: () -> Unit = {},
 ) {
     val track = musicState.currentTrack
     if (track == null) {
@@ -2283,7 +2290,11 @@ fun NowPlayingSheetDialog(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(
                             "Player",
-                            if (isPodcastTrack) "Transcript" else "Lyrics",
+                            when {
+                                isAudiobookTrack -> "eBook"
+                                isPodcastTrack -> "Transcript"
+                                else -> "Lyrics"
+                            },
                             "Up Next (${musicState.queue.size})",
                         ).forEachIndexed { idx, label ->
                             FilterChip(
@@ -2529,65 +2540,111 @@ fun NowPlayingSheetDialog(
                                     onSeekTo = onSeekTo,
                                 )
 
-                                // Main Transport Buttons: [Previous] [-10s] [Play/Pause] [+10s] [Next]
-                                // Sized cleanly for 360dp screens (all touch targets >= 46dp, zero crowding).
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceEvenly,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    IconButton(onClick = onPrevious, modifier = Modifier.size(46.dp)) {
-                                        Icon(
-                                            imageVector = Icons.Default.SkipPrevious,
-                                            contentDescription = "Previous",
-                                            tint = SubcolabColors.TextPrimary,
-                                            modifier = Modifier.size(32.dp),
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = { onSeekBy(-MusicPlaybackController.SKIP_STEP_MS) },
-                                        modifier = Modifier.size(46.dp),
+                                // Main Transport Buttons:
+                                // For Podcasts & Audiobooks: [ |◄ ] ( ►/❚❚ ) [ ►| ] + dedicated LongFormSkipRow below (no duplicate ±10s).
+                                // For Music: keep existing [Previous] [-10s] [Play/Pause] [+10s] [Next] row untouched.
+                                if (isPodcastTrack) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceEvenly,
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Replay10,
-                                            contentDescription = "Skip back 10 seconds",
-                                            tint = SubcolabColors.TextPrimary,
-                                            modifier = Modifier.size(30.dp),
-                                        )
-                                    }
-                                    Surface(
-                                        onClick = onTogglePlayPause,
-                                        shape = CircleShape,
-                                        color = originAccent,
-                                        modifier = Modifier.size(64.dp),
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
+                                        IconButton(onClick = onPrevious, modifier = Modifier.size(48.dp)) {
                                             Icon(
-                                                imageVector = if (musicState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                                contentDescription = "Play or Pause",
-                                                tint = if (isAudiobookTrack) SubcolabColors.Obsidian else Color.White,
+                                                imageVector = Icons.Default.SkipPrevious,
+                                                contentDescription = "Previous",
+                                                tint = SubcolabColors.TextPrimary,
+                                                modifier = Modifier.size(34.dp),
+                                            )
+                                        }
+                                        Surface(
+                                            onClick = onTogglePlayPause,
+                                            shape = CircleShape,
+                                            color = originAccent,
+                                            modifier = Modifier.size(64.dp),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = if (musicState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                                    contentDescription = "Play or Pause",
+                                                    tint = if (isAudiobookTrack) SubcolabColors.Obsidian else Color.White,
+                                                    modifier = Modifier.size(34.dp),
+                                                )
+                                            }
+                                        }
+                                        IconButton(onClick = onNext, modifier = Modifier.size(48.dp)) {
+                                            Icon(
+                                                imageVector = Icons.Default.SkipNext,
+                                                contentDescription = "Next",
+                                                tint = SubcolabColors.TextPrimary,
                                                 modifier = Modifier.size(34.dp),
                                             )
                                         }
                                     }
-                                    IconButton(
-                                        onClick = { onSeekBy(MusicPlaybackController.SKIP_STEP_MS) },
-                                        modifier = Modifier.size(46.dp),
+                                    com.subcolab.android.ui.components.LongFormSkipRow(
+                                        accentColor = originAccent,
+                                        onSeekBy = onSeekBy,
+                                        modifier = Modifier.padding(top = 6.dp),
+                                    )
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceEvenly,
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Forward10,
-                                            contentDescription = "Skip forward 10 seconds",
-                                            tint = SubcolabColors.TextPrimary,
-                                            modifier = Modifier.size(30.dp),
-                                        )
-                                    }
-                                    IconButton(onClick = onNext, modifier = Modifier.size(46.dp)) {
-                                        Icon(
-                                            imageVector = Icons.Default.SkipNext,
-                                            contentDescription = "Next",
-                                            tint = SubcolabColors.TextPrimary,
-                                            modifier = Modifier.size(32.dp),
-                                        )
+                                        IconButton(onClick = onPrevious, modifier = Modifier.size(46.dp)) {
+                                            Icon(
+                                                imageVector = Icons.Default.SkipPrevious,
+                                                contentDescription = "Previous",
+                                                tint = SubcolabColors.TextPrimary,
+                                                modifier = Modifier.size(32.dp),
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onSeekBy(-MusicPlaybackController.SKIP_STEP_MS) },
+                                            modifier = Modifier.size(46.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Replay10,
+                                                contentDescription = "Skip back 10 seconds",
+                                                tint = SubcolabColors.TextPrimary,
+                                                modifier = Modifier.size(30.dp),
+                                            )
+                                        }
+                                        Surface(
+                                            onClick = onTogglePlayPause,
+                                            shape = CircleShape,
+                                            color = originAccent,
+                                            modifier = Modifier.size(64.dp),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = if (musicState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                                    contentDescription = "Play or Pause",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(34.dp),
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { onSeekBy(MusicPlaybackController.SKIP_STEP_MS) },
+                                            modifier = Modifier.size(46.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Forward10,
+                                                contentDescription = "Skip forward 10 seconds",
+                                                tint = SubcolabColors.TextPrimary,
+                                                modifier = Modifier.size(30.dp),
+                                            )
+                                        }
+                                        IconButton(onClick = onNext, modifier = Modifier.size(46.dp)) {
+                                            Icon(
+                                                imageVector = Icons.Default.SkipNext,
+                                                contentDescription = "Next",
+                                                tint = SubcolabColors.TextPrimary,
+                                                modifier = Modifier.size(32.dp),
+                                            )
+                                        }
                                     }
                                 }
 
@@ -2778,38 +2835,62 @@ fun NowPlayingSheetDialog(
                         }
                     }
 
-                    // Tab 1: Embedded / Cached .lrc & .txt / Key-Free Online Search / Colab Whisper AI Lyrics (or Podcast Transcript Reader)
+                    // Tab 1: eBook Reader for Audiobooks, Transcript Reader for Podcasts, Lyrics for Music
                     1 -> {
-                        val state = trackLyricsStates[track.id] ?: TrackLyricsState(trackId = track.id)
-                        LyricsPanelContent(
-                            track = track,
-                            fallbackLines = musicState.lyrics,
-                            lyricsState = state,
-                            currentPositionMs = musicState.positionMs,
-                            durationMs = musicState.durationMs.coerceAtLeast(track.durationMs),
-                            isPlaying = musicState.isPlaying,
-                            playbackSpeed = musicState.playbackSpeed,
-                            livePositionMsFlow = livePositionMsFlow,
-                            isCurrentPlayingTrack = true,
-                            transcriptFontFamily = transcriptFontFamily,
-                            transcriptTextSizeSp = transcriptTextSizeSp,
-                            onSetTranscriptFontFamily = onSetTranscriptFontFamily,
-                            onSetTranscriptTextSizeSp = onSetTranscriptTextSizeSp,
-                            onExportTranscriptTxt = onExportTranscriptTxt,
-                            onResolveLyricsQuery = onResolveLyricsQuery,
-                            onLoadTrackLyricsState = onLoadTrackLyricsState,
-                            onSearchLyricsOnline = onSearchLyricsOnline,
-                            onSetActiveLyricsVariant = onSetActiveLyricsVariant,
-                            onGenerateWhisperLyrics = onGenerateWhisperLyrics,
-                            onStopWhisperLyrics = onStopWhisperLyrics,
-                            onDeleteTrackLyrics = onDeleteTrackLyrics,
-                            onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
-                            onSeekTo = onSeekTo,
-                            onSeekBy = onSeekBy,
-                            onTogglePlayPause = onTogglePlayPause,
-                            onSetSpeed = onSetSpeed,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        val activeBookId = AudiobookEngineHelpers.extractAudiobookIdFromTrack(track)
+                        val matchingAudiobook = if (isAudiobookTrack && activeBookId != null) {
+                            audiobooks.firstOrNull { it.id == activeBookId }
+                        } else null
+                        if (matchingAudiobook != null) {
+                            AudiobookEbookView(
+                                book = matchingAudiobook,
+                                isPlaying = musicState.isPlaying,
+                                livePositionMsFlow = livePositionMsFlow,
+                                fallbackPositionMs = musicState.positionMs,
+                                accentColor = originAccent,
+                                syncJobState = audiobookSyncJobState,
+                                onTogglePlayPause = onTogglePlayPause,
+                                onSeekTo = onSeekTo,
+                                onSeekBy = onSeekBy,
+                                onAttachEbook = { uri, fmt, name -> onAttachAudiobookEbook(matchingAudiobook.id, uri, fmt, name) },
+                                onRemoveEbook = { onRemoveAudiobookEbook(matchingAudiobook.id) },
+                                onUpdateBook = { transform -> onUpdateAudiobookEntry(matchingAudiobook.id, transform) },
+                                onStartColabSync = { onStartAudiobookSync(matchingAudiobook.id) },
+                                onCancelColabSync = onCancelAudiobookSync,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            val state = trackLyricsStates[track.id] ?: TrackLyricsState(trackId = track.id)
+                            LyricsPanelContent(
+                                track = track,
+                                fallbackLines = musicState.lyrics,
+                                lyricsState = state,
+                                currentPositionMs = musicState.positionMs,
+                                durationMs = musicState.durationMs.coerceAtLeast(track.durationMs),
+                                isPlaying = musicState.isPlaying,
+                                playbackSpeed = musicState.playbackSpeed,
+                                livePositionMsFlow = livePositionMsFlow,
+                                isCurrentPlayingTrack = true,
+                                transcriptFontFamily = transcriptFontFamily,
+                                transcriptTextSizeSp = transcriptTextSizeSp,
+                                onSetTranscriptFontFamily = onSetTranscriptFontFamily,
+                                onSetTranscriptTextSizeSp = onSetTranscriptTextSizeSp,
+                                onExportTranscriptTxt = onExportTranscriptTxt,
+                                onResolveLyricsQuery = onResolveLyricsQuery,
+                                onLoadTrackLyricsState = onLoadTrackLyricsState,
+                                onSearchLyricsOnline = onSearchLyricsOnline,
+                                onSetActiveLyricsVariant = onSetActiveLyricsVariant,
+                                onGenerateWhisperLyrics = onGenerateWhisperLyrics,
+                                onStopWhisperLyrics = onStopWhisperLyrics,
+                                onDeleteTrackLyrics = onDeleteTrackLyrics,
+                                onAddTranslationAndTranslitToLyrics = onAddTranslationAndTranslitToLyrics,
+                                onSeekTo = onSeekTo,
+                                onSeekBy = onSeekBy,
+                                onTogglePlayPause = onTogglePlayPause,
+                                onSetSpeed = onSetSpeed,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     }
 
                     // Tab 2: Rock-Solid Drag-and-Drop Queue (Outer LazyColumn Gesture + Swipe-to-Remove)

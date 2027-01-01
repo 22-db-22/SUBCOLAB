@@ -6,7 +6,7 @@
 
 Powered by optional **Google AI Studio (Gemini API)** + modular **Google Colab T4 GPU** AI models (**Systran Faster-Whisper Large-v3**, **Large-v3-Turbo**, plus custom Hugging Face & GitHub models you add for Colab) + embedded **`libmpv`** & **`yt-dlp` / `aria2c`**
 
-[![Download APK](https://img.shields.io/badge/Download-SUBCOLAB%20v3.0.0-E11D48?style=for-the-badge&logo=android&logoColor=white)](https://github.com/22-db-22/SUBCOLAB/releases)
+[![Download APK](https://img.shields.io/badge/Download-SUBCOLAB%20v3.1.0-E11D48?style=for-the-badge&logo=android&logoColor=white)](https://github.com/22-db-22/SUBCOLAB/releases)
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(arm64)-2563EB?style=for-the-badge)](https://github.com/22-db-22/SUBCOLAB/releases)
 [![AI Engines](https://img.shields.io/badge/AI-Gemini%20%2B%20Modular%20Colab%20T4-E11D48?style=for-the-badge)](#ai-subtitle-engines--model-management)
 [![yt-dlp + aria2c](https://img.shields.io/badge/yt--dlp%20%2B%20aria2c-1%2C500%2B%20Sites-2563EB?style=for-the-badge)](#supported-platforms--media)
@@ -20,7 +20,7 @@ Powered by optional **Google AI Studio (Gemini API)** + modular **Google Colab T
 
 International clips, social videos, podcasts, and offline media often lack usable English subtitles or force you through desktop scripts and browser tabs.
 
-**SUBCOLAB v3.0.0** combines a **dual-AI subtitle & 3-line lyrics engine**, **Turbo Multi-Stream video/audio downloader**, **cinema-black `libmpv` player with swipe-scrub frame previews**, **PIN-protected Hidden Video Vault**, and **full Videos, Audiobooks, Podcasts & Music library** inside a single native Android APK (`arm64-v8a`).
+**SUBCOLAB v3.1.0** combines a **dual-AI subtitle & 3-line lyrics engine**, **Turbo Multi-Stream video/audio downloader**, **cinema-black `libmpv` player with swipe-scrub frame previews**, **PIN-protected Hidden Video Vault**, and **full Videos, Audiobooks (with lightweight eBook sync), Podcasts & Music library** inside a single native Android APK (`arm64-v8a`).
 
 - **Instant or Private AI Subtitles:** Use your own encrypted **Google AI Studio (Gemini API)** key for instant zero-GPU subtitles, your own free **Google Colab T4 GPU** for uncensored local open-source ASR/translation models, or let **Auto** route between them seamlessly.
 - **Zero-Idle-GPU Policy:** Saving videos/music, browsing your library, and playing offline or vaulted media run strictly on your phone's network and storage — never waking Colab unless you request Colab AI processing.
@@ -34,13 +34,22 @@ Powered by an embedded [`youtubedl-android`](https://github.com/yausername/youtu
 | Source | Platforms & Formats | Highlights |
 | :--- | :--- | :--- |
 | **Social & Community Apps** | **Instagram** (Reels & posts), **Reddit**, **TikTok**, **Facebook Watch** | Share directly via **Share → SUBCOLAB**; automatic redirect unwrapping & phone-network relay |
-| **Offline & Local Media** | Device `.mp4`, `.mkv`, `.webm`, `.mov`, `.mp3`, `.opus`, `.flac`, `.m4a` | Open local videos straight into **Videos** in-place (zero copying!) for playback & subtitle generation, or import audio straight into **Audio** |
+| **Offline & Local Media** | Device `.mp4`, `.mkv`, `.webm`, `.mov`, `.mp3`, `.opus`, `.flac`, `.m4a`, `.m4b`, `.epub`, `.pdf`, `.txt` | Open local videos/audiobooks/eBooks in-place (zero copying!) for playback, reading, & Colab sync |
 | **Long-Form & Regional Video** | **Dailymotion**, **Bilibili**, **Vimeo**, **Twitch** VODs, **NicoNico**, **VK**, **Kick**, **Rumble**, and 1,500+ extractors | Adaptive `15s–60s` chunking, **Turbo Multi-Stream (`aria2c`)**, and **Auto-Resume** recovery |
 | **Optional Caption Fallbacks** | **YouTube** (`watch`, `shorts`, `live`, playlists), **X (Twitter)** | Handy fallback when creator captions or built-in auto-translate are missing, disabled, or inaccurate |
 
 ---
 
-## What's New in `v3.0.0`
+## What's New in `v3.1.0`
+
+- **Dedicated Long-Form Skip Row (`±5m`, `±1m`, `±10s`):** Main **Audiobook** and **Podcast** players now place **`[ -5m ] [ -1m ] [ -10s ] [ +10s ] [ +1m ] [ +5m ]`** cleanly directly beneath `[ |◄ ] ( ► / ❚❚ ) [ ►| ]` (360dp-safe, no duplicate `±10s`, notification bar & floating mini-player kept compact).
+- **Lightweight Device-Only `eBook` Tab Inside Audiobooks:** Replaces `Transcript` → **`eBook`** only for Audiobooks (keeps `Transcript` for Podcasts and `Lyrics` for Music). Attach local **`.epub`**, **`.pdf`**, or **`.txt`** files in-place via SAF with **zero heavy reader dependencies**:
+  - **`.epub` & `.txt`:** Streaming pure-Kotlin parser (1 chapter in RAM at a time) rendered in native Compose with bundled `Sans / Serif / Mono / System` fonts.
+  - **`.pdf`:** Built-in Android `PdfRenderer` capped at **3 downsampled page bitmaps in RAM**, supporting both **Scroll** and **Page Flip**, GPU `ColorMatrixColorFilter` theming, and normalized sentence highlight overlays.
+  - **5 Uniform Themes & 2s Auto-Hide Dock:** `Light`, `Cream`, `Sepia`, `Soft Dark`, and `OLED Black`. Controls start hidden, reveal on tap, auto-hide after **2 seconds** (pausing while dragging sliders or inside dialogs), and include **Auto-Scroll / Auto-Flip** (`0 Hz` idle, pauses immediately on manual touch/drag, strict `FLAG_KEEP_SCREEN_ON` guard).
+- **All-in-Colab T4 Sync & Whisper Turbo Pipeline (Zero Gemini API):** Compresses audio locally with bundled `ffmpeg` (`libopus` 20 kbps `.opus`, falling back to `aac` 24 kbps `.m4a`, deleted in `finally`) and runs **CTC forced alignment (`MMS_FA`)** on Colab T4 with automatic **`faster-whisper large-v3-turbo`** fallback for audio-only sync, mismatched intros, or scanned PDFs (`< 50 chars/page`). Saves only compact `sync_map.json` in `filesDir/audiobook_sync/`, with **Intro Jump**, instant 0-GPU **Re-anchor Here**, and **`-1s / +1s` Sync Nudge**.
+
+## Highlights from `v3.0.0`
 
 ### Audiobooks Tab, `Music` Rename & Direct 7-Speed Picker
 - **New `Audiobooks` Tab (right before `Podcasts`):** Top tab order is now `[(Errors?), (FFmpeg?), General, Videos, Audiobooks, Podcasts, Music]`. The `Audio` tab UI label is renamed to **`Music`** while preserving internal `MainTab.AUDIO` and storage keys for seamless in-place updates.

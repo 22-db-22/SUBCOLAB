@@ -119,7 +119,38 @@ data class AudiobookEntry(
     val lastPlayedAtMs: Long = 0L,
     val addedAtMs: Long = 0L,
     val listeningHistory: List<ListeningHistoryEntry> = emptyList(),
+    // v3.1.0 optional device-only eBook & Colab T4 sync persistence (all defaulted for v3.0.x compatibility)
+    val ebookUriString: String? = null,
+    val ebookFormat: EbookFormat? = null,
+    val ebookDisplayName: String? = null,
+    val ebookChapterIndex: Int = 0,
+    val ebookPageIndex: Int = 0,
+    val ebookScrollOffsetPx: Int = 0,
+    val ebookTheme: EbookTheme = EbookTheme.OLED_BLACK,
+    val ebookFontFamily: TranscriptFontFamily = TranscriptFontFamily.SANS,
+    val ebookFontSizeSp: Int = 16,
+    val ebookPdfViewMode: EbookPdfViewMode = EbookPdfViewMode.SCROLL,
+    val ebookAutoScrollSpeedPxPerSec: Float = EbookSyncHelpers.DEFAULT_AUTO_SCROLL_PX_PER_SEC,
+    val ebookAutoFlipSeconds: Int = EbookSyncHelpers.DEFAULT_AUTO_FLIP_SECONDS,
+    val syncMapPath: String? = null,
+    val syncOffsetMs: Long = 0L,
+    val syncModeLabel: String? = null,
 ) {
+    val hasAttachedEbook: Boolean
+        get() = !ebookUriString.isNullOrBlank()
+
+    fun clearEbookAndSyncState(): AudiobookEntry = copy(
+        ebookUriString = null,
+        ebookFormat = null,
+        ebookDisplayName = null,
+        ebookChapterIndex = 0,
+        ebookPageIndex = 0,
+        ebookScrollOffsetPx = 0,
+        syncMapPath = null,
+        syncOffsetMs = 0L,
+        syncModeLabel = null,
+    )
+
     val isMultiFileBook: Boolean
         get() = chapters.map { it.uriString }.distinct().size > 1
 

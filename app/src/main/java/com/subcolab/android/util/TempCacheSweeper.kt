@@ -46,6 +46,7 @@ object TempCacheSweeper {
         "huggingface",
         "thumbs",
         "audio_art_cache",
+        "audiobook_sync",
         "cookies.txt",
         "yt_cookies.txt",
         "mpv_fonts",
@@ -236,6 +237,7 @@ object TempCacheSweeper {
             add(File(context.filesDir, "mpv_fonts"))
             add(File(context.filesDir, "whisper_models"))
             add(File(context.filesDir, "models"))
+            add(File(context.filesDir, "audiobook_sync"))
             addAll(extraProtectedDirs)
         }
         val internalResult = sweepOrphanedDirectoryTree(
