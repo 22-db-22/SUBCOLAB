@@ -2464,6 +2464,12 @@ object ItemStatePurgeHelper {
 
         fun keyMatches(storedKey: String): Boolean {
             if (storedKey in allTokens) return true
+            if (storedKey.startsWith("abook:")) {
+                val bookIdPart = storedKey.removePrefix("abook:").substringBefore(':')
+                if (bookIdPart.isNotEmpty() && (bookIdPart in cleanIds || "abook:$bookIdPart" in allTokens)) {
+                    return true
+                }
+            }
             val colonStripped = storedKey.substringAfter(':', storedKey)
             return colonStripped in cleanIds ||
                 cleanMatchKeys.any { mk ->

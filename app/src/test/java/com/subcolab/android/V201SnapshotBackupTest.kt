@@ -286,6 +286,10 @@ class V201SnapshotBackupTest {
         assertEquals(AudioBrowseMode.RECENT.name, parsed.coldLaunchState.lastAudioSubTabName)
         assertEquals(null, parsed.coldLaunchState.lastVideosFolderId)
         assertEquals(1, parsed.videoFolders.size)
+
+        val unknownTabJson = futureV3Json.replace("\"AUDIOBOOKS\"", "\"FUTURE_TAB_XYZ\"")
+        val parsedUnknown = LibraryLayoutBackupCodec.parseValidated(unknownTabJson).getOrThrow()
+        assertEquals(MainTab.GENERAL.name, parsedUnknown.coldLaunchState.lastTabName)
     }
 
     @Test

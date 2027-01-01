@@ -86,9 +86,9 @@ data class ListeningHistoryEntry(
 
 @Serializable
 data class AudiobookChapter(
-    val id: String,
-    val title: String,
-    val uriString: String,
+    val id: String = "",
+    val title: String = "Chapter",
+    val uriString: String = "",
     val filePath: String? = null,
     val startOffsetMs: Long = 0L,
     val durationMs: Long = 0L,
@@ -100,8 +100,8 @@ data class AudiobookChapter(
 
 @Serializable
 data class AudiobookEntry(
-    val id: String,
-    val title: String,
+    val id: String = "",
+    val title: String = "Audiobook",
     val author: String? = null,
     val coverArtPath: String? = null,
     val chapters: List<AudiobookChapter> = emptyList(),
