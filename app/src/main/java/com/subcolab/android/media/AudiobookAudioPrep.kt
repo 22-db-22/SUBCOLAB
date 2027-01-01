@@ -131,6 +131,8 @@ object AudiobookAudioPrep {
                 if (encoder.encoderName == "libopus") {
                     add("-application")
                     add("voip")
+                    add("-compression_level")
+                    add("0")
                     add("-vbr")
                     add("on")
                 } else {
@@ -242,6 +244,8 @@ object AudiobookAudioPrep {
         if (encoder.encoderName == "libopus") {
             add("-application")
             add("voip")
+            add("-compression_level")
+            add("0")
             add("-vbr")
             add("on")
         }

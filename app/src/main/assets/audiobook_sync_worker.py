@@ -43,6 +43,10 @@ TAG_SCANNED = "@@SUBCOLAB_SCANNED_PDF_FALLBACK@@"
 TAG_READY = "@@SUBCOLAB_SYNC_RESULT_READY@@"
 TAG_ERROR = "@@SUBCOLAB_ERROR@@"
 
+# Avoid headless Colab userdata.get('HF_TOKEN') timeout warnings and telemetry overhead.
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+
 _current_stage = "INIT"
 
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style|head|noscript|svg)[^>]*>[\s\S]*?</\1>", re.I)
@@ -331,6 +335,31 @@ def ensure_faster_whisper():
         return WhisperModel
 
 
+def decode_audio_to_float32_np(path: str, max_seconds: float | None = None):
+    """
+    Decode audio directly to a 16 kHz mono float32 NumPy array via ffmpeg stdout.
+    Completely bypasses PyAV metadata_errors crashes in faster-whisper
+    on Colab Python 3.13 / mismatched PyAV versions.
+    """
+    import numpy as np
+
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", path]
+    if max_seconds is not None and max_seconds > 0:
+        cmd += ["-t", str(max_seconds)]
+    cmd += ["-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"]
+
+    res = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if res.returncode != 0:
+        err_tail = (res.stderr.decode("utf-8", errors="ignore") if res.stderr else "").strip()[-600:]
+        raise RuntimeError(f"ffmpeg decode failed (exit={res.returncode}) for {path}: {err_tail}")
+
+    pcm = res.stdout or b""
+    audio_np = np.frombuffer(pcm, dtype=np.float32)
+    if audio_np.size == 0:
+        raise RuntimeError(f"Decoded audio is empty (0 samples) for {path}.")
+    return audio_np
+
+
 def run_whisper_turbo(audio_chunks: list[dict], language_hint: str = "", max_seconds_first_chunk: float = 0.0) -> list[dict]:
     import torch
 
@@ -348,51 +377,34 @@ def run_whisper_turbo(audio_chunks: list[dict], language_hint: str = "", max_sec
         offset_ms = int(chunk.get("offsetMs", 0))
         if not os.path.exists(path):
             continue
-        use_path = path
-        tmp_slice = None
-        if max_seconds_first_chunk > 0 and c_idx == 0:
-            tmp_slice = tempfile.NamedTemporaryFile(suffix=".wav", delete=False).name
-            subprocess.run(
-                ["ffmpeg", "-y", "-hide_banner", "-i", path, "-t", str(max_seconds_first_chunk), "-ar", "16000", "-ac", "1", tmp_slice],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+        limit_sec = float(max_seconds_first_chunk) if (max_seconds_first_chunk > 0 and c_idx == 0) else None
+        log_status(f"Transcribing chunk {c_idx + 1}/{len(audio_chunks)} with Whisper Turbo…")
+        audio_np = decode_audio_to_float32_np(path, max_seconds=limit_sec)
+        segments, _info = model.transcribe(
+            audio_np,
+            language=language_hint or None,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 400},
+            beam_size=1,
+        )
+        for seg in segments:
+            txt = _WS_RE.sub(" ", (seg.text or "")).strip()
+            if not txt:
+                continue
+            entries.append(
+                {
+                    "id": f"w_{seg_global_idx}",
+                    "chapterIndex": 0,
+                    "sentenceIndex": seg_global_idx,
+                    "text": txt,
+                    "pageIndex": None,
+                    "bbox": None,
+                    "startMs": offset_ms + int(round(seg.start * 1000.0)),
+                    "endMs": offset_ms + int(round(seg.end * 1000.0)),
+                    "confidence": 0.90,
+                }
             )
-            if os.path.exists(tmp_slice) and os.path.getsize(tmp_slice) > 512:
-                use_path = tmp_slice
-        try:
-            log_status(f"Transcribing chunk {c_idx + 1}/{len(audio_chunks)} with Whisper Turbo…")
-            segments, _info = model.transcribe(
-                use_path,
-                language=language_hint or None,
-                vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 400},
-                beam_size=1,
-            )
-            for seg in segments:
-                txt = _WS_RE.sub(" ", (seg.text or "")).strip()
-                if not txt:
-                    continue
-                entries.append(
-                    {
-                        "id": f"w_{seg_global_idx}",
-                        "chapterIndex": 0,
-                        "sentenceIndex": seg_global_idx,
-                        "text": txt,
-                        "pageIndex": None,
-                        "bbox": None,
-                        "startMs": offset_ms + int(round(seg.start * 1000.0)),
-                        "endMs": offset_ms + int(round(seg.end * 1000.0)),
-                        "confidence": 0.90,
-                    }
-                )
-                seg_global_idx += 1
-        finally:
-            if tmp_slice and os.path.exists(tmp_slice):
-                try:
-                    os.remove(tmp_slice)
-                except OSError:
-                    pass
+            seg_global_idx += 1
         if max_seconds_first_chunk > 0:
             break
     return entries

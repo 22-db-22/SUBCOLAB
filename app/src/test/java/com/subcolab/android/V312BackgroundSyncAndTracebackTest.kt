@@ -12,6 +12,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class V312BackgroundSyncAndTracebackTest {
 
@@ -80,6 +81,7 @@ class V312BackgroundSyncAndTracebackTest {
         assertEquals("libopus", args[args.indexOf("-c:a") + 1])
         assertEquals("20k", args[args.indexOf("-b:a") + 1])
         assertEquals("voip", args[args.indexOf("-application") + 1])
+        assertEquals("0", args[args.indexOf("-compression_level") + 1])
         assertEquals("/tmp/out/part_%d.opus", args.last())
         assertFalse("Should not emit -ss for full-book single pass", args.contains("-ss"))
     }
@@ -169,5 +171,29 @@ class V312BackgroundSyncAndTracebackTest {
             ),
         )
         assertEquals("T4_IDLE_WATCHDOG_ARMED", ColabLifecycleEvent.T4_IDLE_WATCHDOG_ARMED.token)
+    }
+
+    @Test
+    fun colabSyncWorkerBypassesPyAvWithFfmpegFloat32Decode() {
+        val workerFile = listOf(
+            File("src/main/assets/audiobook_sync_worker.py"),
+            File("app/src/main/assets/audiobook_sync_worker.py"),
+        ).firstOrNull { it.isFile }
+            ?: error("Could not locate audiobook_sync_worker.py from working dir ${File(".").absolutePath}")
+
+        val script = workerFile.readText(Charsets.UTF_8)
+
+        assertTrue("Worker must decode via ffmpeg f32le", script.contains("\"-f\", \"f32le\""))
+        assertTrue("Worker must decode mono 16 kHz to pipe:1", script.contains("\"-ac\", \"1\", \"-ar\", \"16000\", \"pipe:1\""))
+        assertTrue("Worker must convert PCM bytes to float32 NumPy array", script.contains("np.frombuffer(pcm, dtype=np.float32)"))
+        assertTrue("Worker must guard empty decoded audio", script.contains("audio_np.size == 0"))
+        assertTrue(
+            "Worker must pass audio_np directly into model.transcribe",
+            Regex("""model\.transcribe\(\s*audio_np\s*,""").containsMatchIn(script),
+        )
+        assertTrue("Worker must disable HF telemetry in headless Colab", script.contains("HF_HUB_DISABLE_TELEMETRY"))
+        assertTrue("Worker must disable implicit HF token fetch in headless Colab", script.contains("HF_HUB_DISABLE_IMPLICIT_TOKEN"))
+        assertFalse("Worker must not call PyAV av.open", Regex("""\bav\.open\s*\(""").containsMatchIn(script))
+        assertFalse("Worker must not call faster_whisper decode_audio", Regex("""\bdecode_audio\s*\(""").containsMatchIn(script))
     }
 }
