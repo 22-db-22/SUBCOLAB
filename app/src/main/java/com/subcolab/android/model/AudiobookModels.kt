@@ -151,7 +151,9 @@ data class AudiobookEntry(
         ebookChapterIndex = 0,
         ebookPageIndex = 0,
         ebookScrollOffsetPx = 0,
+        syncMapPath = null,
         syncOffsetMs = 0L,
+        syncModeLabel = null,
         ebookSyncPath = null,
         ebookSyncModeLabel = null,
     )
