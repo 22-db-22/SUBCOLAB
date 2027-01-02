@@ -555,6 +555,8 @@ object LibraryLayoutBackupCodec {
                     .takeLast(AudiobookEngineHelpers.MAX_HISTORY_PER_BOOK)
                 val keepSecondaryEbook = !primary.hasAttachedEbook && secondary.hasAttachedEbook
                 val keepSecondarySync = primary.syncMapPath.isNullOrBlank() && !secondary.syncMapPath.isNullOrBlank()
+                val keepSecondaryEbookSync = primary.ebookSyncPath.isNullOrBlank() && !secondary.ebookSyncPath.isNullOrBlank()
+                val keepSecondaryTranscript = primary.transcriptPath.isNullOrBlank() && !secondary.transcriptPath.isNullOrBlank()
                 byId[inc.id] = primary.copy(
                     listeningHistory = mergedHistory,
                     ebookUriString = if (keepSecondaryEbook) secondary.ebookUriString else primary.ebookUriString,
@@ -566,6 +568,10 @@ object LibraryLayoutBackupCodec {
                     syncMapPath = if (keepSecondarySync) secondary.syncMapPath else primary.syncMapPath,
                     syncOffsetMs = if (keepSecondarySync) secondary.syncOffsetMs else primary.syncOffsetMs,
                     syncModeLabel = if (keepSecondarySync) secondary.syncModeLabel else primary.syncModeLabel,
+                    ebookSyncPath = if (keepSecondaryEbookSync) secondary.ebookSyncPath else primary.ebookSyncPath,
+                    ebookSyncModeLabel = if (keepSecondaryEbookSync) secondary.ebookSyncModeLabel else primary.ebookSyncModeLabel,
+                    transcriptPath = if (keepSecondaryTranscript) secondary.transcriptPath else primary.transcriptPath,
+                    transcriptModeLabel = if (keepSecondaryTranscript) secondary.transcriptModeLabel else primary.transcriptModeLabel,
                 )
             }
         }

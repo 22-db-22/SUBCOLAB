@@ -65,6 +65,7 @@ MAX_TAIL_LINES = 30
 TAG_STATUS = "@@SUBCOLAB_STATUS@@"
 TAG_HEARTBEAT = "@@SUBCOLAB_HEARTBEAT@@"
 TAG_SCANNED = "@@SUBCOLAB_SCANNED_PDF_FALLBACK@@"
+TAG_CTC_STATUS = "@@SUBCOLAB_CTC_STATUS@@"
 TAG_MMS_FALLBACK = "@@SUBCOLAB_MMS_FA_FALLBACK@@"
 TAG_SYNC_SUMMARY = "@@SUBCOLAB_SYNC_SUMMARY@@"
 TAG_READY = "@@SUBCOLAB_SYNC_RESULT_READY@@"
@@ -1505,6 +1506,25 @@ def emit_mms_fallback(reason: str) -> None:
     print(f"{TAG_MMS_FALLBACK} {clean}", flush=True)
 
 
+def emit_ctc_status(status: str, reason: str) -> None:
+    clean_status = _WS_RE.sub("_", str(status or "unknown")).strip()
+    clean_reason = _WS_RE.sub(" ", str(reason or "none")).strip()[:400]
+    print(f"{TAG_CTC_STATUS} status={clean_status} reason={clean_reason}", flush=True)
+    if clean_status != "ok":
+        print(f"CTC_REASON={clean_reason}", flush=True)
+
+
+def classify_ctc_reason(raw_reason: str) -> str:
+    lower = (raw_reason or "").lower()
+    if "scanned" in lower:
+        return f"SCANNED_PDF: {raw_reason}"
+    if "api unavailable" in lower or "no attribute" in lower or "forced_align" in lower and "unavailable" in lower:
+        return f"TORCHAUDIO_NO_FORCED_ALIGN: {raw_reason}"
+    if "low_confidence" in lower or "aligned 0/" in lower or "no_tokens" in lower:
+        return f"LOW_CONFIDENCE: {raw_reason}"
+    return raw_reason or "UNKNOWN_CTC_FAILURE"
+
+
 def run_stage_c_turbo(
     audio_chunks: list[dict],
     device_str: str,
@@ -1513,6 +1533,8 @@ def run_stage_c_turbo(
     work_dir: str,
     scanned_fallback: bool = False,
     notice: str | None = None,
+    ctc_status: str = "skipped",
+    ctc_reason: str = "USER_REQUESTED_WHISPER",
 ) -> dict:
     set_stage("STAGE_C_WHISPER_TURBO")
     cfg_path = os.path.join(work_dir, "stage_c_cfg.json")
@@ -1542,11 +1564,14 @@ def run_stage_c_turbo(
         "version": 1,
         "mode": "whisper_turbo",
         "isTranscriptOnly": True,
+        "ctcStatus": ctc_status,
+        "ctcReason": ctc_reason,
         "firstMatchedAudioMs": first_ms,
         "lastMatchedAudioMs": last_ms,
         "firstMatchedRef": whisper_entries[0]["id"] if whisper_entries else None,
         "scannedPdfFallback": scanned_fallback,
         "notice": notice,
+        "totalEbookSentences": 0,
         "entries": whisper_entries,
     }
 
@@ -1558,6 +1583,7 @@ def align_with_isolated_stages(
     language_hint: str,
     scripts: dict[str, str],
     work_dir: str,
+    allow_whisper_fallback: bool = False,
 ) -> dict:
     # Stage A: optional intro probe with lightweight Whisper "base" in its own subprocess.
     intro_entries = []
@@ -1629,29 +1655,54 @@ def align_with_isolated_stages(
         skip_reasons = b_data.get("skipReasons") or []
         aligned_blocks = int(b_data.get("alignedBlocks", 0))
         total_blocks = int(b_data.get("totalBlocks", 0))
-        if not used_ctc or not aligned_entries:
-            detail = ", ".join(str(r) for r in skip_reasons[:4]) if skip_reasons else "no_tokens"
-            fallback_reason = f"MMS_FA aligned {aligned_blocks}/{total_blocks} blocks ({detail})"
+        low_conf = total_blocks > 0 and (aligned_blocks / float(total_blocks)) < 0.05
+        if not used_ctc or not aligned_entries or low_conf:
+            detail = ", ".join(str(r) for r in skip_reasons[:4]) if skip_reasons else "LOW_CONFIDENCE"
+            fallback_reason = classify_ctc_reason(f"MMS_FA aligned {aligned_blocks}/{total_blocks} blocks ({detail})")
     else:
         tail_err = " | ".join(t.strip() for t in tail_b[-3:] if t.strip())
-        fallback_reason = f"MMS_FA exit={rc_b} ({meaning_b})" + (f" :: {tail_err}" if tail_err else "")
+        fallback_reason = classify_ctc_reason(f"MMS_FA exit={rc_b} ({meaning_b})" + (f" :: {tail_err}" if tail_err else ""))
 
-    if used_ctc and aligned_entries:
+    if used_ctc and aligned_entries and fallback_reason is None:
+        emit_ctc_status("ok", "ALIGNED")
         return {
             "version": 1,
             "mode": "ctc_alignment",
             "isTranscriptOnly": False,
+            "ctcStatus": "ok",
+            "ctcReason": "ALIGNED",
             "firstMatchedAudioMs": aligned_entries[0]["startMs"],
             "lastMatchedAudioMs": aligned_entries[-1]["endMs"],
             "firstMatchedRef": aligned_entries[0]["id"],
             "scannedPdfFallback": False,
             "notice": None,
+            "totalEbookSentences": len(book_sentences),
             "entries": aligned_entries,
         }
 
-    # Stage C fallback in a brand-new isolated subprocess (Stage B already exited and freed all VRAM/RAM).
-    emit_mms_fallback(fallback_reason or "unknown")
-    log_status(f"CTC alignment unavailable ({fallback_reason}); launching Stage C Whisper turbo…")
+    reason_text = fallback_reason or "LOW_CONFIDENCE: MMS_FA produced no aligned tokens"
+    emit_ctc_status("failed", reason_text)
+    emit_mms_fallback(reason_text)
+
+    if not allow_whisper_fallback:
+        log_status(f"CTC alignment failed ({reason_text}). eBook sync NOT overwritten with Whisper output.")
+        return {
+            "version": 1,
+            "mode": "ctc_failed",
+            "isTranscriptOnly": False,
+            "ctcStatus": "failed",
+            "ctcReason": reason_text,
+            "firstMatchedAudioMs": 0,
+            "lastMatchedAudioMs": 0,
+            "firstMatchedRef": None,
+            "scannedPdfFallback": False,
+            "notice": f"CTC alignment failed: {reason_text}",
+            "totalEbookSentences": len(book_sentences),
+            "entries": [],
+        }
+
+    # Explicit Whisper fallback only when requested (never silently disguised as ebook_sync.json!).
+    log_status(f"CTC alignment unavailable ({reason_text}); launching Stage C Whisper turbo…")
     return run_stage_c_turbo(
         audio_chunks=audio_chunks,
         device_str=device_str,
@@ -1659,7 +1710,9 @@ def align_with_isolated_stages(
         scripts=scripts,
         work_dir=work_dir,
         scanned_fallback=False,
-        notice=f"Aligned using Whisper Turbo transcript ({fallback_reason}).",
+        notice=f"Whisper Turbo transcript generated ({reason_text}).",
+        ctc_status="failed",
+        ctc_reason=reason_text,
     )
 
 
@@ -1675,6 +1728,7 @@ def main() -> int:
         ebook_format = (os.environ.get("AUDIOBOOK_SYNC_EBOOK_FORMAT") or "").strip().lower()
         output_path = (os.environ.get("AUDIOBOOK_SYNC_OUTPUT_PATH") or "/content/audiobook_sync_map.json").strip()
         lang_hint = (os.environ.get("AUDIOBOOK_SYNC_LANG") or "").strip()
+        sync_mode = (os.environ.get("AUDIOBOOK_SYNC_MODE") or "").strip().lower()
         try:
             window_offset_ms = max(0, int((os.environ.get("AUDIOBOOK_SYNC_WINDOW_OFFSET_MS") or "0").strip()))
         except ValueError:
@@ -1694,7 +1748,21 @@ def main() -> int:
 
         result_payload = None
         ebook_sentence_count = 0
-        if resolved_ebook_path:
+        if sync_mode == "transcript_whisper":
+            emit_ctc_status("skipped", "USER_REQUESTED_WHISPER")
+            log_status("Generating standalone Whisper Turbo transcript…")
+            result_payload = run_stage_c_turbo(
+                audio_chunks=audio_chunks,
+                device_str=device_str,
+                language_hint=lang_hint,
+                scripts=scripts,
+                work_dir=work_dir,
+                scanned_fallback=False,
+                notice=None,
+                ctc_status="skipped",
+                ctc_reason="USER_REQUESTED_WHISPER",
+            )
+        elif resolved_ebook_path:
             set_stage("EXTRACT_TEXT")
             log_status(f"Extracting {ebook_format or 'eBook'} text on Colab…")
             if ebook_format == "pdf" or resolved_ebook_path.lower().endswith(".pdf"):
@@ -1718,17 +1786,24 @@ def main() -> int:
                 is_scanned = bool(pdf_data.get("isScanned"))
                 notice = pdf_data.get("notice") or ""
                 if is_scanned:
-                    emit_mms_fallback(f"scanned_pdf ({notice})")
+                    reason = classify_ctc_reason(f"SCANNED_PDF ({notice})")
+                    emit_ctc_status("failed", reason)
+                    emit_mms_fallback(reason)
                     print(f"{TAG_SCANNED} {notice}", flush=True)
-                    result_payload = run_stage_c_turbo(
-                        audio_chunks=audio_chunks,
-                        device_str=device_str,
-                        language_hint=lang_hint,
-                        scripts=scripts,
-                        work_dir=work_dir,
-                        scanned_fallback=True,
-                        notice=notice,
-                    )
+                    result_payload = {
+                        "version": 1,
+                        "mode": "ctc_failed",
+                        "isTranscriptOnly": False,
+                        "ctcStatus": "failed",
+                        "ctcReason": reason,
+                        "firstMatchedAudioMs": 0,
+                        "lastMatchedAudioMs": 0,
+                        "firstMatchedRef": None,
+                        "scannedPdfFallback": True,
+                        "notice": notice or "Scanned PDF detected — use Get Transcript (Whisper) instead.",
+                        "totalEbookSentences": 0,
+                        "entries": [],
+                    }
                 else:
                     result_payload = align_with_isolated_stages(
                         audio_chunks=audio_chunks,
@@ -1737,6 +1812,7 @@ def main() -> int:
                         language_hint=lang_hint,
                         scripts=scripts,
                         work_dir=work_dir,
+                        allow_whisper_fallback=False,
                     )
                     if notice and not result_payload.get("notice"):
                         result_payload["notice"] = notice
@@ -1750,6 +1826,7 @@ def main() -> int:
                     language_hint=lang_hint,
                     scripts=scripts,
                     work_dir=work_dir,
+                    allow_whisper_fallback=False,
                 )
             else:
                 sents = extract_txt_sentences(resolved_ebook_path)
@@ -1761,8 +1838,10 @@ def main() -> int:
                     language_hint=lang_hint,
                     scripts=scripts,
                     work_dir=work_dir,
+                    allow_whisper_fallback=False,
                 )
         else:
+            emit_ctc_status("skipped", "NO_EBOOK_ATTACHED")
             emit_mms_fallback("no_ebook_attached")
             log_status("No eBook attached — launching Stage C Whisper Turbo audio-only transcript…")
             result_payload = run_stage_c_turbo(
@@ -1773,6 +1852,8 @@ def main() -> int:
                 work_dir=work_dir,
                 scanned_fallback=False,
                 notice=None,
+                ctc_status="skipped",
+                ctc_reason="NO_EBOOK_ATTACHED",
             )
 
         set_stage("WRITE_OUTPUT")
@@ -1781,8 +1862,11 @@ def main() -> int:
         first_ref = out_entries[0].get("id") if out_entries else "none"
         last_ref = out_entries[-1].get("id") if out_entries else "none"
         first_audio_ms = int(clean_payload.get("firstMatchedAudioMs") or 0)
+        ctc_status_val = str(clean_payload.get("ctcStatus") or "unknown")
+        ctc_reason_val = str(clean_payload.get("ctcReason") or "none")
         print(
             f"{TAG_SYNC_SUMMARY} mode={clean_payload.get('mode', 'unknown')} "
+            f"ctc_status={ctc_status_val} reason={ctc_reason_val} "
             f"entries={len(out_entries)} ebookSentences={ebook_sentence_count} "
             f"isTranscriptOnly={bool(clean_payload.get('isTranscriptOnly', False))} "
             f"firstEntry={first_ref} lastEntry={last_ref} firstMatchedAudioMs={first_audio_ms}",

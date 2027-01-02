@@ -1268,9 +1268,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         format: com.subcolab.android.model.EbookFormat,
         displayName: String,
     ) {
+        val syncDir = java.io.File(app.filesDir, com.subcolab.android.model.EbookSyncHelpers.AUDIOBOOK_SYNC_DIR_NAME)
         app.privateStateStore.updateAudiobook(bookId) { cur ->
-            // Clear old sync map file when attaching a different eBook.
-            cur.syncMapPath?.let { path -> runCatching { java.io.File(path).takeIf { it.exists() }?.delete() } }
+            val migrated = com.subcolab.android.model.EbookSyncHelpers.migrateLegacySyncMapFiles(
+                syncDir = syncDir,
+                bookId = cur.id,
+                legacySyncMapPath = cur.syncMapPath,
+            )
+            // Clear ONLY eBook sync when attaching a different eBook; preserve saved Whisper transcript.json!
+            cur.ebookSyncPath?.let { path -> runCatching { java.io.File(path).takeIf { it.exists() }?.delete() } }
+            migrated.ebookSyncFile?.let { file -> runCatching { file.takeIf { it.exists() }?.delete() } }
+            val preservedTranscriptPath = cur.transcriptPath ?: migrated.transcriptFile?.absolutePath
+            val preservedTranscriptLabel = cur.transcriptModeLabel ?: if (preservedTranscriptPath != null) "Whisper Turbo" else null
             cur.copy(
                 ebookUriString = uriString,
                 ebookFormat = format,
@@ -1278,18 +1287,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ebookChapterIndex = 0,
                 ebookPageIndex = 0,
                 ebookScrollOffsetPx = 0,
-                syncMapPath = null,
                 syncOffsetMs = 0L,
-                syncModeLabel = null,
+                ebookSyncPath = null,
+                ebookSyncModeLabel = null,
+                transcriptPath = preservedTranscriptPath,
+                transcriptModeLabel = preservedTranscriptLabel,
             )
         }
     }
 
     fun removeAudiobookEbook(bookId: String) {
         app.coordinator.cancelAudiobookSync(onlyBookId = bookId)
+        val syncDir = java.io.File(app.filesDir, com.subcolab.android.model.EbookSyncHelpers.AUDIOBOOK_SYNC_DIR_NAME)
         app.privateStateStore.updateAudiobook(bookId) { cur ->
-            cur.syncMapPath?.let { path -> runCatching { java.io.File(path).takeIf { it.exists() }?.delete() } }
-            cur.clearEbookAndSyncState()
+            val migrated = com.subcolab.android.model.EbookSyncHelpers.migrateLegacySyncMapFiles(
+                syncDir = syncDir,
+                bookId = cur.id,
+                legacySyncMapPath = cur.syncMapPath,
+            )
+            cur.ebookSyncPath?.let { path -> runCatching { java.io.File(path).takeIf { it.exists() }?.delete() } }
+            migrated.ebookSyncFile?.let { file -> runCatching { file.takeIf { it.exists() }?.delete() } }
+            val preservedTranscriptPath = cur.transcriptPath ?: migrated.transcriptFile?.absolutePath
+            val preservedTranscriptLabel = cur.transcriptModeLabel ?: if (preservedTranscriptPath != null) "Whisper Turbo" else null
+            cur.clearEbookAndSyncState().copy(
+                transcriptPath = preservedTranscriptPath,
+                transcriptModeLabel = preservedTranscriptLabel,
+            )
         }
     }
 
@@ -1297,8 +1320,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bookId: String,
         rangeStartMs: Long = 0L,
         rangeDurationMs: Long = 0L,
+        jobMode: com.subcolab.android.model.AudiobookSyncJobMode = com.subcolab.android.model.AudiobookSyncJobMode.EBOOK_CTC,
     ) {
-        app.coordinator.startAudiobookSync(bookId, rangeStartMs, rangeDurationMs)
+        app.coordinator.startAudiobookSync(bookId, rangeStartMs, rangeDurationMs, jobMode)
     }
 
     fun cancelAudiobookSync() {

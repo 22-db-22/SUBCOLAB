@@ -9199,13 +9199,21 @@ class SubcolabCoordinator(
         bookId: String,
         rangeStartMs: Long = 0L,
         rangeDurationMs: Long = 0L,
+        jobMode: com.subcolab.android.model.AudiobookSyncJobMode = com.subcolab.android.model.AudiobookSyncJobMode.EBOOK_CTC,
     ) {
         val book = privateStateStore.getAudiobookById(bookId) ?: return
         if (book.chapters.isEmpty()) return
+        val effectiveJobMode = if (jobMode == com.subcolab.android.model.AudiobookSyncJobMode.EBOOK_CTC && !book.hasAttachedEbook) {
+            com.subcolab.android.model.AudiobookSyncJobMode.TRANSCRIPT_WHISPER
+        } else {
+            jobMode
+        }
+        val isTranscriptJob = effectiveJobMode == com.subcolab.android.model.AudiobookSyncJobMode.TRANSCRIPT_WHISPER
         if (isColabJobActive()) {
             _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
                 activeBookId = bookId,
                 isRunning = false,
+                jobMode = effectiveJobMode,
                 errorMessage = "Another Colab GPU job is currently running. Please wait or cancel it first.",
             )
             return
@@ -9224,10 +9232,11 @@ class SubcolabCoordinator(
         audiobookSyncJob?.cancel()
         audiobookCancelLogged.set(false)
         audiobookSyncRunning.set(true)
-        val notifTitle = if (isQuickSync) {
-            "Quick Sync (15m): ${book.title.take(30)}"
-        } else {
-            "Syncing Audiobook: ${book.title.take(36)}"
+        val notifTitle = when {
+            isTranscriptJob && isQuickSync -> "Transcript (15m): ${book.title.take(28)}"
+            isTranscriptJob -> "Transcript (Whisper): ${book.title.take(26)}"
+            isQuickSync -> "Sync eBook (15m): ${book.title.take(28)}"
+            else -> "Sync eBook (CTC): ${book.title.take(28)}"
         }
         // Promote on-demand FGS + bounded PARTIAL_WAKE_LOCK immediately so screen-off encoding runs at full speed.
         startSyncForegroundServiceSafe(notifTitle, "Preparing compressed speech audio…")
@@ -9248,12 +9257,13 @@ class SubcolabCoordinator(
                     TAG,
                     com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
                         com.subcolab.android.model.ColabLifecycleEvent.SYNC_ENCODE_START,
-                        "book=$safeBookId",
+                        "book=$safeBookId mode=${if (isTranscriptJob) "transcript_whisper" else "ebook_ctc"}",
                     ),
                 )
                 _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
                     activeBookId = book.id,
                     isRunning = true,
+                    jobMode = effectiveJobMode,
                     statusText = "Preparing compressed speech audio…",
                     progressFraction = 0.05f,
                 )
@@ -9273,13 +9283,14 @@ class SubcolabCoordinator(
                     resolveSyncSourceFingerprintMeta(primaryCh.uriString, primaryCh.filePath, totalBookMs)
                 }
                 val windowTag = if (isQuickSync) ":q=${effectiveWinStartMs}:${effectiveWinDurMs}" else ":full"
+                val modeTag = if (isTranscriptJob) ":whisper" else ":ctc"
                 val fingerprint = com.subcolab.android.media.SyncStagingManager.buildFingerprint(
                     itemId = book.id,
                     fileSizeBytes = srcSize,
                     lastModifiedMs = srcLastMod,
                     encoderName = encoder.encoderName,
                     bitrate = encoder.bitrate,
-                    extraTag = (if (book.isMultiFileBook) "multi:${book.chapters.size}:$totalBookMs" else "single:$totalBookMs") + windowTag,
+                    extraTag = (if (book.isMultiFileBook) "multi:${book.chapters.size}:$totalBookMs" else "single:$totalBookMs") + windowTag + modeTag,
                 )
 
                 val reusableChunks = com.subcolab.android.media.SyncStagingManager.loadReusableChunks(stagingDir, fingerprint)
@@ -9421,11 +9432,11 @@ class SubcolabCoordinator(
                     encodeSucceeded = true
                 }
 
-                // Stage attached eBook in a separate transient dir (always deleted in finally).
+                // Stage attached eBook only for CTC alignment (Transcript runs skip uploading eBook).
                 var stagedEbookFile: File? = null
                 var remoteEbookPath = ""
                 var ebookExt = ""
-                if (book.hasAttachedEbook && !book.ebookUriString.isNullOrBlank()) {
+                if (!isTranscriptJob && book.hasAttachedEbook && !book.ebookUriString.isNullOrBlank()) {
                     tempEbookDir.mkdirs()
                     val fmt = book.ebookFormat ?: com.subcolab.android.model.EbookFormat.EPUB
                     ebookExt = fmt.name.lowercase()
@@ -9452,9 +9463,10 @@ class SubcolabCoordinator(
 
                 // Phase 2: All chunks are ready locally — NOW allocate/wake Colab T4 and upload.
                 check(!com.subcolab.android.model.EbookSyncHelpers.shouldAllocateT4BeforeEncoding())
-                val remoteOutputPath = "$remoteRoot/sync_map.json"
+                val remoteOutputPath = if (isTranscriptJob) "$remoteRoot/transcript.json" else "$remoteRoot/ebook_sync.json"
                 val workerScript = loadAssetText("audiobook_sync_worker.py")
                 val envVars = linkedMapOf(
+                    "AUDIOBOOK_SYNC_MODE" to (if (isTranscriptJob) "transcript_whisper" else "ebook_ctc"),
                     "AUDIOBOOK_SYNC_AUDIO_LIST" to chunkMetaList.toString(),
                     "AUDIOBOOK_SYNC_EBOOK_PATH" to remoteEbookPath,
                     "AUDIOBOOK_SYNC_EBOOK_FORMAT" to ebookExt,
@@ -9467,6 +9479,8 @@ class SubcolabCoordinator(
                 var scannedFallback = false
                 var fallbackNotice: String? = null
                 var workerError: String? = null
+                var lastCtcStatus = if (isTranscriptJob) "skipped" else "unknown"
+                var lastCtcReason = if (isTranscriptJob) "USER_REQUESTED_WHISPER" else "none"
 
                 _audiobookSyncState.value = _audiobookSyncState.value.copy(
                     statusText = "Connecting to Colab T4 GPU…",
@@ -9528,9 +9542,22 @@ class SubcolabCoordinator(
                                 )
                                 updateSyncForegroundServiceSafe(notifTitle, msg)
                             }
+                            line.startsWith("@@SUBCOLAB_CTC_STATUS@@") || line.trimStart().startsWith("CTC_REASON=") -> {
+                                com.subcolab.android.model.EbookSyncHelpers.parseCtcStatusLine(line)?.let { parsedStatus ->
+                                    lastCtcStatus = parsedStatus.status
+                                    lastCtcReason = parsedStatus.reason
+                                    if (parsedStatus.status != "ok" && parsedStatus.status != "skipped") {
+                                        AppLogger.w(TAG, "CTC_REASON=${parsedStatus.reason}")
+                                    } else {
+                                        AppLogger.i(TAG, "CTC_STATUS status=${parsedStatus.status} reason=${parsedStatus.reason}")
+                                    }
+                                }
+                            }
                             line.startsWith("@@SUBCOLAB_MMS_FA_FALLBACK@@") -> {
                                 val reason = line.removePrefix("@@SUBCOLAB_MMS_FA_FALLBACK@@").trim()
-                                AppLogger.w(TAG, "MMS_FA_SKIP_OR_FAIL reason=$reason")
+                                lastCtcStatus = "failed"
+                                lastCtcReason = reason.ifBlank { lastCtcReason }
+                                AppLogger.w(TAG, "CTC_REASON=$lastCtcReason")
                             }
                             line.startsWith("@@SUBCOLAB_SYNC_SUMMARY@@") -> {
                                 AppLogger.i(TAG, line.removePrefix("@@SUBCOLAB_SYNC_SUMMARY@@").trim().let { "PY_SYNC_SUMMARY $it" })
@@ -9540,12 +9567,15 @@ class SubcolabCoordinator(
                             }
                             line.startsWith("@@SUBCOLAB_SCANNED_PDF_FALLBACK@@") -> {
                                 scannedFallback = true
+                                lastCtcStatus = "failed"
+                                lastCtcReason = "SCANNED_PDF"
                                 fallbackNotice = line.removePrefix("@@SUBCOLAB_SCANNED_PDF_FALLBACK@@").trim()
-                                AppLogger.w(TAG, "SCANNED_PDF_FALLBACK $fallbackNotice")
+                                AppLogger.w(TAG, "SCANNED_PDF_FALLBACK CTC_REASON=SCANNED_PDF $fallbackNotice")
                                 _audiobookSyncState.value = _audiobookSyncState.value.copy(
                                     scannedPdfFallback = true,
+                                    ctcReason = "SCANNED_PDF",
                                     notice = fallbackNotice,
-                                    statusText = fallbackNotice ?: "Scanned PDF detected — switching to Whisper Turbo…",
+                                    statusText = fallbackNotice ?: "Scanned PDF detected.",
                                 )
                             }
                             line.startsWith("@@SUBCOLAB_SYNC_RESULT_READY@@") -> {
@@ -9564,41 +9594,94 @@ class SubcolabCoordinator(
                 remoteFilesToClean.add(targetRemote)
 
                 val syncDir = File(appContext.filesDir, com.subcolab.android.model.EbookSyncHelpers.AUDIOBOOK_SYNC_DIR_NAME).apply { mkdirs() }
-                val destFile = File(syncDir, com.subcolab.android.model.EbookSyncHelpers.syncMapFileNameForBook(book.id))
+                // Losslessly migrate legacy sync_map.json before writing separated output so nothing is lost.
+                com.subcolab.android.model.EbookSyncHelpers.migrateLegacySyncMapFiles(syncDir, book.id, book.syncMapPath)
+                val tmpDownload = File(appContext.cacheDir, "abook_dl_${System.nanoTime()}.json")
                 val session = activeSession ?: colabClient.activeSession ?: error("Colab session lost before downloading sync map.")
                 _audiobookSyncState.value = _audiobookSyncState.value.copy(
-                    statusText = "Downloading compact sync map…",
+                    statusText = if (isTranscriptJob) "Downloading transcript…" else "Downloading eBook sync map…",
                     progressFraction = 0.92f,
                 )
-                updateSyncForegroundServiceSafe(notifTitle, "Downloading compact sync map…")
-                colabClient.downloadRemoteFile(session, targetRemote, destFile)
-
-                val parsed = com.subcolab.android.model.EbookSyncHelpers.parseSyncMapJson(destFile.readText(Charsets.UTF_8)).getOrThrow()
-                val baseModeLabel = when {
-                    parsed.scannedPdfFallback || scannedFallback -> "Whisper Turbo (Scanned PDF)"
-                    parsed.mode == com.subcolab.android.model.AudiobookSyncMap.MODE_CTC_ALIGNMENT -> "CTC Aligned"
-                    else -> "Whisper Turbo"
+                updateSyncForegroundServiceSafe(notifTitle, if (isTranscriptJob) "Downloading transcript…" else "Downloading eBook sync map…")
+                val parsed = try {
+                    colabClient.downloadRemoteFile(session, targetRemote, tmpDownload)
+                    com.subcolab.android.model.EbookSyncHelpers.parseSyncMapJson(tmpDownload.readText(Charsets.UTF_8)).getOrThrow()
+                } finally {
+                    runCatching { tmpDownload.delete() }
                 }
-                val modeLabel = if (isQuickSync) "$baseModeLabel (Quick 15m)" else baseModeLabel
-                privateStateStore.updateAudiobook(book.id) { cur ->
-                    cur.copy(
-                        syncMapPath = destFile.absolutePath,
-                        syncModeLabel = modeLabel,
+
+                val effectiveCtcStatus = parsed.ctcStatus?.takeIf { it.isNotBlank() } ?: lastCtcStatus
+                val effectiveCtcReason = parsed.ctcReason?.takeIf { it.isNotBlank() } ?: lastCtcReason
+
+                if (!isTranscriptJob && (parsed.mode == com.subcolab.android.model.AudiobookSyncMap.MODE_CTC_FAILED || parsed.entries.isEmpty())) {
+                    // NEVER silently overwrite ebook_sync.json with empty or raw Whisper output!
+                    AppLogger.w(TAG, "CTC_REASON=$effectiveCtcReason")
+                    AppLogger.i(
+                        TAG,
+                        com.subcolab.android.model.EbookSyncHelpers.formatT4AlignDoneLog(
+                            modeLabel = "ctc_failed",
+                            ctcStatus = "failed",
+                            reason = effectiveCtcReason,
+                            entriesCount = 0,
+                        ),
                     )
+                    _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
+                        activeBookId = bookId,
+                        isRunning = false,
+                        jobMode = effectiveJobMode,
+                        ctcReason = effectiveCtcReason,
+                        scannedPdfFallback = scannedFallback || parsed.scannedPdfFallback,
+                        errorMessage = "CTC alignment failed: $effectiveCtcReason",
+                    )
+                    return@launch
+                }
+
+                val destFileName = if (isTranscriptJob) {
+                    com.subcolab.android.model.EbookSyncHelpers.transcriptFileNameForBook(book.id)
+                } else {
+                    com.subcolab.android.model.EbookSyncHelpers.ebookSyncFileNameForBook(book.id)
+                }
+                val destFile = File(syncDir, destFileName)
+                val normalizedMap = if (isTranscriptJob) parsed.copy(isTranscriptOnly = true) else parsed.copy(isTranscriptOnly = false)
+                com.subcolab.android.model.EbookSyncHelpers.writeSyncMapAtomically(destFile, normalizedMap)
+
+                val baseModeLabel = when {
+                    isTranscriptJob && (parsed.scannedPdfFallback || scannedFallback) -> "Whisper Turbo (Scanned PDF)"
+                    isTranscriptJob -> "Whisper Turbo"
+                    parsed.mode == com.subcolab.android.model.AudiobookSyncMap.MODE_CTC_ALIGNMENT -> "CTC Aligned"
+                    else -> "CTC Aligned"
+                }
+                val modeLabel = if (isQuickSync) "$baseModeLabel (15m)" else baseModeLabel
+                privateStateStore.updateAudiobook(book.id) { cur ->
+                    if (isTranscriptJob) {
+                        cur.copy(
+                            transcriptPath = destFile.absolutePath,
+                            transcriptModeLabel = modeLabel,
+                        )
+                    } else {
+                        cur.copy(
+                            ebookSyncPath = destFile.absolutePath,
+                            ebookSyncModeLabel = modeLabel,
+                        )
+                    }
                 }
                 syncSucceeded = true
-                AppLogger.i(TAG, com.subcolab.android.model.EbookSyncHelpers.formatSyncDiagnosticSummary(parsed))
+                AppLogger.i(TAG, com.subcolab.android.model.EbookSyncHelpers.formatSyncDiagnosticSummary(normalizedMap, normalizedMap.totalEbookSentences))
                 AppLogger.i(
                     TAG,
-                    com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
-                        com.subcolab.android.model.ColabLifecycleEvent.T4_ALIGN_DONE,
-                        "mode=$modeLabel entries=${parsed.entries.size}",
+                    com.subcolab.android.model.EbookSyncHelpers.formatT4AlignDoneLog(
+                        modeLabel = modeLabel,
+                        ctcStatus = effectiveCtcStatus,
+                        reason = effectiveCtcReason,
+                        entriesCount = normalizedMap.entries.size,
                     ),
                 )
                 _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
                     activeBookId = null,
                     isRunning = false,
-                    statusText = "Sync complete ($modeLabel)",
+                    jobMode = effectiveJobMode,
+                    ctcReason = if (effectiveCtcStatus == "failed") effectiveCtcReason else null,
+                    statusText = if (isTranscriptJob) "Transcript ready ($modeLabel)" else "eBook sync complete ($modeLabel)",
                     progressFraction = 1f,
                     scannedPdfFallback = scannedFallback || parsed.scannedPdfFallback,
                     notice = fallbackNotice ?: parsed.notice,
@@ -9794,6 +9877,7 @@ class SubcolabCoordinator(
             val remoteOutputPath = "$remoteRoot/sync_map.json"
             val workerScript = loadAssetText("audiobook_sync_worker.py")
             val envVars = linkedMapOf(
+                "AUDIOBOOK_SYNC_MODE" to "transcript_whisper",
                 "AUDIOBOOK_SYNC_AUDIO_LIST" to chunkMetaList.toString(),
                 "AUDIOBOOK_SYNC_EBOOK_PATH" to "",
                 "AUDIOBOOK_SYNC_EBOOK_FORMAT" to "",

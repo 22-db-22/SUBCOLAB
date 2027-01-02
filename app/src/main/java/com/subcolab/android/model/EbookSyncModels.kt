@@ -119,8 +119,39 @@ enum class EbookDockTab(val label: String) {
 @Serializable
 enum class SyncReaderMode(val label: String) {
     EBOOK("eBook"),
-    SYNCED_TEXT("Synced Text"),
+    TRANSCRIPT("Transcript"),
 }
+
+@Serializable
+enum class AudiobookSyncScope(val label: String) {
+    FULL("Full"),
+    QUICK_15M("15m"),
+}
+
+@Serializable
+enum class AudiobookSyncJobMode {
+    EBOOK_CTC,
+    TRANSCRIPT_WHISPER,
+}
+
+enum class LiveTabBehavior {
+    SCROLL_ACTIVE,
+    SHOW_EBOOK_NOT_SYNCED_HINT,
+    NONE,
+}
+
+data class LegacySyncMigrationResult(
+    val ebookSyncFile: java.io.File?,
+    val transcriptFile: java.io.File?,
+    val migratedFromLegacy: Boolean,
+    val migratedKind: String? = null, // "ebook_sync" | "transcript" | null
+    val migratedEntryCount: Int = 0,
+)
+
+data class ParsedCtcStatus(
+    val status: String,
+    val reason: String,
+)
 
 enum class ColabLifecycleEvent(val token: String) {
     SYNC_ENCODE_START("SYNC_ENCODE_START"),
@@ -180,11 +211,14 @@ data class AudiobookSyncMap(
     val version: Int = 1,
     val mode: String = MODE_CTC_ALIGNMENT,
     val isTranscriptOnly: Boolean = false,
+    val ctcStatus: String? = null,
+    val ctcReason: String? = null,
     val firstMatchedAudioMs: Long = 0L,
     val lastMatchedAudioMs: Long = 0L,
     val firstMatchedRef: String? = null,
     val scannedPdfFallback: Boolean = false,
     val notice: String? = null,
+    val totalEbookSentences: Int = 0,
     val entries: List<SyncMapEntry> = emptyList(),
 ) {
     /**
@@ -201,6 +235,8 @@ data class AudiobookSyncMap(
     companion object {
         const val MODE_CTC_ALIGNMENT = "ctc_alignment"
         const val MODE_WHISPER_TURBO = "whisper_turbo"
+        const val MODE_LOCAL_MATCH = "local_match"
+        const val MODE_CTC_FAILED = "ctc_failed"
     }
 }
 
@@ -209,6 +245,8 @@ data class AudiobookSyncJobState(
     val activeBookId: String? = null,
     val isRunning: Boolean = false,
     val isCancelled: Boolean = false,
+    val jobMode: AudiobookSyncJobMode? = null,
+    val ctcReason: String? = null,
     val statusText: String = "",
     val progressFraction: Float = 0f,
     val scannedPdfFallback: Boolean = false,
@@ -554,9 +592,92 @@ object EbookSyncHelpers {
         return stack.joinToString("/")
     }
 
-    fun syncMapFileNameForBook(bookId: String): String {
-        val safe = bookId.replace(Regex("""[^a-zA-Z0-9._-]"""), "_").take(80).ifBlank { "book" }
-        return "${safe}_sync_map.json"
+    fun safeSyncBookSlug(bookId: String): String =
+        bookId.replace(Regex("""[^a-zA-Z0-9._-]"""), "_").take(80).ifBlank { "book" }
+
+    fun syncMapFileNameForBook(bookId: String): String = "${safeSyncBookSlug(bookId)}_sync_map.json"
+
+    fun ebookSyncFileNameForBook(bookId: String): String = "${safeSyncBookSlug(bookId)}_ebook_sync.json"
+
+    fun transcriptFileNameForBook(bookId: String): String = "${safeSyncBookSlug(bookId)}_transcript.json"
+
+    fun writeSyncMapAtomically(destFile: java.io.File, syncMap: AudiobookSyncMap) {
+        destFile.parentFile?.mkdirs()
+        val tmp = java.io.File(destFile.parentFile, "${destFile.name}.tmp")
+        val encoded = syncJson.encodeToString(AudiobookSyncMap.serializer(), syncMap)
+        tmp.writeText(encoded, Charsets.UTF_8)
+        if (destFile.exists()) {
+            destFile.delete()
+        }
+        if (!tmp.renameTo(destFile)) {
+            tmp.copyTo(destFile, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    /**
+     * Lossless backwards-compatible migration from legacy single `${bookId}_sync_map.json`
+     * into separated `${bookId}_ebook_sync.json` and `${bookId}_transcript.json`.
+     * - Never overwrites an existing `ebook_sync.json` or `transcript.json`.
+     * - Copies verified bytes and preserves the legacy file on disk for extra safety.
+     */
+    fun migrateLegacySyncMapFiles(
+        syncDir: java.io.File,
+        bookId: String,
+        legacySyncMapPath: String? = null,
+    ): LegacySyncMigrationResult {
+        val ebookFile = java.io.File(syncDir, ebookSyncFileNameForBook(bookId))
+        val transcriptFile = java.io.File(syncDir, transcriptFileNameForBook(bookId))
+        val hasEbook = ebookFile.isFile && ebookFile.length() > 0L
+        val hasTranscript = transcriptFile.isFile && transcriptFile.length() > 0L
+
+        var migrated = false
+        var migratedKind: String? = null
+        var migratedCount = 0
+
+        val legacyCandidates = listOfNotNull(
+            legacySyncMapPath?.takeIf { it.isNotBlank() }?.let { java.io.File(it) },
+            java.io.File(syncDir, syncMapFileNameForBook(bookId)),
+        ).distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+
+        val legacyFile = legacyCandidates.firstOrNull {
+            it.isFile && it.length() > 0L &&
+                it.name != ebookFile.name &&
+                it.name != transcriptFile.name
+        }
+
+        if (legacyFile != null) {
+            val raw = runCatching { legacyFile.readText(Charsets.UTF_8) }.getOrNull()
+            val parsed = raw?.let { parseSyncMapJson(it).getOrNull() }
+            if (parsed != null && parsed.entries.isNotEmpty()) {
+                if (parsed.isEffectivelyTranscriptOnly) {
+                    if (!hasTranscript) {
+                        syncDir.mkdirs()
+                        val normalized = parsed.copy(isTranscriptOnly = true)
+                        writeSyncMapAtomically(transcriptFile, normalized)
+                        migrated = true
+                        migratedKind = "transcript"
+                        migratedCount = normalized.entries.size
+                    }
+                } else {
+                    if (!hasEbook && parsed.mode != AudiobookSyncMap.MODE_CTC_FAILED) {
+                        syncDir.mkdirs()
+                        writeSyncMapAtomically(ebookFile, parsed)
+                        migrated = true
+                        migratedKind = "ebook_sync"
+                        migratedCount = parsed.entries.size
+                    }
+                }
+            }
+        }
+
+        return LegacySyncMigrationResult(
+            ebookSyncFile = ebookFile.takeIf { it.isFile && it.length() > 0L },
+            transcriptFile = transcriptFile.takeIf { it.isFile && it.length() > 0L },
+            migratedFromLegacy = migrated,
+            migratedKind = migratedKind,
+            migratedEntryCount = migratedCount,
+        )
     }
 
     fun formatAutoFlipSeconds(seconds: Int): String = "${seconds.coerceIn(MIN_AUTO_FLIP_SECONDS, MAX_AUTO_FLIP_SECONDS)}s/page"
@@ -750,8 +871,85 @@ object EbookSyncHelpers {
             if (confident > 0) ((confident.toDouble() / count.toDouble()) * 100.0).toInt() else 100
         }
         val firstTs = formatTimestampCompact(syncMap.firstMatchedAudioMs)
-        val kindTag = if (syncMap.isEffectivelyTranscriptOnly) " • Synced Text" else ""
+        val kindTag = if (syncMap.isEffectivelyTranscriptOnly) " • Transcript" else ""
         return "Sync Info: $modeName$kindTag • $count entries • ${matchedPct}% • starts $firstTs"
+    }
+
+    /**
+     * Separate `Live` button behavior per active inner tab:
+     * - `eBook` tab strictly uses `ebook_sync.json` (NEVER jumps over to `Transcript`!).
+     * - `Transcript` tab strictly uses `transcript.json`.
+     */
+    fun resolveLiveActionForTab(
+        activeTab: SyncReaderMode,
+        hasEbookSyncEntries: Boolean,
+        hasTranscriptEntries: Boolean,
+    ): LiveTabBehavior = when (activeTab) {
+        SyncReaderMode.EBOOK -> if (hasEbookSyncEntries) {
+            LiveTabBehavior.SCROLL_ACTIVE
+        } else {
+            LiveTabBehavior.SHOW_EBOOK_NOT_SYNCED_HINT
+        }
+        SyncReaderMode.TRANSCRIPT -> if (hasTranscriptEntries) {
+            LiveTabBehavior.SCROLL_ACTIVE
+        } else {
+            LiveTabBehavior.NONE
+        }
+    }
+
+    fun formatEbookSyncBadge(ebookSyncMap: AudiobookSyncMap?, fallbackTotalSentences: Int = 0): String {
+        if (ebookSyncMap == null || ebookSyncMap.entries.isEmpty()) return "Not synced"
+        val denom = when {
+            ebookSyncMap.totalEbookSentences > 0 -> ebookSyncMap.totalEbookSentences
+            fallbackTotalSentences > 0 -> fallbackTotalSentences
+            else -> ebookSyncMap.entries.size
+        }
+        val pct = ((ebookSyncMap.entries.size.toDouble() / denom.coerceAtLeast(1).toDouble()) * 100.0)
+            .coerceIn(0.0, 100.0)
+            .toInt()
+        return "Synced ($pct%)"
+    }
+
+    fun formatTranscriptBadge(transcriptMap: AudiobookSyncMap?): String {
+        val count = transcriptMap?.entries?.size ?: 0
+        return if (count <= 0) "None" else "Ready ($count lines)"
+    }
+
+    fun parseCtcStatusLine(rawLine: String): ParsedCtcStatus? {
+        val trimmed = rawLine.trim()
+        val body = when {
+            trimmed.startsWith("@@SUBCOLAB_CTC_STATUS@@") ->
+                trimmed.removePrefix("@@SUBCOLAB_CTC_STATUS@@").trim()
+            trimmed.startsWith("CTC_REASON=") ->
+                return ParsedCtcStatus(
+                    status = "failed",
+                    reason = trimmed.removePrefix("CTC_REASON=").trim().ifBlank { "unknown" },
+                )
+            else -> return null
+        }
+        val statusMatch = Regex("""\bstatus=([^\s]+)""").find(body)
+        val status = statusMatch?.groupValues?.get(1)?.trim().orEmpty().ifBlank { "unknown" }
+        val reasonIdx = body.indexOf("reason=")
+        val reason = if (reasonIdx >= 0) {
+            body.substring(reasonIdx + "reason=".length).trim().ifBlank { "unknown" }
+        } else {
+            "unknown"
+        }
+        return ParsedCtcStatus(status = status, reason = reason)
+    }
+
+    fun formatT4AlignDoneLog(
+        modeLabel: String,
+        ctcStatus: String,
+        reason: String,
+        entriesCount: Int,
+    ): String {
+        val cleanStatus = ctcStatus.trim().ifBlank { "unknown" }
+        val cleanReason = reason.trim().replace('\n', ' ').ifBlank { "none" }
+        return formatColabLifecycleLog(
+            ColabLifecycleEvent.T4_ALIGN_DONE,
+            "mode=$modeLabel ctc_status=$cleanStatus reason=$cleanReason entries=$entriesCount",
+        )
     }
 
     /**
@@ -787,14 +985,17 @@ object EbookSyncHelpers {
             lower.contains("sync complete") ||
             lower.contains("no ebook") ||
             lower.contains("scanned pdf") ||
+            lower.contains("ctc_reason") ||
             lower.contains("error") ||
             lower.contains("fail")
     }
 
     fun shouldForwardWorkerLineToLog(line: String): Boolean {
         val s = line.trim()
-        return s.startsWith("@@SUBCOLAB_MMS_FA_FALLBACK@@") ||
+        return s.startsWith("@@SUBCOLAB_CTC_STATUS@@") ||
+            s.startsWith("@@SUBCOLAB_MMS_FA_FALLBACK@@") ||
             s.startsWith("@@SUBCOLAB_SYNC_SUMMARY@@") ||
+            s.startsWith("CTC_REASON=") ||
             (s.startsWith("[mem]") && (
                 s.contains("before_model_load") ||
                     s.contains("after_model_load") ||

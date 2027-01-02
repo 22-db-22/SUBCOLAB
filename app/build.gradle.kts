@@ -45,8 +45,8 @@ android {
         applicationId = "com.subcolab.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "3.1.6"
+        versionCode = 14
+        versionName = "3.1.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

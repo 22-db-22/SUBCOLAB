@@ -135,6 +135,11 @@ data class AudiobookEntry(
     val syncMapPath: String? = null,
     val syncOffsetMs: Long = 0L,
     val syncModeLabel: String? = null,
+    // v3.1.7 separated eBook sync vs standalone Whisper transcript storage (all defaulted)
+    val ebookSyncPath: String? = null,
+    val transcriptPath: String? = null,
+    val ebookSyncModeLabel: String? = null,
+    val transcriptModeLabel: String? = null,
 ) {
     val hasAttachedEbook: Boolean
         get() = !ebookUriString.isNullOrBlank()
@@ -146,9 +151,9 @@ data class AudiobookEntry(
         ebookChapterIndex = 0,
         ebookPageIndex = 0,
         ebookScrollOffsetPx = 0,
-        syncMapPath = null,
         syncOffsetMs = 0L,
-        syncModeLabel = null,
+        ebookSyncPath = null,
+        ebookSyncModeLabel = null,
     )
 
     val isMultiFileBook: Boolean

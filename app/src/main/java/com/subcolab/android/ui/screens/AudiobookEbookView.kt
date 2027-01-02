@@ -113,8 +113,10 @@ import com.subcolab.android.media.EbookReaderEngine
 import com.subcolab.android.media.EpubMetadata
 import com.subcolab.android.model.ActiveSyncResolution
 import com.subcolab.android.model.AudiobookEntry
+import com.subcolab.android.model.AudiobookSyncJobMode
 import com.subcolab.android.model.AudiobookSyncJobState
 import com.subcolab.android.model.AudiobookSyncMap
+import com.subcolab.android.model.AudiobookSyncScope
 import com.subcolab.android.model.EbookChapterContent
 import com.subcolab.android.model.EbookDockTab
 import com.subcolab.android.model.EbookFormat
@@ -122,6 +124,8 @@ import com.subcolab.android.model.EbookPdfViewMode
 import com.subcolab.android.model.EbookSentenceItem
 import com.subcolab.android.model.EbookSyncHelpers
 import com.subcolab.android.model.EbookTheme
+import com.subcolab.android.model.LiveTabBehavior
+import com.subcolab.android.model.LocalTranscriptMatcher
 import com.subcolab.android.model.PdfNormalizedBox
 import com.subcolab.android.model.SyncMapEntry
 import com.subcolab.android.model.SyncReaderMode
@@ -160,9 +164,24 @@ private fun queryDisplayName(context: Context, uri: Uri): String {
 private fun rememberReaderFontFamily(family: TranscriptFontFamily): FontFamily {
     return remember(family) {
         when (family) {
-            TranscriptFontFamily.SANS -> FontFamily(Font(R.font.transcript_sans))
-            TranscriptFontFamily.SERIF -> FontFamily(Font(R.font.transcript_serif))
-            TranscriptFontFamily.MONO -> FontFamily(Font(R.font.transcript_mono))
+            TranscriptFontFamily.SANS -> FontFamily(
+                Font(R.font.transcript_sans, weight = FontWeight.Normal, style = FontStyle.Normal),
+                Font(R.font.transcript_sans, weight = FontWeight.Medium, style = FontStyle.Normal),
+                Font(R.font.transcript_sans, weight = FontWeight.SemiBold, style = FontStyle.Normal),
+                Font(R.font.transcript_sans, weight = FontWeight.Bold, style = FontStyle.Normal),
+            )
+            TranscriptFontFamily.SERIF -> FontFamily(
+                Font(R.font.transcript_serif, weight = FontWeight.Normal, style = FontStyle.Normal),
+                Font(R.font.transcript_serif, weight = FontWeight.Medium, style = FontStyle.Normal),
+                Font(R.font.transcript_serif, weight = FontWeight.SemiBold, style = FontStyle.Normal),
+                Font(R.font.transcript_serif, weight = FontWeight.Bold, style = FontStyle.Normal),
+            )
+            TranscriptFontFamily.MONO -> FontFamily(
+                Font(R.font.transcript_mono, weight = FontWeight.Normal, style = FontStyle.Normal),
+                Font(R.font.transcript_mono, weight = FontWeight.Medium, style = FontStyle.Normal),
+                Font(R.font.transcript_mono, weight = FontWeight.SemiBold, style = FontStyle.Normal),
+                Font(R.font.transcript_mono, weight = FontWeight.Bold, style = FontStyle.Normal),
+            )
             TranscriptFontFamily.SYSTEM -> FontFamily.Default
         }
     }
@@ -183,9 +202,8 @@ fun AudiobookEbookView(
     onAttachEbook: (uriString: String, format: EbookFormat, displayName: String) -> Unit,
     onRemoveEbook: () -> Unit,
     onUpdateBook: ((AudiobookEntry) -> AudiobookEntry) -> Unit,
-    onStartColabSync: () -> Unit,
+    onStartColabSync: (mode: AudiobookSyncJobMode, rangeStartMs: Long, rangeDurationMs: Long) -> Unit,
     onCancelColabSync: () -> Unit,
-    onStartQuickColabSync: (startMs: Long, durationMs: Long) -> Unit = { _, _ -> },
     globalKeepScreenAwake: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
@@ -208,7 +226,9 @@ fun AudiobookEbookView(
     var activeDockTab by remember { mutableStateOf(EbookDockTab.READ) }
     var showRemoveConfirm by remember { mutableStateOf(false) }
     var showResyncConfirm by remember { mutableStateOf(false) }
-    var pendingQuickResync by remember { mutableStateOf(false) }
+    var pendingSyncMode by remember { mutableStateOf(AudiobookSyncJobMode.EBOOK_CTC) }
+    var syncScope by remember { mutableStateOf(AudiobookSyncScope.FULL) }
+    var isLocalMatching by remember { mutableStateOf(false) }
     var autoScrollActive by remember { mutableStateOf(false) }
     var autoFlipActive by remember { mutableStateOf(false) }
 
@@ -266,40 +286,105 @@ fun AudiobookEbookView(
         }
     }
 
-    // Load permanent sync_map.json if present.
-    var syncMap by remember(book.syncMapPath) { mutableStateOf<AudiobookSyncMap?>(null) }
-    LaunchedEffect(book.syncMapPath) {
-        val path = book.syncMapPath
-        syncMap = if (!path.isNullOrBlank()) {
-            withContext(Dispatchers.IO) {
-                val f = File(path)
-                if (f.exists() && f.isFile) {
-                    EbookSyncHelpers.parseSyncMapJson(runCatching { f.readText(Charsets.UTF_8) }.getOrDefault("")).getOrNull()
-                } else null
-            }
-        } else null
-    }
+    // Separated storage files per audiobook:
+    // - ebook_sync.json  -> strictly mapped to attached eBook
+    // - transcript.json  -> standalone Whisper Turbo transcript
+    // Losslessly migrates any legacy single sync_map.json (never overwrites existing separated files).
+    var ebookSyncMap by remember(book.id) { mutableStateOf<AudiobookSyncMap?>(null) }
+    var transcriptMap by remember(book.id) { mutableStateOf<AudiobookSyncMap?>(null) }
+    var ebookSyncFilePath by remember(book.id) { mutableStateOf<String?>(book.ebookSyncPath) }
+    var transcriptFilePath by remember(book.id) { mutableStateOf<String?>(book.transcriptPath) }
 
-    val activeSyncResolution = remember(syncMap, livePosMs, book.syncOffsetMs) {
-        EbookSyncHelpers.resolveActiveSyncEntry(syncMap, livePosMs, book.syncOffsetMs)
-    }
-    val activeSyncEntry: SyncMapEntry? = (activeSyncResolution as? ActiveSyncResolution.Matched)?.entry
-    val (syncByChapterAndSentence, syncBySentenceIndex) = remember(syncMap) {
-        EbookSyncHelpers.buildSyncMapLookupIndex(syncMap)
-    }
-    val isTranscriptOnlyMap = syncMap?.isEffectivelyTranscriptOnly == true
-    var readerMode by remember(book.id, book.hasAttachedEbook) {
-        mutableStateOf(if (!book.hasAttachedEbook) SyncReaderMode.SYNCED_TEXT else SyncReaderMode.EBOOK)
-    }
-    var autoSelectedModeForPath by remember(book.id) { mutableStateOf<String?>(null) }
-    LaunchedEffect(syncMap, book.syncMapPath, book.hasAttachedEbook) {
-        val loaded = syncMap ?: return@LaunchedEffect
-        val keyPath = book.syncMapPath ?: return@LaunchedEffect
-        if (book.hasAttachedEbook && loaded.isEffectivelyTranscriptOnly && autoSelectedModeForPath != keyPath) {
-            readerMode = SyncReaderMode.SYNCED_TEXT
-            autoSelectedModeForPath = keyPath
+    LaunchedEffect(book.id, book.ebookSyncPath, book.transcriptPath, book.syncMapPath) {
+        val syncDir = File(context.filesDir, EbookSyncHelpers.AUDIOBOOK_SYNC_DIR_NAME)
+        val loaded = withContext(Dispatchers.IO) {
+            val migration = EbookSyncHelpers.migrateLegacySyncMapFiles(
+                syncDir = syncDir,
+                bookId = book.id,
+                legacySyncMapPath = book.syncMapPath,
+            )
+            val resolvedEbookFile = book.ebookSyncPath
+                ?.takeIf { it.isNotBlank() }
+                ?.let { File(it) }
+                ?.takeIf { it.isFile && it.length() > 0L }
+                ?: migration.ebookSyncFile
+            val resolvedTranscriptFile = book.transcriptPath
+                ?.takeIf { it.isNotBlank() }
+                ?.let { File(it) }
+                ?.takeIf { it.isFile && it.length() > 0L }
+                ?: migration.transcriptFile
+
+            val parsedEbook = resolvedEbookFile?.let { f ->
+                EbookSyncHelpers.parseSyncMapJson(runCatching { f.readText(Charsets.UTF_8) }.getOrDefault(""))
+                    .getOrNull()
+                    ?.takeIf { it.entries.isNotEmpty() && it.mode != AudiobookSyncMap.MODE_CTC_FAILED }
+            }
+            val parsedTranscript = resolvedTranscriptFile?.let { f ->
+                EbookSyncHelpers.parseSyncMapJson(runCatching { f.readText(Charsets.UTF_8) }.getOrDefault(""))
+                    .getOrNull()
+                    ?.takeIf { it.entries.isNotEmpty() }
+            }
+            Triple(migration, resolvedEbookFile?.absolutePath to parsedEbook, resolvedTranscriptFile?.absolutePath to parsedTranscript)
+        }
+        val (migration, ebookPair, transcriptPair) = loaded
+        ebookSyncFilePath = ebookPair.first
+        ebookSyncMap = ebookPair.second
+        transcriptFilePath = transcriptPair.first
+        transcriptMap = transcriptPair.second
+
+        val needEbookPathUpdate = ebookPair.first != null && ebookPair.first != book.ebookSyncPath
+        val needTranscriptPathUpdate = transcriptPair.first != null && transcriptPair.first != book.transcriptPath
+        if (migration.migratedFromLegacy || needEbookPathUpdate || needTranscriptPathUpdate) {
+            onUpdateBook { cur ->
+                val nextEbookPath = if (ebookPair.first != null && cur.ebookSyncPath.isNullOrBlank()) ebookPair.first else cur.ebookSyncPath
+                val nextEbookMode = if (nextEbookPath != null && cur.ebookSyncModeLabel.isNullOrBlank()) {
+                    when (ebookPair.second?.mode) {
+                        AudiobookSyncMap.MODE_LOCAL_MATCH -> "Local Match (0 GPU)"
+                        AudiobookSyncMap.MODE_CTC_ALIGNMENT -> "CTC Aligned"
+                        else -> cur.syncModeLabel ?: "Synced"
+                    }
+                } else {
+                    cur.ebookSyncModeLabel
+                }
+                val nextTranscriptPath = if (transcriptPair.first != null && cur.transcriptPath.isNullOrBlank()) transcriptPair.first else cur.transcriptPath
+                val nextTranscriptMode = if (nextTranscriptPath != null && cur.transcriptModeLabel.isNullOrBlank()) {
+                    if (transcriptPair.second?.scannedPdfFallback == true) "Whisper Turbo (Scanned PDF)" else "Whisper Turbo"
+                } else {
+                    cur.transcriptModeLabel
+                }
+                cur.copy(
+                    ebookSyncPath = nextEbookPath,
+                    ebookSyncModeLabel = nextEbookMode,
+                    transcriptPath = nextTranscriptPath,
+                    transcriptModeLabel = nextTranscriptMode,
+                )
+            }
         }
     }
+
+    val hasEbookSyncEntries = ebookSyncMap?.entries?.isNotEmpty() == true
+    val hasTranscriptEntries = transcriptMap?.entries?.isNotEmpty() == true
+
+    // Strictly separate tabs: NEVER auto-switch from eBook to Transcript!
+    var readerMode by remember(book.id, book.hasAttachedEbook) {
+        mutableStateOf(if (book.hasAttachedEbook) SyncReaderMode.EBOOK else SyncReaderMode.TRANSCRIPT)
+    }
+    val isShowingTranscript = !book.hasAttachedEbook || readerMode == SyncReaderMode.TRANSCRIPT
+    val activeReaderMap = if (isShowingTranscript) transcriptMap else ebookSyncMap
+    val activeReaderHasEntries = activeReaderMap?.entries?.isNotEmpty() == true
+
+    val activeSyncResolution = remember(activeReaderMap, livePosMs, book.syncOffsetMs) {
+        EbookSyncHelpers.resolveActiveSyncEntry(activeReaderMap, livePosMs, book.syncOffsetMs)
+    }
+    val activeSyncEntry: SyncMapEntry? = (activeSyncResolution as? ActiveSyncResolution.Matched)?.entry
+    val (ebookByChapterAndSentence, _) = remember(ebookSyncMap) {
+        EbookSyncHelpers.buildSyncMapLookupIndex(ebookSyncMap)
+    }
+    val liveTabBehavior = EbookSyncHelpers.resolveLiveActionForTab(
+        activeTab = if (isShowingTranscript) SyncReaderMode.TRANSCRIPT else SyncReaderMode.EBOOK,
+        hasEbookSyncEntries = hasEbookSyncEntries,
+        hasTranscriptEntries = hasTranscriptEntries,
+    )
 
     val ebookPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -315,31 +400,119 @@ fun AudiobookEbookView(
             return@rememberLauncherForActivityResult
         }
         onAttachEbook(uri.toString(), format, displayName)
+        readerMode = SyncReaderMode.EBOOK
         controlsVisible = true
     }
 
     val isBookSyncing = syncJobState.isRunning && syncJobState.activeBookId == book.id
-    val hasSyncMapEntries = syncMap?.entries?.isNotEmpty() == true
-    val isShowingSyncedText = hasSyncMapEntries && (!book.hasAttachedEbook || readerMode == SyncReaderMode.SYNCED_TEXT)
     var lastLoadedEbookSentenceCount by remember(book.id) { mutableIntStateOf(0) }
 
-    fun launchQuickSyncNow() {
-        val (winStart, winDur) = EbookSyncHelpers.computeQuickSyncWindow(
-            currentPosMs = livePosMs,
-            totalDurationMs = book.resolvedTotalDurationMs,
-        )
-        onStartQuickColabSync(winStart, winDur)
+    fun launchColabSyncFor(mode: AudiobookSyncJobMode) {
+        if (syncScope == AudiobookSyncScope.QUICK_15M) {
+            val (winStart, winDur) = EbookSyncHelpers.computeQuickSyncWindow(
+                currentPosMs = livePosMs,
+                totalDurationMs = book.resolvedTotalDurationMs,
+            )
+            onStartColabSync(mode, winStart, winDur)
+        } else {
+            onStartColabSync(mode, 0L, 0L)
+        }
     }
 
-    fun requestSyncWithResyncGuard(isQuick: Boolean = false) {
-        if (isBookSyncing) return
-        if (EbookSyncHelpers.shouldPromptResync(book.syncMapPath) || hasSyncMapEntries) {
-            pendingQuickResync = isQuick
+    fun requestColabSync(mode: AudiobookSyncJobMode) {
+        if (isBookSyncing || isLocalMatching) return
+        val needsConfirm = when (mode) {
+            AudiobookSyncJobMode.EBOOK_CTC -> hasEbookSyncEntries
+            AudiobookSyncJobMode.TRANSCRIPT_WHISPER -> hasTranscriptEntries
+        }
+        if (needsConfirm) {
+            pendingSyncMode = mode
             showResyncConfirm = true
-        } else if (isQuick) {
-            launchQuickSyncNow()
         } else {
-            onStartColabSync()
+            launchColabSyncFor(mode)
+        }
+    }
+
+    fun runLocalMatchNow() {
+        val loadedTranscript = transcriptMap
+        val uriStr = book.ebookUriString
+        val fmt = book.ebookFormat
+        if (loadedTranscript == null || loadedTranscript.entries.isEmpty() || uriStr.isNullOrBlank() || fmt == null) {
+            return
+        }
+        if (fmt == EbookFormat.PDF) {
+            Toast.makeText(context, "PDF text match needs Sync eBook (Colab)", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (isLocalMatching || isBookSyncing) return
+        isLocalMatching = true
+        scope.launch {
+            try {
+                val uri = Uri.parse(uriStr)
+                val allSentences = withContext(Dispatchers.IO) {
+                    when (fmt) {
+                        EbookFormat.EPUB -> {
+                            val meta = EbookReaderEngine.loadEpubMetadata(context, uri).getOrThrow()
+                            buildList {
+                                meta.spine.forEach { spineEntry ->
+                                    val ch = EbookReaderEngine.loadEpubChapter(context, uri, spineEntry).getOrNull()
+                                    if (ch != null) addAll(ch.sentences)
+                                }
+                            }
+                        }
+                        EbookFormat.TXT -> {
+                            val ch = EbookReaderEngine.loadTxtChapter(context, uri, book.ebookDisplayName).getOrThrow()
+                            ch.sentences
+                        }
+                        EbookFormat.PDF -> emptyList()
+                    }
+                }
+                if (allSentences.isEmpty()) {
+                    Toast.makeText(context, "No readable text found in attached eBook.", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                val matchResult = withContext(Dispatchers.Default) {
+                    LocalTranscriptMatcher.matchTranscriptToEbook(
+                        ebookSentences = allSentences,
+                        transcriptMap = loadedTranscript,
+                    )
+                }
+                if (matchResult.stats.matchedSentences == 0) {
+                    Toast.makeText(
+                        context,
+                        "No matching sentences found between Transcript and eBook.",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@launch
+                }
+                val destFile = withContext(Dispatchers.IO) {
+                    val syncDir = File(context.filesDir, EbookSyncHelpers.AUDIOBOOK_SYNC_DIR_NAME).apply { mkdirs() }
+                    val file = File(syncDir, EbookSyncHelpers.ebookSyncFileNameForBook(book.id))
+                    EbookSyncHelpers.writeSyncMapAtomically(file, matchResult.syncMap)
+                    file
+                }
+                ebookSyncFilePath = destFile.absolutePath
+                ebookSyncMap = matchResult.syncMap
+                lastLoadedEbookSentenceCount = matchResult.stats.totalEbookSentences
+                onUpdateBook { cur ->
+                    cur.copy(
+                        ebookSyncPath = destFile.absolutePath,
+                        ebookSyncModeLabel = "Local Match (0 GPU)",
+                    )
+                }
+                readerMode = SyncReaderMode.EBOOK
+                followLive = true
+                liveSnapNonce++
+                Toast.makeText(
+                    context,
+                    "Matched ${matchResult.stats.matchedSentences}/${matchResult.stats.totalEbookSentences} sentences (${matchResult.stats.matchPercent}%) locally",
+                    Toast.LENGTH_LONG,
+                ).show()
+            } catch (t: Throwable) {
+                Toast.makeText(context, "Local match failed: ${t.message ?: "Unknown error"}", Toast.LENGTH_LONG).show()
+            } finally {
+                isLocalMatching = false
+            }
         }
     }
 
@@ -445,8 +618,8 @@ fun AudiobookEbookView(
             }
         }
 
-        // Compact eBook | Synced Text toggle when an attached eBook has a saved sync map.
-        if (book.hasAttachedEbook && hasSyncMapEntries && !isBookSyncing) {
+        // Compact [ eBook ] | [ Transcript ] pill bar (strictly separate views, never auto-switches!).
+        if ((book.hasAttachedEbook || hasTranscriptEntries) && !isBookSyncing) {
             Surface(
                 color = dockSurfaceColor,
                 border = BorderStroke(0.5.dp, secondaryColor.copy(alpha = 0.25f)),
@@ -457,26 +630,48 @@ fun AudiobookEbookView(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    SyncReaderMode.entries.forEach { mode ->
-                        val selected = readerMode == mode
+                    if (book.hasAttachedEbook) {
+                        SyncReaderMode.entries.forEach { mode ->
+                            val selected = readerMode == mode
+                            Surface(
+                                onClick = {
+                                    readerMode = mode
+                                    followLive = true
+                                    liveSnapNonce++
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (selected) accentColor.copy(alpha = 0.22f) else Color.Transparent,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) accentColor else secondaryColor.copy(alpha = 0.3f),
+                                ),
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    color = if (selected) accentColor else textColor,
+                                    fontFamily = fontFamily,
+                                    fontStyle = FontStyle.Normal,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    } else {
                         Surface(
-                            onClick = {
-                                readerMode = mode
-                                followLive = true
-                                liveSnapNonce++
-                            },
                             shape = RoundedCornerShape(8.dp),
-                            color = if (selected) accentColor.copy(alpha = 0.22f) else Color.Transparent,
-                            border = BorderStroke(
-                                1.dp,
-                                if (selected) accentColor else secondaryColor.copy(alpha = 0.3f),
-                            ),
+                            color = accentColor.copy(alpha = 0.22f),
+                            border = BorderStroke(1.dp, accentColor),
                         ) {
                             Text(
-                                text = mode.label,
-                                color = if (selected) accentColor else textColor,
+                                text = SyncReaderMode.TRANSCRIPT.label,
+                                color = accentColor,
+                                fontFamily = fontFamily,
+                                fontStyle = FontStyle.Normal,
                                 fontSize = 11.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 softWrap = false,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -484,9 +679,20 @@ fun AudiobookEbookView(
                         }
                     }
                     Spacer(modifier = Modifier.weight(1f))
+                    val rightLabel = if (isShowingTranscript) {
+                        EbookSyncHelpers.formatTranscriptBadge(transcriptMap)
+                    } else {
+                        when {
+                            !hasEbookSyncEntries -> "Not synced"
+                            ebookSyncMap?.mode == AudiobookSyncMap.MODE_LOCAL_MATCH -> "Local Match"
+                            else -> "CTC Aligned"
+                        }
+                    }
                     Text(
-                        text = if (isTranscriptOnlyMap) "Whisper transcript" else "MMS_FA linked",
+                        text = rightLabel,
                         color = secondaryColor,
+                        fontFamily = fontFamily,
+                        fontStyle = FontStyle.Normal,
                         fontSize = 10.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -497,7 +703,7 @@ fun AudiobookEbookView(
 
         // Main reading viewport
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (!book.hasAttachedEbook && !hasSyncMapEntries) {
+            if (!book.hasAttachedEbook && !hasTranscriptEntries) {
                 isLiveOffscreen = false
                 Column(
                     modifier = Modifier
@@ -540,17 +746,17 @@ fun AudiobookEbookView(
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedButton(
-                        onClick = { requestSyncWithResyncGuard() },
+                        onClick = { requestColabSync(AudiobookSyncJobMode.TRANSCRIPT_WHISPER) },
                         enabled = !isBookSyncing,
                         border = BorderStroke(1.dp, accentColor.copy(alpha = 0.6f)),
                         shape = RoundedCornerShape(12.dp),
                     ) {
                         Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = accentColor, modifier = Modifier.size(17.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Sync Audio Only (Whisper Turbo)", color = accentColor, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Get Transcript (Whisper)", color = accentColor, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
-            } else if (book.ebookFormat == EbookFormat.PDF && book.hasAttachedEbook && !isShowingSyncedText) {
+            } else if (book.ebookFormat == EbookFormat.PDF && book.hasAttachedEbook && !isShowingTranscript) {
                 val pdfUri = remember(book.ebookUriString) { runCatching { Uri.parse(book.ebookUriString) }.getOrNull() }
                 var pdfSession by remember(pdfUri) { mutableStateOf<BoundedPdfRendererSession?>(null) }
                 var pdfError by remember(pdfUri) { mutableStateOf<String?>(null) }
@@ -609,7 +815,7 @@ fun AudiobookEbookView(
                             onUpdateBook { it.copy(ebookPageIndex = pagerState.currentPage) }
                             val activeP = activeSyncEntry?.pageIndex
                             isLiveOffscreen = EbookSyncHelpers.shouldShowLivePill(
-                                hasSyncEntries = hasSyncMapEntries,
+                                hasSyncEntries = hasEbookSyncEntries,
                                 activeItemIndex = activeP,
                                 firstVisibleIndex = pagerState.currentPage,
                                 lastVisibleIndex = pagerState.currentPage,
@@ -621,7 +827,7 @@ fun AudiobookEbookView(
                                 pagerState.animateScrollToPage(p)
                             }
                             isLiveOffscreen = EbookSyncHelpers.shouldShowLivePill(
-                                hasSyncEntries = hasSyncMapEntries,
+                                hasSyncEntries = hasEbookSyncEntries,
                                 activeItemIndex = p,
                                 firstVisibleIndex = pagerState.currentPage,
                                 lastVisibleIndex = pagerState.currentPage,
@@ -653,7 +859,7 @@ fun AudiobookEbookView(
                                 highlightColor = highlightColor,
                                 nativeColorFilter = nativeColorFilter,
                                 onReanchorPage = {
-                                    val firstOnPage = syncMap?.entries?.firstOrNull { it.pageIndex == pageIdx }
+                                    val firstOnPage = ebookSyncMap?.entries?.firstOrNull { it.pageIndex == pageIdx }
                                     if (firstOnPage != null) {
                                         val nextOffset = EbookSyncHelpers.computeReanchorOffsetMs(firstOnPage.startMs, livePosMs)
                                         onUpdateBook { it.copy(syncOffsetMs = nextOffset) }
@@ -677,7 +883,7 @@ fun AudiobookEbookView(
                             }
                             val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: listState.firstVisibleItemIndex
                             isLiveOffscreen = EbookSyncHelpers.shouldShowLivePill(
-                                hasSyncEntries = hasSyncMapEntries,
+                                hasSyncEntries = hasEbookSyncEntries,
                                 activeItemIndex = activeSyncEntry?.pageIndex,
                                 firstVisibleIndex = listState.firstVisibleItemIndex,
                                 lastVisibleIndex = lastVis,
@@ -690,7 +896,7 @@ fun AudiobookEbookView(
                             }
                             val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: listState.firstVisibleItemIndex
                             isLiveOffscreen = EbookSyncHelpers.shouldShowLivePill(
-                                hasSyncEntries = hasSyncMapEntries,
+                                hasSyncEntries = hasEbookSyncEntries,
                                 activeItemIndex = p,
                                 firstVisibleIndex = listState.firstVisibleItemIndex,
                                 lastVisibleIndex = lastVis,
@@ -733,7 +939,7 @@ fun AudiobookEbookView(
                                     highlightColor = highlightColor,
                                     nativeColorFilter = nativeColorFilter,
                                     onReanchorPage = {
-                                        val firstOnPage = syncMap?.entries?.firstOrNull { it.pageIndex == pageIdx }
+                                        val firstOnPage = ebookSyncMap?.entries?.firstOrNull { it.pageIndex == pageIdx }
                                         if (firstOnPage != null) {
                                             val nextOffset = EbookSyncHelpers.computeReanchorOffsetMs(firstOnPage.startMs, livePosMs)
                                             onUpdateBook { it.copy(syncOffsetMs = nextOffset) }
@@ -747,20 +953,25 @@ fun AudiobookEbookView(
                     }
                 }
             } else {
-                // Native Compose LazyColumn Reader for EPUB (1 chapter in RAM), TXT, or Synced Text transcript
+                // Native Compose LazyColumn Reader for EPUB (1 chapter in RAM), TXT, or standalone Whisper Transcript
                 val ebookUri = remember(book.ebookUriString) { book.ebookUriString?.let { runCatching { Uri.parse(it) }.getOrNull() } }
                 var epubMeta by remember(ebookUri, book.ebookFormat) { mutableStateOf<EpubMetadata?>(null) }
-                var activeChapter by remember(ebookUri, book.ebookChapterIndex, book.ebookFormat, syncMap, isShowingSyncedText) {
+                var activeChapter by remember(ebookUri, book.ebookChapterIndex, book.ebookFormat, transcriptMap, isShowingTranscript) {
                     mutableStateOf<EbookChapterContent?>(null)
                 }
-                var textError by remember(ebookUri, isShowingSyncedText) { mutableStateOf<String?>(null) }
-                var textLoading by remember(ebookUri, book.ebookChapterIndex, isShowingSyncedText) { mutableStateOf(true) }
+                var textError by remember(ebookUri, isShowingTranscript) { mutableStateOf<String?>(null) }
+                var textLoading by remember(ebookUri, book.ebookChapterIndex, isShowingTranscript) { mutableStateOf(true) }
 
-                LaunchedEffect(ebookUri, book.ebookFormat, book.ebookChapterIndex, syncMap, isShowingSyncedText) {
+                LaunchedEffect(ebookUri, book.ebookFormat, book.ebookChapterIndex, transcriptMap, isShowingTranscript) {
                     textLoading = true
                     textError = null
-                    if (isShowingSyncedText && hasSyncMapEntries) {
-                        val loadedMap = syncMap!!
+                    if (isShowingTranscript) {
+                        val loadedMap = transcriptMap
+                        if (loadedMap == null || loadedMap.entries.isEmpty()) {
+                            activeChapter = null
+                            textLoading = false
+                            return@LaunchedEffect
+                        }
                         val items = loadedMap.entries.mapIndexed { idx, entry ->
                             EbookSentenceItem(
                                 sentenceIndex = entry.sentenceIndex.takeIf { it >= 0 } ?: idx,
@@ -768,10 +979,10 @@ fun AudiobookEbookView(
                                 text = entry.text,
                             )
                         }
-                        val title = when {
-                            loadedMap.scannedPdfFallback -> "Whisper Turbo Transcript (Scanned PDF)"
-                            loadedMap.mode == AudiobookSyncMap.MODE_CTC_ALIGNMENT -> "Synced Text (MMS_FA)"
-                            else -> "Whisper Turbo Transcript"
+                        val title = if (loadedMap.scannedPdfFallback) {
+                            "Whisper Transcript (Scanned PDF)"
+                        } else {
+                            "Whisper Turbo Transcript"
                         }
                         activeChapter = EbookChapterContent(
                             index = -1,
@@ -812,14 +1023,14 @@ fun AudiobookEbookView(
                     textLoading = false
                 }
 
-                // Auto-switch EPUB chapter when active linked cue moves to another chapter.
-                LaunchedEffect(activeSyncEntry?.chapterIndex, followLive, isShowingSyncedText, isTranscriptOnlyMap, epubMeta) {
-                    if (!followLive || isShowingSyncedText || isTranscriptOnlyMap) return@LaunchedEffect
+                // Auto-switch EPUB chapter strictly inside eBook mode when ebook_sync.json advances to another chapter.
+                LaunchedEffect(activeSyncEntry?.chapterIndex, followLive, isShowingTranscript, epubMeta) {
+                    if (!followLive || isShowingTranscript) return@LaunchedEffect
                     val spineSize = epubMeta?.spine?.size ?: return@LaunchedEffect
                     val targetChapter = EbookSyncHelpers.shouldAutoSwitchChapter(
                         currentChapterIndex = book.ebookChapterIndex,
                         activeEntry = activeSyncEntry,
-                        isTranscriptOnly = isTranscriptOnlyMap,
+                        isTranscriptOnly = false,
                     ) ?: return@LaunchedEffect
                     if (targetChapter in 0 until spineSize) {
                         onUpdateBook { it.copy(ebookChapterIndex = targetChapter, ebookScrollOffsetPx = 0) }
@@ -831,23 +1042,68 @@ fun AudiobookEbookView(
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = accentColor, modifier = Modifier.size(28.dp))
                     }
+                } else if (isShowingTranscript && !hasTranscriptEntries) {
+                    Column(
+                        modifier = Modifier.fillMaxSize().padding(24.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = "No Transcript Yet",
+                            color = textColor,
+                            fontFamily = fontFamily,
+                            fontStyle = FontStyle.Normal,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Generate a standalone Whisper Turbo transcript on Colab T4. It will stay separate from your eBook sync.",
+                            color = secondaryColor,
+                            fontFamily = fontFamily,
+                            fontStyle = FontStyle.Normal,
+                            fontSize = 12.sp,
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        OutlinedButton(
+                            onClick = { requestColabSync(AudiobookSyncJobMode.TRANSCRIPT_WHISPER) },
+                            enabled = !isBookSyncing,
+                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(
+                                text = "Get Transcript (Whisper)",
+                                color = accentColor,
+                                fontFamily = fontFamily,
+                                fontStyle = FontStyle.Normal,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
                 } else if (textError != null || activeChapter == null) {
                     Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
-                        Text(textError ?: "No text available.", color = SubcolabColors.DangerRed, fontSize = 13.sp)
+                        Text(
+                            text = textError ?: "No text available.",
+                            color = SubcolabColors.DangerRed,
+                            fontFamily = fontFamily,
+                            fontStyle = FontStyle.Normal,
+                            fontSize = 13.sp,
+                        )
                     }
                 } else {
                     val chapter = activeChapter!!
-                    val listStateKey = if (isShowingSyncedText) "synced_${book.syncMapPath}" else "ch_${chapter.index}_${book.ebookUriString}"
+                    val listStateKey = if (isShowingTranscript) "transcript_${transcriptFilePath ?: book.id}" else "ch_${chapter.index}_${book.ebookUriString}"
                     key(listStateKey) {
                         val listState = rememberLazyListState(
                             initialFirstVisibleItemIndex = 0,
-                            initialFirstVisibleItemScrollOffset = if (isShowingSyncedText) 0 else book.ebookScrollOffsetPx.coerceAtLeast(0),
+                            initialFirstVisibleItemScrollOffset = if (isShowingTranscript) 0 else book.ebookScrollOffsetPx.coerceAtLeast(0),
                         )
-                        val activeSentenceListIndex = remember(chapter, activeSyncEntry, isShowingSyncedText, isTranscriptOnlyMap) {
+                        val activeSentenceListIndex = remember(chapter, activeSyncEntry, isShowingTranscript) {
                             EbookSyncHelpers.resolveRenderedListIndex(
                                 sentences = chapter.sentences,
                                 activeEntry = activeSyncEntry,
-                                isTranscriptOnly = isShowingSyncedText || isTranscriptOnlyMap,
+                                isTranscriptOnly = isShowingTranscript,
                                 headerCount = 1,
                             )
                         }
@@ -878,12 +1134,12 @@ fun AudiobookEbookView(
                             listState.firstVisibleItemIndex,
                             listState.layoutInfo.visibleItemsInfo.size,
                             activeSentenceListIndex,
-                            hasSyncMapEntries,
+                            activeReaderHasEntries,
                         ) {
                             val firstVis = listState.firstVisibleItemIndex
                             val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: firstVis
                             isLiveOffscreen = EbookSyncHelpers.shouldShowLivePill(
-                                hasSyncEntries = hasSyncMapEntries,
+                                hasSyncEntries = activeReaderHasEntries,
                                 activeItemIndex = activeSentenceListIndex,
                                 firstVisibleIndex = firstVis,
                                 lastVisibleIndex = lastVis,
@@ -913,13 +1169,15 @@ fun AudiobookEbookView(
                                     Text(
                                         text = chapter.title,
                                         color = accentColor,
+                                        fontFamily = fontFamily,
+                                        fontStyle = FontStyle.Normal,
                                         fontSize = 15.sp,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    val spineSize = if (isShowingSyncedText) 0 else epubMeta?.spine?.size ?: 0
+                                    val spineSize = if (isShowingTranscript) 0 else epubMeta?.spine?.size ?: 0
                                     if (spineSize > 1) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             IconButton(
@@ -935,6 +1193,8 @@ fun AudiobookEbookView(
                                             Text(
                                                 text = "${book.ebookChapterIndex + 1}/$spineSize",
                                                 color = secondaryColor,
+                                                fontFamily = fontFamily,
+                                                fontStyle = FontStyle.Normal,
                                                 fontSize = 11.sp,
                                             )
                                             IconButton(
@@ -953,18 +1213,16 @@ fun AudiobookEbookView(
                             }
 
                             itemsIndexed(chapter.sentences, key = { idx, _ -> "${chapter.index}_$idx" }) { idx, sentence ->
-                                val matchingSync = remember(idx, sentence, syncMap, isShowingSyncedText, isTranscriptOnlyMap, syncByChapterAndSentence, syncBySentenceIndex) {
-                                    if (isShowingSyncedText) {
-                                        syncMap?.entries?.getOrNull(idx)
-                                    } else if (isTranscriptOnlyMap) {
-                                        syncBySentenceIndex[sentence.sentenceIndex]
+                                val matchingSync = remember(idx, sentence, transcriptMap, isShowingTranscript, ebookByChapterAndSentence) {
+                                    if (isShowingTranscript) {
+                                        transcriptMap?.entries?.getOrNull(idx)
                                     } else {
-                                        syncByChapterAndSentence[sentence.chapterIndex to sentence.sentenceIndex]
+                                        ebookByChapterAndSentence[sentence.chapterIndex to sentence.sentenceIndex]
                                     }
                                 }
                                 val isHighlighted = activeSyncEntry != null && (
                                     matchingSync?.id == activeSyncEntry.id ||
-                                        (isShowingSyncedText && matchingSync?.sentenceIndex == activeSyncEntry.sentenceIndex && matchingSync.startMs == activeSyncEntry.startMs)
+                                        (isShowingTranscript && matchingSync?.sentenceIndex == activeSyncEntry.sentenceIndex && matchingSync.startMs == activeSyncEntry.startMs)
                                     )
                                 Box(
                                     modifier = Modifier
@@ -1005,10 +1263,12 @@ fun AudiobookEbookView(
                                         .padding(start = if (isHighlighted) 11.dp else 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
                                 ) {
                                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        if (isShowingSyncedText && matchingSync != null) {
+                                        if (isShowingTranscript && matchingSync != null) {
                                             Text(
                                                 text = EbookSyncHelpers.formatTimestampCompact(matchingSync.startMs),
                                                 color = if (isHighlighted) accentColor else secondaryColor.copy(alpha = 0.72f),
+                                                fontFamily = fontFamily,
+                                                fontStyle = FontStyle.Normal,
                                                 fontSize = 10.sp,
                                                 fontWeight = if (isHighlighted) FontWeight.Bold else FontWeight.Medium,
                                             )
@@ -1034,19 +1294,42 @@ fun AudiobookEbookView(
                 }
             }
 
-            // Clean "Live" snap-back pill — switches to Synced Text or target chapter when needed.
-            val showLiveForTranscriptSwitch = hasSyncMapEntries && isTranscriptOnlyMap && !isShowingSyncedText
-            if (hasSyncMapEntries && (!followLive || isLiveOffscreen || showLiveForTranscriptSwitch) && (book.hasAttachedEbook || hasSyncMapEntries)) {
+            // Strictly separated Live behavior per active tab:
+            // - eBook tab NEVER jumps over to Transcript! Shows a 1-tap hint if ebook_sync.json is missing.
+            // - Transcript tab scrolls strictly inside Transcript using transcript.json.
+            if (liveTabBehavior == LiveTabBehavior.SHOW_EBOOK_NOT_SYNCED_HINT && !isBookSyncing) {
+                Surface(
+                    onClick = {
+                        controlsVisible = true
+                        activeDockTab = EbookDockTab.SYNC
+                    },
+                    shape = RoundedCornerShape(99.dp),
+                    color = dockSurfaceColor,
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text = "eBook not synced yet — open Sync",
+                        color = accentColor,
+                        fontFamily = fontFamily,
+                        fontStyle = FontStyle.Normal,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                    )
+                }
+            } else if (liveTabBehavior == LiveTabBehavior.SCROLL_ACTIVE && (!followLive || isLiveOffscreen)) {
                 Surface(
                     onClick = {
                         followLive = true
-                        if (isTranscriptOnlyMap && !isShowingSyncedText) {
-                            readerMode = SyncReaderMode.SYNCED_TEXT
-                        } else if (!isShowingSyncedText && book.ebookFormat == EbookFormat.EPUB) {
+                        if (!isShowingTranscript && book.ebookFormat == EbookFormat.EPUB) {
                             val targetCh = EbookSyncHelpers.shouldAutoSwitchChapter(
                                 currentChapterIndex = book.ebookChapterIndex,
                                 activeEntry = activeSyncEntry,
-                                isTranscriptOnly = isTranscriptOnlyMap,
+                                isTranscriptOnly = false,
                             )
                             if (targetCh != null) {
                                 onUpdateBook { it.copy(ebookChapterIndex = targetCh, ebookScrollOffsetPx = 0) }
@@ -1063,6 +1346,8 @@ fun AudiobookEbookView(
                     Text(
                         text = "Live",
                         color = SubcolabColors.Obsidian,
+                        fontFamily = fontFamily,
+                        fontStyle = FontStyle.Normal,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.ExtraBold,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
@@ -1073,7 +1358,7 @@ fun AudiobookEbookView(
 
         // Solid Opaque Bottom Dock with 3 clean sub-tabs (Read / Style / Sync) — NO 2s auto-hide!
         AnimatedVisibility(
-            visible = controlsVisible && (book.hasAttachedEbook || hasSyncMapEntries),
+            visible = controlsVisible && (book.hasAttachedEbook || hasTranscriptEntries),
             enter = fadeIn(),
             exit = fadeOut(),
         ) {
@@ -1354,27 +1639,124 @@ fun AudiobookEbookView(
                         }
 
                         EbookDockTab.SYNC -> {
+                            // Row 1: Two compact status badges + Full | 15m scope toggle for Colab runs.
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = "eBook Sync: ${EbookSyncHelpers.formatEbookSyncBadge(ebookSyncMap, lastLoadedEbookSentenceCount)}",
+                                        color = if (hasEbookSyncEntries) accentColor else secondaryColor,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "Transcript: ${EbookSyncHelpers.formatTranscriptBadge(transcriptMap)}",
+                                        color = if (hasTranscriptEntries) textColor else secondaryColor,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    AudiobookSyncScope.entries.forEach { scopeOption ->
+                                        val selected = syncScope == scopeOption
+                                        Surface(
+                                            onClick = { syncScope = scopeOption },
+                                            shape = RoundedCornerShape(7.dp),
+                                            color = if (selected) accentColor.copy(alpha = 0.22f) else Color.Transparent,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (selected) accentColor else secondaryColor.copy(alpha = 0.35f),
+                                            ),
+                                        ) {
+                                            Text(
+                                                text = scopeOption.label,
+                                                color = if (selected) accentColor else textColor,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Row 2: 3 clear independent actions (never overwrite each other).
                             Row(
                                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                DockChip(
-                                    label = if (isBookSyncing) "Cancel Sync" else "Sync Full Book",
-                                    textColor = if (isBookSyncing) SubcolabColors.DangerRed else accentColor,
-                                    accentColor = if (isBookSyncing) SubcolabColors.DangerRed else accentColor,
-                                    onClick = {
-                                        if (isBookSyncing) onCancelColabSync() else requestSyncWithResyncGuard(isQuick = false)
-                                    },
-                                )
-                                if (!isBookSyncing) {
+                                if (isBookSyncing) {
                                     DockChip(
-                                        label = "Quick Sync (15m)",
-                                        textColor = accentColor,
-                                        accentColor = accentColor,
-                                        onClick = { requestSyncWithResyncGuard(isQuick = true) },
+                                        label = "Cancel Sync",
+                                        textColor = SubcolabColors.DangerRed,
+                                        accentColor = SubcolabColors.DangerRed,
+                                        onClick = onCancelColabSync,
                                     )
+                                } else {
+                                    if (book.hasAttachedEbook) {
+                                        DockChip(
+                                            label = "Sync eBook (CTC)",
+                                            textColor = accentColor,
+                                            accentColor = accentColor,
+                                            enabled = !isLocalMatching,
+                                            onClick = { requestColabSync(AudiobookSyncJobMode.EBOOK_CTC) },
+                                        )
+                                    }
+                                    DockChip(
+                                        label = "Get Transcript (Whisper)",
+                                        textColor = textColor,
+                                        accentColor = accentColor,
+                                        enabled = !isLocalMatching,
+                                        onClick = { requestColabSync(AudiobookSyncJobMode.TRANSCRIPT_WHISPER) },
+                                    )
+                                    if (book.hasAttachedEbook && hasTranscriptEntries) {
+                                        DockChip(
+                                            label = if (isLocalMatching) "Matching…" else "Match Locally (0 GPU)",
+                                            textColor = if (isLocalMatching) secondaryColor else accentColor,
+                                            accentColor = accentColor,
+                                            enabled = !isLocalMatching,
+                                            onClick = { runLocalMatchNow() },
+                                        )
+                                    }
                                 }
+                            }
+
+                            if (book.hasAttachedEbook && hasTranscriptEntries && book.ebookFormat == EbookFormat.PDF) {
+                                Text(
+                                    text = "PDF text match needs Sync eBook (Colab)",
+                                    color = secondaryColor,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            } else if (!syncJobState.isRunning && !syncJobState.ctcReason.isNullOrBlank()) {
+                                Text(
+                                    text = "CTC_REASON=${syncJobState.ctcReason}",
+                                    color = SubcolabColors.DangerRed,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            // Row 3: offset nudge + eBook management.
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 DockChip(
                                     label = "-1s",
                                     textColor = textColor,
@@ -1414,41 +1796,20 @@ fun AudiobookEbookView(
                                         },
                                     )
                                 }
-                            }
-                            Text(
-                                text = EbookSyncHelpers.formatSyncInfoSummary(syncMap, totalEbookSentences = lastLoadedEbookSentenceCount),
-                                color = secondaryColor,
-                                fontSize = 10.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
                                 DockChip(
-                                    label = "Replace eBook",
+                                    label = if (book.hasAttachedEbook) "Replace eBook" else "Add eBook",
                                     textColor = textColor,
                                     accentColor = accentColor,
                                     onClick = {
                                         ebookPicker.launch(arrayOf("application/epub+zip", "application/pdf", "text/plain", "application/octet-stream"))
                                     },
                                 )
-                                DockChip(
-                                    label = "Remove eBook",
-                                    textColor = SubcolabColors.DangerRed,
-                                    accentColor = SubcolabColors.DangerRed,
-                                    onClick = { showRemoveConfirm = true },
-                                )
-                                book.syncModeLabel?.takeIf { it.isNotBlank() }?.let { mode ->
-                                    Spacer(modifier = Modifier.weight(1f))
-                                    Text(
-                                        text = mode,
-                                        color = secondaryColor,
-                                        fontSize = 10.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                if (book.hasAttachedEbook) {
+                                    DockChip(
+                                        label = "Remove eBook",
+                                        textColor = SubcolabColors.DangerRed,
+                                        accentColor = SubcolabColors.DangerRed,
+                                        onClick = { showRemoveConfirm = true },
                                     )
                                 }
                             }
@@ -1460,22 +1821,24 @@ fun AudiobookEbookView(
     }
 
     if (showResyncConfirm) {
+        val isTranscriptJob = pendingSyncMode == AudiobookSyncJobMode.TRANSCRIPT_WHISPER
+        val scopeLabel = if (syncScope == AudiobookSyncScope.QUICK_15M) "15m slice" else "full audiobook"
         AlertDialog(
             onDismissRequest = { showResyncConfirm = false },
             containerColor = SubcolabColors.SurfaceDark,
             title = {
                 Text(
-                    if (pendingQuickResync) "Run Quick Sync (15m)?" else "Re-sync?",
+                    if (isTranscriptJob) "Re-generate?" else "Re-sync eBook?",
                     color = SubcolabColors.TextPrimary,
                     fontWeight = FontWeight.Bold,
                 )
             },
             text = {
                 Text(
-                    if (pendingQuickResync) {
-                        "This replaces the saved sync map with a fast 15-minute slice starting near ${EbookSyncHelpers.formatTimestampCompact(livePosMs)} (~1–2 min on Colab T4)."
+                    if (isTranscriptJob) {
+                        "A saved Whisper transcript already exists. Re-running will overwrite transcript.json ($scopeLabel) on Colab T4 and keep ebook_sync.json untouched."
                     } else {
-                        "This audiobook already has a saved sync map. Re-running will re-encode audio chunks on your phone and rebuild the sync map on Colab T4."
+                        "Saved eBook sync data already exists. Re-running CTC alignment ($scopeLabel) will overwrite ebook_sync.json only and keep transcript.json untouched."
                     },
                     color = SubcolabColors.TextSecondary,
                     fontSize = 13.sp,
@@ -1483,12 +1846,12 @@ fun AudiobookEbookView(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val runQuick = pendingQuickResync
+                    val mode = pendingSyncMode
                     showResyncConfirm = false
-                    if (runQuick) launchQuickSyncNow() else onStartColabSync()
+                    launchColabSyncFor(mode)
                 }) {
                     Text(
-                        if (pendingQuickResync) "Quick Sync (15m)" else "Re-sync",
+                        if (isTranscriptJob) "Re-generate" else "Re-sync",
                         color = accentColor,
                         fontWeight = FontWeight.Bold,
                     )
@@ -1509,7 +1872,7 @@ fun AudiobookEbookView(
             title = { Text("Remove Attached eBook?", color = SubcolabColors.TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "This clears the attached eBook link and sync map for this audiobook. Your original file stays untouched on your device.",
+                    "This clears the attached eBook link and ebook_sync.json for this audiobook. Your original file and saved Whisper transcript stay untouched.",
                     color = SubcolabColors.TextSecondary,
                     fontSize = 13.sp,
                 )
@@ -1517,6 +1880,8 @@ fun AudiobookEbookView(
             confirmButton = {
                 TextButton(onClick = {
                     showRemoveConfirm = false
+                    ebookSyncMap = null
+                    ebookSyncFilePath = null
                     onRemoveEbook()
                 }) {
                     Text("Remove", color = SubcolabColors.DangerRed, fontWeight = FontWeight.Bold)
@@ -1536,17 +1901,19 @@ private fun DockChip(
     label: String,
     textColor: Color,
     accentColor: Color,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = RoundedCornerShape(8.dp),
         color = Color.Transparent,
-        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = if (enabled) 0.45f else 0.2f)),
     ) {
         Text(
             text = label,
-            color = textColor,
+            color = if (enabled) textColor else textColor.copy(alpha = 0.5f),
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,

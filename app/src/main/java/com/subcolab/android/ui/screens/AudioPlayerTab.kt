@@ -2171,7 +2171,7 @@ fun NowPlayingSheetDialog(
     onAttachAudiobookEbook: (bookId: String, uriString: String, format: com.subcolab.android.model.EbookFormat, displayName: String) -> Unit = { _, _, _, _ -> },
     onRemoveAudiobookEbook: (bookId: String) -> Unit = {},
     onUpdateAudiobookEntry: (bookId: String, (com.subcolab.android.model.AudiobookEntry) -> com.subcolab.android.model.AudiobookEntry) -> Unit = { _, _ -> },
-    onStartAudiobookSync: (bookId: String, rangeStartMs: Long, rangeDurationMs: Long) -> Unit = { _, _, _ -> },
+    onStartAudiobookSync: (bookId: String, rangeStartMs: Long, rangeDurationMs: Long, mode: com.subcolab.android.model.AudiobookSyncJobMode) -> Unit = { _, _, _, _ -> },
     onCancelAudiobookSync: () -> Unit = {},
     globalKeepScreenAwake: Boolean = false,
 ) {
@@ -2861,8 +2861,7 @@ fun NowPlayingSheetDialog(
                                 onAttachEbook = { uri, fmt, name -> onAttachAudiobookEbook(matchingAudiobook.id, uri, fmt, name) },
                                 onRemoveEbook = { onRemoveAudiobookEbook(matchingAudiobook.id) },
                                 onUpdateBook = { transform -> onUpdateAudiobookEntry(matchingAudiobook.id, transform) },
-                                onStartColabSync = { onStartAudiobookSync(matchingAudiobook.id, 0L, 0L) },
-                                onStartQuickColabSync = { startMs, durMs -> onStartAudiobookSync(matchingAudiobook.id, startMs, durMs) },
+                                onStartColabSync = { mode, startMs, durMs -> onStartAudiobookSync(matchingAudiobook.id, startMs, durMs, mode) },
                                 onCancelColabSync = onCancelAudiobookSync,
                                 globalKeepScreenAwake = globalKeepScreenAwake,
                                 modifier = Modifier.fillMaxSize(),
