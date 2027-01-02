@@ -1241,9 +1241,17 @@ fun AudiobookEbookView(
                                         .combinedClickable(
                                             onClick = {
                                                 if (matchingSync != null) {
+                                                    autoScrollActive = false
                                                     followLive = true
                                                     onSeekTo((matchingSync.startMs - book.syncOffsetMs).coerceAtLeast(0L))
                                                 } else {
+                                                    if (!isShowingTranscript) {
+                                                        Toast.makeText(
+                                                            context,
+                                                            EbookSyncHelpers.UNSYNCED_LINE_TAP_MESSAGE,
+                                                            Toast.LENGTH_SHORT,
+                                                        ).show()
+                                                    }
                                                     controlsVisible = !controlsVisible
                                                 }
                                             },
@@ -1321,9 +1329,20 @@ fun AudiobookEbookView(
                         modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
                     )
                 }
-            } else if (liveTabBehavior == LiveTabBehavior.SCROLL_ACTIVE && (!followLive || isLiveOffscreen)) {
+            } else if (
+                liveTabBehavior == LiveTabBehavior.SCROLL_ACTIVE &&
+                (
+                    !followLive ||
+                        isLiveOffscreen ||
+                        (!isShowingTranscript &&
+                            book.ebookFormat == EbookFormat.EPUB &&
+                            activeSyncEntry != null &&
+                            activeSyncEntry.chapterIndex != book.ebookChapterIndex)
+                    )
+            ) {
                 Surface(
                     onClick = {
+                        autoScrollActive = false
                         followLive = true
                         if (!isShowingTranscript && book.ebookFormat == EbookFormat.EPUB) {
                             val targetCh = EbookSyncHelpers.shouldAutoSwitchChapter(

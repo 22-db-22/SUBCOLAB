@@ -252,6 +252,8 @@ class SubcolabCoordinator(
     private var activePodcastTurboTrackId: String? = null
     private val audiobookCancelLogged = java.util.concurrent.atomic.AtomicBoolean(false)
     private val podcastCancelLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val audiobookCancelRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val podcastCancelRequested = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
     private var lastArmedWatchdogEndpoint: String? = null
 
@@ -469,6 +471,7 @@ class SubcolabCoordinator(
             podcastTurboJob?.isActive == true
 
     fun cancelPodcastTurboSync(reason: String = "user_cancel") {
+        podcastCancelRequested.set(true)
         val wasRunning = podcastTurboRunning.getAndSet(false) || podcastTurboJob?.isActive == true
         val trackIdToClean = activePodcastTurboTrackId
         activePodcastTurboTrackId = null
@@ -9163,6 +9166,7 @@ class SubcolabCoordinator(
     fun cancelAudiobookSync(onlyBookId: String? = null, reason: String = "user_cancel") {
         val activeId = _audiobookSyncState.value.activeBookId
         if (onlyBookId != null && activeId != null && activeId != onlyBookId) return
+        audiobookCancelRequested.set(true)
         val targetIdToClean = onlyBookId ?: activeId
         val wasRunning = audiobookSyncRunning.get() || audiobookSyncJob?.isActive == true
         if (wasRunning && audiobookCancelLogged.compareAndSet(false, true)) {
@@ -9230,8 +9234,15 @@ class SubcolabCoordinator(
         }
         cancelIdleColabShutdownTimer()
         audiobookSyncJob?.cancel()
+        audiobookCancelRequested.set(false)
         audiobookCancelLogged.set(false)
         audiobookSyncRunning.set(true)
+        if (isQuickSync) {
+            AppLogger.i(
+                TAG,
+                "QUICK_SYNC_WINDOW startMs=$effectiveWinStartMs durMs=$effectiveWinDurMs",
+            )
+        }
         val notifTitle = when {
             isTranscriptJob && isQuickSync -> "Transcript (15m): ${book.title.take(28)}"
             isTranscriptJob -> "Transcript (Whisper): ${book.title.take(26)}"
@@ -9704,19 +9715,40 @@ class SubcolabCoordinator(
                 )
                 throw ce
             } catch (t: Throwable) {
-                AppLogger.e(
-                    TAG,
-                    com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
-                        com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_FAILED,
-                        t.message ?: "Audiobook sync failed",
-                    ),
-                    t,
-                )
-                _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
-                    activeBookId = bookId,
-                    isRunning = false,
-                    errorMessage = t.message ?: "Audiobook sync failed.",
-                )
+                val cancelActive = wasCancelled ||
+                    audiobookCancelRequested.get() ||
+                    currentCoroutineContext()[Job]?.isActive != true
+                if (com.subcolab.android.model.EbookSyncHelpers.isExpectedCancellationError(t, cancelActive)) {
+                    wasCancelled = true
+                    if (audiobookCancelLogged.compareAndSet(false, true)) {
+                        AppLogger.i(
+                            TAG,
+                            com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                                com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_CANCELLED,
+                                "user_cancel_interrupted",
+                            ),
+                        )
+                    }
+                    _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
+                        activeBookId = null,
+                        isRunning = false,
+                        isCancelled = true,
+                    )
+                } else {
+                    AppLogger.e(
+                        TAG,
+                        com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                            com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_FAILED,
+                            t.message ?: "Audiobook sync failed",
+                        ),
+                        t,
+                    )
+                    _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
+                        activeBookId = bookId,
+                        isRunning = false,
+                        errorMessage = t.message ?: "Audiobook sync failed.",
+                    )
+                }
             } finally {
                 // Always clean transient eBook copy and Colab remote temp files.
                 runCatching { tempEbookDir.deleteRecursively() }
@@ -9755,6 +9787,7 @@ class SubcolabCoordinator(
             )
         }
         cancelIdleColabShutdownTimer()
+        podcastCancelRequested.set(false)
         podcastCancelLogged.set(false)
         podcastTurboRunning.set(true)
         podcastTurboJob = currentCoroutineContext()[Job]
@@ -9984,15 +10017,32 @@ class SubcolabCoordinator(
             }
             throw ce
         } catch (t: Throwable) {
-            AppLogger.e(
-                TAG,
-                com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
-                    com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_FAILED,
-                    "podcast_turbo ${t.message}",
-                ),
-                t,
-            )
-            Result.failure(t)
+            val cancelActive = wasCancelled ||
+                podcastCancelRequested.get() ||
+                currentCoroutineContext()[Job]?.isActive != true
+            if (com.subcolab.android.model.EbookSyncHelpers.isExpectedCancellationError(t, cancelActive)) {
+                wasCancelled = true
+                if (podcastCancelLogged.compareAndSet(false, true)) {
+                    AppLogger.i(
+                        TAG,
+                        com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                            com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_CANCELLED,
+                            "podcast_turbo_cancel_interrupted",
+                        ),
+                    )
+                }
+                throw CancellationException("Podcast transcript cancelled").apply { initCause(t) }
+            } else {
+                AppLogger.e(
+                    TAG,
+                    com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                        com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_FAILED,
+                        "podcast_turbo ${t.message}",
+                    ),
+                    t,
+                )
+                Result.failure(t)
+            }
         } finally {
             runCatching { if (resultFile.exists()) resultFile.delete() }
             if (syncSucceeded || wasCancelled || !encodeSucceeded) {

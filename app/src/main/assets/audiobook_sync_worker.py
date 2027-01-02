@@ -866,6 +866,7 @@ def main() -> int:
     log_mem_telemetry("stage_b_after_model_load", torch)
 
     aligned_entries: list[dict] = []
+    chunk_bounds: list[dict] = []
     used_ctc = False
     sent_cursor = 0
     aligned_blocks = 0
@@ -875,7 +876,7 @@ def main() -> int:
     try:
         for c_idx, chunk in enumerate(audio_chunks):
             path = chunk["path"]
-            offset_ms = int(chunk.get("offsetMs", 0))
+            offset_ms = max(0, int(chunk.get("offsetMs", 0)))
             if not os.path.exists(path) or sent_cursor >= len(active_sents):
                 continue
 
@@ -884,6 +885,19 @@ def main() -> int:
                 dur_sec = probe_media_duration_sec(path)
             if dur_sec <= 0:
                 dur_sec = 1800.0
+            chunk_dur_ms = int(round(dur_sec * 1000.0))
+            chunk_end_ms = offset_ms + chunk_dur_ms
+            chunk_bounds.append(
+                {
+                    "path": path,
+                    "offsetMs": offset_ms,
+                    "durationMs": chunk_dur_ms,
+                }
+            )
+            log_status(
+                f"Stage B chunk {c_idx + 1}/{len(audio_chunks)}: "
+                f"chunk_start_ms={offset_ms} chunk_dur_ms={chunk_dur_ms} chunk_end_ms={chunk_end_ms}"
+            )
 
             block_start = 0.0
             block_idx = 0
@@ -922,8 +936,12 @@ def main() -> int:
                     block_idx += 1
                     continue
 
-                b_start_ms = offset_ms + block_start * 1000.0
-                b_end_ms = offset_ms + (block_start + block_dur) * 1000.0
+                b_start_ms = float(offset_ms) + block_start * 1000.0
+                b_end_ms = min(float(chunk_end_ms), float(offset_ms) + (block_start + block_dur) * 1000.0)
+                if b_end_ms <= b_start_ms:
+                    block_start += block_dur
+                    block_idx += 1
+                    continue
                 block_entries, block_used = align_block_bounded(
                     emission=emission,
                     chunk_sents=block_sents,
@@ -935,6 +953,13 @@ def main() -> int:
                 )
                 del emission
                 release_memory(torch)
+
+                # Hard per-chunk bounds clamp so no entry can drift outside [offset_ms, chunk_end_ms].
+                for ent in block_entries:
+                    s_clamped = max(offset_ms, min(chunk_end_ms, int(ent.get("startMs", offset_ms))))
+                    e_clamped = max(s_clamped, min(chunk_end_ms, int(ent.get("endMs", s_clamped))))
+                    ent["startMs"] = s_clamped
+                    ent["endMs"] = e_clamped
 
                 aligned_entries.extend(block_entries)
                 sent_cursor += len(block_sents)
@@ -955,6 +980,7 @@ def main() -> int:
         out_path,
         {
             "entries": aligned_entries,
+            "chunkBounds": chunk_bounds,
             "usedCtc": used_ctc,
             "alignedBlocks": aligned_blocks,
             "totalBlocks": total_blocks,
@@ -1481,24 +1507,218 @@ def normalize_for_match(text: str) -> str:
     return re.sub(r"[^a-z0-9 ]+", " ", ascii_txt.lower()).strip()
 
 
-def find_chapter1_anchor_index(book_sentences: list[dict], intro_entries: list[dict], scan_all: bool = False) -> int:
+_BOILERPLATE_SUBSTRINGS = (
+    "version_",
+    "copyright",
+    "©",
+    "isbn",
+    "all rights reserved",
+    "rights reserved",
+    "cover design",
+    "jacket design",
+    "interior design",
+    "published by",
+    "printed in",
+    "printed on",
+    "typeset in",
+    "library of congress",
+    "cataloging-in-publication",
+    "cataloguing-in-publication",
+    "www.",
+    "http://",
+    "https://",
+    "ebook edition",
+    "kindle edition",
+    "digital edition",
+    "first published",
+    "table of contents",
+    "permission of the publisher",
+    "all names, characters",
+    "doi:",
+)
+
+
+def is_boilerplate_or_metadata_sentence(text: str) -> bool:
+    raw = str(text or "").strip()
+    if not raw:
+        return True
+    lower = raw.lower()
+    if any(marker in lower for marker in _BOILERPLATE_SUBSTRINGS):
+        return True
+    norm = normalize_for_match(raw)
+    if not norm:
+        return True
+    tokens = norm.split()
+    # Skip short headings, labels, version tags, and metadata fragments (< 8 words).
+    if len(tokens) < 8:
+        return True
+    # Skip numeric/punctuation-dominated lines (e.g. dates, ISBN blocks, page markers).
+    alpha_tokens = [t for t in tokens if any("a" <= ch <= "z" for ch in t)]
+    if len(alpha_tokens) < 6:
+        return True
+    return False
+
+
+def _score_probe_window_against_book(probe_tokens: list[str], book_tokens: list[str]) -> tuple[float, float, float]:
+    """Returns (combined_score, precision, recall) using normalized token overlap + ordered bigrams."""
+    if not probe_tokens or not book_tokens:
+        return 0.0, 0.0, 0.0
+    p_set = set(probe_tokens)
+    b_set = set(book_tokens)
+    overlap = len(p_set & b_set)
+    if overlap == 0:
+        return 0.0, 0.0, 0.0
+    recall = overlap / float(len(b_set))
+    precision = overlap / float(len(p_set))
+    f1 = (2.0 * precision * recall) / max(precision + recall, 1e-6)
+    p_bigrams = {(probe_tokens[i], probe_tokens[i + 1]) for i in range(len(probe_tokens) - 1)}
+    b_bigrams = {(book_tokens[i], book_tokens[i + 1]) for i in range(len(book_tokens) - 1)}
+    bigram_score = (len(p_bigrams & b_bigrams) / float(len(b_bigrams))) if b_bigrams else 0.0
+    combined = 0.65 * f1 + 0.35 * bigram_score
+    return combined, precision, recall
+
+
+def find_chapter1_anchor_detail(
+    book_sentences: list[dict],
+    intro_entries: list[dict],
+    scan_all: bool = False,
+) -> dict:
+    """
+    Finds the strongest contiguous multi-sentence prose anchor between Stage A Whisper probe
+    and eBook sentences, strictly skipping copyright/title/metadata boilerplate.
+    Never returns a low-confidence false anchor (falls back to first real content sentence).
+    """
+    first_content_idx = 0
+    for idx, s in enumerate(book_sentences):
+        if not is_boilerplate_or_metadata_sentence(s.get("text", "")):
+            first_content_idx = idx
+            break
+
+    empty_detail = {
+        "anchorIndex": first_content_idx,
+        "matched": False,
+        "sentenceId": str(book_sentences[first_content_idx].get("id", f"s{first_content_idx}")) if book_sentences else "none",
+        "score": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "rawAnchorAudioMs": 0,
+        "previewText": str(book_sentences[first_content_idx].get("text", ""))[:60] if book_sentences else "",
+        "firstContentIndex": first_content_idx,
+    }
     if not book_sentences or not intro_entries:
-        return 0
-    best_idx = 0
-    best_score = 0.0
-    whisper_blob = " ".join(normalize_for_match(e.get("text", "")) for e in intro_entries[:25])
-    if len(whisper_blob) < 20:
-        return 0
+        return empty_detail
+
+    # Build sliding contiguous 2-3 spoken-sentence probe windows (with real raw startMs!).
+    probe_windows: list[tuple[list[str], int]] = []
+    usable_intro = []
+    for e in intro_entries[:40]:
+        toks = normalize_for_match(e.get("text", "")).split()
+        if len(toks) >= 3:
+            usable_intro.append((toks, max(0, int(e.get("startMs", 0)))))
+    for i in range(len(usable_intro)):
+        for w_len in (2, 3):
+            if i + w_len <= len(usable_intro):
+                merged: list[str] = []
+                for t_list, _ in usable_intro[i : i + w_len]:
+                    merged.extend(t_list)
+                if len(merged) >= 12:
+                    probe_windows.append((merged, usable_intro[i][1]))
+    if not probe_windows:
+        for toks, s_ms in usable_intro:
+            if len(toks) >= 8:
+                probe_windows.append((toks, s_ms))
+    if not probe_windows:
+        return empty_detail
+
     scan_limit = len(book_sentences) if scan_all else min(len(book_sentences), 400)
+    best_score = 0.0
+    best_precision = 0.0
+    best_recall = 0.0
+    best_idx = first_content_idx
+    best_audio_ms = 0
+
     for i in range(scan_limit):
-        window = " ".join(normalize_for_match(s["text"]) for s in book_sentences[i : i + 3])
-        if len(window) < 15:
+        # Never allow a copyright/metadata/short line to become the anchor sentence!
+        if is_boilerplate_or_metadata_sentence(book_sentences[i].get("text", "")):
             continue
-        score = difflib.SequenceMatcher(None, window[:160], whisper_blob[:320]).quick_ratio()
-        if score > best_score:
-            best_score = score
-            best_idx = i
-    return best_idx if best_score >= 0.45 else 0
+        b_tokens: list[str] = []
+        included = 0
+        for s in book_sentences[i : i + 4]:
+            s_text = s.get("text", "")
+            if included > 0 and is_boilerplate_or_metadata_sentence(s_text):
+                continue
+            b_tokens.extend(normalize_for_match(s_text).split())
+            included += 1
+            if included >= 3:
+                break
+        if len(b_tokens) < 12:
+            continue
+
+        # Compare against contiguous Whisper probe windows.
+        for p_tokens, p_start_ms in probe_windows:
+            score, prec, rec = _score_probe_window_against_book(p_tokens, b_tokens)
+            if score > best_score:
+                best_score = score
+                best_precision = prec
+                best_recall = rec
+                best_idx = i
+                best_audio_ms = p_start_ms
+
+    # Require strong normalized precision + recall + combined score before moving the anchor.
+    is_strong = best_score >= 0.58 and best_precision >= 0.45 and best_recall >= 0.45
+    chosen_idx = best_idx if is_strong else first_content_idx
+    chosen_sent = book_sentences[chosen_idx]
+    best_sent = book_sentences[best_idx]
+    return {
+        "anchorIndex": chosen_idx,
+        "matched": is_strong,
+        "sentenceId": str((chosen_sent if is_strong else best_sent).get("id", f"s{best_idx}")),
+        "score": round(best_score, 4),
+        "precision": round(best_precision, 4),
+        "recall": round(best_recall, 4),
+        "rawAnchorAudioMs": int(best_audio_ms) if is_strong else 0,
+        "previewText": _WS_RE.sub(" ", str((chosen_sent if is_strong else best_sent).get("text", ""))).strip()[:60],
+        "firstContentIndex": first_content_idx,
+    }
+
+
+def find_chapter1_anchor_index(book_sentences: list[dict], intro_entries: list[dict], scan_all: bool = False) -> int:
+    return int(find_chapter1_anchor_detail(book_sentences, intro_entries, scan_all=scan_all)["anchorIndex"])
+
+
+def validate_and_clamp_entries_to_chunks(
+    entries: list[dict],
+    chunk_bounds: list[dict],
+    tolerance_ms: int = 500,
+) -> tuple[list[dict], int]:
+    """
+    Validates every aligned entry satisfies:
+      min_chunk_start_ms <= startMs <= endMs <= max_chunk_end_ms + tolerance_ms
+    Clamps any out-of-range timestamps instead of silently saving shifted entries.
+    Returns (entries, violation_count).
+    """
+    if not entries or not chunk_bounds:
+        return entries, 0
+    min_start_ms = min(max(0, int(c.get("offsetMs", 0))) for c in chunk_bounds)
+    max_end_ms = max(
+        max(0, int(c.get("offsetMs", 0))) + max(0, int(c.get("durationMs", 0)))
+        for c in chunk_bounds
+    )
+    if max_end_ms <= min_start_ms:
+        return entries, 0
+    upper_limit = max_end_ms + max(0, int(tolerance_ms))
+    lower_limit = max(0, min_start_ms - max(0, int(tolerance_ms)))
+    violations = 0
+    for ent in entries:
+        raw_s = int(ent.get("startMs", min_start_ms))
+        raw_e = int(ent.get("endMs", raw_s))
+        clamped_s = max(lower_limit, min(max_end_ms, raw_s))
+        clamped_e = max(clamped_s, min(upper_limit, raw_e))
+        if clamped_s != raw_s or clamped_e != raw_e:
+            violations += 1
+            ent["startMs"] = clamped_s
+            ent["endMs"] = clamped_e
+    return entries, violations
 
 
 def emit_mms_fallback(reason: str) -> None:
@@ -1618,10 +1838,25 @@ def align_with_isolated_stages(
             log_status(f"Stage A intro probe skipped (exit={rc_a}); aligning from sentence #0.")
 
     lang_for_run = (language_hint or "").strip() or detected_lang
-    mid_book_slice = any(int(c.get("offsetMs", 0)) > 0 for c in audio_chunks[:1])
-    start_sent_idx = find_chapter1_anchor_index(book_sentences, intro_entries, scan_all=mid_book_slice)
-    if start_sent_idx > 0:
-        log_status(f"Detected intro offset — anchoring alignment at sentence #{start_sent_idx}.")
+    first_chunk_start_ms = max(0, int(audio_chunks[0].get("offsetMs", 0))) if audio_chunks else 0
+    first_chunk_dur_ms = max(0, int(audio_chunks[0].get("durationMs", 0))) if audio_chunks else 0
+    mid_book_slice = first_chunk_start_ms > 0
+    anchor_info = find_chapter1_anchor_detail(book_sentences, intro_entries, scan_all=mid_book_slice)
+    start_sent_idx = int(anchor_info["anchorIndex"])
+    if anchor_info["matched"]:
+        log_status(
+            f"STAGE_A_ANCHOR sentenceId={anchor_info['sentenceId']} index={start_sent_idx} "
+            f"score={anchor_info['score']:.3f} prec={anchor_info['precision']:.3f} rec={anchor_info['recall']:.3f} "
+            f"raw_anchor_audio_ms={anchor_info['rawAnchorAudioMs']} chunk_start_ms={first_chunk_start_ms} "
+            f"chunk_dur_ms={first_chunk_dur_ms} anchor_text=\"{anchor_info['previewText']}\""
+        )
+    else:
+        log_status(
+            f"NO_STRONG_ANCHOR best_sentenceId={anchor_info['sentenceId']} best_score={anchor_info['score']:.3f} "
+            f"first_content_idx={anchor_info['firstContentIndex']} raw_anchor_audio_ms={anchor_info['rawAnchorAudioMs']} "
+            f"chunk_start_ms={first_chunk_start_ms} chunk_dur_ms={first_chunk_dur_ms} "
+            f"anchor_text=\"{anchor_info['previewText']}\""
+        )
 
     # Stage B: MMS_FA forced alignment ALONE in a fresh subprocess (100% RAM/VRAM freed after Stage A!).
     set_stage("STAGE_B_MMS_FA")
@@ -1645,12 +1880,14 @@ def align_with_isolated_stages(
         )
 
     aligned_entries = []
+    chunk_bounds = audio_chunks
     used_ctc = False
     fallback_reason = None
     if rc_b == 0 and os.path.exists(b_out):
         with open(b_out, "r", encoding="utf-8") as f:
             b_data = json.load(f)
         aligned_entries = b_data.get("entries") or []
+        chunk_bounds = b_data.get("chunkBounds") or audio_chunks
         used_ctc = bool(b_data.get("usedCtc"))
         skip_reasons = b_data.get("skipReasons") or []
         aligned_blocks = int(b_data.get("alignedBlocks", 0))
@@ -1664,7 +1901,18 @@ def align_with_isolated_stages(
         fallback_reason = classify_ctc_reason(f"MMS_FA exit={rc_b} ({meaning_b})" + (f" :: {tail_err}" if tail_err else ""))
 
     if used_ctc and aligned_entries and fallback_reason is None:
+        aligned_entries, bounds_violations = validate_and_clamp_entries_to_chunks(
+            aligned_entries,
+            chunk_bounds,
+            tolerance_ms=500,
+        )
+        if bounds_violations > 0:
+            log_status(
+                f"TIMESTAMP_BOUNDS_VIOLATION clamped={bounds_violations} "
+                f"chunk_start_ms={first_chunk_start_ms} chunk_dur_ms={first_chunk_dur_ms}"
+            )
         emit_ctc_status("ok", "ALIGNED")
+        anchor_notice = None if anchor_info["matched"] else "No strong intro anchor found — use Re-anchor Here if needed."
         return {
             "version": 1,
             "mode": "ctc_alignment",
@@ -1675,7 +1923,7 @@ def align_with_isolated_stages(
             "lastMatchedAudioMs": aligned_entries[-1]["endMs"],
             "firstMatchedRef": aligned_entries[0]["id"],
             "scannedPdfFallback": False,
-            "notice": None,
+            "notice": anchor_notice,
             "totalEbookSentences": len(book_sentences),
             "entries": aligned_entries,
         }
@@ -1741,10 +1989,17 @@ def main() -> int:
             work_dir,
         )
 
-        # Defensive window offset: only apply if caller didn't already embed offsetMs in chunks.
-        if window_offset_ms > 0 and audio_chunks and all(int(c.get("offsetMs", 0)) == 0 for c in audio_chunks):
-            for c in audio_chunks:
-                c["offsetMs"] = int(c.get("offsetMs", 0)) + window_offset_ms
+        # Defensive window offset: NEVER double-add when caller already embedded offsetMs in chunks.
+        if window_offset_ms > 0 and audio_chunks:
+            if all(int(c.get("offsetMs", 0)) == 0 for c in audio_chunks):
+                log_status(f"Applying AUDIOBOOK_SYNC_WINDOW_OFFSET_MS={window_offset_ms} to chunk offsets.")
+                for c in audio_chunks:
+                    c["offsetMs"] = window_offset_ms
+            else:
+                log_status(
+                    f"Skipping AUDIOBOOK_SYNC_WINDOW_OFFSET_MS={window_offset_ms} "
+                    f"(chunk already carries offsetMs={int(audio_chunks[0].get('offsetMs', 0))})."
+                )
 
         result_payload = None
         ebook_sentence_count = 0

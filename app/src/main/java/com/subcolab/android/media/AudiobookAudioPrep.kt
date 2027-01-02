@@ -8,9 +8,11 @@ import com.subcolab.android.util.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -168,6 +170,13 @@ object AudiobookAudioPrep {
                 if (proc.isAlive) runCatching { proc.destroyForcibly() }
                 runCatching { outputFile.delete() }
                 throw ce
+            } catch (ioe: IOException) {
+                if (!currentCoroutineContext().isActive) {
+                    if (proc.isAlive) runCatching { proc.destroyForcibly() }
+                    runCatching { outputFile.delete() }
+                    throw CancellationException("ffmpeg cancelled").apply { initCause(ioe) }
+                }
+                throw ioe
             } finally {
                 activeProcessRef.compareAndSet(proc, null)
                 if (proc.isAlive) runCatching { proc.destroyForcibly() }
@@ -377,6 +386,15 @@ object AudiobookAudioPrep {
                         runCatching { it.delete() }
                     }
                     throw ce
+                } catch (ioe: IOException) {
+                    if (!currentCoroutineContext().isActive) {
+                        if (proc.isAlive) runCatching { proc.destroyForcibly() }
+                        outputDir.listFiles { f -> f.isFile && f.name.startsWith(filePrefix) }?.forEach {
+                            runCatching { it.delete() }
+                        }
+                        throw CancellationException("ffmpeg cancelled").apply { initCause(ioe) }
+                    }
+                    throw ioe
                 } finally {
                     activeProcessRef.compareAndSet(proc, null)
                     if (proc.isAlive) runCatching { proc.destroyForcibly() }

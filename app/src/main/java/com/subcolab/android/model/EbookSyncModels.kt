@@ -974,6 +974,12 @@ object EbookSyncHelpers {
         val lower = s.lowercase()
         if (lower.startsWith("ctc emissions ") && lower.contains(" window ")) return false
         return lower.contains("stage ") ||
+            lower.contains("stage_a_anchor") ||
+            lower.contains("no_strong_anchor") ||
+            lower.contains("timestamp_bounds_violation") ||
+            lower.contains("chunk_dur_ms") ||
+            lower.contains("raw_anchor_audio_ms") ||
+            lower.contains("quick_sync_window") ||
             lower.contains("preflight") ||
             lower.contains("unavailable") ||
             lower.contains("fallback") ||
@@ -996,12 +1002,103 @@ object EbookSyncHelpers {
             s.startsWith("@@SUBCOLAB_MMS_FA_FALLBACK@@") ||
             s.startsWith("@@SUBCOLAB_SYNC_SUMMARY@@") ||
             s.startsWith("CTC_REASON=") ||
+            s.contains("STAGE_A_ANCHOR") ||
+            s.contains("NO_STRONG_ANCHOR") ||
+            s.contains("TIMESTAMP_BOUNDS_VIOLATION") ||
             (s.startsWith("[mem]") && (
                 s.contains("before_model_load") ||
                     s.contains("after_model_load") ||
                     s.contains("preflight")
                 ))
     }
+
+    /**
+     * Checks that every aligned entry lies inside `[chunkStartMs, chunkStartMs + chunkDurationMs + toleranceMs]`
+     * and returns clamped entries plus the number of violations caught.
+     */
+    data class TimestampBoundsCheckResult(
+        val clampedEntries: List<SyncMapEntry>,
+        val violationCount: Int,
+        val maxEndMs: Long,
+        val minStartMs: Long,
+    )
+
+    fun validateChunkTimestampBounds(
+        entries: List<SyncMapEntry>,
+        chunkStartMs: Long,
+        chunkDurationMs: Long,
+        toleranceMs: Long = 500L,
+    ): TimestampBoundsCheckResult {
+        if (entries.isEmpty()) {
+            return TimestampBoundsCheckResult(
+                clampedEntries = emptyList(),
+                violationCount = 0,
+                maxEndMs = 0L,
+                minStartMs = 0L,
+            )
+        }
+        val safeStart = chunkStartMs.coerceAtLeast(0L)
+        val safeDur = chunkDurationMs.coerceAtLeast(0L)
+        val hardEnd = safeStart + safeDur
+        val allowedEnd = hardEnd + toleranceMs.coerceAtLeast(0L)
+        var violations = 0
+        var maxEnd = Long.MIN_VALUE
+        var minStart = Long.MAX_VALUE
+        val out = ArrayList<SyncMapEntry>(entries.size)
+        for (entry in entries) {
+            val origStart = entry.startMs
+            val origEnd = entry.endMs
+            if (origStart < minStart) minStart = origStart
+            if (origEnd > maxEnd) maxEnd = origEnd
+            val outOfBounds = origStart < safeStart ||
+                origEnd < origStart ||
+                (safeDur > 0L && (origStart > allowedEnd || origEnd > allowedEnd))
+            if (outOfBounds) {
+                violations++
+                val clampedStart = if (safeDur > 0L) origStart.coerceIn(safeStart, hardEnd) else origStart.coerceAtLeast(safeStart)
+                val clampedEnd = if (safeDur > 0L) origEnd.coerceIn(clampedStart, hardEnd) else origEnd.coerceAtLeast(clampedStart)
+                out.add(entry.copy(startMs = clampedStart, endMs = clampedEnd))
+            } else {
+                out.add(entry)
+            }
+        }
+        return TimestampBoundsCheckResult(
+            clampedEntries = out,
+            violationCount = violations,
+            maxEndMs = maxEnd,
+            minStartMs = minStart,
+        )
+    }
+
+    /**
+     * Classifies stream/pipe close errors thrown when `destroyForcibly()` terminates ffmpeg
+     * during an active user cancellation so they are logged cleanly as cancelled instead of failed.
+     */
+    fun isExpectedCancellationError(t: Throwable, cancelRequested: Boolean): Boolean {
+        if (t is kotlinx.coroutines.CancellationException) return true
+        if (!cancelRequested) return false
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is kotlinx.coroutines.CancellationException || cur is java.io.InterruptedIOException) {
+                return true
+            }
+            val msg = cur.message?.lowercase().orEmpty()
+            if (msg.contains("read interrupted") ||
+                msg.contains("close() on another thread") ||
+                msg.contains("stream closed") ||
+                msg.contains("broken pipe")
+            ) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    const val UNSYNCED_LINE_TAP_MESSAGE =
+        "This line isn't synced yet — sync full book or use Re-anchor Here"
 
     const val MIN_READER_FONT_SIZE_SP = 14
     const val MAX_READER_FONT_SIZE_SP = 28
