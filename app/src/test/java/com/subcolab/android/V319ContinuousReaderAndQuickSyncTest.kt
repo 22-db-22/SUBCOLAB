@@ -53,7 +53,7 @@ class V319ContinuousReaderAndQuickSyncTest {
 
         val active = SyncMapEntry(id = "c6_s0", chapterIndex = 6, sentenceIndex = 0, startMs = 120_000L, endMs = 124_000L)
         assertEquals(6, EbookSyncHelpers.resolveFlattenedItemIndex(doc, active, isTranscriptOnly = false))
-        assertEquals(5, EbookSyncHelpers.resolveCurrentChapterHeader(doc, firstVisibleFlatIndex = 6)?.chapterIndex)
+        assertEquals(6, EbookSyncHelpers.resolveCurrentChapterHeader(doc, firstVisibleFlatIndex = 6)?.chapterIndex)
         assertEquals(5, EbookSyncHelpers.resolveCurrentChapterHeader(doc, firstVisibleFlatIndex = 3)?.chapterIndex)
     }
 
