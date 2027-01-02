@@ -9195,7 +9195,11 @@ class SubcolabCoordinator(
         scheduleIdleColabShutdownIfConnected()
     }
 
-    fun startAudiobookSync(bookId: String) {
+    fun startAudiobookSync(
+        bookId: String,
+        rangeStartMs: Long = 0L,
+        rangeDurationMs: Long = 0L,
+    ) {
         val book = privateStateStore.getAudiobookById(bookId) ?: return
         if (book.chapters.isEmpty()) return
         if (isColabJobActive()) {
@@ -9206,11 +9210,25 @@ class SubcolabCoordinator(
             )
             return
         }
+        val isQuickSync = rangeDurationMs > 0L
+        val (effectiveWinStartMs, effectiveWinDurMs) = if (isQuickSync) {
+            com.subcolab.android.model.EbookSyncHelpers.computeQuickSyncWindow(
+                currentPosMs = rangeStartMs,
+                totalDurationMs = book.resolvedTotalDurationMs,
+                windowMs = rangeDurationMs,
+            )
+        } else {
+            0L to 0L
+        }
         cancelIdleColabShutdownTimer()
         audiobookSyncJob?.cancel()
         audiobookCancelLogged.set(false)
         audiobookSyncRunning.set(true)
-        val notifTitle = "Syncing Audiobook: ${book.title.take(36)}"
+        val notifTitle = if (isQuickSync) {
+            "Quick Sync (15m): ${book.title.take(30)}"
+        } else {
+            "Syncing Audiobook: ${book.title.take(36)}"
+        }
         // Promote on-demand FGS + bounded PARTIAL_WAKE_LOCK immediately so screen-off encoding runs at full speed.
         startSyncForegroundServiceSafe(notifTitle, "Preparing compressed speech audio…")
         audiobookSyncJob = scope.launch(Dispatchers.IO) {
@@ -9254,13 +9272,14 @@ class SubcolabCoordinator(
                     val primaryCh = book.chapters.first()
                     resolveSyncSourceFingerprintMeta(primaryCh.uriString, primaryCh.filePath, totalBookMs)
                 }
+                val windowTag = if (isQuickSync) ":q=${effectiveWinStartMs}:${effectiveWinDurMs}" else ":full"
                 val fingerprint = com.subcolab.android.media.SyncStagingManager.buildFingerprint(
                     itemId = book.id,
                     fileSizeBytes = srcSize,
                     lastModifiedMs = srcLastMod,
                     encoderName = encoder.encoderName,
                     bitrate = encoder.bitrate,
-                    extraTag = if (book.isMultiFileBook) "multi:${book.chapters.size}:$totalBookMs" else "single:$totalBookMs",
+                    extraTag = (if (book.isMultiFileBook) "multi:${book.chapters.size}:$totalBookMs" else "single:$totalBookMs") + windowTag,
                 )
 
                 val reusableChunks = com.subcolab.android.media.SyncStagingManager.loadReusableChunks(stagingDir, fingerprint)
@@ -9291,8 +9310,25 @@ class SubcolabCoordinator(
                     val stagedList = ArrayList<com.subcolab.android.media.StagedSyncChunk>()
                     if (book.isMultiFileBook) {
                         var runningOffsetMs = 0L
+                        val winEndMs = if (isQuickSync) effectiveWinStartMs + effectiveWinDurMs else Long.MAX_VALUE
                         book.chapters.forEachIndexed { idx, ch ->
                             currentCoroutineContext().ensureActive()
+                            val chDurMs = ch.durationMs.coerceAtLeast(0L)
+                            val chStartMs = runningOffsetMs
+                            val chEndMs = chStartMs + chDurMs
+                            runningOffsetMs = chEndMs
+                            if (isQuickSync && (chEndMs <= effectiveWinStartMs || chStartMs >= winEndMs)) {
+                                return@forEachIndexed
+                            }
+                            val sliceStartMs = if (isQuickSync) (effectiveWinStartMs - chStartMs).coerceAtLeast(0L) else 0L
+                            val sliceDurMs = if (isQuickSync) {
+                                val clippedEnd = minOf(chEndMs, winEndMs) - chStartMs
+                                (clippedEnd - sliceStartMs).coerceAtLeast(0L)
+                            } else {
+                                0L
+                            }
+                            val outOffsetMs = chStartMs + sliceStartMs
+                            val outDurMs = if (isQuickSync && sliceDurMs > 0L) sliceDurMs else chDurMs
                             val statusMsg = "Encoding chapter ${idx + 1}/${book.chapters.size} (${encoder.encoderName})…"
                             _audiobookSyncState.value = _audiobookSyncState.value.copy(
                                 statusText = statusMsg,
@@ -9304,8 +9340,8 @@ class SubcolabCoordinator(
                                 context = appContext,
                                 uriString = ch.uriString,
                                 filePath = ch.filePath,
-                                startMs = 0L,
-                                durationMs = 0L,
+                                startMs = sliceStartMs,
+                                durationMs = sliceDurMs,
                                 outputFile = chunkFile,
                                 encoder = encoder,
                                 activeProcessRef = audiobookFfmpegProcessRef,
@@ -9313,25 +9349,29 @@ class SubcolabCoordinator(
                             if (!ok) error("Failed to compress chapter ${idx + 1} audio.")
                             totalEncodedBytes += chunkFile.length().coerceAtLeast(0L)
                             val remoteChunk = "$remoteRoot/ch_${idx}.${encoder.extension}"
-                            uploadJobs.add(Triple(chunkFile, remoteChunk, runningOffsetMs))
+                            uploadJobs.add(Triple(chunkFile, remoteChunk, outOffsetMs))
                             stagedList.add(
                                 com.subcolab.android.media.StagedSyncChunk(
                                     fileName = chunkFile.name,
-                                    offsetMs = runningOffsetMs,
-                                    durationMs = ch.durationMs,
+                                    offsetMs = outOffsetMs,
+                                    durationMs = outDurMs,
                                 ),
                             )
                             chunkMetaList.put(
                                 org.json.JSONObject()
                                     .put("path", remoteChunk)
-                                    .put("offsetMs", runningOffsetMs)
-                                    .put("durationMs", ch.durationMs),
+                                    .put("offsetMs", outOffsetMs)
+                                    .put("durationMs", outDurMs),
                             )
-                            runningOffsetMs += ch.durationMs.coerceAtLeast(0L)
                         }
+                        if (uploadJobs.isEmpty()) error("No audio chapter overlaps the selected Quick Sync window.")
                     } else {
                         val primaryCh = book.chapters.first()
-                        val encodeMsg = "Encoding audio in single pass (${encoder.encoderName} ${encoder.bitrate})…"
+                        val encodeMsg = if (isQuickSync) {
+                            "Encoding Quick Sync 15m slice (${encoder.encoderName} ${encoder.bitrate})…"
+                        } else {
+                            "Encoding audio in single pass (${encoder.encoderName} ${encoder.bitrate})…"
+                        }
                         _audiobookSyncState.value = _audiobookSyncState.value.copy(
                             statusText = encodeMsg,
                             progressFraction = 0.08f,
@@ -9344,8 +9384,8 @@ class SubcolabCoordinator(
                             outputDir = stagingDir,
                             encoder = encoder,
                             activeProcessRef = audiobookFfmpegProcessRef,
-                            rangeStartMs = 0L,
-                            rangeDurationMs = totalBookMs,
+                            rangeStartMs = if (isQuickSync) effectiveWinStartMs else 0L,
+                            rangeDurationMs = if (isQuickSync) effectiveWinDurMs else totalBookMs,
                             segmentTimeSec = 1800,
                             filePrefix = "part_",
                             onSegmentProgress = { segCount, elapsedSec ->
@@ -9420,6 +9460,7 @@ class SubcolabCoordinator(
                     "AUDIOBOOK_SYNC_EBOOK_FORMAT" to ebookExt,
                     "AUDIOBOOK_SYNC_OUTPUT_PATH" to remoteOutputPath,
                     "AUDIOBOOK_SYNC_LANG" to "",
+                    "AUDIOBOOK_SYNC_WINDOW_OFFSET_MS" to (if (isQuickSync) effectiveWinStartMs.toString() else "0"),
                 )
 
                 var readyRemotePath: String? = null
@@ -9478,15 +9519,29 @@ class SubcolabCoordinator(
                         when {
                             line.startsWith("@@SUBCOLAB_STATUS@@") -> {
                                 val msg = line.removePrefix("@@SUBCOLAB_STATUS@@").trim()
+                                if (com.subcolab.android.model.EbookSyncHelpers.shouldForwardColabStatusToLog(msg)) {
+                                    AppLogger.i(TAG, "COLAB_STAGE $msg")
+                                }
                                 _audiobookSyncState.value = _audiobookSyncState.value.copy(
                                     statusText = msg,
                                     progressFraction = maxOf(_audiobookSyncState.value.progressFraction, 0.72f),
                                 )
                                 updateSyncForegroundServiceSafe(notifTitle, msg)
                             }
+                            line.startsWith("@@SUBCOLAB_MMS_FA_FALLBACK@@") -> {
+                                val reason = line.removePrefix("@@SUBCOLAB_MMS_FA_FALLBACK@@").trim()
+                                AppLogger.w(TAG, "MMS_FA_SKIP_OR_FAIL reason=$reason")
+                            }
+                            line.startsWith("@@SUBCOLAB_SYNC_SUMMARY@@") -> {
+                                AppLogger.i(TAG, line.removePrefix("@@SUBCOLAB_SYNC_SUMMARY@@").trim().let { "PY_SYNC_SUMMARY $it" })
+                            }
+                            com.subcolab.android.model.EbookSyncHelpers.shouldForwardWorkerLineToLog(line) -> {
+                                AppLogger.i(TAG, line.trim())
+                            }
                             line.startsWith("@@SUBCOLAB_SCANNED_PDF_FALLBACK@@") -> {
                                 scannedFallback = true
                                 fallbackNotice = line.removePrefix("@@SUBCOLAB_SCANNED_PDF_FALLBACK@@").trim()
+                                AppLogger.w(TAG, "SCANNED_PDF_FALLBACK $fallbackNotice")
                                 _audiobookSyncState.value = _audiobookSyncState.value.copy(
                                     scannedPdfFallback = true,
                                     notice = fallbackNotice,
@@ -9498,6 +9553,7 @@ class SubcolabCoordinator(
                             }
                             line.startsWith("@@SUBCOLAB_ERROR@@") -> {
                                 workerError = line.removePrefix("@@SUBCOLAB_ERROR@@").trim()
+                                AppLogger.e(TAG, "COLAB_WORKER_ERROR $workerError")
                             }
                         }
                     },
@@ -9518,11 +9574,12 @@ class SubcolabCoordinator(
                 colabClient.downloadRemoteFile(session, targetRemote, destFile)
 
                 val parsed = com.subcolab.android.model.EbookSyncHelpers.parseSyncMapJson(destFile.readText(Charsets.UTF_8)).getOrThrow()
-                val modeLabel = when {
+                val baseModeLabel = when {
                     parsed.scannedPdfFallback || scannedFallback -> "Whisper Turbo (Scanned PDF)"
                     parsed.mode == com.subcolab.android.model.AudiobookSyncMap.MODE_CTC_ALIGNMENT -> "CTC Aligned"
                     else -> "Whisper Turbo"
                 }
+                val modeLabel = if (isQuickSync) "$baseModeLabel (Quick 15m)" else baseModeLabel
                 privateStateStore.updateAudiobook(book.id) { cur ->
                     cur.copy(
                         syncMapPath = destFile.absolutePath,
@@ -9530,6 +9587,7 @@ class SubcolabCoordinator(
                     )
                 }
                 syncSucceeded = true
+                AppLogger.i(TAG, com.subcolab.android.model.EbookSyncHelpers.formatSyncDiagnosticSummary(parsed))
                 AppLogger.i(
                     TAG,
                     com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(

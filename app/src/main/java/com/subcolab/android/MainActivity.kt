@@ -1021,7 +1021,9 @@ class MainActivity : ComponentActivity() {
                                     onAttachAudiobookEbook = viewModel::attachAudiobookEbook,
                                     onRemoveAudiobookEbook = viewModel::removeAudiobookEbook,
                                     onUpdateAudiobookEntry = viewModel::updateAudiobookEntry,
-                                    onStartAudiobookSync = viewModel::startAudiobookSync,
+                                    onStartAudiobookSync = { bookId, startMs, durMs ->
+                                        viewModel.startAudiobookSync(bookId, startMs, durMs)
+                                    },
                                     onCancelAudiobookSync = viewModel::cancelAudiobookSync,
                                 )
                             }

@@ -116,6 +116,12 @@ enum class EbookDockTab(val label: String) {
     SYNC("Sync"),
 }
 
+@Serializable
+enum class SyncReaderMode(val label: String) {
+    EBOOK("eBook"),
+    SYNCED_TEXT("Synced Text"),
+}
+
 enum class ColabLifecycleEvent(val token: String) {
     SYNC_ENCODE_START("SYNC_ENCODE_START"),
     SYNC_ENCODE_DONE("SYNC_ENCODE_DONE"),
@@ -173,6 +179,7 @@ data class SyncMapEntry(
 data class AudiobookSyncMap(
     val version: Int = 1,
     val mode: String = MODE_CTC_ALIGNMENT,
+    val isTranscriptOnly: Boolean = false,
     val firstMatchedAudioMs: Long = 0L,
     val lastMatchedAudioMs: Long = 0L,
     val firstMatchedRef: String? = null,
@@ -180,6 +187,17 @@ data class AudiobookSyncMap(
     val notice: String? = null,
     val entries: List<SyncMapEntry> = emptyList(),
 ) {
+    /**
+     * Backward-compatible detector for unlinked Whisper Turbo transcripts (including already-saved
+     * v3.1.5 7,072-entry `sync_map.json` files where `id` is `w_0..w_N` and `chapterIndex == 0`).
+     */
+    val isEffectivelyTranscriptOnly: Boolean
+        get() = isTranscriptOnly || (
+            mode == MODE_WHISPER_TURBO &&
+                entries.isNotEmpty() &&
+                entries.all { it.id.startsWith("w_") || (it.chapterIndex == 0 && it.pageIndex == null) }
+            )
+
     companion object {
         const val MODE_CTC_ALIGNMENT = "ctc_alignment"
         const val MODE_WHISPER_TURBO = "whisper_turbo"
@@ -612,6 +630,176 @@ object EbookSyncHelpers {
                 text = txt,
             )
         }
+    }
+
+    // --- v3.1.6 Pure JVM Helpers ---
+
+    const val QUICK_SYNC_WINDOW_MS = 15L * 60L * 1_000L
+
+    /**
+     * Clamps a Quick Sync window (default 15m) safely into `[0L, totalDurationMs]`.
+     * When starting near the end of the book, shrinks `durationMs` cleanly (or returns
+     * `(0L, min(totalDurationMs, windowMs))` if `currentPosMs` is already at EOF).
+     */
+    fun computeQuickSyncWindow(
+        currentPosMs: Long,
+        totalDurationMs: Long,
+        windowMs: Long = QUICK_SYNC_WINDOW_MS,
+    ): Pair<Long, Long> {
+        val safeWindow = windowMs.coerceAtLeast(60_000L)
+        if (totalDurationMs <= 0L) {
+            return currentPosMs.coerceAtLeast(0L) to safeWindow
+        }
+        val clampedTotal = totalDurationMs.coerceAtLeast(1L)
+        val safeStart = currentPosMs.coerceIn(0L, clampedTotal)
+        if (safeStart >= clampedTotal - 1_000L) {
+            return 0L to min(clampedTotal, safeWindow)
+        }
+        val dur = min(safeWindow, clampedTotal - safeStart)
+        return safeStart to dur
+    }
+
+    /**
+     * Builds O(1) lookup maps from `sync_map.json` so Compose rows never run O(N) scans
+     * across 7,000+ entries on every frame.
+     */
+    fun buildSyncMapLookupIndex(
+        syncMap: AudiobookSyncMap?,
+    ): Pair<Map<Pair<Int, Int>, SyncMapEntry>, Map<Int, SyncMapEntry>> {
+        if (syncMap == null || syncMap.entries.isEmpty()) {
+            return emptyMap<Pair<Int, Int>, SyncMapEntry>() to emptyMap()
+        }
+        val byChapterAndSentence = HashMap<Pair<Int, Int>, SyncMapEntry>(syncMap.entries.size * 2)
+        val bySentenceIdx = HashMap<Int, SyncMapEntry>(syncMap.entries.size * 2)
+        syncMap.entries.forEach { entry ->
+            byChapterAndSentence.putIfAbsent(entry.chapterIndex to entry.sentenceIndex, entry)
+            bySentenceIdx.putIfAbsent(entry.sentenceIndex, entry)
+        }
+        return byChapterAndSentence to bySentenceIdx
+    }
+
+    /**
+     * Resolves the exact `LazyColumn` item index (accounting for `headerCount`, never out of bounds).
+     * Returns `null` when the active cue does not belong to the currently rendered sentence list.
+     */
+    fun resolveRenderedListIndex(
+        sentences: List<EbookSentenceItem>,
+        activeEntry: SyncMapEntry?,
+        isTranscriptOnly: Boolean,
+        headerCount: Int = 1,
+    ): Int? {
+        if (activeEntry == null || sentences.isEmpty()) return null
+        val safeHeader = headerCount.coerceAtLeast(0)
+        val matchIdx = if (isTranscriptOnly) {
+            sentences.indexOfFirst { it.sentenceIndex == activeEntry.sentenceIndex }
+                .takeIf { it >= 0 }
+                ?: activeEntry.sentenceIndex.takeIf { it in sentences.indices }
+                ?: -1
+        } else {
+            sentences.indexOfFirst {
+                it.chapterIndex == activeEntry.chapterIndex && it.sentenceIndex == activeEntry.sentenceIndex
+            }
+        }
+        if (matchIdx !in sentences.indices) return null
+        val target = safeHeader + matchIdx
+        val maxValid = safeHeader + sentences.lastIndex
+        return target.coerceIn(safeHeader, maxValid)
+    }
+
+    /**
+     * Determines whether the eBook reader should switch chapters automatically to follow the active cue.
+     */
+    fun shouldAutoSwitchChapter(
+        currentChapterIndex: Int,
+        activeEntry: SyncMapEntry?,
+        isTranscriptOnly: Boolean,
+    ): Int? {
+        if (isTranscriptOnly || activeEntry == null) return null
+        return activeEntry.chapterIndex.takeIf { it >= 0 && it != currentChapterIndex }
+    }
+
+    fun formatTimestampCompact(ms: Long): String {
+        val totalSec = (ms.coerceAtLeast(0L) / 1_000L)
+        val hours = totalSec / 3_600L
+        val mins = (totalSec % 3_600L) / 60L
+        val secs = totalSec % 60L
+        return if (hours > 0L) {
+            String.format(java.util.Locale.US, "%d:%02d:%02d", hours, mins, secs)
+        } else {
+            String.format(java.util.Locale.US, "%d:%02d", mins, secs)
+        }
+    }
+
+    /**
+     * Compact `Sync Info` summary shown in `eBook -> Sync` tab.
+     */
+    fun formatSyncInfoSummary(syncMap: AudiobookSyncMap?, totalEbookSentences: Int = 0): String {
+        if (syncMap == null || syncMap.entries.isEmpty()) {
+            return "Sync Info: not synced yet"
+        }
+        val modeName = when {
+            syncMap.scannedPdfFallback -> "Whisper Turbo (Scanned PDF)"
+            syncMap.mode == AudiobookSyncMap.MODE_CTC_ALIGNMENT -> "MMS_FA"
+            else -> "Whisper Turbo"
+        }
+        val count = syncMap.entries.size
+        val matchedPct = if (totalEbookSentences > 0 && !syncMap.isEffectivelyTranscriptOnly) {
+            ((count.toDouble() / totalEbookSentences.toDouble()) * 100.0).coerceIn(0.0, 100.0).toInt()
+        } else {
+            val confident = syncMap.entries.count { it.confidence > 0f }
+            if (confident > 0) ((confident.toDouble() / count.toDouble()) * 100.0).toInt() else 100
+        }
+        val firstTs = formatTimestampCompact(syncMap.firstMatchedAudioMs)
+        val kindTag = if (syncMap.isEffectivelyTranscriptOnly) " • Synced Text" else ""
+        return "Sync Info: $modeName$kindTag • $count entries • ${matchedPct}% • starts $firstTs"
+    }
+
+    /**
+     * Compact `SYNC_SUMMARY` diagnostic line emitted to `AppLogger` after parsing `sync_map.json`.
+     */
+    fun formatSyncDiagnosticSummary(syncMap: AudiobookSyncMap, ebookSentences: Int = 0): String {
+        val first = syncMap.entries.firstOrNull()
+        val last = syncMap.entries.lastOrNull()
+        val firstDesc = first?.let { "${it.id}(ch=${it.chapterIndex},s=${it.sentenceIndex},t=${it.startMs}ms)" } ?: "none"
+        val lastDesc = last?.let { "${it.id}(ch=${it.chapterIndex},s=${it.sentenceIndex},t=${it.endMs}ms)" } ?: "none"
+        return "SYNC_SUMMARY mode=${syncMap.mode} isTranscriptOnly=${syncMap.isEffectivelyTranscriptOnly} " +
+            "entries=${syncMap.entries.size} ebookSentences=$ebookSentences " +
+            "firstEntry=$firstDesc lastEntry=$lastDesc firstMatchedAudioMs=${syncMap.firstMatchedAudioMs}"
+    }
+
+    /**
+     * Filters noisy per-window CTC emission lines while keeping start/switch/fallback/done transitions.
+     */
+    fun shouldForwardColabStatusToLog(statusMsg: String): Boolean {
+        val s = statusMsg.trim()
+        if (s.isEmpty()) return false
+        val lower = s.lowercase()
+        if (lower.startsWith("ctc emissions ") && lower.contains(" window ")) return false
+        return lower.contains("stage ") ||
+            lower.contains("preflight") ||
+            lower.contains("unavailable") ||
+            lower.contains("fallback") ||
+            lower.contains("switch") ||
+            lower.contains("skip") ||
+            lower.contains("anchor") ||
+            lower.contains("detected language") ||
+            lower.contains("ctc aligned chunk") ||
+            lower.contains("sync complete") ||
+            lower.contains("no ebook") ||
+            lower.contains("scanned pdf") ||
+            lower.contains("error") ||
+            lower.contains("fail")
+    }
+
+    fun shouldForwardWorkerLineToLog(line: String): Boolean {
+        val s = line.trim()
+        return s.startsWith("@@SUBCOLAB_MMS_FA_FALLBACK@@") ||
+            s.startsWith("@@SUBCOLAB_SYNC_SUMMARY@@") ||
+            (s.startsWith("[mem]") && (
+                s.contains("before_model_load") ||
+                    s.contains("after_model_load") ||
+                    s.contains("preflight")
+                ))
     }
 
     const val MIN_READER_FONT_SIZE_SP = 14

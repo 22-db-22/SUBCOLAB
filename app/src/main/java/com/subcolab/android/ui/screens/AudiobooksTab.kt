@@ -157,7 +157,7 @@ fun AudiobooksTabContent(
     onAttachAudiobookEbook: (bookId: String, uriString: String, format: com.subcolab.android.model.EbookFormat, displayName: String) -> Unit = { _, _, _, _ -> },
     onRemoveAudiobookEbook: (bookId: String) -> Unit = {},
     onUpdateAudiobookEntry: (bookId: String, (AudiobookEntry) -> AudiobookEntry) -> Unit = { _, _ -> },
-    onStartAudiobookSync: (bookId: String) -> Unit = {},
+    onStartAudiobookSync: (bookId: String, rangeStartMs: Long, rangeDurationMs: Long) -> Unit = { _, _, _ -> },
     onCancelAudiobookSync: () -> Unit = {},
     globalKeepScreenAwake: Boolean = false,
 ) {
@@ -659,7 +659,8 @@ fun AudiobooksTabContent(
             onAttachEbook = { uri, fmt, name -> onAttachAudiobookEbook(activePlayerBook.id, uri, fmt, name) },
             onRemoveEbook = { onRemoveAudiobookEbook(activePlayerBook.id) },
             onUpdateBook = { transform -> onUpdateAudiobookEntry(activePlayerBook.id, transform) },
-            onStartColabSync = { onStartAudiobookSync(activePlayerBook.id) },
+            onStartColabSync = { onStartAudiobookSync(activePlayerBook.id, 0L, 0L) },
+            onStartQuickColabSync = { startMs, durMs -> onStartAudiobookSync(activePlayerBook.id, startMs, durMs) },
             onCancelColabSync = onCancelAudiobookSync,
         )
     }
@@ -1380,6 +1381,7 @@ private fun AudiobookPlayerDialog(
     onRemoveEbook: () -> Unit = {},
     onUpdateBook: ((AudiobookEntry) -> AudiobookEntry) -> Unit = {},
     onStartColabSync: () -> Unit = {},
+    onStartQuickColabSync: (startMs: Long, durationMs: Long) -> Unit = { _, _ -> },
     onCancelColabSync: () -> Unit = {},
     globalKeepScreenAwake: Boolean = false,
 ) {
@@ -1835,6 +1837,7 @@ private fun AudiobookPlayerDialog(
                         onRemoveEbook = onRemoveEbook,
                         onUpdateBook = onUpdateBook,
                         onStartColabSync = onStartColabSync,
+                        onStartQuickColabSync = onStartQuickColabSync,
                         onCancelColabSync = onCancelColabSync,
                         globalKeepScreenAwake = globalKeepScreenAwake,
                         modifier = Modifier

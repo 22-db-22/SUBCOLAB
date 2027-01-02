@@ -1293,8 +1293,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startAudiobookSync(bookId: String) {
-        app.coordinator.startAudiobookSync(bookId)
+    fun startAudiobookSync(
+        bookId: String,
+        rangeStartMs: Long = 0L,
+        rangeDurationMs: Long = 0L,
+    ) {
+        app.coordinator.startAudiobookSync(bookId, rangeStartMs, rangeDurationMs)
     }
 
     fun cancelAudiobookSync() {

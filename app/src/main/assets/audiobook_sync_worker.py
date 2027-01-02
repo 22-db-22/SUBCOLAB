@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SUBCOLAB v3.1.5 — Subprocess-Isolated Colab T4 Audiobook Sync & Podcast Transcript Driver.
+SUBCOLAB v3.1.6 — Subprocess-Isolated Colab T4 Audiobook Sync & Podcast Transcript Driver.
 
 Architecture:
   The Jupyter kernel runs ONLY this lightweight pure-stdlib driver. It NEVER imports
@@ -16,7 +16,8 @@ Architecture:
     - Stage B   (optional): `torchaudio.pipelines.MMS_FA` forced alignment loaded ALONE,
                             streaming audio in <= 30s slices via ffmpeg (no full 30-min
                             float32 buffer on CPU RAM), 30s/2s emission windows offloaded
-                            to CPU, bounded Viterbi trellis, torch.inference_mode().
+                            to CPU, 60s sub-blocks + recursive trellis subdivision so
+                            forced_align never exceeds MAX_TRELLIS_CELLS, torch.inference_mode().
     - Stage C   (fallback / audio-only / scanned PDF / Podcast): `openai-whisper` "turbo"
                             loaded ALONE directly onto CUDA (fp16=True).
 
@@ -26,6 +27,8 @@ Architecture:
     - Tees subprocess stdout+stderr live to a log file and keeps the last 30 lines.
     - On non-zero exit (-9 SIGKILL / OOM, -11 SIGSEGV, etc.), immediately emits the
       exact returncode, signal meaning, free RAM, and last 30 lines of worker output.
+    - Emits explicit `@@SUBCOLAB_MMS_FA_FALLBACK@@` reason whenever Stage B skips or
+      falls back to Stage C, plus compact `@@SUBCOLAB_SYNC_SUMMARY@@` before completion.
 
 Strictly ZERO Gemini API usage.
 Zero CTranslate2 / PyAV / torchaudio.load / torchaudio.save / torchaudio.info / third-party aligners.
@@ -62,6 +65,8 @@ MAX_TAIL_LINES = 30
 TAG_STATUS = "@@SUBCOLAB_STATUS@@"
 TAG_HEARTBEAT = "@@SUBCOLAB_HEARTBEAT@@"
 TAG_SCANNED = "@@SUBCOLAB_SCANNED_PDF_FALLBACK@@"
+TAG_MMS_FALLBACK = "@@SUBCOLAB_MMS_FA_FALLBACK@@"
+TAG_SYNC_SUMMARY = "@@SUBCOLAB_SYNC_SUMMARY@@"
 TAG_READY = "@@SUBCOLAB_SYNC_RESULT_READY@@"
 TAG_ERROR = "@@SUBCOLAB_ERROR@@"
 
@@ -646,8 +651,9 @@ from _subcolab_common import (
 
 WINDOW_SECONDS = 30.0
 WINDOW_OVERLAP_SECONDS = 2.0
-SUB_BLOCK_SECONDS = 300.0  # Keep Viterbi trellis tiny (<= 5 min per forced_align call).
+SUB_BLOCK_SECONDS = 60.0  # 60s * 50Hz = 3,000 frames; ~950 tokens -> ~2.85M cells (5.6x under MAX_TRELLIS_CELLS).
 MAX_TRELLIS_CELLS = 16_000_000  # ~64 MB float32 upper bound for forced_align.
+MAX_SUBDIVIDE_DEPTH = 4
 
 
 def compute_chunk_emissions_streaming(
@@ -704,7 +710,7 @@ def compute_chunk_emissions_streaming(
         cpu_slices.append(em_cpu[:, trim_left:keep_end, :])
 
         win_idx += 1
-        if win_idx % 5 == 0 or is_last:
+        if win_idx == 1 or is_last:
             log_status(f"CTC emissions {chunk_label} window {win_idx}/{est_windows}…")
 
         if is_last:
@@ -716,8 +722,21 @@ def compute_chunk_emissions_streaming(
     return torch.cat(cpu_slices, dim=1)
 
 
-def align_block_bounded(emission, chunk_sents, dictionary, block_start_ms: float, block_end_ms: float, torchaudio_mod):
+def align_block_bounded(
+    emission,
+    chunk_sents,
+    dictionary,
+    block_start_ms: float,
+    block_end_ms: float,
+    torchaudio_mod,
+    skip_reasons: list[str] | None = None,
+    _depth: int = 0,
+):
     import torch
+
+    def _record_skip(reason: str) -> None:
+        if skip_reasons is not None and len(skip_reasons) < 12 and reason not in skip_reasons:
+            skip_reasons.append(reason)
 
     num_frames = int(emission.shape[1])
     block_dur_ms = max(1.0, block_end_ms - block_start_ms)
@@ -735,36 +754,76 @@ def align_block_bounded(emission, chunk_sents, dictionary, block_start_ms: float
 
     sent_times: dict[int, list[float]] = {}
     if not words:
+        _record_skip("no_valid_dict_words")
         return interpolate_missing_sentence_timings(chunk_sents, sent_times, block_start_ms, block_end_ms), False
 
     tokens = [dictionary[ch] for w in words for ch in w]
     trellis_cells = num_frames * len(tokens)
+    if (trellis_cells > MAX_TRELLIS_CELLS or len(tokens) >= num_frames) and _depth < MAX_SUBDIVIDE_DEPTH:
+        if len(chunk_sents) >= 2 and num_frames >= 8:
+            mid_frame = max(1, num_frames // 2)
+            mid_sent = max(1, len(chunk_sents) // 2)
+            mid_ms = block_start_ms + mid_frame * frame_dur_ms
+            left_entries, left_used = align_block_bounded(
+                emission[:, :mid_frame, :],
+                chunk_sents[:mid_sent],
+                dictionary,
+                block_start_ms,
+                mid_ms,
+                torchaudio_mod,
+                skip_reasons=skip_reasons,
+                _depth=_depth + 1,
+            )
+            right_entries, right_used = align_block_bounded(
+                emission[:, mid_frame:, :],
+                chunk_sents[mid_sent:],
+                dictionary,
+                mid_ms,
+                block_end_ms,
+                torchaudio_mod,
+                skip_reasons=skip_reasons,
+                _depth=_depth + 1,
+            )
+            return left_entries + right_entries, bool(left_used or right_used)
+
     if 0 < len(tokens) < num_frames and trellis_cells <= MAX_TRELLIS_CELLS:
-        with torch.inference_mode():
-            targets = torch.tensor([tokens], dtype=torch.int32)
-            alignments, scores = torchaudio_mod.functional.forced_align(emission, targets, blank=0)
-            token_spans = torchaudio_mod.functional.merge_tokens(alignments[0], scores[0])
-        tok_pos = 0
-        for w_idx, w in enumerate(words):
-            w_len = len(w)
-            if w_len == 0 or tok_pos >= len(token_spans):
-                continue
-            end_pos = min(len(token_spans) - 1, tok_pos + w_len - 1)
-            s_ms = block_start_ms + safe_finite_float(token_spans[tok_pos].start, 0.0) * frame_dur_ms
-            e_ms = block_start_ms + safe_finite_float(token_spans[end_pos].end, 0.0) * frame_dur_ms
-            score_val = safe_finite_float(token_spans[tok_pos].score, 0.5)
-            owner = word_owner[w_idx]
-            if owner not in sent_times:
-                sent_times[owner] = [s_ms, max(s_ms, e_ms), score_val]
-            else:
-                sent_times[owner][1] = max(sent_times[owner][1], e_ms)
-            tok_pos += w_len
-        del targets, alignments, scores, token_spans
+        try:
+            with torch.inference_mode():
+                targets = torch.tensor([tokens], dtype=torch.int32)
+                alignments, scores = torchaudio_mod.functional.forced_align(emission, targets, blank=0)
+                token_spans = torchaudio_mod.functional.merge_tokens(alignments[0], scores[0])
+            tok_pos = 0
+            for w_idx, w in enumerate(words):
+                w_len = len(w)
+                if w_len == 0 or tok_pos >= len(token_spans):
+                    continue
+                end_pos = min(len(token_spans) - 1, tok_pos + w_len - 1)
+                s_ms = block_start_ms + safe_finite_float(token_spans[tok_pos].start, 0.0) * frame_dur_ms
+                e_ms = block_start_ms + safe_finite_float(token_spans[end_pos].end, 0.0) * frame_dur_ms
+                score_val = safe_finite_float(token_spans[tok_pos].score, 0.5)
+                owner = word_owner[w_idx]
+                if owner not in sent_times:
+                    sent_times[owner] = [s_ms, max(s_ms, e_ms), score_val]
+                else:
+                    sent_times[owner][1] = max(sent_times[owner][1], e_ms)
+                tok_pos += w_len
+            del targets, alignments, scores, token_spans
+            if not sent_times:
+                _record_skip("empty_token_spans")
+        except Exception as exc:
+            err_msg = f"forced_align_error={type(exc).__name__}: {exc}"
+            _record_skip(err_msg)
+            print(f"[align] {err_msg}", flush=True)
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
     elif trellis_cells > MAX_TRELLIS_CELLS:
-        print(
-            f"[align] skipping oversized trellis ({num_frames}x{len(tokens)}={trellis_cells} > {MAX_TRELLIS_CELLS}); interpolating safely.",
-            flush=True,
-        )
+        reason = f"oversized_trellis({num_frames}x{len(tokens)}={trellis_cells}>{MAX_TRELLIS_CELLS})"
+        _record_skip(reason)
+        print(f"[align] skipping {reason}; interpolating safely.", flush=True)
+    elif len(tokens) >= num_frames:
+        reason = f"tokens_exceed_frames(tokens={len(tokens)}>=frames={num_frames})"
+        _record_skip(reason)
+        print(f"[align] skipping {reason}; interpolating safely.", flush=True)
 
     entries = interpolate_missing_sentence_timings(chunk_sents, sent_times, block_start_ms, block_end_ms)
     return entries, bool(sent_times)
@@ -795,7 +854,7 @@ def main() -> int:
     log_mem_telemetry("stage_b_before_model_load", torch)
     bundle = torchaudio.pipelines.MMS_FA
     device = torch.device(device_str if (device_str == "cuda" and torch.cuda.is_available()) else "cpu")
-    log_status(f"Stage B: loading MMS_FA alone ({device}, <=30s streaming windows)…")
+    log_status(f"Stage B: loading MMS_FA alone ({device}, <=30s streaming windows, 60s sub-blocks)…")
     with torch.inference_mode():
         model = bundle.get_model().to(device)
         if device.type == "cuda":
@@ -808,6 +867,9 @@ def main() -> int:
     aligned_entries: list[dict] = []
     used_ctc = False
     sent_cursor = 0
+    aligned_blocks = 0
+    total_blocks = 0
+    skip_reasons: list[str] = []
 
     try:
         for c_idx, chunk in enumerate(audio_chunks):
@@ -828,10 +890,10 @@ def main() -> int:
                 block_dur = min(SUB_BLOCK_SECONDS, dur_sec - block_start)
                 if block_dur < 0.5:
                     break
+                total_blocks += 1
                 block_label = f"chunk {c_idx + 1}/{len(audio_chunks)} blk {block_idx + 1}"
-                log_mem_telemetry(f"stage_b_before_{block_label.replace(' ', '_')}", torch)
 
-                est_words = max(40, int((block_dur / 60.0) * 190))
+                est_words = max(25, int((block_dur / 60.0) * 185))
                 block_sents: list[dict] = []
                 w_count = 0
                 while sent_cursor + len(block_sents) < len(active_sents) and w_count < est_words:
@@ -853,6 +915,8 @@ def main() -> int:
                 )
                 release_memory(torch)
                 if emission is None or int(emission.shape[1]) == 0:
+                    if "empty_emission" not in skip_reasons:
+                        skip_reasons.append("empty_emission")
                     block_start += block_dur
                     block_idx += 1
                     continue
@@ -866,6 +930,7 @@ def main() -> int:
                     block_start_ms=b_start_ms,
                     block_end_ms=b_end_ms,
                     torchaudio_mod=torchaudio,
+                    skip_reasons=skip_reasons,
                 )
                 del emission
                 release_memory(torch)
@@ -874,17 +939,27 @@ def main() -> int:
                 sent_cursor += len(block_sents)
                 if block_used:
                     used_ctc = True
-                log_mem_telemetry(f"stage_b_after_{block_label.replace(' ', '_')}", torch)
-                log_status(f"CTC aligned {block_label} ({len(aligned_entries)} sentences total).")
+                    aligned_blocks += 1
 
                 block_start += block_dur
                 block_idx += 1
+            log_mem_telemetry(f"stage_b_after_chunk_{c_idx + 1}", torch)
+            log_status(f"CTC aligned chunk {c_idx + 1}/{len(audio_chunks)} ({len(aligned_entries)} sentences, {aligned_blocks}/{total_blocks} blocks).")
     finally:
         del model
         release_memory(torch)
         log_mem_telemetry("stage_b_after_cleanup", torch)
 
-    write_json_strict(out_path, {"entries": aligned_entries, "usedCtc": used_ctc})
+    write_json_strict(
+        out_path,
+        {
+            "entries": aligned_entries,
+            "usedCtc": used_ctc,
+            "alignedBlocks": aligned_blocks,
+            "totalBlocks": total_blocks,
+            "skipReasons": skip_reasons[:12],
+        },
+    )
     return 0
 
 
@@ -1405,7 +1480,7 @@ def normalize_for_match(text: str) -> str:
     return re.sub(r"[^a-z0-9 ]+", " ", ascii_txt.lower()).strip()
 
 
-def find_chapter1_anchor_index(book_sentences: list[dict], intro_entries: list[dict]) -> int:
+def find_chapter1_anchor_index(book_sentences: list[dict], intro_entries: list[dict], scan_all: bool = False) -> int:
     if not book_sentences or not intro_entries:
         return 0
     best_idx = 0
@@ -1413,7 +1488,7 @@ def find_chapter1_anchor_index(book_sentences: list[dict], intro_entries: list[d
     whisper_blob = " ".join(normalize_for_match(e.get("text", "")) for e in intro_entries[:25])
     if len(whisper_blob) < 20:
         return 0
-    scan_limit = min(len(book_sentences), 400)
+    scan_limit = len(book_sentences) if scan_all else min(len(book_sentences), 400)
     for i in range(scan_limit):
         window = " ".join(normalize_for_match(s["text"]) for s in book_sentences[i : i + 3])
         if len(window) < 15:
@@ -1423,6 +1498,11 @@ def find_chapter1_anchor_index(book_sentences: list[dict], intro_entries: list[d
             best_score = score
             best_idx = i
     return best_idx if best_score >= 0.45 else 0
+
+
+def emit_mms_fallback(reason: str) -> None:
+    clean = _WS_RE.sub(" ", str(reason or "unknown")).strip()[:400]
+    print(f"{TAG_MMS_FALLBACK} {clean}", flush=True)
 
 
 def run_stage_c_turbo(
@@ -1461,6 +1541,7 @@ def run_stage_c_turbo(
     return {
         "version": 1,
         "mode": "whisper_turbo",
+        "isTranscriptOnly": True,
         "firstMatchedAudioMs": first_ms,
         "lastMatchedAudioMs": last_ms,
         "firstMatchedRef": whisper_entries[0]["id"] if whisper_entries else None,
@@ -1511,7 +1592,8 @@ def align_with_isolated_stages(
             log_status(f"Stage A intro probe skipped (exit={rc_a}); aligning from sentence #0.")
 
     lang_for_run = (language_hint or "").strip() or detected_lang
-    start_sent_idx = find_chapter1_anchor_index(book_sentences, intro_entries)
+    mid_book_slice = any(int(c.get("offsetMs", 0)) > 0 for c in audio_chunks[:1])
+    start_sent_idx = find_chapter1_anchor_index(book_sentences, intro_entries, scan_all=mid_book_slice)
     if start_sent_idx > 0:
         log_status(f"Detected intro offset — anchoring alignment at sentence #{start_sent_idx}.")
 
@@ -1544,15 +1626,21 @@ def align_with_isolated_stages(
             b_data = json.load(f)
         aligned_entries = b_data.get("entries") or []
         used_ctc = bool(b_data.get("usedCtc"))
+        skip_reasons = b_data.get("skipReasons") or []
+        aligned_blocks = int(b_data.get("alignedBlocks", 0))
+        total_blocks = int(b_data.get("totalBlocks", 0))
         if not used_ctc or not aligned_entries:
-            fallback_reason = "MMS_FA produced no aligned tokens"
+            detail = ", ".join(str(r) for r in skip_reasons[:4]) if skip_reasons else "no_tokens"
+            fallback_reason = f"MMS_FA aligned {aligned_blocks}/{total_blocks} blocks ({detail})"
     else:
-        fallback_reason = f"MMS_FA exit={rc_b} ({meaning_b})"
+        tail_err = " | ".join(t.strip() for t in tail_b[-3:] if t.strip())
+        fallback_reason = f"MMS_FA exit={rc_b} ({meaning_b})" + (f" :: {tail_err}" if tail_err else "")
 
     if used_ctc and aligned_entries:
         return {
             "version": 1,
             "mode": "ctc_alignment",
+            "isTranscriptOnly": False,
             "firstMatchedAudioMs": aligned_entries[0]["startMs"],
             "lastMatchedAudioMs": aligned_entries[-1]["endMs"],
             "firstMatchedRef": aligned_entries[0]["id"],
@@ -1562,6 +1650,7 @@ def align_with_isolated_stages(
         }
 
     # Stage C fallback in a brand-new isolated subprocess (Stage B already exited and freed all VRAM/RAM).
+    emit_mms_fallback(fallback_reason or "unknown")
     log_status(f"CTC alignment unavailable ({fallback_reason}); launching Stage C Whisper turbo…")
     return run_stage_c_turbo(
         audio_chunks=audio_chunks,
@@ -1586,6 +1675,10 @@ def main() -> int:
         ebook_format = (os.environ.get("AUDIOBOOK_SYNC_EBOOK_FORMAT") or "").strip().lower()
         output_path = (os.environ.get("AUDIOBOOK_SYNC_OUTPUT_PATH") or "/content/audiobook_sync_map.json").strip()
         lang_hint = (os.environ.get("AUDIOBOOK_SYNC_LANG") or "").strip()
+        try:
+            window_offset_ms = max(0, int((os.environ.get("AUDIOBOOK_SYNC_WINDOW_OFFSET_MS") or "0").strip()))
+        except ValueError:
+            window_offset_ms = 0
 
         audio_chunks, resolved_ebook_path, device_str = run_preflight(
             raw_audio_chunks,
@@ -1594,7 +1687,13 @@ def main() -> int:
             work_dir,
         )
 
+        # Defensive window offset: only apply if caller didn't already embed offsetMs in chunks.
+        if window_offset_ms > 0 and audio_chunks and all(int(c.get("offsetMs", 0)) == 0 for c in audio_chunks):
+            for c in audio_chunks:
+                c["offsetMs"] = int(c.get("offsetMs", 0)) + window_offset_ms
+
         result_payload = None
+        ebook_sentence_count = 0
         if resolved_ebook_path:
             set_stage("EXTRACT_TEXT")
             log_status(f"Extracting {ebook_format or 'eBook'} text on Colab…")
@@ -1615,9 +1714,11 @@ def main() -> int:
                 with open(pdf_out, "r", encoding="utf-8") as f:
                     pdf_data = json.load(f)
                 sents = pdf_data.get("sentences") or []
+                ebook_sentence_count = len(sents)
                 is_scanned = bool(pdf_data.get("isScanned"))
                 notice = pdf_data.get("notice") or ""
                 if is_scanned:
+                    emit_mms_fallback(f"scanned_pdf ({notice})")
                     print(f"{TAG_SCANNED} {notice}", flush=True)
                     result_payload = run_stage_c_turbo(
                         audio_chunks=audio_chunks,
@@ -1641,6 +1742,7 @@ def main() -> int:
                         result_payload["notice"] = notice
             elif ebook_format == "epub" or resolved_ebook_path.lower().endswith(".epub"):
                 sents = extract_epub_sentences(resolved_ebook_path)
+                ebook_sentence_count = len(sents)
                 result_payload = align_with_isolated_stages(
                     audio_chunks=audio_chunks,
                     book_sentences=sents,
@@ -1651,6 +1753,7 @@ def main() -> int:
                 )
             else:
                 sents = extract_txt_sentences(resolved_ebook_path)
+                ebook_sentence_count = len(sents)
                 result_payload = align_with_isolated_stages(
                     audio_chunks=audio_chunks,
                     book_sentences=sents,
@@ -1660,6 +1763,7 @@ def main() -> int:
                     work_dir=work_dir,
                 )
         else:
+            emit_mms_fallback("no_ebook_attached")
             log_status("No eBook attached — launching Stage C Whisper Turbo audio-only transcript…")
             result_payload = run_stage_c_turbo(
                 audio_chunks=audio_chunks,
@@ -1673,10 +1777,21 @@ def main() -> int:
 
         set_stage("WRITE_OUTPUT")
         clean_payload = sanitize_json_payload(result_payload)
+        out_entries = clean_payload.get("entries") or []
+        first_ref = out_entries[0].get("id") if out_entries else "none"
+        last_ref = out_entries[-1].get("id") if out_entries else "none"
+        first_audio_ms = int(clean_payload.get("firstMatchedAudioMs") or 0)
+        print(
+            f"{TAG_SYNC_SUMMARY} mode={clean_payload.get('mode', 'unknown')} "
+            f"entries={len(out_entries)} ebookSentences={ebook_sentence_count} "
+            f"isTranscriptOnly={bool(clean_payload.get('isTranscriptOnly', False))} "
+            f"firstEntry={first_ref} lastEntry={last_ref} firstMatchedAudioMs={first_audio_ms}",
+            flush=True,
+        )
         os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
         with open(output_path, "w", encoding="utf-8") as f:
             json.dump(clean_payload, f, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-        log_status(f"Sync complete ({len(clean_payload.get('entries', []))} entries).")
+        log_status(f"Sync complete ({len(out_entries)} entries).")
         print(f"{TAG_READY} {output_path}", flush=True)
         return 0
     except Exception as exc:
