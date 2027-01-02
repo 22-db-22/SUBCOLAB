@@ -210,7 +210,7 @@ class ColabClient(
 
         internal fun parseDirectoryFileSizesFromContentsJson(rawJson: String): Map<String, Long> {
             return runCatching {
-                val root = json.parseToJsonElement(rawJson).jsonObject
+                val root = Json.parseToJsonElement(rawJson).jsonObject
                 if (root["type"]?.jsonPrimitive?.content != "directory") return@runCatching emptyMap()
                 val arr = root["content"]?.jsonArray ?: return@runCatching emptyMap()
                 val out = HashMap<String, Long>(arr.size)
