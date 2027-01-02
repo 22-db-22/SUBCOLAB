@@ -250,6 +250,10 @@ class SubcolabCoordinator(
     private val podcastTurboFfmpegProcessRef = java.util.concurrent.atomic.AtomicReference<Process?>(null)
     @Volatile
     private var activePodcastTurboTrackId: String? = null
+    private val audiobookCancelLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val podcastCancelLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var lastArmedWatchdogEndpoint: String? = null
 
     private val batchQueueManager: BatchSubtitleQueueManager by lazy {
         BatchSubtitleQueueManager(
@@ -403,11 +407,21 @@ class SubcolabCoordinator(
     private fun cancelIdleColabShutdownTimer() {
         idleColabShutdownJob?.cancel()
         idleColabShutdownJob = null
+        lastArmedWatchdogEndpoint = null
     }
 
     fun scheduleIdleColabShutdownIfConnected() {
+        val endpoint = colabClient.activeSession?.endpoint
+        if (endpoint == null || isColabJobActive()) {
+            cancelIdleColabShutdownTimer()
+            return
+        }
+        // Deduplicate back-to-back calls (e.g. cancelAudiobookSync + finally block).
+        if (idleColabShutdownJob?.isActive == true && lastArmedWatchdogEndpoint == endpoint) {
+            return
+        }
         cancelIdleColabShutdownTimer()
-        if (colabClient.activeSession == null || isColabJobActive()) return
+        lastArmedWatchdogEndpoint = endpoint
         AppLogger.i(
             TAG,
             com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
@@ -417,6 +431,7 @@ class SubcolabCoordinator(
         )
         idleColabShutdownJob = scope.launch {
             delay(colabIdleTimeoutMs)
+            lastArmedWatchdogEndpoint = null
             if (colabClient.activeSession != null && !isColabJobActive()) {
                 AppLogger.i(
                     TAG,
@@ -467,7 +482,7 @@ class SubcolabCoordinator(
                 com.subcolab.android.media.SyncStagingManager.stagingDirForItem(appContext.cacheDir, trackIdToClean),
             )
         }
-        if (wasRunning) {
+        if (wasRunning && podcastCancelLogged.compareAndSet(false, true)) {
             AppLogger.i(
                 TAG,
                 com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
@@ -9149,13 +9164,16 @@ class SubcolabCoordinator(
         val activeId = _audiobookSyncState.value.activeBookId
         if (onlyBookId != null && activeId != null && activeId != onlyBookId) return
         val targetIdToClean = onlyBookId ?: activeId
-        AppLogger.i(
-            TAG,
-            com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
-                com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_CANCELLED,
-                reason,
-            ),
-        )
+        val wasRunning = audiobookSyncRunning.get() || audiobookSyncJob?.isActive == true
+        if (wasRunning && audiobookCancelLogged.compareAndSet(false, true)) {
+            AppLogger.i(
+                TAG,
+                com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                    com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_CANCELLED,
+                    reason,
+                ),
+            )
+        }
         audiobookFfmpegProcessRef.getAndSet(null)?.let { proc ->
             if (proc.isAlive) runCatching { proc.destroyForcibly() }
         }
@@ -9190,6 +9208,7 @@ class SubcolabCoordinator(
         }
         cancelIdleColabShutdownTimer()
         audiobookSyncJob?.cancel()
+        audiobookCancelLogged.set(false)
         audiobookSyncRunning.set(true)
         val notifTitle = "Syncing Audiobook: ${book.title.take(36)}"
         // Promote on-demand FGS + bounded PARTIAL_WAKE_LOCK immediately so screen-off encoding runs at full speed.
@@ -9198,7 +9217,8 @@ class SubcolabCoordinator(
             val stagingDir = com.subcolab.android.media.SyncStagingManager.stagingDirForItem(appContext.cacheDir, book.id)
             val tempEbookDir = File(appContext.cacheDir, "abook_ebook_tmp_${System.nanoTime()}")
             val safeBookId = book.id.replace(Regex("[^a-zA-Z0-9_]"), "_").take(24)
-            val remoteRoot = "subcolab_abook_${safeBookId}_${System.currentTimeMillis()}"
+            // Deterministic per-book dir so same-VM retries (auto or manual) skip re-uploading existing files.
+            val remoteRoot = "subcolab_abook_${safeBookId}"
             val remoteFilesToClean = ArrayList<String>()
             var activeSession: ColabRuntimeSession? = null
             var encodeSucceeded = false
@@ -9527,13 +9547,15 @@ class SubcolabCoordinator(
                 )
             } catch (ce: CancellationException) {
                 wasCancelled = true
-                AppLogger.i(
-                    TAG,
-                    com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
-                        com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_CANCELLED,
-                        "coroutine_cancel",
-                    ),
-                )
+                if (audiobookCancelLogged.compareAndSet(false, true)) {
+                    AppLogger.i(
+                        TAG,
+                        com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                            com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_CANCELLED,
+                            "coroutine_cancel",
+                        ),
+                    )
+                }
                 _audiobookSyncState.value = com.subcolab.android.model.AudiobookSyncJobState(
                     activeBookId = null,
                     isRunning = false,
@@ -9563,7 +9585,7 @@ class SubcolabCoordinator(
                     com.subcolab.android.media.SyncStagingManager.deleteStagingDir(stagingDir)
                 }
                 val sess = activeSession ?: colabClient.activeSession
-                if (sess != null) {
+                if (sess != null && (syncSucceeded || wasCancelled)) {
                     remoteFilesToClean.forEach { rf -> runCatching { colabClient.deleteRemoteFile(sess, rf) } }
                 }
                 audiobookFfmpegProcessRef.set(null)
@@ -9592,6 +9614,7 @@ class SubcolabCoordinator(
             )
         }
         cancelIdleColabShutdownTimer()
+        podcastCancelLogged.set(false)
         podcastTurboRunning.set(true)
         podcastTurboJob = currentCoroutineContext()[Job]
         activePodcastTurboTrackId = track.id
@@ -9600,7 +9623,8 @@ class SubcolabCoordinator(
         val stagingDir = com.subcolab.android.media.SyncStagingManager.stagingDirForItem(appContext.cacheDir, track.id)
         val resultFile = File(appContext.cacheDir, "pod_result_${System.nanoTime()}.json")
         val safeId = track.id.replace(Regex("[^a-zA-Z0-9_]"), "_").take(24)
-        val remoteRoot = "subcolab_pod_${safeId}_${System.currentTimeMillis()}"
+        // Deterministic per-track dir so same-VM retries skip re-uploading existing files.
+        val remoteRoot = "subcolab_pod_${safeId}"
         val remoteFilesToClean = ArrayList<String>()
         var activeSession: ColabRuntimeSession? = null
         var encodeSucceeded = false
@@ -9807,13 +9831,15 @@ class SubcolabCoordinator(
             )
         } catch (ce: CancellationException) {
             wasCancelled = true
-            AppLogger.i(
-                TAG,
-                com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
-                    com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_CANCELLED,
-                    "podcast_turbo_cancel",
-                ),
-            )
+            if (podcastCancelLogged.compareAndSet(false, true)) {
+                AppLogger.i(
+                    TAG,
+                    com.subcolab.android.model.EbookSyncHelpers.formatColabLifecycleLog(
+                        com.subcolab.android.model.ColabLifecycleEvent.T4_JOB_CANCELLED,
+                        "podcast_turbo_cancel",
+                    ),
+                )
+            }
             throw ce
         } catch (t: Throwable) {
             AppLogger.e(
@@ -9831,7 +9857,7 @@ class SubcolabCoordinator(
                 com.subcolab.android.media.SyncStagingManager.deleteStagingDir(stagingDir)
             }
             val sess = activeSession ?: colabClient.activeSession
-            if (sess != null) {
+            if (sess != null && (syncSucceeded || wasCancelled)) {
                 remoteFilesToClean.forEach { rf -> runCatching { colabClient.deleteRemoteFile(sess, rf) } }
             }
             activePodcastTurboTrackId = null

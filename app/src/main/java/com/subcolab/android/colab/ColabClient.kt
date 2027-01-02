@@ -73,6 +73,9 @@ data class ColabRuntimeSession(
 class ColabConnectionLostException(message: String, cause: Throwable? = null) :
     RuntimeException(message, cause)
 
+class ColabFatalKernelCrashException(message: String, cause: Throwable? = null) :
+    RuntimeException(message, cause)
+
 /**
  * Headless Google Colab T4 GPU Client in pure Kotlin following googlecolab/google-colab-cli.
  * Uses HTTP/1.1 with generous REST timeouts (60s connect / 150s read / 150s write / 165s call)
@@ -180,6 +183,59 @@ class ColabClient(
                     append(cleanTail.joinToString("\n"))
                 }
             }
+        }
+
+        internal fun isFatalKernelOrWorkerFailureMessage(message: String?): Boolean {
+            if (message.isNullOrBlank()) return false
+            val lower = message.lowercase()
+            return lower.contains("kernel entered restarting state") ||
+                lower.contains("kernel entered dead state") ||
+                lower.contains("sigkill") ||
+                lower.contains("sigsegv") ||
+                lower.contains("exit=-9") ||
+                lower.contains("exit=-11") ||
+                lower.contains("returncode=-9") ||
+                lower.contains("returncode=-11")
+        }
+
+        internal fun shouldRetryOnSameVm(error: Throwable): Boolean {
+            if (error is CancellationException) return false
+            if (error is ColabAuthRequiredException) return false
+            if (error is ColabFatalKernelCrashException) return false
+            if (isFatalKernelOrWorkerFailureMessage(error.message)) return false
+            return error is ColabConnectionLostException
+        }
+
+        internal fun shouldAllocateReplacementVmOnRetry(error: Throwable): Boolean = false
+
+        internal fun parseDirectoryFileSizesFromContentsJson(rawJson: String): Map<String, Long> {
+            return runCatching {
+                val root = json.parseToJsonElement(rawJson).jsonObject
+                if (root["type"]?.jsonPrimitive?.content != "directory") return@runCatching emptyMap()
+                val arr = root["content"]?.jsonArray ?: return@runCatching emptyMap()
+                val out = HashMap<String, Long>(arr.size)
+                for (el in arr) {
+                    val obj = runCatching { el.jsonObject }.getOrNull() ?: continue
+                    val type = runCatching { obj["type"]?.jsonPrimitive?.content }.getOrNull()
+                    if (type != "file") continue
+                    val name = runCatching { obj["name"]?.jsonPrimitive?.content }.getOrNull()?.trim().orEmpty()
+                    val size = runCatching { obj["size"]?.jsonPrimitive?.content?.toLongOrNull() }.getOrNull()
+                    if (name.isNotEmpty() && size != null && size >= 0L) {
+                        out[name] = size
+                    }
+                }
+                out
+            }.getOrDefault(emptyMap())
+        }
+
+        internal fun shouldSkipExistingUpload(
+            remoteFileName: String,
+            localFileSizeBytes: Long,
+            existingRemoteSizes: Map<String, Long>,
+        ): Boolean {
+            if (localFileSizeBytes <= 0L) return false
+            val remoteSize = existingRemoteSizes[remoteFileName] ?: return false
+            return remoteSize == localFileSizeBytes
         }
 
         fun sanitizeColabErrorBody(statusCode: Int, raw: String): String {
@@ -1042,6 +1098,60 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         }
     }
 
+    private val remoteDirSizeCache = java.util.concurrent.ConcurrentHashMap<String, MutableMap<String, Long>>()
+
+    private fun dirCacheKey(endpoint: String, cleanDirPath: String): String =
+        "$endpoint|${cleanDirPath.trim('/')}"
+
+    private fun recordUploadedFileSize(session: ColabRuntimeSession, cleanRemotePath: String, byteSize: Long) {
+        if (byteSize <= 0L) return
+        val parentDir = extractParentDirForUpload(cleanRemotePath)
+        val fileName = cleanRemotePath.substringAfterLast('/')
+        val key = dirCacheKey(session.endpoint, parentDir)
+        val map = remoteDirSizeCache.computeIfAbsent(key) { java.util.concurrent.ConcurrentHashMap() }
+        map[fileName] = byteSize
+    }
+
+    private fun removeCachedFileSize(session: ColabRuntimeSession, cleanRemotePath: String) {
+        val parentDir = extractParentDirForUpload(cleanRemotePath)
+        val fileName = cleanRemotePath.substringAfterLast('/')
+        remoteDirSizeCache[dirCacheKey(session.endpoint, parentDir)]?.remove(fileName)
+    }
+
+    suspend fun listDirectoryFileSizes(
+        session: ColabRuntimeSession,
+        remoteDirPath: String,
+        forceRefresh: Boolean = false,
+    ): Map<String, Long> = withContext(Dispatchers.IO) {
+        val cleanDir = remoteDirPath.trim('/')
+        val key = dirCacheKey(session.endpoint, cleanDir)
+        if (!forceRefresh) {
+            remoteDirSizeCache[key]?.let { cached ->
+                return@withContext cached
+            }
+        }
+        val encodedDir = encodeJupyterPathSegments(cleanDir)
+        val pathPart = if (encodedDir.isEmpty()) "" else "/$encodedDir"
+        val url = "${session.proxyUrl}/api/contents$pathPart?content=1&authuser=0&colab-runtime-proxy-token=${urlEncode(session.proxyToken)}"
+        val req = Request.Builder()
+            .url(url)
+            .get()
+            .header("Accept", "application/json")
+            .header(AGENT_HEADER, AGENT_VALUE)
+            .header(PROXY_TOKEN_HEADER, session.proxyToken)
+            .build()
+        val parsed = runCatching {
+            probeHttpClient.executeCancellable(req).use { resp ->
+                if (!resp.isSuccessful) return@use emptyMap()
+                val raw = resp.body?.string().orEmpty()
+                parseDirectoryFileSizesFromContentsJson(raw)
+            }
+        }.getOrDefault(emptyMap())
+        val map = remoteDirSizeCache.computeIfAbsent(key) { java.util.concurrent.ConcurrentHashMap() }
+        map.putAll(parsed)
+        parsed
+    }
+
     suspend fun uploadBytes(
         session: ColabRuntimeSession,
         bytes: ByteArray,
@@ -1092,7 +1202,21 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         session: ColabRuntimeSession,
         localFile: File,
         remotePath: String,
-    ) = uploadBytes(session, localFile.readBytes(), remotePath)
+    ) {
+        val cleanPath = remotePath.trim('/')
+        val filename = cleanPath.substringAfterLast('/')
+        val parentDir = extractParentDirForUpload(cleanPath)
+        val localSize = localFile.length()
+        if (localSize > 0L) {
+            val existing = listDirectoryFileSizes(session, parentDir)
+            if (shouldSkipExistingUpload(filename, localSize, existing)) {
+                AppLogger.i(TAG, "Skipping upload (already exists on VM with exact size $localSize bytes): $cleanPath")
+                return
+            }
+        }
+        uploadBytes(session, localFile.readBytes(), remotePath)
+        recordUploadedFileSize(session, cleanPath, localSize)
+    }
 
     suspend fun uploadText(
         session: ColabRuntimeSession,
@@ -1254,6 +1378,7 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
             .header(PROXY_TOKEN_HEADER, session.proxyToken)
             .build()
         runCatching { controlHttpClient.executeCancellable(req).close() }
+        removeCachedFileSize(session, cleanPath)
     }
 
     suspend fun ensureKernel(session: ColabRuntimeSession): String = withContext(Dispatchers.IO) {
@@ -1316,17 +1441,35 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
         onOutputLine: (String) -> Unit,
     ) {
         validateWorkerEnvForExecution(envVars)
-        val maxRetries = 2
-        var lastError: Throwable? = null
-        var retriedSameFreshSession = false
+        val session = if (initialSession != null) {
+            if (activeSession == null) activeSession = initialSession
+            initialSession
+        } else {
+            ensureWarmT4Runtime(onStatus)
+        }
 
-        for (attempt in 0..maxRetries) {
+        try {
             currentCoroutineContext().ensureActive()
-            val session = if (attempt == 0 && initialSession != null) {
-                if (activeSession == null) activeSession = initialSession
-                initialSession
-            } else {
-                ensureWarmT4Runtime(onStatus)
+            onBeforeExecute?.invoke(session)
+            currentCoroutineContext().ensureActive()
+            executeOnRuntime(session, workerScript, envVars, onOutputLine)
+            return
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (auth: ColabAuthRequiredException) {
+            throw auth
+        } catch (fatal: ColabFatalKernelCrashException) {
+            AppLogger.e(TAG, "Fatal Colab kernel crash — aborting without allocating a 2nd T4 GPU: ${fatal.message}")
+            throw fatal
+        } catch (firstErr: Throwable) {
+            if (!shouldRetryOnSameVm(firstErr)) {
+                AppLogger.e(TAG, "Non-retryable Colab worker failure — aborting without allocating a 2nd T4 GPU: ${firstErr.message}")
+                throw firstErr
+            }
+            AppLogger.w(TAG, "Transient Colab connection issue on attempt 1 — retrying once on SAME VM without re-uploading existing files", firstErr)
+            onStatus("Connection interrupted — checking the same Colab T4 VM (existing uploads will be skipped)…")
+            if (!waitForRuntimeReady(session, timeoutMs = 25_000L)) {
+                throw firstErr
             }
             try {
                 currentCoroutineContext().ensureActive()
@@ -1338,39 +1481,11 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                 throw ce
             } catch (auth: ColabAuthRequiredException) {
                 throw auth
-            } catch (e: ColabConnectionLostException) {
-                lastError = e
-                AppLogger.w(TAG, "Colab connection lost on attempt ${attempt + 1}", e)
-                if (attempt == 0 && session.isFreshlyAllocated && !retriedSameFreshSession) {
-                    retriedSameFreshSession = true
-                    onStatus("Fresh Colab T4 Jupyter runtime still warming up — waiting to reconnect...")
-                    if (waitForRuntimeReady(session, timeoutMs = 25_000L)) {
-                        try {
-                            currentCoroutineContext().ensureActive()
-                            onBeforeExecute?.invoke(session)
-                            currentCoroutineContext().ensureActive()
-                            executeOnRuntime(session, workerScript, envVars, onOutputLine)
-                            return
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (auth: ColabAuthRequiredException) {
-                            throw auth
-                        } catch (secondErr: ColabConnectionLostException) {
-                            lastError = secondErr
-                            AppLogger.w(TAG, "Same-session retry after Jupyter warmup failed", secondErr)
-                        }
-                    }
-                }
-                if (attempt < maxRetries) {
-                    currentCoroutineContext().ensureActive()
-                    onStatus("Colab runtime connection lost (${e.message}) — allocating fresh T4 (retry ${attempt + 1}/$maxRetries)...")
-                    runCatching { unassign(session.endpoint) }
-                    runCatching { unassignActiveRuntime() }
-                    delay(1_500L)
-                }
+            } catch (retryErr: Throwable) {
+                AppLogger.e(TAG, "Same-VM retry failed — stopping cleanly without allocating a 2nd T4 GPU", retryErr)
+                throw retryErr
             }
         }
-        throw lastError ?: ColabConnectionLostException("Failed to execute worker on Colab T4 runtime.")
     }
 
     private suspend fun executeOnRuntime(
@@ -1492,10 +1607,14 @@ print('SUBCOLAB_PREFETCH_STARTED', proc.pid)
                         if (headerType == "status") {
                             val state = content?.get("execution_state")?.jsonPrimitive?.content
                             if ((state == "dead" || state == "restarting") && !done.isCompleted) {
-                                AppLogger.w(TAG, "Jupyter kernel entered $state state")
-                                done.completeExceptionally(
-                                    ColabConnectionLostException("Connection was lost: kernel entered $state state"),
+                                flushBuffer(forceRemaining = true)
+                                val detailed = formatExecutionFailureMessage(
+                                    errorSummary = "Kernel crash: kernel entered $state state (likely OOM-kill SIGKILL or native SIGSEGV)",
+                                    tracebackLines = executionTraceback,
+                                    outputTailLines = outputTail.snapshot(),
                                 )
+                                AppLogger.e(TAG, "Jupyter kernel entered $state state (fatal — will not allocate a 2nd T4):\n$detailed")
+                                done.completeExceptionally(ColabFatalKernelCrashException(detailed))
                                 return
                             }
                             if (parentMsgId == msgId && state == "idle") {

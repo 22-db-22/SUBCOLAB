@@ -1,44 +1,51 @@
 #!/usr/bin/env python3
 """
-SUBCOLAB v3.1.4 — Hardened All-in-Colab T4 Audiobook Sync & Podcast Transcript Worker.
+SUBCOLAB v3.1.5 — Subprocess-Isolated Colab T4 Audiobook Sync & Podcast Transcript Driver.
+
+Architecture:
+  The Jupyter kernel runs ONLY this lightweight pure-stdlib driver. It NEVER imports
+  `torch`, `torchaudio`, `whisper`, `numpy`, or `pymupdf` inside the kernel process so a
+  Linux OOM-kill (SIGKILL / -9) or native segfault (SIGSEGV / -11) can NEVER crash the
+  Jupyter kernel or erase crash diagnostics.
+
+  Each heavy stage runs in its own isolated `subprocess.run([sys.executable, worker_py, ...])`
+  so exiting a stage frees 100% of its CPU RAM and CUDA VRAM before the next stage starts:
+    - Stage PDF (optional): PyMuPDF / pypdf text extraction isolated from the kernel.
+    - Stage A   (optional): 3-min intro probe using `openai-whisper` "base" (10x smaller
+                            than "turbo", enough to locate Chapter 1 and detect language).
+    - Stage B   (optional): `torchaudio.pipelines.MMS_FA` forced alignment loaded ALONE,
+                            streaming audio in <= 30s slices via ffmpeg (no full 30-min
+                            float32 buffer on CPU RAM), 30s/2s emission windows offloaded
+                            to CPU, bounded Viterbi trellis, torch.inference_mode().
+    - Stage C   (fallback / audio-only / scanned PDF / Podcast): `openai-whisper` "turbo"
+                            loaded ALONE directly onto CUDA (fp16=True).
+
+  Memory & crash telemetry:
+    - Logs /proc/meminfo MemAvailable MB and CUDA allocated/reserved MB before & after
+      every model load and every chunk.
+    - Tees subprocess stdout+stderr live to a log file and keeps the last 30 lines.
+    - On non-zero exit (-9 SIGKILL / OOM, -11 SIGSEGV, etc.), immediately emits the
+      exact returncode, signal meaning, free RAM, and last 30 lines of worker output.
 
 Strictly ZERO Gemini API usage.
-Engine: Native PyTorch `openai-whisper` ("turbo") on Colab CUDA 13 / PyTorch 2.9+
-        (zero CTranslate2 / CUDA-12 dependency, zero PyAV dependency).
-Audio:  100% decoded via `ffmpeg` subprocess to 16 kHz mono float32 NumPy PCM.
-Align:  `torchaudio.pipelines.MMS_FA` with 30s/2s windowed emissions + CPU offload,
-        safe Unicode normalization, empty-sentence interpolation, and automatic fallback
-        to `openai-whisper` "turbo" + fuzzy sentence matching if MMS_FA is unavailable.
-JSON:   Finite-value sanitization + `allow_nan=False` serialization.
-
-Supported Modes (via env vars):
-  AUDIOBOOK_SYNC_AUDIO_LIST   : JSON array of {"path": "...", "offsetMs": 0, "durationMs": 0}
-  AUDIOBOOK_SYNC_EBOOK_PATH   : Optional path to attached .epub / .pdf / .txt
-  AUDIOBOOK_SYNC_EBOOK_FORMAT : Optional "epub" | "pdf" | "txt"
-  AUDIOBOOK_SYNC_OUTPUT_PATH  : Remote output JSON path (default: /content/audiobook_sync_map.json)
-  AUDIOBOOK_SYNC_LANG         : Optional language hint (empty = auto, detected once on chunk 0)
-
-Emits standard SUBCOLAB tags:
-  @@SUBCOLAB_STATUS@@ <message>
-  @@SUBCOLAB_HEARTBEAT@@
-  @@SUBCOLAB_SCANNED_PDF_FALLBACK@@ <message>
-  @@SUBCOLAB_SYNC_RESULT_READY@@ <remote_json_path>
-  @@SUBCOLAB_ERROR@@ <message>
+Zero CTranslate2 / PyAV / torchaudio.load / torchaudio.save / torchaudio.info / third-party aligners.
 """
 
+import collections
 import difflib
-import gc
 import html
 import json
 import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import traceback
-import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from urllib.parse import unquote
@@ -47,6 +54,10 @@ SCANNED_PDF_MIN_CHARS_PER_PAGE = 50
 SAMPLE_RATE_HZ = 16000
 WINDOW_SECONDS = 30.0
 WINDOW_OVERLAP_SECONDS = 2.0
+INTRO_PROBE_SECONDS = 180.0
+INTRO_PROBE_MODEL = "base"
+FULL_WHISPER_MODEL = "turbo"
+MAX_TAIL_LINES = 30
 
 TAG_STATUS = "@@SUBCOLAB_STATUS@@"
 TAG_HEARTBEAT = "@@SUBCOLAB_HEARTBEAT@@"
@@ -59,8 +70,6 @@ os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
 
 _current_stage = "INIT"
-_whisper_model_cache = None
-_whisper_device_cache = None
 
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style|head|noscript|svg)[^>]*>[\s\S]*?</\1>", re.I)
 _BLOCK_TAG_RE = re.compile(r"</?(p|div|br|h[1-6]|li|tr|blockquote|section|article|hr)[^>]*>", re.I)
@@ -68,6 +77,944 @@ _ANY_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+(?=[\"'“‘(\[]?[A-Z0-9])")
 
+
+# ---------------------------------------------------------------------------
+# Embedded self-contained subprocess worker scripts
+# ---------------------------------------------------------------------------
+
+COMMON_UTILS_SCRIPT = r'''#!/usr/bin/env python3
+import gc
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+
+SAMPLE_RATE_HZ = 16000
+TAG_STATUS = "@@SUBCOLAB_STATUS@@"
+TAG_HEARTBEAT = "@@SUBCOLAB_HEARTBEAT@@"
+TAG_ERROR = "@@SUBCOLAB_ERROR@@"
+_WS_RE = re.compile(r"\s+")
+
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+
+
+def log_status(msg: str) -> None:
+    print(f"{TAG_STATUS} {msg}", flush=True)
+
+
+def set_stage(stage: str) -> None:
+    print(f"STAGE={stage}", flush=True)
+
+
+def safe_finite_float(val, fallback: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
+def sanitize_json_payload(obj):
+    if isinstance(obj, float):
+        return safe_finite_float(obj, 0.0)
+    if isinstance(obj, dict):
+        return {str(k): sanitize_json_payload(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [sanitize_json_payload(v) for v in obj]
+    return obj
+
+
+def read_ram_available_mb() -> float:
+    try:
+        avail_kb = None
+        free_kb = None
+        with open("/proc/meminfo", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        avail_kb = float(parts[1])
+                        break
+                elif line.startswith("MemFree:") and free_kb is None:
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        free_kb = float(parts[1])
+        kb = avail_kb if avail_kb is not None else free_kb
+        if kb is not None:
+            return round(kb / 1024.0, 1)
+    except Exception:
+        pass
+    return -1.0
+
+
+def read_cuda_memory_mb(torch_mod=None) -> tuple[float, float]:
+    try:
+        t = torch_mod
+        if t is None and "torch" in sys.modules:
+            t = sys.modules["torch"]
+        if t is not None and t.cuda.is_available():
+            alloc_mb = t.cuda.memory_allocated() / (1024.0 * 1024.0)
+            resv_mb = t.cuda.memory_reserved() / (1024.0 * 1024.0)
+            return round(alloc_mb, 1), round(resv_mb, 1)
+    except Exception:
+        pass
+    return 0.0, 0.0
+
+
+def log_mem_telemetry(label: str, torch_mod=None) -> None:
+    ram_mb = read_ram_available_mb()
+    alloc_mb, resv_mb = read_cuda_memory_mb(torch_mod)
+    print(
+        f"[mem] {label} | ram_avail_mb={ram_mb:.1f} | "
+        f"vram_alloc_mb={alloc_mb:.1f} | vram_reserved_mb={resv_mb:.1f}",
+        flush=True,
+    )
+
+
+def release_memory(torch_mod=None) -> None:
+    gc.collect()
+    try:
+        t = torch_mod
+        if t is None and "torch" in sys.modules:
+            t = sys.modules["torch"]
+        if t is not None and t.cuda.is_available():
+            t.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def run_pip(packages: list[str]) -> bool:
+    cmd = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "-q",
+        "--no-input",
+        "--disable-pip-version-check",
+        "--prefer-binary",
+    ] + packages
+    print(f"[pip] running: {' '.join(cmd)}", flush=True)
+    res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if res.returncode != 0:
+        err_tail = (res.stderr or res.stdout or "").strip()[-1500:]
+        print(f"[pip] FAILED (exit={res.returncode}) for {packages}:\n{err_tail}", file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def ensure_openai_whisper():
+    try:
+        import whisper
+        return whisper
+    except ImportError:
+        set_stage("INSTALL")
+        log_status("Installing openai-whisper for native PyTorch GPU transcription…")
+        if not run_pip(["openai-whisper"]):
+            raise RuntimeError("pip install openai-whisper failed on Colab runtime.")
+        import whisper
+        return whisper
+
+
+def probe_media_duration_sec(path: str) -> float:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        path,
+    ]
+    res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            d = float(res.stdout.strip())
+            if math.isfinite(d) and d > 0:
+                return d
+        except ValueError:
+            pass
+    return 0.0
+
+
+def decode_audio_to_float32_np(path: str, max_seconds: float | None = None, start_seconds: float = 0.0):
+    """
+    Decode audio (or a bounded slice) directly to a writable 16 kHz mono float32 NumPy array
+    via ffmpeg stdout pipe. Zero PyAV or TorchCodec dependency across Python 3.13 / CUDA 13.
+    """
+    import numpy as np
+
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error"]
+    if start_seconds and start_seconds > 0:
+        cmd += ["-ss", f"{start_seconds:.3f}"]
+    cmd += ["-i", path]
+    if max_seconds is not None and max_seconds > 0:
+        cmd += ["-t", f"{max_seconds:.3f}"]
+    cmd += ["-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"]
+
+    res = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if res.returncode != 0:
+        err_tail = (res.stderr.decode("utf-8", errors="ignore") if res.stderr else "").strip()[-800:]
+        raise RuntimeError(f"ffmpeg decode failed (exit={res.returncode}) for {path}: {err_tail}")
+
+    pcm = res.stdout or b""
+    audio_np = np.frombuffer(pcm, dtype=np.float32).copy()
+    if audio_np.size == 0:
+        raise RuntimeError(f"Decoded audio is empty (0 samples) for {path}.")
+    return audio_np
+
+
+def normalize_for_mms_fa(text: str) -> str:
+    if not text:
+        return ""
+    folded = (
+        text.replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u2032", "'")
+        .replace("\u2014", " ")
+        .replace("\u2013", " ")
+        .replace("-", " ")
+    )
+    nfkd = unicodedata.normalize("NFKD", folded)
+    no_accents = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^a-z' ]+", " ", no_accents.lower())
+    return _WS_RE.sub(" ", cleaned).strip()
+
+
+def interpolate_missing_sentence_timings(
+    chunk_sents: list[dict],
+    sent_times: dict[int, list[float]],
+    chunk_start_ms: float,
+    chunk_end_ms: float,
+) -> list[dict]:
+    count = len(chunk_sents)
+    if count == 0:
+        return []
+    safe_start = safe_finite_float(chunk_start_ms, 0.0)
+    safe_end = max(safe_start, safe_finite_float(chunk_end_ms, safe_start))
+    out: list[dict] = []
+    for i, s in enumerate(chunk_sents):
+        if i in sent_times:
+            s_ms, e_ms, conf = sent_times[i]
+            s_ms = safe_finite_float(s_ms, safe_start)
+            e_ms = max(s_ms, safe_finite_float(e_ms, s_ms))
+            conf = max(0.0, min(1.0, safe_finite_float(conf, 0.5)))
+        else:
+            prev_i = next((j for j in range(i - 1, -1, -1) if j in sent_times), None)
+            next_i = next((j for j in range(i + 1, count) if j in sent_times), None)
+            if prev_i is not None and next_i is not None and next_i > prev_i:
+                t_left = safe_finite_float(sent_times[prev_i][1], safe_start)
+                t_right = max(t_left, safe_finite_float(sent_times[next_i][0], t_left))
+                frac = float(i - prev_i) / float(next_i - prev_i)
+                s_ms = t_left + (t_right - t_left) * frac
+                e_ms = min(t_right, s_ms + 300.0)
+            elif prev_i is not None:
+                t_left = safe_finite_float(sent_times[prev_i][1], safe_start)
+                s_ms = t_left
+                e_ms = max(s_ms, min(safe_end, s_ms + 300.0))
+            elif next_i is not None:
+                t_right = safe_finite_float(sent_times[next_i][0], safe_start)
+                e_ms = t_right
+                s_ms = max(safe_start, e_ms - 300.0)
+            else:
+                frac = float(i) / float(max(count, 1))
+                s_ms = safe_start + (safe_end - safe_start) * frac
+                e_ms = max(s_ms, min(safe_end, s_ms + 300.0))
+            conf = 0.0
+
+        out.append(
+            {
+                "id": s["id"],
+                "chapterIndex": s["chapterIndex"],
+                "sentenceIndex": s["sentenceIndex"],
+                "text": s["text"],
+                "pageIndex": s.get("pageIndex"),
+                "bbox": s.get("bbox"),
+                "startMs": int(round(safe_finite_float(s_ms, 0.0))),
+                "endMs": int(round(max(safe_finite_float(s_ms, 0.0), safe_finite_float(e_ms, 0.0)))),
+                "confidence": round(max(0.0, min(1.0, safe_finite_float(conf, 0.0))), 3),
+            }
+        )
+    return out
+
+
+def write_json_strict(path: str, payload: dict) -> None:
+    clean = sanitize_json_payload(payload)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(clean, f, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+'''
+
+STAGE_PREFLIGHT_SCRIPT = r'''#!/usr/bin/env python3
+"""Lightweight isolated CUDA/torch probe so the Jupyter kernel never imports torch."""
+import json
+import sys
+
+def main() -> int:
+    out_path = sys.argv[1]
+    import torch
+    cuda_avail = bool(torch.cuda.is_available())
+    cuda_ver = getattr(torch.version, "cuda", None) or "none"
+    gpu_name = torch.cuda.get_device_name(0) if cuda_avail else "NONE"
+    info = {
+        "torchVersion": str(torch.__version__),
+        "cudaVersion": str(cuda_ver),
+        "cudaAvailable": cuda_avail,
+        "gpuName": str(gpu_name),
+    }
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(info, f)
+    print(
+        f"[preflight] torch={info['torchVersion']} cuda={info['cudaVersion']} "
+        f"cuda_available={cuda_avail} gpu={gpu_name}",
+        flush=True,
+    )
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+STAGE_PDF_EXTRACT_SCRIPT = r'''#!/usr/bin/env python3
+"""Isolated PDF sentence extraction (pymupdf primary, pypdf fallback)."""
+import json
+import re
+import sys
+import traceback
+
+from _subcolab_common import log_mem_telemetry, log_status, run_pip, safe_finite_float, set_stage, write_json_strict
+
+SCANNED_PDF_MIN_CHARS_PER_PAGE = 50
+_WS_RE = re.compile(r"\s+")
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+(?=[\"'“‘(\[]?[A-Z0-9])")
+
+
+def split_sentences(text: str, chapter_idx: int, page_idx=None, bbox=None) -> list[dict]:
+    out = []
+    idx = 0
+    for line in text.splitlines():
+        line = _WS_RE.sub(" ", line).strip()
+        if not line:
+            continue
+        parts = [line] if len(line) <= 140 else [p.strip() for p in _SENT_SPLIT_RE.split(line) if p.strip()]
+        for part in parts:
+            if not part:
+                continue
+            out.append(
+                {
+                    "id": f"c{chapter_idx}_s{idx}",
+                    "chapterIndex": chapter_idx,
+                    "sentenceIndex": idx,
+                    "text": part,
+                    "pageIndex": page_idx,
+                    "bbox": bbox,
+                }
+            )
+            idx += 1
+    return out
+
+
+def main() -> int:
+    pdf_path, out_path = sys.argv[1], sys.argv[2]
+    set_stage("EXTRACT_TEXT")
+    log_mem_telemetry("pdf_extract_start")
+
+    fitz = None
+    try:
+        import fitz
+    except ImportError:
+        set_stage("INSTALL")
+        log_status("Installing PyMuPDF for PDF text + bbox extraction…")
+        run_pip(["pymupdf"])
+        try:
+            import fitz
+        except ImportError:
+            log_status("PyMuPDF unavailable — falling back to pypdf.")
+            fitz = None
+
+    if fitz is not None:
+        doc = fitz.open(pdf_path)
+        try:
+            page_count = len(doc)
+            total_chars = 0
+            entries = []
+            for p_idx in range(page_count):
+                page = doc[p_idx]
+                rect = page.rect
+                pw = max(float(rect.width), 1.0)
+                ph = max(float(rect.height), 1.0)
+                blocks = page.get_text("blocks") or []
+                p_sent_idx = 0
+                for blk in blocks:
+                    if len(blk) < 5:
+                        continue
+                    x0, y0, x1, y1, text = blk[0], blk[1], blk[2], blk[3], blk[4]
+                    cleaned = _WS_RE.sub(" ", str(text or "")).strip()
+                    if not cleaned:
+                        continue
+                    total_chars += len(re.sub(r"\s+", "", cleaned))
+                    bbox = [
+                        safe_finite_float(max(0.0, min(1.0, float(x0) / pw)), 0.0),
+                        safe_finite_float(max(0.0, min(1.0, float(y0) / ph)), 0.0),
+                        safe_finite_float(max(0.0, min(1.0, float(x1) / pw)), 1.0),
+                        safe_finite_float(max(0.0, min(1.0, float(y1) / ph)), 1.0),
+                    ]
+                    if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+                        bbox = None
+                    parts = [cleaned] if len(cleaned) <= 140 else [p.strip() for p in _SENT_SPLIT_RE.split(cleaned) if p.strip()]
+                    for part in parts:
+                        entries.append(
+                            {
+                                "id": f"p{p_idx}_s{p_sent_idx}",
+                                "chapterIndex": p_idx,
+                                "sentenceIndex": p_sent_idx,
+                                "text": part,
+                                "pageIndex": p_idx,
+                                "bbox": bbox,
+                            }
+                        )
+                        p_sent_idx += 1
+            avg_chars = (total_chars / page_count) if page_count > 0 else 0.0
+            is_scanned = page_count > 0 and avg_chars < SCANNED_PDF_MIN_CHARS_PER_PAGE
+            notice = (
+                f"Scanned PDF detected ({avg_chars:.1f} chars/page < {SCANNED_PDF_MIN_CHARS_PER_PAGE}). Switched automatically to Whisper Turbo."
+                if is_scanned
+                else ""
+            )
+            write_json_strict(out_path, {"sentences": [] if is_scanned else entries, "isScanned": is_scanned, "notice": notice})
+            log_mem_telemetry("pdf_extract_done")
+            return 0
+        finally:
+            doc.close()
+
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        set_stage("INSTALL")
+        if not run_pip(["pypdf"]):
+            raise RuntimeError("Failed to install both pymupdf and pypdf on Colab runtime.")
+        from pypdf import PdfReader
+
+    reader = PdfReader(pdf_path)
+    page_count = len(reader.pages)
+    total_chars = 0
+    entries = []
+    for p_idx, page in enumerate(reader.pages):
+        txt = page.extract_text() or ""
+        total_chars += len(re.sub(r"\s+", "", txt))
+        entries.extend(split_sentences(txt, chapter_idx=p_idx, page_idx=p_idx, bbox=None))
+    avg_chars = (total_chars / page_count) if page_count > 0 else 0.0
+    is_scanned = page_count > 0 and avg_chars < SCANNED_PDF_MIN_CHARS_PER_PAGE
+    notice = (
+        f"Scanned PDF detected ({avg_chars:.1f} chars/page < {SCANNED_PDF_MIN_CHARS_PER_PAGE}). Switched automatically to Whisper Turbo."
+        if is_scanned
+        else "PDF aligned with pypdf fallback (text highlight boxes unavailable)."
+    )
+    write_json_strict(out_path, {"sentences": [] if is_scanned else entries, "isScanned": is_scanned, "notice": notice})
+    log_mem_telemetry("pdf_extract_done")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        raise SystemExit(1)
+'''
+
+STAGE_A_INTRO_PROBE_SCRIPT = r'''#!/usr/bin/env python3
+"""
+Stage A (isolated subprocess): 3-minute intro probe using `openai-whisper` "base".
+10x smaller RAM/VRAM than "turbo"; exits immediately after writing intro JSON so
+100% of CPU RAM and CUDA VRAM are freed before Stage B (`MMS_FA`) loads.
+"""
+import json
+import sys
+import traceback
+
+from _subcolab_common import (
+    _WS_RE,
+    decode_audio_to_float32_np,
+    ensure_openai_whisper,
+    log_mem_telemetry,
+    log_status,
+    release_memory,
+    safe_finite_float,
+    set_stage,
+    write_json_strict,
+)
+
+
+def main() -> int:
+    cfg_path, out_path = sys.argv[1], sys.argv[2]
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    audio_path = cfg["audioPath"]
+    device = cfg.get("device", "cuda")
+    lang_hint = (cfg.get("languageHint") or "").strip() or None
+    max_sec = float(cfg.get("maxSeconds", 180.0))
+
+    import torch
+
+    set_stage("STAGE_A_INTRO")
+    log_mem_telemetry("stage_a_before_model_load", torch)
+    whisper = ensure_openai_whisper()
+    log_status("Stage A: loading lightweight Whisper base for 3-min intro probe…")
+    model = whisper.load_model("base", device=device)
+    log_mem_telemetry("stage_a_after_model_load", torch)
+
+    use_fp16 = bool(device == "cuda" and torch.cuda.is_available())
+    audio_np = decode_audio_to_float32_np(audio_path, max_seconds=max_sec)
+    log_mem_telemetry("stage_a_after_decode", torch)
+
+    try:
+        with torch.inference_mode():
+            result = model.transcribe(
+                audio_np,
+                language=lang_hint,
+                fp16=use_fp16,
+                condition_on_previous_text=False,
+                verbose=False,
+            )
+        detected_lang = str(result.get("language") or "").strip() or (lang_hint or "")
+        entries = []
+        for idx, seg in enumerate(result.get("segments") or []):
+            txt = _WS_RE.sub(" ", str(seg.get("text") or "")).strip()
+            if not txt:
+                continue
+            s_sec = safe_finite_float(seg.get("start"), 0.0)
+            e_sec = max(s_sec, safe_finite_float(seg.get("end"), s_sec))
+            entries.append(
+                {
+                    "id": f"intro_{idx}",
+                    "text": txt,
+                    "startMs": int(round(s_sec * 1000.0)),
+                    "endMs": int(round(e_sec * 1000.0)),
+                }
+            )
+        write_json_strict(out_path, {"entries": entries, "detectedLanguage": detected_lang})
+        log_status(f"Stage A complete ({len(entries)} intro lines, lang={detected_lang or 'auto'}).")
+    finally:
+        del audio_np, model
+        release_memory(torch)
+        log_mem_telemetry("stage_a_after_cleanup", torch)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        raise SystemExit(1)
+'''
+
+STAGE_B_MMS_ALIGN_SCRIPT = r'''#!/usr/bin/env python3
+"""
+Stage B (isolated subprocess): `torchaudio.pipelines.MMS_FA` forced alignment loaded ALONE.
+- Streams audio in <= 30s slices via ffmpeg (never allocates a full 30-min float32 buffer on CPU RAM).
+- Computes wav2vec2 emissions in <= 30s windows with 2s overlap under `torch.inference_mode()`.
+- Bounds `forced_align` Viterbi trellis size by partitioning oversized chunks into sub-blocks.
+"""
+import json
+import os
+import sys
+import traceback
+
+from _subcolab_common import (
+    SAMPLE_RATE_HZ,
+    decode_audio_to_float32_np,
+    interpolate_missing_sentence_timings,
+    log_mem_telemetry,
+    log_status,
+    normalize_for_mms_fa,
+    probe_media_duration_sec,
+    release_memory,
+    safe_finite_float,
+    set_stage,
+    write_json_strict,
+)
+
+WINDOW_SECONDS = 30.0
+WINDOW_OVERLAP_SECONDS = 2.0
+SUB_BLOCK_SECONDS = 300.0  # Keep Viterbi trellis tiny (<= 5 min per forced_align call).
+MAX_TRELLIS_CELLS = 16_000_000  # ~64 MB float32 upper bound for forced_align.
+
+
+def compute_chunk_emissions_streaming(
+    audio_path: str,
+    model,
+    device,
+    torchaudio_mod,
+    target_sr: int,
+    block_start_sec: float,
+    block_duration_sec: float,
+    chunk_label: str,
+):
+    """
+    Decodes strictly <= 30s windows directly via `ffmpeg -ss <t> -t 30.0` so full chunk PCM
+    is never duplicated in CPU RAM. Moves each window emission immediately to CPU.
+    """
+    import torch
+
+    ov_sec = WINDOW_OVERLAP_SECONDS
+    win_sec = min(WINDOW_SECONDS, 30.0)
+    step_sec = max(5.0, win_sec - 2.0 * ov_sec)
+    block_end_sec = block_start_sec + block_duration_sec
+
+    cpu_slices = []
+    cur_sec = block_start_sec
+    win_idx = 0
+    est_windows = max(1, int((block_duration_sec + step_sec - 0.01) // step_sec))
+
+    while cur_sec < block_end_sec:
+        req_len = min(win_sec, block_end_sec - cur_sec)
+        if req_len < 0.25:
+            break
+        seg_np = decode_audio_to_float32_np(audio_path, max_seconds=req_len, start_seconds=cur_sec)
+        try:
+            with torch.inference_mode():
+                wav = torch.from_numpy(seg_np).unsqueeze(0)
+                if target_sr != SAMPLE_RATE_HZ:
+                    wav = torchaudio_mod.functional.resample(wav, SAMPLE_RATE_HZ, target_sr)
+                wav = wav.to(device)
+                if device.type == "cuda":
+                    wav = wav.half()
+                em, _ = model(wav)
+                em_cpu = torch.log_softmax(em.float(), dim=-1).cpu()
+                del wav, em
+        finally:
+            del seg_np
+
+        n_frames = int(em_cpu.shape[1])
+        is_first = cur_sec <= block_start_sec + 1e-3
+        is_last = (cur_sec + req_len) >= (block_end_sec - 1e-3)
+        trim_left = 0 if is_first else int(round((ov_sec / max(req_len, 0.001)) * n_frames))
+        trim_right = 0 if is_last else int(round((ov_sec / max(req_len, 0.001)) * n_frames))
+        keep_end = max(trim_left + 1, n_frames - trim_right)
+        cpu_slices.append(em_cpu[:, trim_left:keep_end, :])
+
+        win_idx += 1
+        if win_idx % 5 == 0 or is_last:
+            log_status(f"CTC emissions {chunk_label} window {win_idx}/{est_windows}…")
+
+        if is_last:
+            break
+        cur_sec += step_sec
+
+    if not cpu_slices:
+        return None
+    return torch.cat(cpu_slices, dim=1)
+
+
+def align_block_bounded(emission, chunk_sents, dictionary, block_start_ms: float, block_end_ms: float, torchaudio_mod):
+    import torch
+
+    num_frames = int(emission.shape[1])
+    block_dur_ms = max(1.0, block_end_ms - block_start_ms)
+    frame_dur_ms = block_dur_ms / float(max(num_frames, 1))
+
+    words: list[str] = []
+    word_owner: list[int] = []
+    for local_si, s in enumerate(chunk_sents):
+        cleaned = normalize_for_mms_fa(s["text"])
+        for w in cleaned.split():
+            filtered = "".join(ch for ch in w if ch in dictionary)
+            if filtered:
+                words.append(filtered)
+                word_owner.append(local_si)
+
+    sent_times: dict[int, list[float]] = {}
+    if not words:
+        return interpolate_missing_sentence_timings(chunk_sents, sent_times, block_start_ms, block_end_ms), False
+
+    tokens = [dictionary[ch] for w in words for ch in w]
+    trellis_cells = num_frames * len(tokens)
+    if 0 < len(tokens) < num_frames and trellis_cells <= MAX_TRELLIS_CELLS:
+        with torch.inference_mode():
+            targets = torch.tensor([tokens], dtype=torch.int32)
+            alignments, scores = torchaudio_mod.functional.forced_align(emission, targets, blank=0)
+            token_spans = torchaudio_mod.functional.merge_tokens(alignments[0], scores[0])
+        tok_pos = 0
+        for w_idx, w in enumerate(words):
+            w_len = len(w)
+            if w_len == 0 or tok_pos >= len(token_spans):
+                continue
+            end_pos = min(len(token_spans) - 1, tok_pos + w_len - 1)
+            s_ms = block_start_ms + safe_finite_float(token_spans[tok_pos].start, 0.0) * frame_dur_ms
+            e_ms = block_start_ms + safe_finite_float(token_spans[end_pos].end, 0.0) * frame_dur_ms
+            score_val = safe_finite_float(token_spans[tok_pos].score, 0.5)
+            owner = word_owner[w_idx]
+            if owner not in sent_times:
+                sent_times[owner] = [s_ms, max(s_ms, e_ms), score_val]
+            else:
+                sent_times[owner][1] = max(sent_times[owner][1], e_ms)
+            tok_pos += w_len
+        del targets, alignments, scores, token_spans
+    elif trellis_cells > MAX_TRELLIS_CELLS:
+        print(
+            f"[align] skipping oversized trellis ({num_frames}x{len(tokens)}={trellis_cells} > {MAX_TRELLIS_CELLS}); interpolating safely.",
+            flush=True,
+        )
+
+    entries = interpolate_missing_sentence_timings(chunk_sents, sent_times, block_start_ms, block_end_ms)
+    return entries, bool(sent_times)
+
+
+def main() -> int:
+    cfg_path, out_path = sys.argv[1], sys.argv[2]
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    audio_chunks = cfg["audioChunks"]
+    active_sents = cfg["sentences"]
+    device_str = cfg.get("device", "cuda")
+
+    import torch
+    import torchaudio
+
+    if not (
+        hasattr(torchaudio, "pipelines")
+        and hasattr(torchaudio.pipelines, "MMS_FA")
+        and hasattr(torchaudio, "functional")
+        and hasattr(torchaudio.functional, "forced_align")
+        and hasattr(torchaudio.functional, "merge_tokens")
+    ):
+        raise RuntimeError("torchaudio MMS_FA / forced_align / merge_tokens API unavailable.")
+
+    set_stage("STAGE_B_MMS_FA")
+    log_mem_telemetry("stage_b_before_model_load", torch)
+    bundle = torchaudio.pipelines.MMS_FA
+    device = torch.device(device_str if (device_str == "cuda" and torch.cuda.is_available()) else "cpu")
+    log_status(f"Stage B: loading MMS_FA alone ({device}, <=30s streaming windows)…")
+    with torch.inference_mode():
+        model = bundle.get_model().to(device)
+        if device.type == "cuda":
+            model = model.half()
+        model.eval()
+    dictionary = bundle.get_dict()
+    target_sr = int(bundle.sample_rate or SAMPLE_RATE_HZ)
+    log_mem_telemetry("stage_b_after_model_load", torch)
+
+    aligned_entries: list[dict] = []
+    used_ctc = False
+    sent_cursor = 0
+
+    try:
+        for c_idx, chunk in enumerate(audio_chunks):
+            path = chunk["path"]
+            offset_ms = int(chunk.get("offsetMs", 0))
+            if not os.path.exists(path) or sent_cursor >= len(active_sents):
+                continue
+
+            dur_sec = float(chunk.get("durationMs", 0)) / 1000.0
+            if dur_sec <= 0:
+                dur_sec = probe_media_duration_sec(path)
+            if dur_sec <= 0:
+                dur_sec = 1800.0
+
+            block_start = 0.0
+            block_idx = 0
+            while block_start < dur_sec and sent_cursor < len(active_sents):
+                block_dur = min(SUB_BLOCK_SECONDS, dur_sec - block_start)
+                if block_dur < 0.5:
+                    break
+                block_label = f"chunk {c_idx + 1}/{len(audio_chunks)} blk {block_idx + 1}"
+                log_mem_telemetry(f"stage_b_before_{block_label.replace(' ', '_')}", torch)
+
+                est_words = max(40, int((block_dur / 60.0) * 190))
+                block_sents: list[dict] = []
+                w_count = 0
+                while sent_cursor + len(block_sents) < len(active_sents) and w_count < est_words:
+                    s = active_sents[sent_cursor + len(block_sents)]
+                    block_sents.append(s)
+                    w_count += max(1, len(s["text"].split()))
+                if not block_sents:
+                    break
+
+                emission = compute_chunk_emissions_streaming(
+                    audio_path=path,
+                    model=model,
+                    device=device,
+                    torchaudio_mod=torchaudio,
+                    target_sr=target_sr,
+                    block_start_sec=block_start,
+                    block_duration_sec=block_dur,
+                    chunk_label=block_label,
+                )
+                release_memory(torch)
+                if emission is None or int(emission.shape[1]) == 0:
+                    block_start += block_dur
+                    block_idx += 1
+                    continue
+
+                b_start_ms = offset_ms + block_start * 1000.0
+                b_end_ms = offset_ms + (block_start + block_dur) * 1000.0
+                block_entries, block_used = align_block_bounded(
+                    emission=emission,
+                    chunk_sents=block_sents,
+                    dictionary=dictionary,
+                    block_start_ms=b_start_ms,
+                    block_end_ms=b_end_ms,
+                    torchaudio_mod=torchaudio,
+                )
+                del emission
+                release_memory(torch)
+
+                aligned_entries.extend(block_entries)
+                sent_cursor += len(block_sents)
+                if block_used:
+                    used_ctc = True
+                log_mem_telemetry(f"stage_b_after_{block_label.replace(' ', '_')}", torch)
+                log_status(f"CTC aligned {block_label} ({len(aligned_entries)} sentences total).")
+
+                block_start += block_dur
+                block_idx += 1
+    finally:
+        del model
+        release_memory(torch)
+        log_mem_telemetry("stage_b_after_cleanup", torch)
+
+    write_json_strict(out_path, {"entries": aligned_entries, "usedCtc": used_ctc})
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        raise SystemExit(1)
+'''
+
+STAGE_C_WHISPER_TURBO_SCRIPT = r'''#!/usr/bin/env python3
+"""
+Stage C (isolated subprocess): Native PyTorch `openai-whisper` "turbo" loaded ALONE onto CUDA.
+Used only for no-eBook, scanned PDF, Podcast transcripts, or Stage B non-fatal API fallback.
+"""
+import json
+import os
+import sys
+import traceback
+
+from _subcolab_common import (
+    _WS_RE,
+    decode_audio_to_float32_np,
+    ensure_openai_whisper,
+    log_mem_telemetry,
+    log_status,
+    release_memory,
+    safe_finite_float,
+    set_stage,
+    write_json_strict,
+)
+
+
+def main() -> int:
+    cfg_path, out_path = sys.argv[1], sys.argv[2]
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    audio_chunks = cfg["audioChunks"]
+    device = cfg.get("device", "cuda")
+    active_lang = (cfg.get("languageHint") or "").strip() or None
+    detected_lang = active_lang or ""
+
+    import torch
+
+    set_stage("STAGE_C_WHISPER_TURBO")
+    log_mem_telemetry("stage_c_before_model_load", torch)
+    whisper = ensure_openai_whisper()
+    log_status(f"Stage C: loading openai-whisper turbo alone ({device})…")
+    model = whisper.load_model("turbo", device=device)
+    log_mem_telemetry("stage_c_after_model_load", torch)
+
+    use_fp16 = bool(device == "cuda" and torch.cuda.is_available())
+    entries: list[dict] = []
+    seg_global_idx = 0
+
+    try:
+        for c_idx, chunk in enumerate(audio_chunks):
+            path = chunk["path"]
+            offset_ms = int(chunk.get("offsetMs", 0))
+            if not os.path.exists(path):
+                continue
+            log_mem_telemetry(f"stage_c_before_chunk_{c_idx + 1}", torch)
+            log_status(f"Transcribing chunk {c_idx + 1}/{len(audio_chunks)} with Whisper turbo…")
+            audio_np = decode_audio_to_float32_np(path, max_seconds=None)
+            try:
+                with torch.inference_mode():
+                    result = model.transcribe(
+                        audio_np,
+                        language=active_lang,
+                        fp16=use_fp16,
+                        condition_on_previous_text=False,
+                        verbose=False,
+                    )
+                if not active_lang:
+                    lang_val = str(result.get("language") or "").strip()
+                    if lang_val:
+                        active_lang = lang_val
+                        detected_lang = lang_val
+                        log_status(f"Detected language: {detected_lang} (reusing for remaining chunks).")
+                for seg in result.get("segments") or []:
+                    txt = _WS_RE.sub(" ", str(seg.get("text") or "")).strip()
+                    if not txt:
+                        continue
+                    s_sec = safe_finite_float(seg.get("start"), 0.0)
+                    e_sec = max(s_sec, safe_finite_float(seg.get("end"), s_sec))
+                    no_speech = safe_finite_float(seg.get("no_speech_prob"), 0.1)
+                    conf = max(0.0, min(1.0, 1.0 - no_speech))
+                    entries.append(
+                        {
+                            "id": f"w_{seg_global_idx}",
+                            "chapterIndex": 0,
+                            "sentenceIndex": seg_global_idx,
+                            "text": txt,
+                            "pageIndex": None,
+                            "bbox": None,
+                            "startMs": offset_ms + int(round(s_sec * 1000.0)),
+                            "endMs": offset_ms + int(round(e_sec * 1000.0)),
+                            "confidence": round(safe_finite_float(conf, 0.90), 3),
+                        }
+                    )
+                    seg_global_idx += 1
+            finally:
+                del audio_np
+                release_memory(torch)
+                log_mem_telemetry(f"stage_c_after_chunk_{c_idx + 1}", torch)
+    finally:
+        del model
+        release_memory(torch)
+        log_mem_telemetry("stage_c_after_cleanup", torch)
+
+    write_json_strict(out_path, {"entries": entries, "detectedLanguage": detected_lang})
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        raise SystemExit(1)
+'''
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib driver helpers (zero torch/whisper/numpy imports in kernel!)
+# ---------------------------------------------------------------------------
 
 def log_status(msg: str) -> None:
     print(f"{TAG_STATUS} {msg}", flush=True)
@@ -96,31 +1043,141 @@ def sanitize_json_payload(obj):
         return safe_finite_float(obj, 0.0)
     if isinstance(obj, dict):
         return {str(k): sanitize_json_payload(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [sanitize_json_payload(v) for v in obj]
-    if isinstance(obj, tuple):
+    if isinstance(obj, (list, tuple)):
         return [sanitize_json_payload(v) for v in obj]
     return obj
 
 
-def release_memory(torch_mod=None) -> None:
-    gc.collect()
+def read_ram_available_mb() -> float:
     try:
-        t = torch_mod
-        if t is None and "torch" in sys.modules:
-            t = sys.modules["torch"]
-        if t is not None and t.cuda.is_available():
-            t.cuda.empty_cache()
+        avail_kb = None
+        free_kb = None
+        with open("/proc/meminfo", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        avail_kb = float(parts[1])
+                        break
+                elif line.startswith("MemFree:") and free_kb is None:
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        free_kb = float(parts[1])
+        kb = avail_kb if avail_kb is not None else free_kb
+        if kb is not None:
+            return round(kb / 1024.0, 1)
     except Exception:
         pass
+    return -1.0
+
+
+def describe_exit_code(returncode: int) -> str:
+    if returncode == 0:
+        return "OK"
+    if returncode < 0:
+        sig_num = -returncode
+        try:
+            sig_name = signal.Signals(sig_num).name
+        except ValueError:
+            sig_name = f"SIG{sig_num}"
+        if sig_num == 9:
+            return "SIGKILL (likely Linux OOM killer)"
+        if sig_num == 11:
+            return "SIGSEGV (native segfault)"
+        if sig_num == 6:
+            return "SIGABRT (native abort)"
+        if sig_num == 15:
+            return "SIGTERM (terminated)"
+        return f"{sig_name} (killed by signal {sig_num})"
+    return f"exit code {returncode}"
+
+
+def is_fatal_signal_exit(returncode: int) -> bool:
+    return returncode in (-9, -11, -6, 137, 139)
+
+
+def write_stage_scripts(work_dir: str) -> dict[str, str]:
+    os.makedirs(work_dir, exist_ok=True)
+    files = {
+        "common": (os.path.join(work_dir, "_subcolab_common.py"), COMMON_UTILS_SCRIPT),
+        "preflight": (os.path.join(work_dir, "stage_preflight.py"), STAGE_PREFLIGHT_SCRIPT),
+        "pdf": (os.path.join(work_dir, "stage_pdf_extract.py"), STAGE_PDF_EXTRACT_SCRIPT),
+        "stage_a": (os.path.join(work_dir, "stage_a_intro_probe.py"), STAGE_A_INTRO_PROBE_SCRIPT),
+        "stage_b": (os.path.join(work_dir, "stage_b_mms_align.py"), STAGE_B_MMS_ALIGN_SCRIPT),
+        "stage_c": (os.path.join(work_dir, "stage_c_whisper_turbo.py"), STAGE_C_WHISPER_TURBO_SCRIPT),
+    }
+    paths: dict[str, str] = {}
+    for key, (path, content) in files.items():
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        paths[key] = path
+    return paths
+
+
+def run_stage_subprocess(
+    stage_label: str,
+    script_path: str,
+    args: list[str],
+    work_dir: str,
+) -> tuple[int, list[str], str]:
+    """
+    Runs a heavy ML stage inside an isolated Python subprocess, teeing stdout+stderr live
+    to a log file and forwarding every line to Jupyter stdout. On non-zero exit, prints
+    exact returncode, signal meaning, /proc/meminfo MemAvailable MB, and last 30 lines.
+    """
+    log_path = os.path.join(work_dir, f"{stage_label}.log")
+    tail: collections.deque[str] = collections.deque(maxlen=MAX_TAIL_LINES)
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    env.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{work_dir}:{existing_pp}" if existing_pp else work_dir
+
+    ram_before = read_ram_available_mb()
+    print(f"[driver] launching {stage_label} subprocess | ram_avail_mb={ram_before:.1f}", flush=True)
+    started = time.monotonic()
+
+    with open(log_path, "w", encoding="utf-8", errors="replace") as log_f:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", script_path] + args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip("\r\n")
+            log_f.write(line + "\n")
+            log_f.flush()
+            tail.append(line)
+            print(line, flush=True)
+        returncode = proc.wait()
+
+    elapsed = time.monotonic() - started
+    ram_after = read_ram_available_mb()
+    meaning = describe_exit_code(returncode)
+    tail_list = list(tail)
+    print(
+        f"[driver] {stage_label} exited rc={returncode} ({meaning}) in {elapsed:.1f}s | ram_avail_mb={ram_after:.1f}",
+        flush=True,
+    )
+    if returncode != 0:
+        print(
+            f"[driver] CRASH REPORT [{stage_label}]: exit={returncode} ({meaning}) | ram_avail_mb={ram_after:.1f}",
+            file=sys.stderr,
+            flush=True,
+        )
+        print(f"[driver] Last {len(tail_list)} lines from {stage_label}:", file=sys.stderr, flush=True)
+        for tl in tail_list:
+            print(f"  | {tl}", file=sys.stderr, flush=True)
+        sys.stderr.flush()
+    return returncode, tail_list, meaning
 
 
 def resolve_remote_path(raw_path: str) -> tuple[str | None, list[str]]:
-    """
-    Resolve a Jupyter Contents API upload path against the kernel's actual filesystem.
-    Colab uploads can land under `/`, `/content`, or `os.getcwd()` depending on Jupyter root_dir.
-    Verifies the resolved file exists and is non-empty.
-    """
     raw = (raw_path or "").strip()
     if not raw:
         return None, []
@@ -146,62 +1203,42 @@ def start_heartbeat(stop_event: threading.Event) -> threading.Thread:
     return t
 
 
-def run_pip(packages: list[str]) -> bool:
-    """
-    Install lightweight pure-Python/compatible dependencies without disturbing Colab's
-    preinstalled PyTorch / CUDA 13 stack. Logs non-zero exit codes and stderr tail explicitly.
-    """
-    cmd = [
-        sys.executable,
-        "-m",
-        "pip",
-        "install",
-        "-q",
-        "--no-input",
-        "--disable-pip-version-check",
-        "--prefer-binary",
-    ] + packages
-    print(f"[pip] running: {' '.join(cmd)}", flush=True)
-    res = subprocess.run(cmd, check=False, capture_output=True, text=True)
-    if res.returncode != 0:
-        err_tail = (res.stderr or res.stdout or "").strip()[-1500:]
-        print(f"[pip] FAILED (exit={res.returncode}) for {packages}:\n{err_tail}", file=sys.stderr, flush=True)
-        return False
-    return True
-
-
-def run_preflight(raw_audio_chunks: list[dict], raw_ebook_path: str) -> tuple[list[dict], str | None, str]:
-    """
-    Fast preflight executed BEFORE any pip install or model download.
-    Prints exact Python/torch/CUDA/GPU/ffmpeg diagnostics and verifies every expected file exists
-    and is non-empty across os.getcwd(), /content/, and /.
-    Returns (resolved_audio_chunks, resolved_ebook_path, device_str).
-    """
+def run_preflight(
+    raw_audio_chunks: list[dict],
+    raw_ebook_path: str,
+    scripts: dict[str, str],
+    work_dir: str,
+) -> tuple[list[dict], str | None, str]:
     set_stage("PREFLIGHT")
     py_ver = sys.version.replace("\n", " ")
     cwd = os.getcwd()
     print(f"[preflight] python={py_ver} executable={sys.executable} cwd={cwd}", flush=True)
+    print(f"[mem] driver_preflight_start | ram_avail_mb={read_ram_available_mb():.1f}", flush=True)
 
     ffmpeg_bin = shutil.which("ffmpeg")
     print(f"[preflight] ffmpeg={ffmpeg_bin or 'MISSING'}", flush=True)
     if not ffmpeg_bin:
         raise RuntimeError(f"[{_current_stage}] ffmpeg binary not found on PATH.")
 
-    import torch
+    probe_out = os.path.join(work_dir, "preflight.json")
+    rc, tail, meaning = run_stage_subprocess("preflight", scripts["preflight"], [probe_out], work_dir)
+    if rc != 0 or not os.path.exists(probe_out):
+        raise RuntimeError(
+            f"[{_current_stage}] torch/CUDA preflight subprocess failed exit={rc} ({meaning}): "
+            + " | ".join(tail[-5:])
+        )
+    with open(probe_out, "r", encoding="utf-8") as f:
+        info = json.load(f)
+    cuda_avail = bool(info.get("cudaAvailable"))
+    cuda_ver = info.get("cudaVersion", "none")
+    gpu_name = info.get("gpuName", "NONE")
+    torch_ver = info.get("torchVersion", "unknown")
 
-    cuda_avail = bool(torch.cuda.is_available())
-    cuda_ver = getattr(torch.version, "cuda", None) or "none"
-    gpu_name = torch.cuda.get_device_name(0) if cuda_avail else "NONE"
-    print(
-        f"[preflight] torch={torch.__version__} cuda={cuda_ver} "
-        f"cuda_available={cuda_avail} gpu={gpu_name}",
-        flush=True,
-    )
     allow_cpu = os.environ.get("AUDIOBOOK_SYNC_ALLOW_CPU", "0").strip() == "1"
     if not cuda_avail and not allow_cpu:
         raise RuntimeError(
             f"[{_current_stage}] No CUDA GPU detected on Colab runtime "
-            f"(torch={torch.__version__}, cuda={cuda_ver}). Check Colab GPU quota/runtime type."
+            f"(torch={torch_ver}, cuda={cuda_ver}). Check Colab GPU quota/runtime type."
         )
     device_str = "cuda" if cuda_avail else "cpu"
 
@@ -293,8 +1330,7 @@ def split_sentences(text: str, chapter_idx: int, page_idx=None, bbox=None) -> li
 
 def extract_txt_sentences(path: str) -> list[dict]:
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
-        raw = f.read()
-    return split_sentences(raw, chapter_idx=0)
+        return split_sentences(f.read(), chapter_idx=0)
 
 
 def extract_epub_sentences(path: str) -> list[dict]:
@@ -354,335 +1390,27 @@ def extract_epub_sentences(path: str) -> list[dict]:
             if not zkey:
                 continue
             raw_html = zf.read(zkey).decode("utf-8", errors="ignore")
-            plain = clean_html_to_text(raw_html)
-            ch_sents = split_sentences(plain, chapter_idx=ch_idx)
+            ch_sents = split_sentences(clean_html_to_text(raw_html), chapter_idx=ch_idx)
             if ch_sents:
                 sentences.extend(ch_sents)
                 ch_idx += 1
     return sentences
 
 
-def extract_pdf_sentences(path: str) -> tuple[list[dict], bool, str]:
-    """
-    Returns (sentences, is_scanned_pdf, notice).
-    Uses pymupdf/fitz primary (normalized 0..1 sentence bboxes), falling back to pypdf.
-    """
-    try:
-        import fitz  # PyMuPDF
-    except ImportError:
-        set_stage("INSTALL")
-        log_status("Installing PyMuPDF for PDF text + bbox extraction…")
-        ok = run_pip(["pymupdf"])
-        try:
-            import fitz
-        except ImportError:
-            if not ok:
-                log_status("PyMuPDF unavailable — falling back to pypdf.")
-            fitz = None
-
-    if fitz is not None:
-        doc = fitz.open(path)
-        try:
-            page_count = len(doc)
-            total_chars = 0
-            entries = []
-            for p_idx in range(page_count):
-                page = doc[p_idx]
-                rect = page.rect
-                pw = max(float(rect.width), 1.0)
-                ph = max(float(rect.height), 1.0)
-                blocks = page.get_text("blocks") or []
-                p_sent_idx = 0
-                for blk in blocks:
-                    if len(blk) < 5:
-                        continue
-                    x0, y0, x1, y1, text = blk[0], blk[1], blk[2], blk[3], blk[4]
-                    cleaned = _WS_RE.sub(" ", str(text or "")).strip()
-                    if not cleaned:
-                        continue
-                    total_chars += len(re.sub(r"\s+", "", cleaned))
-                    bbox = [
-                        safe_finite_float(max(0.0, min(1.0, float(x0) / pw)), 0.0),
-                        safe_finite_float(max(0.0, min(1.0, float(y0) / ph)), 0.0),
-                        safe_finite_float(max(0.0, min(1.0, float(x1) / pw)), 1.0),
-                        safe_finite_float(max(0.0, min(1.0, float(y1) / ph)), 1.0),
-                    ]
-                    if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
-                        bbox = None
-                    parts = [cleaned] if len(cleaned) <= 140 else [p.strip() for p in _SENT_SPLIT_RE.split(cleaned) if p.strip()]
-                    for part in parts:
-                        entries.append(
-                            {
-                                "id": f"p{p_idx}_s{p_sent_idx}",
-                                "chapterIndex": p_idx,
-                                "sentenceIndex": p_sent_idx,
-                                "text": part,
-                                "pageIndex": p_idx,
-                                "bbox": bbox,
-                            }
-                        )
-                        p_sent_idx += 1
-            avg_chars = (total_chars / page_count) if page_count > 0 else 0.0
-            if page_count > 0 and avg_chars < SCANNED_PDF_MIN_CHARS_PER_PAGE:
-                return (
-                    [],
-                    True,
-                    f"Scanned PDF detected ({avg_chars:.1f} chars/page < {SCANNED_PDF_MIN_CHARS_PER_PAGE}). Switched automatically to Whisper Turbo.",
-                )
-            return entries, False, ""
-        finally:
-            doc.close()
-
-    try:
-        from pypdf import PdfReader
-    except ImportError:
-        set_stage("INSTALL")
-        if not run_pip(["pypdf"]):
-            raise RuntimeError("Failed to install both pymupdf and pypdf on Colab runtime.")
-        from pypdf import PdfReader
-
-    reader = PdfReader(path)
-    page_count = len(reader.pages)
-    total_chars = 0
-    entries = []
-    for p_idx, page in enumerate(reader.pages):
-        txt = page.extract_text() or ""
-        total_chars += len(re.sub(r"\s+", "", txt))
-        ch_sents = split_sentences(txt, chapter_idx=p_idx, page_idx=p_idx, bbox=None)
-        entries.extend(ch_sents)
-    avg_chars = (total_chars / page_count) if page_count > 0 else 0.0
-    if page_count > 0 and avg_chars < SCANNED_PDF_MIN_CHARS_PER_PAGE:
-        return (
-            [],
-            True,
-            f"Scanned PDF detected ({avg_chars:.1f} chars/page < {SCANNED_PDF_MIN_CHARS_PER_PAGE}). Switched automatically to Whisper Turbo.",
-        )
-    return entries, False, "PDF aligned with pypdf fallback (text highlight boxes unavailable)."
-
-
-def ensure_openai_whisper():
-    """
-    Loads native PyTorch `openai-whisper` without touching Colab's preinstalled CUDA 13 PyTorch stack.
-    """
-    try:
-        import whisper
-        return whisper
-    except ImportError:
-        set_stage("INSTALL")
-        log_status("Installing openai-whisper for native PyTorch GPU transcription…")
-        ok = run_pip(["openai-whisper"])
-        if not ok:
-            raise RuntimeError("pip install openai-whisper failed on Colab runtime (see stderr above).")
-        import whisper
-        return whisper
-
-
-def get_whisper_turbo_model(device: str):
-    global _whisper_model_cache, _whisper_device_cache
-    if _whisper_model_cache is not None and _whisper_device_cache == device:
-        return _whisper_model_cache
-    whisper = ensure_openai_whisper()
-    set_stage("WHISPER")
-    log_status(f"Loading openai-whisper turbo ({device})…")
-    _whisper_model_cache = whisper.load_model("turbo", device=device)
-    _whisper_device_cache = device
-    return _whisper_model_cache
-
-
-def decode_audio_to_float32_np(path: str, max_seconds: float | None = None):
-    """
-    Decode audio directly to a writable 16 kHz mono float32 NumPy array via ffmpeg stdout.
-    Zero PyAV or TorchCodec dependency across Python 3.13 / CUDA 13 / PyTorch 2.9+.
-    """
-    import numpy as np
-
-    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", path]
-    if max_seconds is not None and max_seconds > 0:
-        cmd += ["-t", str(max_seconds)]
-    cmd += ["-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"]
-
-    res = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if res.returncode != 0:
-        err_tail = (res.stderr.decode("utf-8", errors="ignore") if res.stderr else "").strip()[-800:]
-        raise RuntimeError(f"ffmpeg decode failed (exit={res.returncode}) for {path}: {err_tail}")
-
-    pcm = res.stdout or b""
-    audio_np = np.frombuffer(pcm, dtype=np.float32).copy()
-    if audio_np.size == 0:
-        raise RuntimeError(f"Decoded audio is empty (0 samples) for {path}.")
-    return audio_np
-
-
-def run_whisper_turbo(
-    audio_chunks: list[dict],
-    device: str = "cuda",
-    language_hint: str = "",
-    max_seconds_first_chunk: float = 0.0,
-) -> tuple[list[dict], str]:
-    """
-    Transcribe one 30-min chunk at a time with native PyTorch `openai-whisper` ("turbo").
-    Detects language once from the first chunk and reuses it across remaining chunks.
-    Returns (entries, detected_language).
-    """
-    import torch
-
-    model = get_whisper_turbo_model(device)
-    set_stage("WHISPER")
-    use_fp16 = bool(device == "cuda" and torch.cuda.is_available())
-    active_lang = (language_hint or "").strip() or None
-    detected_lang = active_lang or ""
-
-    entries: list[dict] = []
-    seg_global_idx = 0
-    for c_idx, chunk in enumerate(audio_chunks):
-        path = chunk["path"]
-        offset_ms = int(chunk.get("offsetMs", 0))
-        if not os.path.exists(path):
-            continue
-        limit_sec = float(max_seconds_first_chunk) if (max_seconds_first_chunk > 0 and c_idx == 0) else None
-        log_status(f"Transcribing chunk {c_idx + 1}/{len(audio_chunks)} with Whisper turbo…")
-        audio_np = decode_audio_to_float32_np(path, max_seconds=limit_sec)
-        try:
-            result = model.transcribe(
-                audio_np,
-                language=active_lang,
-                fp16=use_fp16,
-                condition_on_previous_text=False,
-                verbose=False,
-            )
-            if not active_lang:
-                lang_val = str(result.get("language") or "").strip()
-                if lang_val:
-                    active_lang = lang_val
-                    detected_lang = lang_val
-                    log_status(f"Detected language: {detected_lang} (reusing for remaining chunks).")
-
-            for seg in result.get("segments") or []:
-                txt = _WS_RE.sub(" ", str(seg.get("text") or "")).strip()
-                if not txt:
-                    continue
-                s_sec = safe_finite_float(seg.get("start"), 0.0)
-                e_sec = max(s_sec, safe_finite_float(seg.get("end"), s_sec))
-                no_speech = safe_finite_float(seg.get("no_speech_prob"), 0.1)
-                conf = max(0.0, min(1.0, 1.0 - no_speech))
-                entries.append(
-                    {
-                        "id": f"w_{seg_global_idx}",
-                        "chapterIndex": 0,
-                        "sentenceIndex": seg_global_idx,
-                        "text": txt,
-                        "pageIndex": None,
-                        "bbox": None,
-                        "startMs": offset_ms + int(round(s_sec * 1000.0)),
-                        "endMs": offset_ms + int(round(e_sec * 1000.0)),
-                        "confidence": round(safe_finite_float(conf, 0.90), 3),
-                    }
-                )
-                seg_global_idx += 1
-        finally:
-            del audio_np
-            release_memory(torch)
-        if max_seconds_first_chunk > 0:
-            break
-    return entries, detected_lang
-
-
 def normalize_for_match(text: str) -> str:
+    import unicodedata
+
     nfkd = unicodedata.normalize("NFKD", text or "")
     ascii_txt = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
     return re.sub(r"[^a-z0-9 ]+", " ", ascii_txt.lower()).strip()
 
 
-def normalize_for_mms_fa(text: str) -> str:
-    """
-    Normalize arbitrary eBook text safely for MMS_FA vocabulary (a-z and apostrophe only).
-    Smart quotes, em/en dashes, hyphens, and accented letters are folded cleanly.
-    """
-    if not text:
-        return ""
-    folded = (
-        text.replace("\u2019", "'")
-        .replace("\u2018", "'")
-        .replace("\u2032", "'")
-        .replace("\u2014", " ")
-        .replace("\u2013", " ")
-        .replace("-", " ")
-    )
-    nfkd = unicodedata.normalize("NFKD", folded)
-    no_accents = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
-    cleaned = re.sub(r"[^a-z' ]+", " ", no_accents.lower())
-    return _WS_RE.sub(" ", cleaned).strip()
-
-
-def interpolate_missing_sentence_timings(
-    chunk_sents: list[dict],
-    sent_times: dict[int, list[float]],
-    chunk_start_ms: float,
-    chunk_end_ms: float,
-) -> list[dict]:
-    """
-    Builds aligned entries for every sentence in chunk_sents, cleanly interpolating timestamps
-    for sentences that normalized to empty (e.g., '1984', '***', 'Chapter 1') between neighbors.
-    """
-    count = len(chunk_sents)
-    if count == 0:
-        return []
-    safe_start = safe_finite_float(chunk_start_ms, 0.0)
-    safe_end = max(safe_start, safe_finite_float(chunk_end_ms, safe_start))
-
-    out: list[dict] = []
-    for i, s in enumerate(chunk_sents):
-        if i in sent_times:
-            s_ms, e_ms, conf = sent_times[i]
-            s_ms = safe_finite_float(s_ms, safe_start)
-            e_ms = max(s_ms, safe_finite_float(e_ms, s_ms))
-            conf = max(0.0, min(1.0, safe_finite_float(conf, 0.5)))
-        else:
-            prev_i = next((j for j in range(i - 1, -1, -1) if j in sent_times), None)
-            next_i = next((j for j in range(i + 1, count) if j in sent_times), None)
-            if prev_i is not None and next_i is not None and next_i > prev_i:
-                t_left = safe_finite_float(sent_times[prev_i][1], safe_start)
-                t_right = max(t_left, safe_finite_float(sent_times[next_i][0], t_left))
-                frac = float(i - prev_i) / float(next_i - prev_i)
-                s_ms = t_left + (t_right - t_left) * frac
-                e_ms = min(t_right, s_ms + 300.0)
-            elif prev_i is not None:
-                t_left = safe_finite_float(sent_times[prev_i][1], safe_start)
-                s_ms = t_left
-                e_ms = max(s_ms, min(safe_end, s_ms + 300.0))
-            elif next_i is not None:
-                t_right = safe_finite_float(sent_times[next_i][0], safe_start)
-                e_ms = t_right
-                s_ms = max(safe_start, e_ms - 300.0)
-            else:
-                frac = float(i) / float(max(count, 1))
-                s_ms = safe_start + (safe_end - safe_start) * frac
-                e_ms = max(s_ms, min(safe_end, s_ms + 300.0))
-            conf = 0.0
-
-        out.append(
-            {
-                "id": s["id"],
-                "chapterIndex": s["chapterIndex"],
-                "sentenceIndex": s["sentenceIndex"],
-                "text": s["text"],
-                "pageIndex": s.get("pageIndex"),
-                "bbox": s.get("bbox"),
-                "startMs": int(round(safe_finite_float(s_ms, 0.0))),
-                "endMs": int(round(max(safe_finite_float(s_ms, 0.0), safe_finite_float(e_ms, 0.0)))),
-                "confidence": round(max(0.0, min(1.0, safe_finite_float(conf, 0.0))), 3),
-            }
-        )
-    return out
-
-
-def find_chapter1_anchor_index(book_sentences: list[dict], intro_whisper_entries: list[dict]) -> int:
-    """Fuzzy-match first ~3 min Whisper snippet against book sentences to skip unmatched intro/foreword."""
-    if not book_sentences or not intro_whisper_entries:
+def find_chapter1_anchor_index(book_sentences: list[dict], intro_entries: list[dict]) -> int:
+    if not book_sentences or not intro_entries:
         return 0
     best_idx = 0
     best_score = 0.0
-    whisper_blob = " ".join(normalize_for_match(e["text"]) for e in intro_whisper_entries[:25])
+    whisper_blob = " ".join(normalize_for_match(e.get("text", "")) for e in intro_entries[:25])
     if len(whisper_blob) < 20:
         return 0
     scan_limit = min(len(book_sentences), 400)
@@ -697,281 +1425,161 @@ def find_chapter1_anchor_index(book_sentences: list[dict], intro_whisper_entries
     return best_idx if best_score >= 0.45 else 0
 
 
-def compute_windowed_emissions_cpu(
-    audio_np,
-    model,
-    device,
-    sample_rate: int = SAMPLE_RATE_HZ,
-    window_sec: float = WINDOW_SECONDS,
-    overlap_sec: float = WINDOW_OVERLAP_SECONDS,
-    chunk_label: str = "",
-):
-    """
-    Computes MMS_FA acoustic emissions over 30s windows with 2s overlap to bound GPU VRAM
-    even on very long chunks. Moves each window's emission to CPU immediately.
-    """
-    import torch
-
-    total_samples = int(audio_np.shape[0])
-    win_samples = max(sample_rate, int(round(window_sec * sample_rate)))
-    ov_samples = max(0, min(win_samples // 4, int(round(overlap_sec * sample_rate))))
-    step_samples = max(sample_rate, win_samples - 2 * ov_samples)
-
-    if total_samples <= win_samples:
-        with torch.inference_mode():
-            wav = torch.from_numpy(audio_np).unsqueeze(0).to(device)
-            if device.type == "cuda":
-                wav = wav.half()
-            em, _ = model(wav)
-            em_cpu = torch.log_softmax(em.float(), dim=-1).cpu()
-            del wav, em
-        return em_cpu
-
-    cpu_slices = []
-    start = 0
-    win_idx = 0
-    est_windows = max(1, (total_samples + step_samples - 1) // step_samples)
-    while start < total_samples:
-        end = min(total_samples, start + win_samples)
-        seg_np = audio_np[start:end]
-        if seg_np.shape[0] < 400:
-            break
-        with torch.inference_mode():
-            wav = torch.from_numpy(seg_np).unsqueeze(0).to(device)
-            if device.type == "cuda":
-                wav = wav.half()
-            em, _ = model(wav)
-            em_cpu = torch.log_softmax(em.float(), dim=-1).cpu()
-            del wav, em
-
-        n_frames = int(em_cpu.shape[1])
-        seg_len = max(1, end - start)
-        trim_left = 0 if start == 0 else int(round((float(ov_samples) / float(seg_len)) * n_frames))
-        trim_right = 0 if end >= total_samples else int(round((float(ov_samples) / float(seg_len)) * n_frames))
-        keep_end = max(trim_left + 1, n_frames - trim_right)
-        cpu_slices.append(em_cpu[:, trim_left:keep_end, :])
-
-        win_idx += 1
-        if win_idx % 10 == 0 or end >= total_samples:
-            log_status(f"CTC emissions {chunk_label} window {win_idx}/{est_windows}…")
-
-        if end >= total_samples:
-            break
-        start += step_samples
-
-    if not cpu_slices:
-        return None
-    return torch.cat(cpu_slices, dim=1)
+def run_stage_c_turbo(
+    audio_chunks: list[dict],
+    device_str: str,
+    language_hint: str,
+    scripts: dict[str, str],
+    work_dir: str,
+    scanned_fallback: bool = False,
+    notice: str | None = None,
+) -> dict:
+    set_stage("STAGE_C_WHISPER_TURBO")
+    cfg_path = os.path.join(work_dir, "stage_c_cfg.json")
+    out_path = os.path.join(work_dir, "stage_c_out.json")
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "audioChunks": audio_chunks,
+                "device": device_str,
+                "languageHint": language_hint,
+            },
+            f,
+        )
+    rc, tail, meaning = run_stage_subprocess("stage_c_whisper_turbo", scripts["stage_c"], [cfg_path, out_path], work_dir)
+    if rc != 0 or not os.path.exists(out_path):
+        ram_mb = read_ram_available_mb()
+        raise RuntimeError(
+            f"[STAGE_C_WHISPER_TURBO] exit={rc} ({meaning}) ram_avail_mb={ram_mb:.1f} | "
+            + " | ".join(tail[-6:])
+        )
+    with open(out_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    whisper_entries = data.get("entries") or []
+    first_ms = whisper_entries[0]["startMs"] if whisper_entries else 0
+    last_ms = whisper_entries[-1]["endMs"] if whisper_entries else 0
+    return {
+        "version": 1,
+        "mode": "whisper_turbo",
+        "firstMatchedAudioMs": first_ms,
+        "lastMatchedAudioMs": last_ms,
+        "firstMatchedRef": whisper_entries[0]["id"] if whisper_entries else None,
+        "scannedPdfFallback": scanned_fallback,
+        "notice": notice,
+        "entries": whisper_entries,
+    }
 
 
-def align_sentences_ctc_or_whisper(
+def align_with_isolated_stages(
     audio_chunks: list[dict],
     book_sentences: list[dict],
-    device_str: str = "cuda",
-    language_hint: str = "",
+    device_str: str,
+    language_hint: str,
+    scripts: dict[str, str],
+    work_dir: str,
 ) -> dict:
-    """
-    Hardened Path 1 alignment:
-      1. Quick 3-min intro probe via native PyTorch `openai-whisper` ("turbo") to anchor Chapter 1
-         and detect language once.
-      2. Probe `torchaudio.pipelines.MMS_FA` + `forced_align` + `merge_tokens` (using only built-in
-         torchaudio APIs, zero third-party aligner packages). Process one chunk at a time using 30s/2s windows
-         offloaded to CPU immediately, normalizing text safely and interpolating empty sentences.
-      3. On any MMS_FA incompatibility/failure, fall back cleanly to `openai-whisper` "turbo".
-    """
-    set_stage("ALIGN")
-    log_status("Checking opening audio for intro / Chapter 1 anchor…")
-    intro_whisper, detected_lang = run_whisper_turbo(
-        audio_chunks[:1],
-        device=device_str,
-        language_hint=language_hint,
-        max_seconds_first_chunk=180.0,
-    )
+    # Stage A: optional intro probe with lightweight Whisper "base" in its own subprocess.
+    intro_entries = []
+    detected_lang = ""
+    if audio_chunks and book_sentences:
+        set_stage("STAGE_A_INTRO")
+        a_cfg = os.path.join(work_dir, "stage_a_cfg.json")
+        a_out = os.path.join(work_dir, "stage_a_out.json")
+        with open(a_cfg, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "audioPath": audio_chunks[0]["path"],
+                    "device": device_str,
+                    "languageHint": language_hint,
+                    "maxSeconds": INTRO_PROBE_SECONDS,
+                },
+                f,
+            )
+        rc_a, tail_a, meaning_a = run_stage_subprocess("stage_a_intro_probe", scripts["stage_a"], [a_cfg, a_out], work_dir)
+        if rc_a == 0 and os.path.exists(a_out):
+            with open(a_out, "r", encoding="utf-8") as f:
+                a_data = json.load(f)
+            intro_entries = a_data.get("entries") or []
+            detected_lang = str(a_data.get("detectedLanguage") or "").strip()
+        elif is_fatal_signal_exit(rc_a):
+            ram_mb = read_ram_available_mb()
+            raise RuntimeError(
+                f"[STAGE_A_INTRO] exit={rc_a} ({meaning_a}) ram_avail_mb={ram_mb:.1f} | "
+                + " | ".join(tail_a[-6:])
+            )
+        else:
+            log_status(f"Stage A intro probe skipped (exit={rc_a}); aligning from sentence #0.")
+
     lang_for_run = (language_hint or "").strip() or detected_lang
-    start_sent_idx = find_chapter1_anchor_index(book_sentences, intro_whisper)
+    start_sent_idx = find_chapter1_anchor_index(book_sentences, intro_entries)
     if start_sent_idx > 0:
         log_status(f"Detected intro offset — anchoring alignment at sentence #{start_sent_idx}.")
 
-    aligned_entries: list[dict] = []
+    # Stage B: MMS_FA forced alignment ALONE in a fresh subprocess (100% RAM/VRAM freed after Stage A!).
+    set_stage("STAGE_B_MMS_FA")
+    b_cfg = os.path.join(work_dir, "stage_b_cfg.json")
+    b_out = os.path.join(work_dir, "stage_b_out.json")
+    with open(b_cfg, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "audioChunks": audio_chunks,
+                "sentences": book_sentences[start_sent_idx:],
+                "device": device_str,
+            },
+            f,
+        )
+    rc_b, tail_b, meaning_b = run_stage_subprocess("stage_b_mms_align", scripts["stage_b"], [b_cfg, b_out], work_dir)
+    if is_fatal_signal_exit(rc_b):
+        ram_mb = read_ram_available_mb()
+        raise RuntimeError(
+            f"[STAGE_B_MMS_FA] exit={rc_b} ({meaning_b}) ram_avail_mb={ram_mb:.1f} | "
+            + " | ".join(tail_b[-6:])
+        )
+
+    aligned_entries = []
     used_ctc = False
     fallback_reason = None
-    try:
-        import torch
-        import torchaudio
+    if rc_b == 0 and os.path.exists(b_out):
+        with open(b_out, "r", encoding="utf-8") as f:
+            b_data = json.load(f)
+        aligned_entries = b_data.get("entries") or []
+        used_ctc = bool(b_data.get("usedCtc"))
+        if not used_ctc or not aligned_entries:
+            fallback_reason = "MMS_FA produced no aligned tokens"
+    else:
+        fallback_reason = f"MMS_FA exit={rc_b} ({meaning_b})"
 
-        if not (
-            hasattr(torchaudio, "pipelines")
-            and hasattr(torchaudio.pipelines, "MMS_FA")
-            and hasattr(torchaudio, "functional")
-            and hasattr(torchaudio.functional, "forced_align")
-            and hasattr(torchaudio.functional, "merge_tokens")
-        ):
-            raise RuntimeError("torchaudio MMS_FA / forced_align / merge_tokens API not available in this runtime.")
-
-        set_stage("ALIGN")
-        bundle = torchaudio.pipelines.MMS_FA
-        device = torch.device(device_str if (device_str == "cuda" and torch.cuda.is_available()) else "cpu")
-        log_status(f"Running MMS_FA CTC forced alignment ({device}, 30s/2s windows)…")
-        model = bundle.get_model().to(device)
-        if device.type == "cuda":
-            model = model.half()
-        model.eval()
-        dictionary = bundle.get_dict()
-        sample_rate = int(bundle.sample_rate or SAMPLE_RATE_HZ)
-
-        active_sents = book_sentences[start_sent_idx:]
-        sent_cursor = 0
-
-        try:
-            for c_idx, chunk in enumerate(audio_chunks):
-                path = chunk["path"]
-                offset_ms = int(chunk.get("offsetMs", 0))
-                if not os.path.exists(path) or sent_cursor >= len(active_sents):
-                    continue
-
-                chunk_label = f"chunk {c_idx + 1}/{len(audio_chunks)}"
-                log_status(f"Decoding {chunk_label} via ffmpeg for CTC alignment…")
-                audio_np = decode_audio_to_float32_np(path, max_seconds=None)
-                total_audio_sec = float(audio_np.shape[0]) / float(SAMPLE_RATE_HZ)
-                chunk_end_ms = offset_ms + total_audio_sec * 1000.0
-
-                # Estimate sentence slice proportional to ~190 wpm for this chunk.
-                est_words = max(120, int((total_audio_sec / 60.0) * 190))
-                chunk_sents: list[dict] = []
-                w_count = 0
-                while sent_cursor + len(chunk_sents) < len(active_sents) and w_count < est_words:
-                    s = active_sents[sent_cursor + len(chunk_sents)]
-                    chunk_sents.append(s)
-                    w_count += max(1, len(s["text"].split()))
-
-                if not chunk_sents:
-                    del audio_np
-                    release_memory(torch)
-                    break
-
-                if sample_rate != SAMPLE_RATE_HZ:
-                    wav_t = torch.from_numpy(audio_np).unsqueeze(0)
-                    wav_t = torchaudio.functional.resample(wav_t, SAMPLE_RATE_HZ, sample_rate)
-                    audio_np = wav_t.squeeze(0).numpy().copy()
-                    del wav_t
-
-                emission = compute_windowed_emissions_cpu(
-                    audio_np=audio_np,
-                    model=model,
-                    device=device,
-                    sample_rate=sample_rate,
-                    window_sec=WINDOW_SECONDS,
-                    overlap_sec=WINDOW_OVERLAP_SECONDS,
-                    chunk_label=chunk_label,
-                )
-                del audio_np
-                release_memory(torch)
-
-                if emission is None or int(emission.shape[1]) == 0:
-                    continue
-
-                num_frames = int(emission.shape[1])
-                frame_dur_ms = (total_audio_sec * 1000.0) / float(max(num_frames, 1))
-
-                # Build normalized word/token list while safely skipping empty post-norm sentences.
-                words: list[str] = []
-                word_owner: list[int] = []
-                for local_si, s in enumerate(chunk_sents):
-                    cleaned = normalize_for_mms_fa(s["text"])
-                    for w in cleaned.split():
-                        filtered = "".join(ch for ch in w if ch in dictionary)
-                        if filtered:
-                            words.append(filtered)
-                            word_owner.append(local_si)
-
-                sent_times: dict[int, list[float]] = {}
-                if words:
-                    tokens = [dictionary[ch] for w in words for ch in w]
-                    if 0 < len(tokens) < num_frames:
-                        targets = torch.tensor([tokens], dtype=torch.int32)
-                        alignments, scores = torchaudio.functional.forced_align(emission, targets, blank=0)
-                        token_spans = torchaudio.functional.merge_tokens(alignments[0], scores[0])
-                        tok_pos = 0
-                        for w_idx, w in enumerate(words):
-                            w_len = len(w)
-                            if w_len == 0 or tok_pos >= len(token_spans):
-                                continue
-                            end_pos = min(len(token_spans) - 1, tok_pos + w_len - 1)
-                            s_ms = offset_ms + safe_finite_float(token_spans[tok_pos].start, 0.0) * frame_dur_ms
-                            e_ms = offset_ms + safe_finite_float(token_spans[end_pos].end, 0.0) * frame_dur_ms
-                            score_val = safe_finite_float(token_spans[tok_pos].score, 0.5)
-                            owner = word_owner[w_idx]
-                            if owner not in sent_times:
-                                sent_times[owner] = [s_ms, max(s_ms, e_ms), score_val]
-                            else:
-                                sent_times[owner][1] = max(sent_times[owner][1], e_ms)
-                            tok_pos += w_len
-
-                del emission
-                release_memory(torch)
-
-                chunk_entries = interpolate_missing_sentence_timings(
-                    chunk_sents=chunk_sents,
-                    sent_times=sent_times,
-                    chunk_start_ms=offset_ms,
-                    chunk_end_ms=chunk_end_ms,
-                )
-                aligned_entries.extend(chunk_entries)
-                sent_cursor += len(chunk_sents)
-                if sent_times:
-                    used_ctc = True
-                log_status(f"CTC aligned {chunk_label} ({len(aligned_entries)} sentences total).")
-        finally:
-            del model
-            release_memory(torch)
-    except Exception as exc:
-        fallback_reason = f"{type(exc).__name__}: {exc}"
-        log_status(f"CTC alignment unavailable ({fallback_reason}); falling back to Whisper turbo.")
-        traceback.print_exc(file=sys.stderr)
-        release_memory()
-
-    if not used_ctc or len(aligned_entries) == 0:
-        whisper_entries, _ = run_whisper_turbo(
-            audio_chunks,
-            device=device_str,
-            language_hint=lang_for_run,
-        )
-        first_ms = whisper_entries[0]["startMs"] if whisper_entries else 0
-        last_ms = whisper_entries[-1]["endMs"] if whisper_entries else 0
-        notice = (
-            f"Aligned using Whisper Turbo transcript ({fallback_reason})."
-            if fallback_reason
-            else "Aligned using Whisper Turbo transcript."
-        )
+    if used_ctc and aligned_entries:
         return {
             "version": 1,
-            "mode": "whisper_turbo",
-            "firstMatchedAudioMs": first_ms,
-            "lastMatchedAudioMs": last_ms,
-            "firstMatchedRef": whisper_entries[0]["id"] if whisper_entries else None,
+            "mode": "ctc_alignment",
+            "firstMatchedAudioMs": aligned_entries[0]["startMs"],
+            "lastMatchedAudioMs": aligned_entries[-1]["endMs"],
+            "firstMatchedRef": aligned_entries[0]["id"],
             "scannedPdfFallback": False,
-            "notice": notice,
-            "entries": whisper_entries,
+            "notice": None,
+            "entries": aligned_entries,
         }
 
-    first_ms = aligned_entries[0]["startMs"]
-    last_ms = aligned_entries[-1]["endMs"]
-    return {
-        "version": 1,
-        "mode": "ctc_alignment",
-        "firstMatchedAudioMs": first_ms,
-        "lastMatchedAudioMs": last_ms,
-        "firstMatchedRef": aligned_entries[0]["id"],
-        "scannedPdfFallback": False,
-        "notice": None,
-        "entries": aligned_entries,
-    }
+    # Stage C fallback in a brand-new isolated subprocess (Stage B already exited and freed all VRAM/RAM).
+    log_status(f"CTC alignment unavailable ({fallback_reason}); launching Stage C Whisper turbo…")
+    return run_stage_c_turbo(
+        audio_chunks=audio_chunks,
+        device_str=device_str,
+        language_hint=lang_for_run,
+        scripts=scripts,
+        work_dir=work_dir,
+        scanned_fallback=False,
+        notice=f"Aligned using Whisper Turbo transcript ({fallback_reason}).",
+    )
 
 
 def main() -> int:
     stop_event = threading.Event()
     start_heartbeat(stop_event)
+    work_dir = tempfile.mkdtemp(prefix="subcolab_sync_stages_")
     try:
+        scripts = write_stage_scripts(work_dir)
         raw_audio_list = os.environ.get("AUDIOBOOK_SYNC_AUDIO_LIST", "[]")
         raw_audio_chunks = json.loads(raw_audio_list)
         raw_ebook_path = (os.environ.get("AUDIOBOOK_SYNC_EBOOK_PATH") or "").strip()
@@ -979,65 +1587,89 @@ def main() -> int:
         output_path = (os.environ.get("AUDIOBOOK_SYNC_OUTPUT_PATH") or "/content/audiobook_sync_map.json").strip()
         lang_hint = (os.environ.get("AUDIOBOOK_SYNC_LANG") or "").strip()
 
-        audio_chunks, resolved_ebook_path, device_str = run_preflight(raw_audio_chunks, raw_ebook_path)
+        audio_chunks, resolved_ebook_path, device_str = run_preflight(
+            raw_audio_chunks,
+            raw_ebook_path,
+            scripts,
+            work_dir,
+        )
 
         result_payload = None
         if resolved_ebook_path:
             set_stage("EXTRACT_TEXT")
             log_status(f"Extracting {ebook_format or 'eBook'} text on Colab…")
             if ebook_format == "pdf" or resolved_ebook_path.lower().endswith(".pdf"):
-                sents, is_scanned, notice = extract_pdf_sentences(resolved_ebook_path)
+                pdf_out = os.path.join(work_dir, "pdf_out.json")
+                rc_p, tail_p, meaning_p = run_stage_subprocess(
+                    "stage_pdf_extract",
+                    scripts["pdf"],
+                    [resolved_ebook_path, pdf_out],
+                    work_dir,
+                )
+                if rc_p != 0 or not os.path.exists(pdf_out):
+                    ram_mb = read_ram_available_mb()
+                    raise RuntimeError(
+                        f"[EXTRACT_TEXT] exit={rc_p} ({meaning_p}) ram_avail_mb={ram_mb:.1f} | "
+                        + " | ".join(tail_p[-6:])
+                    )
+                with open(pdf_out, "r", encoding="utf-8") as f:
+                    pdf_data = json.load(f)
+                sents = pdf_data.get("sentences") or []
+                is_scanned = bool(pdf_data.get("isScanned"))
+                notice = pdf_data.get("notice") or ""
                 if is_scanned:
                     print(f"{TAG_SCANNED} {notice}", flush=True)
-                    whisper_entries, _ = run_whisper_turbo(audio_chunks, device=device_str, language_hint=lang_hint)
-                    result_payload = {
-                        "version": 1,
-                        "mode": "whisper_turbo",
-                        "firstMatchedAudioMs": whisper_entries[0]["startMs"] if whisper_entries else 0,
-                        "lastMatchedAudioMs": whisper_entries[-1]["endMs"] if whisper_entries else 0,
-                        "firstMatchedRef": whisper_entries[0]["id"] if whisper_entries else None,
-                        "scannedPdfFallback": True,
-                        "notice": notice,
-                        "entries": whisper_entries,
-                    }
-                else:
-                    result_payload = align_sentences_ctc_or_whisper(
-                        audio_chunks,
-                        sents,
+                    result_payload = run_stage_c_turbo(
+                        audio_chunks=audio_chunks,
                         device_str=device_str,
                         language_hint=lang_hint,
+                        scripts=scripts,
+                        work_dir=work_dir,
+                        scanned_fallback=True,
+                        notice=notice,
+                    )
+                else:
+                    result_payload = align_with_isolated_stages(
+                        audio_chunks=audio_chunks,
+                        book_sentences=sents,
+                        device_str=device_str,
+                        language_hint=lang_hint,
+                        scripts=scripts,
+                        work_dir=work_dir,
                     )
                     if notice and not result_payload.get("notice"):
                         result_payload["notice"] = notice
             elif ebook_format == "epub" or resolved_ebook_path.lower().endswith(".epub"):
                 sents = extract_epub_sentences(resolved_ebook_path)
-                result_payload = align_sentences_ctc_or_whisper(
-                    audio_chunks,
-                    sents,
+                result_payload = align_with_isolated_stages(
+                    audio_chunks=audio_chunks,
+                    book_sentences=sents,
                     device_str=device_str,
                     language_hint=lang_hint,
+                    scripts=scripts,
+                    work_dir=work_dir,
                 )
             else:
                 sents = extract_txt_sentences(resolved_ebook_path)
-                result_payload = align_sentences_ctc_or_whisper(
-                    audio_chunks,
-                    sents,
+                result_payload = align_with_isolated_stages(
+                    audio_chunks=audio_chunks,
+                    book_sentences=sents,
                     device_str=device_str,
                     language_hint=lang_hint,
+                    scripts=scripts,
+                    work_dir=work_dir,
                 )
         else:
-            log_status("No eBook attached — running Whisper Turbo audio-only transcript…")
-            whisper_entries, _ = run_whisper_turbo(audio_chunks, device=device_str, language_hint=lang_hint)
-            result_payload = {
-                "version": 1,
-                "mode": "whisper_turbo",
-                "firstMatchedAudioMs": whisper_entries[0]["startMs"] if whisper_entries else 0,
-                "lastMatchedAudioMs": whisper_entries[-1]["endMs"] if whisper_entries else 0,
-                "firstMatchedRef": whisper_entries[0]["id"] if whisper_entries else None,
-                "scannedPdfFallback": False,
-                "notice": None,
-                "entries": whisper_entries,
-            }
+            log_status("No eBook attached — launching Stage C Whisper Turbo audio-only transcript…")
+            result_payload = run_stage_c_turbo(
+                audio_chunks=audio_chunks,
+                device_str=device_str,
+                language_hint=lang_hint,
+                scripts=scripts,
+                work_dir=work_dir,
+                scanned_fallback=False,
+                notice=None,
+            )
 
         set_stage("WRITE_OUTPUT")
         clean_payload = sanitize_json_payload(result_payload)
@@ -1054,7 +1686,7 @@ def main() -> int:
         return 1
     finally:
         stop_event.set()
-        release_memory()
+        shutil.rmtree(work_dir, ignore_errors=True)
         sys.stdout.flush()
         sys.stderr.flush()
 
