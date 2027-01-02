@@ -1,6 +1,7 @@
 package com.subcolab.android.util
 
 import android.content.Context
+import com.subcolab.android.media.SyncStagingManager
 import java.io.File
 
 data class CacheSweepResult(
@@ -89,6 +90,10 @@ object TempCacheSweeper {
     fun isTempWorkEntryName(name: String): Boolean {
         val lower = name.trim().lowercase()
         return TEMP_WORK_DIR_PREFIXES.any { lower.startsWith(it) }
+    }
+
+    fun isSyncStagingEntryName(name: String): Boolean {
+        return name.trim().startsWith(SyncStagingManager.DIR_PREFIX)
     }
 
     fun isCanonicalPathInside(parentDir: File, candidate: File): Boolean {
@@ -307,10 +312,36 @@ object TempCacheSweeper {
             }
         }
 
+        fun deleteTreeCounting(target: File) {
+            if (!target.exists()) return
+            if (target.isDirectory) {
+                target.listFiles()?.forEach { deleteTreeCounting(it) }
+                if (runCatching { target.delete() }.getOrDefault(false)) {
+                    deletedDirs++
+                }
+            } else if (target.isFile) {
+                val size = target.length().coerceAtLeast(0L)
+                if (runCatching { target.delete() }.getOrDefault(false)) {
+                    deletedFiles++
+                    freedBytes += size
+                }
+            }
+        }
+
         fun sweepDir(dir: File, inTempWorkSubtree: Boolean) {
             val children = dir.listFiles() ?: return
             for (child in children) {
                 if (isProtectedNode(child)) continue
+                // Retryable sync staging dirs use the full 24h orphan TTL (not the 6h temp workDir TTL)
+                // and are evaluated atomically against manifest.json mtime so active retries stay intact.
+                if (child.isDirectory && isSyncStagingEntryName(child.name)) {
+                    val manifestFile = File(child, SyncStagingManager.MANIFEST_FILE_NAME)
+                    val refModMs = if (manifestFile.exists()) manifestFile.lastModified() else child.lastModified()
+                    if (isOrphanedCacheEntryEligible(child.name, refModMs, nowMs, maxAgeMs)) {
+                        deleteTreeCounting(child)
+                    }
+                    continue
+                }
                 val effectiveWorkTemp = inTempWorkSubtree || isTempWorkEntryName(child.name)
                 val ageLimit = if (effectiveWorkTemp) minOf(maxAgeMs, tempWorkDirMaxAgeMs) else maxAgeMs
                 if (child.isDirectory) {
