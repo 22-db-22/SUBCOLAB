@@ -1,13 +1,22 @@
 package com.subcolab.android.media
 
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
 
+@Serializable
 data class StagedSyncChunk(
     val fileName: String,
     val offsetMs: Long,
     val durationMs: Long,
+)
+
+@Serializable
+private data class StagedSyncManifest(
+    val fingerprint: String = "",
+    val createdAtMs: Long = 0L,
+    val chunks: List<StagedSyncChunk> = emptyList(),
 )
 
 /**
@@ -22,6 +31,11 @@ object SyncStagingManager {
     const val DIR_PREFIX = "sync_staging_"
     const val MANIFEST_FILE_NAME = "manifest.json"
     const val DEFAULT_MAX_AGE_MS = 24L * 60L * 60L * 1000L
+
+    private val manifestJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
 
     fun sanitizeId(itemId: String): String =
         itemId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(32).ifBlank { "item" }
@@ -52,20 +66,15 @@ object SyncStagingManager {
         nowMs: Long = System.currentTimeMillis(),
     ) {
         stagingDir.mkdirs()
-        val arr = JSONArray()
-        chunks.forEach { ch ->
-            arr.put(
-                JSONObject()
-                    .put("fileName", ch.fileName)
-                    .put("offsetMs", ch.offsetMs)
-                    .put("durationMs", ch.durationMs),
-            )
-        }
-        val root = JSONObject()
-            .put("fingerprint", fingerprint)
-            .put("createdAtMs", nowMs)
-            .put("chunks", arr)
-        File(stagingDir, MANIFEST_FILE_NAME).writeText(root.toString(), Charsets.UTF_8)
+        val manifest = StagedSyncManifest(
+            fingerprint = fingerprint,
+            createdAtMs = nowMs,
+            chunks = chunks,
+        )
+        File(stagingDir, MANIFEST_FILE_NAME).writeText(
+            manifestJson.encodeToString(manifest),
+            Charsets.UTF_8,
+        )
     }
 
     /**
@@ -80,23 +89,22 @@ object SyncStagingManager {
         val manifestFile = File(stagingDir, MANIFEST_FILE_NAME)
         if (!manifestFile.exists() || !manifestFile.isFile) return null
         return runCatching {
-            val root = JSONObject(manifestFile.readText(Charsets.UTF_8))
-            val savedFp = root.optString("fingerprint", "")
-            if (savedFp != expectedFingerprint) return@runCatching null
-            val arr = root.optJSONArray("chunks") ?: return@runCatching null
-            if (arr.length() == 0) return@runCatching null
-            val out = ArrayList<StagedSyncChunk>(arr.length())
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: return@runCatching null
-                val name = obj.optString("fileName", "").trim()
+            val manifest = manifestJson.decodeFromString<StagedSyncManifest>(
+                manifestFile.readText(Charsets.UTF_8),
+            )
+            if (manifest.fingerprint != expectedFingerprint) return@runCatching null
+            if (manifest.chunks.isEmpty()) return@runCatching null
+            val out = ArrayList<StagedSyncChunk>(manifest.chunks.size)
+            for (chunk in manifest.chunks) {
+                val name = chunk.fileName.trim()
                 if (name.isEmpty() || name.contains('/') || name.contains('\\')) return@runCatching null
                 val f = File(stagingDir, name)
                 if (!f.exists() || !f.isFile || f.length() <= 0L) return@runCatching null
                 out.add(
                     StagedSyncChunk(
                         fileName = name,
-                        offsetMs = obj.optLong("offsetMs", 0L).coerceAtLeast(0L),
-                        durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L),
+                        offsetMs = chunk.offsetMs.coerceAtLeast(0L),
+                        durationMs = chunk.durationMs.coerceAtLeast(0L),
                     ),
                 )
             }
