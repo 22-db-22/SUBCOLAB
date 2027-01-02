@@ -83,6 +83,7 @@ object PdfPageCacheRegistry {
 object EbookReaderEngine {
     private const val TAG = "EbookReaderEngine"
     private const val MAX_CHAPTER_BYTES = 4 * 1024 * 1024 // 4 MB safety cap per chapter
+    private const val MAX_TOTAL_EPUB_CHARS = 6 * 1024 * 1024 // 6M char safety cap across full continuous EPUB
     private const val MAX_TXT_BYTES = 8 * 1024 * 1024 // 8 MB safety cap for raw TXT
     const val MAX_CACHED_PDF_PAGES = 3
 
@@ -185,6 +186,60 @@ object EbookReaderEngine {
                 title = heading ?: entry.title.ifBlank { "Chapter ${entry.index + 1}" },
                 sentences = sentences,
             )
+        }
+    }
+
+    /**
+     * Loads all EPUB spine chapters in a single ZIP pass, discarding raw HTML immediately
+     * after extracting readable sentences so peak RAM stays tiny even for 6,000+ sentence books.
+     */
+    suspend fun loadAllEpubChapters(
+        context: Context,
+        uri: Uri,
+        meta: EpubMetadata,
+    ): Result<List<EbookChapterContent>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val spineByPath = HashMap<String, EpubSpineEntry>(meta.spine.size * 2)
+            meta.spine.forEach { entry ->
+                val norm = EbookSyncHelpers.decodeUrlRelativePath(entry.zipPath).trimStart('/').lowercase()
+                spineByPath[norm] = entry
+            }
+            val parsedByIndex = HashMap<Int, EbookChapterContent>(meta.spine.size * 2)
+            var totalChars = 0
+
+            context.contentResolver.openInputStream(uri)?.use { raw ->
+                ZipInputStream(BufferedInputStream(raw, 24 * 1024)).use { zis ->
+                    while (totalChars < MAX_TOTAL_EPUB_CHARS) {
+                        val zipEntry = zis.nextEntry ?: break
+                        if (!zipEntry.isDirectory) {
+                            val normName = EbookSyncHelpers.decodeUrlRelativePath(zipEntry.name).trimStart('/').lowercase()
+                            val spineEntry = spineByPath[normName]
+                            if (spineEntry != null) {
+                                val rawHtml = readBoundedUtf8(zis, MAX_CHAPTER_BYTES)
+                                val heading = EbookSyncHelpers.extractFirstHeadingText(rawHtml)
+                                val plain = EbookSyncHelpers.stripHtmlAndDecodeEntities(rawHtml)
+                                val sentences = EbookSyncHelpers.splitIntoReadableSentences(
+                                    text = plain,
+                                    chapterIndex = spineEntry.index,
+                                )
+                                if (sentences.isNotEmpty()) {
+                                    parsedByIndex[spineEntry.index] = EbookChapterContent(
+                                        index = spineEntry.index,
+                                        title = heading ?: spineEntry.title.ifBlank { "Chapter ${spineEntry.index + 1}" },
+                                        sentences = sentences,
+                                    )
+                                    totalChars += plain.length
+                                }
+                            }
+                        }
+                        zis.closeEntry()
+                    }
+                }
+            } ?: error("Unable to open EPUB file.")
+
+            val ordered = meta.spine.mapNotNull { parsedByIndex[it.index] }
+            if (ordered.isEmpty()) error("EPUB contains no readable text.")
+            ordered
         }
     }
 

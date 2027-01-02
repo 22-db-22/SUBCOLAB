@@ -110,7 +110,7 @@ class V318AnchorBoundsAndCancelTest {
     @Test
     fun unsyncedLineTapMessage_isExactUserFacingCopy() {
         assertEquals(
-            "This line isn't synced yet — sync full book or use Re-anchor Here",
+            "Line not synced yet — run Full Sync or Re-anchor Here",
             EbookSyncHelpers.UNSYNCED_LINE_TAP_MESSAGE,
         )
     }

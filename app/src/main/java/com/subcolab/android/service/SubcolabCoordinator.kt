@@ -9224,8 +9224,7 @@ class SubcolabCoordinator(
         }
         val isQuickSync = rangeDurationMs > 0L
         val (effectiveWinStartMs, effectiveWinDurMs) = if (isQuickSync) {
-            com.subcolab.android.model.EbookSyncHelpers.computeQuickSyncWindow(
-                currentPosMs = rangeStartMs,
+            com.subcolab.android.model.EbookSyncHelpers.computeQuickSyncRangeFromStart(
                 totalDurationMs = book.resolvedTotalDurationMs,
                 windowMs = rangeDurationMs,
             )
@@ -9240,7 +9239,7 @@ class SubcolabCoordinator(
         if (isQuickSync) {
             AppLogger.i(
                 TAG,
-                "QUICK_SYNC_WINDOW startMs=$effectiveWinStartMs durMs=$effectiveWinDurMs",
+                "QUICK_SYNC_WINDOW encode_start_ms=$effectiveWinStartMs chunk_dur_ms=$effectiveWinDurMs",
             )
         }
         val notifTitle = when {
@@ -9653,7 +9652,30 @@ class SubcolabCoordinator(
                     com.subcolab.android.model.EbookSyncHelpers.ebookSyncFileNameForBook(book.id)
                 }
                 val destFile = File(syncDir, destFileName)
-                val normalizedMap = if (isTranscriptJob) parsed.copy(isTranscriptOnly = true) else parsed.copy(isTranscriptOnly = false)
+                val baseMap = if (isTranscriptJob) parsed.copy(isTranscriptOnly = true) else parsed.copy(isTranscriptOnly = false)
+                val normalizedMap = if (isQuickSync && effectiveWinDurMs > 0L && baseMap.entries.isNotEmpty()) {
+                    val check = com.subcolab.android.model.EbookSyncHelpers.validateChunkTimestampBounds(
+                        entries = baseMap.entries,
+                        chunkStartMs = effectiveWinStartMs,
+                        chunkDurationMs = effectiveWinDurMs,
+                        toleranceMs = 500L,
+                    )
+                    if (check.violationCount > 0) {
+                        AppLogger.w(
+                            TAG,
+                            "TIMESTAMP_BOUNDS_VIOLATION clamped=${check.violationCount} " +
+                                "encode_start_ms=$effectiveWinStartMs chunk_dur_ms=$effectiveWinDurMs " +
+                                "raw_min_ms=${check.minStartMs} raw_max_ms=${check.maxEndMs}",
+                        )
+                    }
+                    baseMap.copy(
+                        entries = check.clampedEntries,
+                        firstMatchedAudioMs = check.clampedEntries.first().startMs,
+                        lastMatchedAudioMs = check.clampedEntries.last().endMs,
+                    )
+                } else {
+                    baseMap
+                }
                 com.subcolab.android.model.EbookSyncHelpers.writeSyncMapAtomically(destFile, normalizedMap)
 
                 val baseModeLabel = when {

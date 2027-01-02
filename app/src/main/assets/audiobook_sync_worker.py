@@ -1435,6 +1435,20 @@ def extract_txt_sentences(path: str) -> list[dict]:
         return split_sentences(f.read(), chapter_idx=0)
 
 
+def _extract_html_heading_or_title(raw_html: str) -> str:
+    m = re.search(r"<h[1-3][^>]*>(.*?)</h[1-3]>", raw_html or "", flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        heading = _WS_RE.sub(" ", clean_html_to_text(m.group(1))).strip()
+        if heading:
+            return heading[:160]
+    tm = re.search(r"<title[^>]*>(.*?)</title>", raw_html or "", flags=re.IGNORECASE | re.DOTALL)
+    if tm:
+        title = _WS_RE.sub(" ", html.unescape(_ANY_TAG_RE.sub("", tm.group(1)))).strip()
+        if title:
+            return title[:160]
+    return ""
+
+
 def extract_epub_sentences(path: str) -> list[dict]:
     sentences: list[dict] = []
     with zipfile.ZipFile(path, "r") as zf:
@@ -1492,8 +1506,12 @@ def extract_epub_sentences(path: str) -> list[dict]:
             if not zkey:
                 continue
             raw_html = zf.read(zkey).decode("utf-8", errors="ignore")
+            ch_title = _extract_html_heading_or_title(raw_html) or os.path.splitext(os.path.basename(decoded_href))[0]
             ch_sents = split_sentences(clean_html_to_text(raw_html), chapter_idx=ch_idx)
             if ch_sents:
+                for cs in ch_sents:
+                    cs["chapterTitle"] = ch_title
+                    cs["chapterHref"] = decoded_href
                 sentences.extend(ch_sents)
                 ch_idx += 1
     return sentences
@@ -1578,6 +1596,24 @@ def _score_probe_window_against_book(probe_tokens: list[str], book_tokens: list[
     return combined, precision, recall
 
 
+_FRONT_MATTER_CHAPTER_RE = re.compile(
+    r"\b(title\s*page|titlepage|half[- ]?title|cover|copyright|contents|toc|dedication|epigraph|front[- ]?matter|also\s+by|about\s+the\s+author|praise)\b",
+    re.IGNORECASE,
+)
+
+
+def is_front_matter_chapter(chapter_title: str | None, chapter_href: str | None) -> bool:
+    clean_title = str(chapter_title or "").strip()
+    raw_base = os.path.splitext(os.path.basename(str(chapter_href or "")))[0].strip()
+    clean_href = raw_base.replace("_", " ").replace("-", " ")
+    if clean_title.lower() == "title" or clean_href.lower() == "title":
+        return True
+    return bool(
+        (clean_title and _FRONT_MATTER_CHAPTER_RE.search(clean_title))
+        or (clean_href and _FRONT_MATTER_CHAPTER_RE.search(clean_href))
+    )
+
+
 def find_chapter1_anchor_detail(
     book_sentences: list[dict],
     intro_entries: list[dict],
@@ -1585,65 +1621,80 @@ def find_chapter1_anchor_detail(
 ) -> dict:
     """
     Finds the strongest contiguous multi-sentence prose anchor between Stage A Whisper probe
-    and eBook sentences, strictly skipping copyright/title/metadata boilerplate.
-    Never returns a low-confidence false anchor (falls back to first real content sentence).
+    and eBook sentences, strictly excluding front-matter chapters (Titlepage, Cover, Copyright,
+    Contents, Dedication, Epigraph, Half-title, etc.) and copyright/metadata boilerplate.
+    Never returns a low-confidence false anchor.
     """
     first_content_idx = 0
     for idx, s in enumerate(book_sentences):
+        if is_front_matter_chapter(s.get("chapterTitle"), s.get("chapterHref")):
+            continue
         if not is_boilerplate_or_metadata_sentence(s.get("text", "")):
             first_content_idx = idx
             break
 
+    first_sent = book_sentences[first_content_idx] if book_sentences else {}
     empty_detail = {
         "anchorIndex": first_content_idx,
+        "anchorChapterIndex": int(first_sent.get("chapterIndex", 0)) if first_sent else 0,
+        "anchorSentenceIndex": int(first_sent.get("sentenceIndex", 0)) if first_sent else 0,
         "matched": False,
-        "sentenceId": str(book_sentences[first_content_idx].get("id", f"s{first_content_idx}")) if book_sentences else "none",
+        "sentenceId": str(first_sent.get("id", f"s{first_content_idx}")) if first_sent else "none",
         "score": 0.0,
         "precision": 0.0,
         "recall": 0.0,
         "rawAnchorAudioMs": 0,
-        "previewText": str(book_sentences[first_content_idx].get("text", ""))[:60] if book_sentences else "",
+        "previewText": _WS_RE.sub(" ", str(first_sent.get("text", ""))).strip()[:60] if first_sent else "",
+        "whisperPreview": "",
         "firstContentIndex": first_content_idx,
     }
     if not book_sentences or not intro_entries:
         return empty_detail
 
-    # Build sliding contiguous 2-3 spoken-sentence probe windows (with real raw startMs!).
-    probe_windows: list[tuple[list[str], int]] = []
+    # Build sliding contiguous 2-3 spoken-sentence probe windows (with real raw startMs + text preview).
+    probe_windows: list[tuple[list[str], int, str]] = []
     usable_intro = []
     for e in intro_entries[:40]:
-        toks = normalize_for_match(e.get("text", "")).split()
+        raw_txt = _WS_RE.sub(" ", str(e.get("text", ""))).strip()
+        toks = normalize_for_match(raw_txt).split()
         if len(toks) >= 3:
-            usable_intro.append((toks, max(0, int(e.get("startMs", 0)))))
+            usable_intro.append((toks, max(0, int(e.get("startMs", 0))), raw_txt))
     for i in range(len(usable_intro)):
         for w_len in (2, 3):
             if i + w_len <= len(usable_intro):
                 merged: list[str] = []
-                for t_list, _ in usable_intro[i : i + w_len]:
+                merged_txt_parts: list[str] = []
+                for t_list, _, r_txt in usable_intro[i : i + w_len]:
                     merged.extend(t_list)
+                    merged_txt_parts.append(r_txt)
                 if len(merged) >= 12:
-                    probe_windows.append((merged, usable_intro[i][1]))
+                    probe_windows.append((merged, usable_intro[i][1], " ".join(merged_txt_parts)[:60]))
     if not probe_windows:
-        for toks, s_ms in usable_intro:
+        for toks, s_ms, r_txt in usable_intro:
             if len(toks) >= 8:
-                probe_windows.append((toks, s_ms))
+                probe_windows.append((toks, s_ms, r_txt[:60]))
     if not probe_windows:
         return empty_detail
 
-    scan_limit = len(book_sentences) if scan_all else min(len(book_sentences), 400)
+    scan_limit = len(book_sentences) if scan_all else min(len(book_sentences), 600)
     best_score = 0.0
     best_precision = 0.0
     best_recall = 0.0
     best_idx = first_content_idx
     best_audio_ms = 0
+    best_whisper_preview = probe_windows[0][2]
 
     for i in range(scan_limit):
-        # Never allow a copyright/metadata/short line to become the anchor sentence!
+        # Strictly skip front-matter chapters AND boilerplate/metadata/short lines!
+        if is_front_matter_chapter(book_sentences[i].get("chapterTitle"), book_sentences[i].get("chapterHref")):
+            continue
         if is_boilerplate_or_metadata_sentence(book_sentences[i].get("text", "")):
             continue
         b_tokens: list[str] = []
         included = 0
         for s in book_sentences[i : i + 4]:
+            if is_front_matter_chapter(s.get("chapterTitle"), s.get("chapterHref")):
+                continue
             s_text = s.get("text", "")
             if included > 0 and is_boilerplate_or_metadata_sentence(s_text):
                 continue
@@ -1654,8 +1705,7 @@ def find_chapter1_anchor_detail(
         if len(b_tokens) < 12:
             continue
 
-        # Compare against contiguous Whisper probe windows.
-        for p_tokens, p_start_ms in probe_windows:
+        for p_tokens, p_start_ms, p_preview in probe_windows:
             score, prec, rec = _score_probe_window_against_book(p_tokens, b_tokens)
             if score > best_score:
                 best_score = score
@@ -1663,21 +1713,26 @@ def find_chapter1_anchor_detail(
                 best_recall = rec
                 best_idx = i
                 best_audio_ms = p_start_ms
+                best_whisper_preview = p_preview
 
     # Require strong normalized precision + recall + combined score before moving the anchor.
     is_strong = best_score >= 0.58 and best_precision >= 0.45 and best_recall >= 0.45
     chosen_idx = best_idx if is_strong else first_content_idx
     chosen_sent = book_sentences[chosen_idx]
     best_sent = book_sentences[best_idx]
+    ref_sent = chosen_sent if is_strong else best_sent
     return {
         "anchorIndex": chosen_idx,
+        "anchorChapterIndex": int(chosen_sent.get("chapterIndex", 0)),
+        "anchorSentenceIndex": int(chosen_sent.get("sentenceIndex", 0)),
         "matched": is_strong,
-        "sentenceId": str((chosen_sent if is_strong else best_sent).get("id", f"s{best_idx}")),
+        "sentenceId": str(ref_sent.get("id", f"s{best_idx}")),
         "score": round(best_score, 4),
         "precision": round(best_precision, 4),
         "recall": round(best_recall, 4),
         "rawAnchorAudioMs": int(best_audio_ms) if is_strong else 0,
-        "previewText": _WS_RE.sub(" ", str((chosen_sent if is_strong else best_sent).get("text", ""))).strip()[:60],
+        "previewText": _WS_RE.sub(" ", str(ref_sent.get("text", ""))).strip()[:60],
+        "whisperPreview": best_whisper_preview[:60],
         "firstContentIndex": first_content_idx,
     }
 
@@ -1845,17 +1900,22 @@ def align_with_isolated_stages(
     start_sent_idx = int(anchor_info["anchorIndex"])
     if anchor_info["matched"]:
         log_status(
-            f"STAGE_A_ANCHOR sentenceId={anchor_info['sentenceId']} index={start_sent_idx} "
-            f"score={anchor_info['score']:.3f} prec={anchor_info['precision']:.3f} rec={anchor_info['recall']:.3f} "
-            f"raw_anchor_audio_ms={anchor_info['rawAnchorAudioMs']} chunk_start_ms={first_chunk_start_ms} "
-            f"chunk_dur_ms={first_chunk_dur_ms} anchor_text=\"{anchor_info['previewText']}\""
+            f"STAGE_A_ANCHOR encode_start_ms={first_chunk_start_ms} chunk_dur_ms={first_chunk_dur_ms} "
+            f"raw_anchor_audio_ms={anchor_info['rawAnchorAudioMs']} anchor_ch={anchor_info['anchorChapterIndex']} "
+            f"anchor_s={anchor_info['anchorSentenceIndex']} anchor_score={anchor_info['score']:.3f} "
+            f"sentenceId={anchor_info['sentenceId']} index={start_sent_idx} "
+            f"prec={anchor_info['precision']:.3f} rec={anchor_info['recall']:.3f} "
+            f"anchor_ebook_preview=\"{anchor_info['previewText']}\" "
+            f"anchor_whisper_preview=\"{anchor_info['whisperPreview']}\""
         )
     else:
         log_status(
-            f"NO_STRONG_ANCHOR best_sentenceId={anchor_info['sentenceId']} best_score={anchor_info['score']:.3f} "
-            f"first_content_idx={anchor_info['firstContentIndex']} raw_anchor_audio_ms={anchor_info['rawAnchorAudioMs']} "
-            f"chunk_start_ms={first_chunk_start_ms} chunk_dur_ms={first_chunk_dur_ms} "
-            f"anchor_text=\"{anchor_info['previewText']}\""
+            f"NO_STRONG_ANCHOR encode_start_ms={first_chunk_start_ms} chunk_dur_ms={first_chunk_dur_ms} "
+            f"raw_anchor_audio_ms={anchor_info['rawAnchorAudioMs']} anchor_ch={anchor_info['anchorChapterIndex']} "
+            f"anchor_s={anchor_info['anchorSentenceIndex']} anchor_score={anchor_info['score']:.3f} "
+            f"best_sentenceId={anchor_info['sentenceId']} first_content_idx={anchor_info['firstContentIndex']} "
+            f"anchor_ebook_preview=\"{anchor_info['previewText']}\" "
+            f"anchor_whisper_preview=\"{anchor_info['whisperPreview']}\""
         )
 
     # Stage B: MMS_FA forced alignment ALONE in a fresh subprocess (100% RAM/VRAM freed after Stage A!).

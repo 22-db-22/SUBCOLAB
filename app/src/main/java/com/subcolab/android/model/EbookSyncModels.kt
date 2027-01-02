@@ -281,6 +281,39 @@ data class EbookChapterContent(
     val sentences: List<EbookSentenceItem>,
 )
 
+sealed interface FlattenedReaderItem {
+    val flatIndex: Int
+    val chapterIndex: Int
+
+    data class ChapterHeader(
+        override val flatIndex: Int,
+        override val chapterIndex: Int,
+        val displayNumber: Int,
+        val totalChapters: Int,
+        val title: String,
+    ) : FlattenedReaderItem
+
+    data class SentenceRow(
+        override val flatIndex: Int,
+        override val chapterIndex: Int,
+        val sentenceIndex: Int,
+        val text: String,
+        val isHeading: Boolean = false,
+        val transcriptEntryIndex: Int? = null,
+    ) : FlattenedReaderItem
+}
+
+data class FlattenedEbookDocument(
+    val items: List<FlattenedReaderItem>,
+    val chapters: List<FlattenedReaderItem.ChapterHeader>,
+    val chapterHeaderFlatIndex: Map<Int, Int>,
+    val sentenceFlatIndexByKey: Map<Pair<Int, Int>, Int>,
+    val transcriptFlatIndexByEntry: Map<Int, Int>,
+    val totalSentences: Int,
+) {
+    val isEmpty: Boolean get() = items.isEmpty()
+}
+
 data class AutoHideControlsState(
     val controlsVisible: Boolean = false,
     val isDraggingSlider: Boolean = false,
@@ -977,8 +1010,10 @@ object EbookSyncHelpers {
             lower.contains("stage_a_anchor") ||
             lower.contains("no_strong_anchor") ||
             lower.contains("timestamp_bounds_violation") ||
+            lower.contains("encode_start_ms") ||
             lower.contains("chunk_dur_ms") ||
             lower.contains("raw_anchor_audio_ms") ||
+            lower.contains("anchor_ch") ||
             lower.contains("quick_sync_window") ||
             lower.contains("preflight") ||
             lower.contains("unavailable") ||
@@ -1098,7 +1133,174 @@ object EbookSyncHelpers {
     }
 
     const val UNSYNCED_LINE_TAP_MESSAGE =
-        "This line isn't synced yet — sync full book or use Re-anchor Here"
+        "Line not synced yet — run Full Sync or Re-anchor Here"
+
+    /**
+     * Quick Sync (15m) always starts from `0:00` (`encode_start_ms = 0L`) so Foreword / Preface /
+     * Chapter 1 align cleanly from the start regardless of current playback position.
+     */
+    fun computeQuickSyncRangeFromStart(
+        totalDurationMs: Long,
+        windowMs: Long = QUICK_SYNC_WINDOW_MS,
+    ): Pair<Long, Long> {
+        val safeWindow = windowMs.coerceAtLeast(60_000L)
+        val dur = if (totalDurationMs > 0L) min(totalDurationMs, safeWindow) else safeWindow
+        return 0L to dur
+    }
+
+    /**
+     * Flattens all chapters + inline headers into one continuous LazyColumn backing list with
+     * O(1) lookup maps for `(chapterIndex, sentenceIndex) -> flatIndex` and chapter jumping.
+     */
+    fun flattenChaptersForContinuousReader(
+        chapters: List<EbookChapterContent>,
+        isTranscriptOnly: Boolean = false,
+    ): FlattenedEbookDocument {
+        if (chapters.isEmpty()) {
+            return FlattenedEbookDocument(
+                items = emptyList(),
+                chapters = emptyList(),
+                chapterHeaderFlatIndex = emptyMap(),
+                sentenceFlatIndexByKey = emptyMap(),
+                transcriptFlatIndexByEntry = emptyMap(),
+                totalSentences = 0,
+            )
+        }
+        val totalChapters = chapters.size
+        val items = ArrayList<FlattenedReaderItem>(chapters.sumOf { it.sentences.size + 1 })
+        val headers = ArrayList<FlattenedReaderItem.ChapterHeader>(totalChapters)
+        val chapterHeaderFlatIndex = HashMap<Int, Int>(totalChapters * 2)
+        val sentenceFlatIndexByKey = HashMap<Pair<Int, Int>, Int>()
+        val transcriptFlatIndexByEntry = HashMap<Int, Int>()
+        var transcriptIdx = 0
+        var totalSentences = 0
+
+        chapters.forEachIndexed { chOrder, ch ->
+            val headerFlat = items.size
+            val header = FlattenedReaderItem.ChapterHeader(
+                flatIndex = headerFlat,
+                chapterIndex = ch.index,
+                displayNumber = chOrder + 1,
+                totalChapters = totalChapters,
+                title = ch.title.ifBlank { "Chapter ${chOrder + 1}" },
+            )
+            items.add(header)
+            headers.add(header)
+            chapterHeaderFlatIndex.putIfAbsent(ch.index, headerFlat)
+
+            ch.sentences.forEach { sentence ->
+                val rowFlat = items.size
+                val tIdx = if (isTranscriptOnly) transcriptIdx++ else null
+                items.add(
+                    FlattenedReaderItem.SentenceRow(
+                        flatIndex = rowFlat,
+                        chapterIndex = sentence.chapterIndex,
+                        sentenceIndex = sentence.sentenceIndex,
+                        text = sentence.text,
+                        isHeading = sentence.isHeading,
+                        transcriptEntryIndex = tIdx,
+                    ),
+                )
+                sentenceFlatIndexByKey.putIfAbsent(sentence.chapterIndex to sentence.sentenceIndex, rowFlat)
+                if (tIdx != null) {
+                    transcriptFlatIndexByEntry[tIdx] = rowFlat
+                }
+                totalSentences++
+            }
+        }
+
+        return FlattenedEbookDocument(
+            items = items,
+            chapters = headers,
+            chapterHeaderFlatIndex = chapterHeaderFlatIndex,
+            sentenceFlatIndexByKey = sentenceFlatIndexByKey,
+            transcriptFlatIndexByEntry = transcriptFlatIndexByEntry,
+            totalSentences = totalSentences,
+        )
+    }
+
+    /**
+     * O(1) lookup from the active sync entry to its exact flat LazyColumn row index.
+     */
+    fun resolveFlattenedItemIndex(
+        doc: FlattenedEbookDocument,
+        activeEntry: SyncMapEntry?,
+        activeEntryIndex: Int? = null,
+        isTranscriptOnly: Boolean = false,
+    ): Int? {
+        if (activeEntry == null || doc.items.isEmpty()) return null
+        if (isTranscriptOnly) {
+            if (activeEntryIndex != null) {
+                doc.transcriptFlatIndexByEntry[activeEntryIndex]?.let { return it }
+            }
+            doc.transcriptFlatIndexByEntry[activeEntry.sentenceIndex]?.let { return it }
+        }
+        return doc.sentenceFlatIndexByKey[activeEntry.chapterIndex to activeEntry.sentenceIndex]
+            ?: doc.chapterHeaderFlatIndex[activeEntry.chapterIndex]
+    }
+
+    /**
+     * Returns the chapter header corresponding to `firstVisibleFlatIndex` via binary search over headers.
+     */
+    fun resolveCurrentChapterHeader(
+        doc: FlattenedEbookDocument,
+        firstVisibleFlatIndex: Int,
+    ): FlattenedReaderItem.ChapterHeader? {
+        val headers = doc.chapters
+        if (headers.isEmpty()) return null
+        var low = 0
+        var high = headers.lastIndex
+        var best = 0
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            if (headers[mid].flatIndex <= firstVisibleFlatIndex) {
+                best = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return headers[best]
+    }
+
+    /**
+     * Returns a user-facing toast message when the current playhead is outside the synced range,
+     * or `null` when inside range (or when no entries exist).
+     */
+    fun outOfRangeLiveMessage(
+        syncMap: AudiobookSyncMap?,
+        currentPosMs: Long,
+        syncOffsetMs: Long = 0L,
+    ): String? {
+        val entries = syncMap?.entries
+        if (entries.isNullOrEmpty()) return null
+        val minStartMs = entries.first().startMs.coerceAtLeast(0L)
+        val maxEndMs = max(entries.last().endMs, syncMap.lastMatchedAudioMs).coerceAtLeast(minStartMs)
+        val adjustedMs = (currentPosMs + syncOffsetMs).coerceAtLeast(0L)
+        if (adjustedMs < minStartMs || adjustedMs > maxEndMs + 1_500L) {
+            val posStr = formatTimestampCompact(currentPosMs)
+            val startStr = formatTimestampCompact(minStartMs)
+            val endStr = formatTimestampCompact(maxEndMs)
+            return "Current position ($posStr) is outside synced range ($startStr–$endStr)"
+        }
+        return null
+    }
+
+    private val FRONT_MATTER_CHAPTER_REGEX = Regex(
+        """\b(title\s*page|titlepage|half[- ]?title|cover|copyright|contents|toc|dedication|epigraph|front[- ]?matter|also\s+by|about\s+the\s+author|praise)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun isFrontMatterChapter(chapterTitle: String?, chapterHref: String?): Boolean {
+        val cleanTitle = chapterTitle?.trim().orEmpty()
+        val cleanHref = chapterHref?.substringAfterLast('/')?.substringBeforeLast('.')?.trim().orEmpty()
+        if (cleanTitle.equals("title", ignoreCase = true) || cleanHref.equals("title", ignoreCase = true)) {
+            return true
+        }
+        val normalizedHref = cleanHref.replace('_', ' ').replace('-', ' ')
+        return FRONT_MATTER_CHAPTER_REGEX.containsMatchIn(cleanTitle) ||
+            FRONT_MATTER_CHAPTER_REGEX.containsMatchIn(normalizedHref)
+    }
 
     const val MIN_READER_FONT_SIZE_SP = 14
     const val MAX_READER_FONT_SIZE_SP = 28
